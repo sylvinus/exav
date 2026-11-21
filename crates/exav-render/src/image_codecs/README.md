@@ -58,6 +58,8 @@ or orientation accessors, which `ImageReader::decode` does not call), turn
   f16 sample is ever converted.
 - `decoder/image.rs`: `samples.into()` is `usize::from(samples)`, which type
   inference cannot find ambiguous whatever else the dependency graph holds.
+- `decoder/image.rs`: a `SampleFormat` tag with no values is an error. 0.10.3
+  reads its first value and panics; 0.11.0 returns an error too.
 
 - `decoder/image.rs`: a one-sample `RGBPalette` is `ColorType::Palette`, not an
   error, as in later versions of `tiff`. `tiff_image.rs` refuses a palette
@@ -85,6 +87,10 @@ or orientation accessors, which `ImageReader::decode` does not call), turn
   BitsPerSample entries past SamplesPerPixel are ignored, as libtiff does;
   grey of 9 to 15 bits is left packed in the buffer, with no byte order and no
   inversion, for `tiff_view.rs` to unpack.
+- `decoder/ifd.rs`: `Entry::decode_offset` takes the reader of one value as
+  `&dyn Fn(&mut EndianReader<R>)`, not as a generic closure. It is called once
+  for each tag, and a closure type for each of its 14 call sites compiled the
+  method 14 times (`scripts/compiled-once.py`).
 - `decoder/stream.rs`: the LZW reader does not assert when `weezl` 0.1.12 says
   `NoProgress`. It returns the output of that call when there is some (the
   last bytes of a tile whose end code is still to be read: the padding of a

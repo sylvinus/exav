@@ -4,7 +4,9 @@
 //! `Sheet2!A1:B2`, `'My sheet'!A1`; `;` separates arguments, `~` is the
 //! union operator and `!` the intersection; array constants use `;` and `|`.
 
+use crate::formats::office::common::key::Key;
 use crate::formats::office::sheets::xls::formula::{quote_external, quote_sheet};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Function names that differ between OpenFormula and Excel.
@@ -171,8 +173,9 @@ const MAX_LEN: usize = 65_536;
 /// externalLink parts are numbered.
 #[derive(Default)]
 pub struct Converter {
-    /// Each external document's number, from 1 in the order first named.
-    external: HashMap<String, usize>,
+    /// Each external document's number, from 1 in the order first named. A
+    /// name is looked for borrowed, and kept owned.
+    external: HashMap<Key<Cow<'static, str>>, usize>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -235,11 +238,12 @@ fn ref_part(s: &str) -> (Option<String>, String) {
 
 impl Converter {
     fn external_index(&mut self, doc: &str) -> usize {
-        if let Some(&n) = self.external.get(doc) {
+        if let Some(&n) = self.external.get(&Key::new(Cow::Borrowed(doc))) {
             return n;
         }
         let n = self.external.len() + 1;
-        self.external.insert(doc.to_string(), n);
+        self.external
+            .insert(Key::new(Cow::Owned(doc.to_string())), n);
         n
     }
 
@@ -575,19 +579,29 @@ fn func_name(n: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::Converter;
+    use crate::formats::office::common::key::COMPARED;
 
     #[test]
     fn external_documents_are_numbered_in_one_pass() {
         let mut c = Converter::default();
         let f = |i: u32| format!("of:=['file:///d{i}.ods'#$Sheet1.A1]");
         let first = c.convert(&f(0)).unwrap();
-        let t = std::time::Instant::now();
+        COMPARED.with(|c| c.set(0));
         for i in 1..1 << 16 {
             c.convert(&f(i)).unwrap();
         }
-        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
         assert_eq!(c.convert(&f(0)).unwrap(), first);
         assert_ne!(c.convert(&f(1)).unwrap(), first);
+        // The documents are numbered by a hash map: one comparison for a
+        // document named again, and now and then one for a name that meets
+        // another's tag; never one for each document named before it.
+        let compared = COMPARED.with(|c| c.get());
+        assert!(compared >= 2, "the count reaches the documents: {compared}");
+        assert!(
+            compared <= 1 << 16,
+            "{compared} comparisons for {} documents",
+            1 << 16
+        );
     }
 
     #[test]

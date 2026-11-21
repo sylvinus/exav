@@ -118,8 +118,9 @@ pub(crate) const OPTION_FIND_NOT_EMPTY: u32 = 1 << 2;
 /// When set, the VM uses leftmost-longest match semantics instead of leftmost-first.
 pub(crate) const OPTION_LEFTMOST_LONGEST: u32 = 1 << 3;
 
-// TODO: make configurable
-const MAX_STACK: usize = 1_000_000;
+/// The most backtrack branches a run holds, unless its input says otherwise
+/// ([`RegexInput::max_stack`](crate::fancy_regex::RegexInput::max_stack)).
+pub const MAX_STACK: usize = 1_000_000;
 
 /// The repetition count to go on with after an iteration matched empty, or `None` to
 /// leave the loop. Below the minimum, a body that reads its own captures runs every
@@ -765,13 +766,14 @@ impl State {
     }
 
     /// Reset for a fresh run, keeping the allocated buffers.
-    fn reset(&mut self, n_saves: usize, options: u32) {
+    fn reset(&mut self, n_saves: usize, max_stack: usize, options: u32) {
         self.saves.clear();
         self.saves.resize(n_saves, usize::MAX);
         self.stack.clear();
         self.oldsave.clear();
         self.nsave = 0;
         self.explicit_sp = n_saves;
+        self.max_stack = max_stack;
         self.options = options;
     }
 
@@ -1185,7 +1187,7 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
     let match_range = input.get_range();
     let mut scratch_guard = prog.scratch_pool.get();
     let Scratch { state, inner_slots } = &mut *scratch_guard;
-    state.reset(prog.n_saves, option_flags);
+    state.reset(prog.n_saves, input.stack_limit(), option_flags);
     inner_slots.clear();
     let look_matcher = LookMatcher::new();
     let ascii_words = matches!(prog.bytes_mode, BytesMode::Ascii);
@@ -2043,6 +2045,24 @@ mod tests {
             .bytes_mode(BytesMode::Ascii)
             .build()
             .unwrap()
+    }
+
+    /// A search holds the backtrack branches its input allows, and
+    /// `MAX_STACK` when the input says nothing; one that needs more fails with
+    /// a stack overflow.
+    #[test]
+    fn an_input_sets_the_branches_a_search_holds() {
+        let hay = vec![b'a'; 1500];
+        let re = bytes_regex(r"(a|b)*\1c");
+        let overflows = |found: Result<Option<_>>| {
+            matches!(found, Err(Error::RuntimeError(RuntimeError::StackOverflow)))
+        };
+        assert!(overflows(re.find_input(RegexInput::new(&hay[..]).max_stack(1000))));
+        assert!(!overflows(re.find_input(RegexInput::new(&hay[..]).max_stack(100_000))));
+        assert!(!overflows(re.find_input(RegexInput::new(&hay[..]).max_stack(usize::MAX))));
+        assert!(!overflows(re.find_input(RegexInput::new(&hay[..]))));
+        // The pooled state takes the bound of each run, not the last one's.
+        assert!(overflows(re.find_input(RegexInput::new(&hay[..]).max_stack(1000))));
     }
 
     const ROOM: usize = usize::MAX / 2;

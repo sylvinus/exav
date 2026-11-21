@@ -24,10 +24,14 @@ mod package;
 #[cfg(feature = "text-pdf")]
 mod pdf;
 #[cfg(feature = "text-pdf")]
+mod pdf_draw;
+#[cfg(feature = "text-pdf")]
 mod pdf_screen;
 mod xml;
 
 use std::borrow::Cow;
+#[cfg(feature = "text-pdf")]
+use std::time::Duration;
 
 /// What a document is, for reading its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,15 +76,23 @@ pub struct Extracted {
     /// The text, in UTF-8, one block to a line.
     pub text: String,
     /// The text reached the cap, or a PDF stream decompressed past it: the
-    /// rest of the document is not here.
+    /// rest of the document is not here. Also set when links past
+    /// [`Limits::max_page_links`](crate::Limits::max_page_links) were dropped
+    /// (the text is then whole).
     pub truncated: bool,
+    /// Links past [`Limits::max_page_links`](crate::Limits::max_page_links)
+    /// were dropped.
+    pub links_cut: bool,
+    /// Why the text is not all of the document's, when a reader stopped for a
+    /// cause other than the cap and the bound on links: in words that name the
+    /// flag of the limit reached, say the bound is fixed, or say what
+    /// happened. `truncated` is set with it.
+    pub cut: Option<String>,
     /// Each link whose label is not its target, as `(label, target)`, for a
-    /// check of what a link says against where it goes. At most [`MAX_LINKS`].
+    /// check of what a link says against where it goes. At most
+    /// [`Limits::max_page_links`](crate::Limits::max_page_links).
     pub links: Vec<(String, String)>,
 }
-
-/// Links kept in [`Extracted::links`].
-pub const MAX_LINKS: usize = 4096;
 
 /// What the file or member `src` is, going by its `name` and its first
 /// kilobyte, when its text can be read. A ZIP is read to its end for its
@@ -160,11 +172,11 @@ pub fn looks_text(head: &[u8]) -> bool {
 /// The text of `data`, a document of `kind`, cut at `cap` bytes. `limits` bound
 /// what a PDF's streams decompress to.
 pub fn extract(kind: Kind, data: &[u8], cap: usize, limits: &crate::Limits) -> Extracted {
-    let mut out = Out::new(cap);
+    let mut out = Out::new(cap, limits.max_page_links);
     match kind {
         Kind::Html => html::read(&crate::html::decode(data), &mut out),
         #[cfg(feature = "text-pdf")]
-        Kind::Pdf => pdf::read(data, limits, &mut out),
+        Kind::Pdf => pdf::read(data, limits, &mut out, None),
         #[cfg(not(feature = "text-pdf"))]
         Kind::Pdf => {
             let _ = limits;
@@ -187,6 +199,68 @@ pub fn extract(kind: Kind, data: &[u8], cap: usize, limits: &crate::Limits) -> E
         #[cfg(not(all(feature = "zip", feature = "email")))]
         _ => {}
     }
+    out.finish()
+}
+
+/// What a reading of a PDF keeps of what its pages paint, besides their text:
+/// one [`Scene`](crate::Scene) a page, from the same interpretation as the
+/// text. Feature `text-pdf`.
+#[cfg(feature = "text-pdf")]
+pub struct Drawing<'a> {
+    /// Called with each page's number (from 1) and drawing as soon as the page
+    /// is read. `false`: no more drawings are wanted (the text goes on).
+    pub page: &'a mut dyn FnMut(usize, crate::Scene) -> bool,
+    /// Contours (the polygons shapes are made of) kept for a page; `None`:
+    /// all. A page with more says so in its [`Scene::gaps`](crate::Scene::gaps).
+    pub max_shapes: Option<u64>,
+    /// Pages whose drawing is kept; `None`: all. [`Gap::Pages`](crate::Gap::Pages)
+    /// says when there were more.
+    pub max_pages: Option<u64>,
+    /// Pixels of the inline pictures decoded on a page; `None`: any a picture
+    /// declares.
+    pub max_picture_pixels: Option<u64>,
+    /// Time the shapes of a page may take to be kept; `None`: any.
+    pub max_time: Option<Duration>,
+    /// What is not drawn of the file as a whole, once it is read.
+    pub gaps: Vec<crate::Gap>,
+}
+
+#[cfg(feature = "text-pdf")]
+impl<'a> Drawing<'a> {
+    /// A drawing with no limit, which hands each page to `page`.
+    pub fn new(page: &'a mut dyn FnMut(usize, crate::Scene) -> bool) -> Self {
+        Drawing {
+            page,
+            max_shapes: None,
+            max_pages: None,
+            max_picture_pixels: None,
+            max_time: None,
+            gaps: Vec::new(),
+        }
+    }
+
+    fn gap(&mut self, gap: crate::Gap) {
+        if !self.gaps.contains(&gap) {
+            self.gaps.push(gap);
+        }
+    }
+}
+
+/// [`extract`] for a PDF, which also hands each page's drawing to `drawing`
+/// from the same interpretation. Any other kind of document has no drawing.
+#[cfg(feature = "text-pdf")]
+pub fn extract_drawn(
+    kind: Kind,
+    data: &[u8],
+    cap: usize,
+    limits: &crate::Limits,
+    drawing: &mut Drawing<'_>,
+) -> Extracted {
+    if kind != Kind::Pdf {
+        return extract(kind, data, cap, limits);
+    }
+    let mut out = Out::new(cap, limits.max_page_links);
+    pdf::read(data, limits, &mut out, Some(drawing));
     out.finish()
 }
 
@@ -411,16 +485,26 @@ pub(crate) struct Out {
     pub(crate) truncated: bool,
     space: bool,
     links: Vec<(String, String)>,
+    /// Most links kept ([`Limits::max_page_links`](crate::Limits::max_page_links)).
+    max_links: usize,
+    /// A link was dropped for `max_links`; the text goes on.
+    links_cut: bool,
+    /// The first reason a reader stopped for another cause than the cap
+    /// ([`Out::cut`]).
+    cut: Option<String>,
 }
 
 impl Out {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize, max_links: u64) -> Self {
         Out {
             s: String::new(),
             cap,
+            max_links: usize::try_from(max_links).unwrap_or(usize::MAX),
             truncated: false,
             space: false,
             links: Vec::new(),
+            links_cut: false,
+            cut: None,
         }
     }
 
@@ -493,35 +577,91 @@ impl Out {
         self.space = false;
     }
 
-    /// Mark the text cut short, for a reader that stopped for another reason.
+    /// Mark the text cut short, for a reader that stopped for another reason,
+    /// which `why` says: the flag of the limit it reached, that the bound is
+    /// fixed, or what happened. The first reason is the one kept.
     #[cfg(any(feature = "text-pdf", feature = "zip"))]
-    pub(crate) fn cut(&mut self) {
+    pub(crate) fn cut(&mut self, why: impl Into<String>) {
         self.truncated = true;
+        if self.cut.is_none() {
+            self.cut = Some(why.into());
+        }
     }
 
     /// ` (target)` after a link's label, unless the label is the target (or
     /// there is no label to follow).
     pub(crate) fn target(&mut self, label_from: usize, target: &str) {
+        let label = self.since(label_from).trim().to_string();
+        if let Some(target) = self.link(&label, target) {
+            self.space();
+            self.text(&format!("({target})"));
+        }
+    }
+
+    /// Record the link `(label, target)` unless the label is the target (or the
+    /// target is empty or inside the document). Gives the trimmed target when
+    /// it is one to show.
+    fn link<'t>(&mut self, label: &str, target: &'t str) -> Option<&'t str> {
         let target = target.trim();
         if target.is_empty() || target.starts_with('#') {
-            return;
+            return None;
         }
-        let label = self.since(label_from).trim();
         let bare = target.strip_prefix("mailto:").unwrap_or(target);
         if label == target
             || label == bare
             || label.trim_end_matches('/') == target.trim_end_matches('/')
         {
-            return;
+            return None;
         }
-        if self.links.len() < MAX_LINKS {
+        if self.links.len() < self.max_links {
             self.links.push((
                 label.chars().take(2048).collect(),
                 target.chars().take(2048).collect(),
             ));
+        } else {
+            self.links_cut = true;
         }
-        self.space();
-        self.text(&format!("({target})"));
+        Some(target)
+    }
+
+    /// Most links the caller keeps, for a reader that keeps its own list.
+    #[cfg(any(feature = "text-pdf", feature = "zip"))]
+    pub(crate) fn max_links(&self) -> usize {
+        self.max_links
+    }
+
+    /// A link was left out for `max_links` by a reader that keeps its own
+    /// list.
+    #[cfg(any(feature = "text-pdf", feature = "zip"))]
+    pub(crate) fn cut_links(&mut self) {
+        self.links_cut = true;
+    }
+
+    /// ` (target)` inserted after the label, which is the text from
+    /// `label_from` to `label_to`. Nothing is done for a label with no text.
+    /// The text after `label_to` moves right, so offsets after it are stale:
+    /// insert from the last label to the first.
+    #[cfg(feature = "text-pdf")]
+    pub(crate) fn target_after(&mut self, label_from: usize, label_to: usize, target: &str) {
+        let Some(label) = self.s.get(label_from..label_to) else {
+            return;
+        };
+        let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+        if label.is_empty() {
+            return;
+        }
+        let Some(target) = self.link(&label, target) else {
+            return;
+        };
+        let shown = format!(
+            " ({})",
+            target.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        if self.s.len() + shown.len() > self.cap {
+            self.truncated = true;
+        } else {
+            self.s.insert_str(label_to, &shown);
+        }
     }
 
     fn finish(mut self) -> Extracted {
@@ -533,9 +673,32 @@ impl Out {
         }
         Extracted {
             text: self.s,
-            truncated: self.truncated,
+            truncated: self.truncated || self.links_cut,
+            links_cut: self.links_cut,
+            cut: self.cut,
             links: self.links,
         }
+    }
+}
+
+/// What stopped the walk of the parts or streams of `what` (a package, a
+/// PDF), as the limit hit says it, with the flag of the limit when those words
+/// do not name one.
+#[cfg(any(feature = "text-pdf", feature = "zip"))]
+fn stopped(what: &str, hit: &crate::LimitHit, limits: &crate::Limits) -> String {
+    use crate::LimitKind;
+    let flag = match hit.kind {
+        LimitKind::MaxFiles => Some("--max-members"),
+        LimitKind::MaxFileSize => Some("--max-object-bytes or --max-extracted-bytes"),
+        LimitKind::MaxScanSize => Some(limits.scanned_bytes_flag),
+        LimitKind::MaxRecursion => Some("--max-unpack-depth"),
+        LimitKind::MaxScanTime | LimitKind::Corrupt => None,
+    };
+    match flag {
+        Some(flag) if !hit.reason.contains("--") => {
+            format!("{what} is past a limit: {} ({flag})", hit.reason)
+        }
+        _ => format!("{what} is past a limit: {}", hit.reason),
     }
 }
 

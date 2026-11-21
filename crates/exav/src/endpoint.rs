@@ -29,6 +29,8 @@ pub(crate) enum Proto {
     Clamd,
     /// ICAP (RFC 3507), for a proxy's or upload scanner's adaptation hook.
     Icap,
+    /// HTTP, for a health listener only: `GET /healthz` and `GET /metrics`.
+    Http,
 }
 
 impl Proto {
@@ -39,7 +41,10 @@ impl Proto {
             // a protocol rather than a product.
             "clamd" => Ok(Self::Clamd),
             "icap" => Ok(Self::Icap),
-            other => Err(format!("unknown protocol `{other}` (known: clamd, icap)")),
+            "http" => Ok(Self::Http),
+            other => Err(format!(
+                "unknown protocol `{other}` (known: clamd, icap, http)"
+            )),
         }
     }
 
@@ -47,6 +52,7 @@ impl Proto {
         match self {
             Self::Clamd => "clamd",
             Self::Icap => "icap",
+            Self::Http => "http",
         }
     }
 }
@@ -66,6 +72,42 @@ pub(crate) enum Addr {
         /// TCP; here none of those states is representable.
         mode: Option<u32>,
     },
+}
+
+impl Addr {
+    /// What two spellings of one socket have in common, `None` for an address
+    /// that names no particular socket (port 0 asks for a free one each time).
+    ///
+    /// A socket address is compared as the address it parses to, a path by the
+    /// directory it is in once that is resolved. A host name is compared as
+    /// written: two names for one machine are left to the bind, which fails on
+    /// a port that is taken.
+    fn identity(&self) -> Option<String> {
+        match self {
+            Addr::Tcp(a) => {
+                if a.rsplit_once(':')
+                    .is_some_and(|(_, port)| port.parse::<u16>() == Ok(0))
+                {
+                    return None;
+                }
+                Some(match a.parse::<std::net::SocketAddr>() {
+                    Ok(s) => format!("tcp:{s}"),
+                    Err(_) => format!("tcp:{}", a.to_ascii_lowercase()),
+                })
+            }
+            Addr::Unix { path, .. } => {
+                // Drops `.`, repeated and trailing separators.
+                let clean: PathBuf = path.components().collect();
+                let resolved = match (clean.parent(), clean.file_name()) {
+                    (Some(dir), Some(name)) => std::fs::canonicalize(dir)
+                        .map(|d| d.join(name))
+                        .unwrap_or_else(|_| clean.clone()),
+                    _ => clean,
+                };
+                Some(format!("unix:{}", resolved.display()))
+            }
+        }
+    }
 }
 
 /// A protocol and a place, parsed from one `--listen` / `--connect` value.
@@ -103,6 +145,10 @@ pub(crate) struct Endpoint {
     /// Requests served on one ICAP connection before it is closed, from
     /// `?max-requests=100`. `Some(0)` (`off`): no limit; `None`: the default.
     pub max_requests: Option<u64>,
+    /// The most seconds an ICAP request waits for a scan worker when every one
+    /// is busy, from `?queue-secs=30`. `Some(0)` (`off`): as long as it takes;
+    /// `None`: the default.
+    pub queue_secs: Option<u64>,
     /// The largest ICAP head plus encapsulated HTTP headers of one request,
     /// from `?max-header-bytes=64K`.
     pub max_header_bytes: Option<usize>,
@@ -195,6 +241,9 @@ impl Endpoint {
         if self.max_requests.is_some() {
             out.push("max-requests");
         }
+        if self.queue_secs.is_some() {
+            out.push("queue-secs");
+        }
         if self.max_header_bytes.is_some() {
             out.push("max-header-bytes");
         }
@@ -232,6 +281,7 @@ struct Options {
     reply_secs: Option<u64>,
     request_secs: Option<u64>,
     max_requests: Option<u64>,
+    queue_secs: Option<u64>,
     max_header_bytes: Option<usize>,
     preview_bytes: Option<crate::OrOff<usize>>,
     transfer_preview: Option<bool>,
@@ -298,14 +348,21 @@ impl Endpoint {
                 "`{s}`: ICAP is a TCP protocol; give it a host:port"
             ));
         }
-        if proto == Proto::Clamd {
+        if proto == Proto::Http && matches!(addr, Addr::Unix { .. }) {
+            return Err(format!(
+                "`{s}`: HTTP is a TCP protocol here; give it a host:port"
+            ));
+        }
+        if proto != Proto::Icap {
             for (set, key) in [
                 (opts.max_requests.is_some(), "max-requests"),
+                (opts.queue_secs.is_some(), "queue-secs"),
                 (opts.max_header_bytes.is_some(), "max-header-bytes"),
             ] {
                 if set {
                     return Err(format!(
-                        "`{s}`: {key} bounds an ICAP request, and the clamd protocol has none"
+                        "`{s}`: {key} bounds an ICAP request, and the {} protocol has none",
+                        proto.as_str()
                     ));
                 }
             }
@@ -320,6 +377,7 @@ impl Endpoint {
             reply_secs: opts.reply_secs,
             request_secs: opts.request_secs,
             max_requests: opts.max_requests,
+            queue_secs: opts.queue_secs,
             max_header_bytes: opts.max_header_bytes,
             preview_bytes: opts.preview_bytes,
             transfer_preview: opts.transfer_preview,
@@ -327,12 +385,13 @@ impl Endpoint {
             infection_header: opts.infection_header,
             services,
         };
-        if proto == Proto::Clamd
+        if proto != Proto::Icap
             && let Some(key) = e.icap_service_options().first()
         {
             return Err(format!(
-                "`{s}`: {key} sets what an ICAP service answers, and the clamd protocol has no \
-                 such answer"
+                "`{s}`: {key} sets what an ICAP service answers, and the {} protocol has no \
+                 such answer",
+                proto.as_str()
             ));
         }
         Ok(e)
@@ -378,15 +437,16 @@ fn resolve_services(
     // Refused in either spelling: accepting `?service=` here and dropping it
     // would leave the operator a listener answering on names they configured
     // and a command line that says otherwise.
-    if proto == Proto::Clamd && (path.is_some() || query.is_some()) {
+    if proto != Proto::Icap && (path.is_some() || query.is_some()) {
         let given = if path.is_some() {
             "a path"
         } else {
             "`service=`"
         };
         return Err(format!(
-            "`{whole}`: the clamd protocol has no services, so {given} means nothing here \
-             (an `icap://` address is the one that takes `/<service>`)"
+            "`{whole}`: the {} protocol has no services, so {given} means nothing here \
+             (an `icap://` address is the one that takes `/<service>`)",
+            proto.as_str()
         ));
     }
     match (path, query) {
@@ -448,6 +508,7 @@ fn parse_query(query: Option<&str>, whole: &str) -> Result<Options, String> {
             "reply-secs" => opts.reply_secs = Some(parse_reply_secs(v, whole)?),
             "request-secs" => opts.request_secs = Some(parse_or_off(v, whole, "request-secs=600")?),
             "max-requests" => opts.max_requests = Some(parse_or_off(v, whole, "max-requests=100")?),
+            "queue-secs" => opts.queue_secs = Some(parse_or_off(v, whole, "queue-secs=30")?),
             "max-header-bytes" => opts.max_header_bytes = Some(parse_header_bytes(v, whole)?),
             "preview-bytes" => {
                 opts.preview_bytes = Some(
@@ -481,7 +542,7 @@ fn parse_query(query: Option<&str>, whole: &str) -> Result<Options, String> {
                 return Err(format!(
                     "`{whole}`: unknown address option `{other}` (known: mode, \
                      max-connections, idle-secs, session-secs, reply-secs, request-secs, \
-                     max-requests, max-header-bytes, preview-bytes, transfer-preview, \
+                     max-requests, queue-secs, max-header-bytes, preview-bytes, transfer-preview, \
                      options-ttl-secs, infection-header, service)"
                 ));
             }
@@ -684,6 +745,10 @@ impl std::fmt::Display for Endpoint {
             write!(f, "{sep}max-requests={}", or_off(n))?;
             sep = '&';
         }
+        if let Some(n) = self.queue_secs {
+            write!(f, "{sep}queue-secs={}", or_off(n))?;
+            sep = '&';
+        }
         if let Some(n) = self.max_header_bytes {
             write!(f, "{sep}max-header-bytes={n}")?;
             sep = '&';
@@ -712,13 +777,24 @@ impl std::fmt::Display for Endpoint {
 
 /// Parse every `--listen` value, refusing a set that cannot all be bound.
 ///
+/// Every address is served, each with the options on its own address, so a
+/// protocol can be given any number of times. The same socket given twice is
+/// refused (see [`Addr::identity`]).
+///
 /// An empty value names no listener rather than being an error, because
 /// `EXAV_LISTEN=` is the only way to switch off a listener an image's `ENV` set:
 /// a container runtime can override a variable and cannot unset one. Refusing it
 /// would leave the published image's default address unremovable from the
 /// environment, which is where a container is configured.
 pub(crate) fn listeners(values: &[String]) -> Result<Vec<Endpoint>, String> {
-    listeners_of("--listen", values)
+    let out = listeners_of("--listen", values)?;
+    if let Some(e) = out.iter().find(|e| e.proto == Proto::Http) {
+        return Err(format!(
+            "`{e}`: an http address answers /healthz and /metrics and scans nothing; it is \
+             for --listen-health"
+        ));
+    }
+    Ok(out)
 }
 
 /// [`listeners`] for the flag `flag`, which the errors name.
@@ -726,18 +802,37 @@ pub(crate) fn listeners_of(flag: &str, values: &[String]) -> Result<Vec<Endpoint
     let mut out: Vec<Endpoint> = Vec::new();
     for v in values.iter().filter(|v| !v.trim().is_empty()) {
         let e = Endpoint::parse(v)?;
-        // Two listeners on one protocol is a configuration with a silent loser:
-        // whichever the code happens to pick first serves, and the other address
-        // is simply never bound while appearing in the command line.
-        if let Some(prev) = out.iter().find(|p| p.proto == e.proto) {
+        // One socket given twice is a configuration with a silent loser: for a
+        // Unix path the second bind replaces the first socket, so the options
+        // of one address serve while both appear in the command line.
+        if let Some(id) = e.addr.identity()
+            && let Some(prev) = out.iter().find(|p| p.addr.identity().as_ref() == Some(&id))
+        {
             return Err(format!(
-                "{flag} {e} and {flag} {prev} both serve {}; give one",
-                e.proto.as_str()
+                "{flag} {prev} and {flag} {e} are the same socket; give it once"
             ));
         }
         out.push(e);
     }
     Ok(out)
+}
+
+/// Refuses a socket named both in `--listen` and in `--listen-health`: for a
+/// Unix path the second bind replaces the first one's socket, so one protocol
+/// would serve under the other's address.
+pub(crate) fn apart(listen: &[Endpoint], health: &[Endpoint]) -> Result<(), String> {
+    for h in health {
+        if let Some(id) = h.addr.identity()
+            && let Some(l) = listen
+                .iter()
+                .find(|l| l.addr.identity().as_ref() == Some(&id))
+        {
+            return Err(format!(
+                "--listen {l} and --listen-health {h} are the same socket; give each its own"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// [`listeners_of`] for `--listen-health`, which reads `?mode=`,
@@ -752,6 +847,7 @@ pub(crate) fn health_listeners_of(values: &[String]) -> Result<Vec<Endpoint>, St
             (e.reply_secs.is_some(), "reply-secs"),
             (e.request_secs.is_some(), "request-secs"),
             (e.max_requests.is_some(), "max-requests"),
+            (e.queue_secs.is_some(), "queue-secs"),
             (e.max_header_bytes.is_some(), "max-header-bytes"),
         ]
         .into_iter()
@@ -761,8 +857,8 @@ pub(crate) fn health_listeners_of(values: &[String]) -> Result<Vec<Endpoint>, St
         unread.extend(e.icap_service_options());
         if !unread.is_empty() {
             return Err(format!(
-                "`{e}`: a health address answers PING and OPTIONS and nothing else, \
-                 so {} means nothing there",
+                "`{e}`: a health address answers PING, OPTIONS, /healthz and /metrics and \
+                 nothing else, so {} means nothing there",
                 unread.join(", ")
             ));
         }
@@ -783,6 +879,26 @@ mod tests {
         assert_eq!(ep("clamd://0.0.0.0:3310").proto, Proto::Clamd);
         assert_eq!(ep("icap://0.0.0.0:1344").proto, Proto::Icap);
         assert_eq!(ep("ICAP://0.0.0.0:1344").proto, Proto::Icap);
+    }
+
+    /// An http address is for a health listener: a scan listener refuses it, and
+    /// it takes none of the options of the other protocols.
+    #[test]
+    fn an_http_address_is_a_health_address_and_takes_no_service() {
+        assert_eq!(ep("http://0.0.0.0:9090").proto, Proto::Http);
+        let health = health_listeners_of(&["http://0.0.0.0:9090?max-connections=4".to_string()]);
+        assert_eq!(health.unwrap()[0].max_connections, Some(4));
+        let listen = listeners(&["http://0.0.0.0:9090".to_string()]).unwrap_err();
+        assert!(listen.contains("--listen-health"), "{listen}");
+        for bad in [
+            "http:///run/exav.sock",
+            "http://0.0.0.0:9090/metrics",
+            "http://0.0.0.0:9090?service=a",
+            "http://0.0.0.0:9090?max-requests=1",
+            "http://0.0.0.0:9090?preview-bytes=1",
+        ] {
+            assert!(Endpoint::parse(bad).is_err(), "{bad:?} parsed");
+        }
     }
 
     #[test]
@@ -1069,6 +1185,36 @@ mod tests {
         }
     }
 
+    /// How long an ICAP request waits for a scan worker: a number of seconds,
+    /// `off` for as long as it takes, and ICAP's alone.
+    #[test]
+    fn an_icap_address_carries_its_wait_for_a_worker() {
+        assert_eq!(ep("icap://h:1?queue-secs=5").queue_secs, Some(5));
+        assert_eq!(ep("icap://h:1?queue-secs=off").queue_secs, Some(0));
+        assert_eq!(ep("icap://h:1?queue-secs=0").queue_secs, Some(0));
+        assert_eq!(ep("icap://h:1").queue_secs, None);
+        assert_eq!(
+            ep("icap://h:1?max-requests=2&queue-secs=off").to_string(),
+            "icap://h:1?max-requests=2&queue-secs=off"
+        );
+        assert_eq!(
+            ep("icap://h:1?queue-secs=9").server_side_options(),
+            ["queue-secs"]
+        );
+        for bad in ["icap://h:1?queue-secs=soon", "icap://h:1?queue-secs=-1"] {
+            let e = Endpoint::parse(bad).unwrap_err();
+            assert!(e.contains("queue-secs"), "{bad}: {e}");
+        }
+        // ICAP's alone, as `max-requests` is.
+        for bad in ["h:1?queue-secs=5", "/run/x.sock?queue-secs=5"] {
+            let e = Endpoint::parse(bad).unwrap_err();
+            assert!(e.contains("ICAP"), "{bad}: {e}");
+        }
+        let e =
+            health_listeners_of(&["icap://127.0.0.1:1345?queue-secs=5".to_string()]).unwrap_err();
+        assert!(e.contains("queue-secs"), "{e}");
+    }
+
     #[test]
     fn an_unknown_address_option_lists_the_known_ones() {
         let e = Endpoint::parse("h:1?nope=1").unwrap_err();
@@ -1076,6 +1222,7 @@ mod tests {
             "session-secs",
             "reply-secs",
             "request-secs",
+            "queue-secs",
             "max-header-bytes",
             "preview-bytes",
             "transfer-preview",
@@ -1207,7 +1354,7 @@ mod tests {
 
     #[test]
     fn a_bad_value_is_refused_rather_than_guessed_at() {
-        for bad in ["", "   ", "http://x:80", "clamd://", "gopher://x"] {
+        for bad in ["", "   ", "ftp://x:80", "clamd://", "gopher://x"] {
             assert!(Endpoint::parse(bad).is_err(), "{bad:?} parsed");
         }
     }
@@ -1228,12 +1375,73 @@ mod tests {
     }
 
     #[test]
-    fn one_listener_per_protocol() {
-        assert!(listeners(&["clamd://0.0.0.0:3310".into(), "icap://0.0.0.0:1344".into()]).is_ok());
-        // Both spellings of the same protocol, so the second would silently
-        // never be bound.
-        let e = listeners(&["0.0.0.0:3310".into(), "clamd://0.0.0.0:3311".into()]).unwrap_err();
-        assert!(e.contains("both serve clamd"), "{e}");
+    fn every_address_of_a_protocol_is_kept_with_its_own_options() {
+        let all = listeners(&[
+            "/run/a.sock?mode=660".into(),
+            "0.0.0.0:3310?max-connections=7".into(),
+            "icap://0.0.0.0:1344?service=one".into(),
+            "icap://0.0.0.0:1345?service=two".into(),
+        ])
+        .unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[1].max_connections, Some(7));
+        assert_eq!(all[0].max_connections, None);
+        assert_eq!(all[2].services, ["one"]);
+        assert_eq!(all[3].services, ["two"]);
+        // A health address is read the same way.
+        let health = health_listeners_of(&["0.0.0.0:3311".into(), "/run/h.sock".into()]).unwrap();
+        assert_eq!(health.len(), 2);
+    }
+
+    #[test]
+    fn one_socket_given_twice_is_refused() {
+        let twice = |a: &str, b: &str| listeners(&[a.into(), b.into()]).unwrap_err();
+        // Options on either copy do not make them two sockets.
+        let e = twice("0.0.0.0:3310", "clamd://0.0.0.0:3310?idle-secs=5");
+        assert!(e.contains("same socket"), "{e}");
+        // Nor does the protocol: the second bind would fail on the port.
+        assert!(twice("0.0.0.0:3310", "icap://0.0.0.0:3310").contains("same socket"));
+        // Spellings of one socket: an IPv6 address written long, a port with
+        // leading zeros.
+        assert!(twice("[::1]:3310", "[0:0:0:0:0:0:0:1]:3310").contains("same socket"));
+        assert!(twice("127.0.0.1:3310", "127.0.0.1:03310").contains("same socket"));
+        // Spellings of one path: repeated and trailing separators, a `.`, in a
+        // directory that does not exist and in one that does.
+        for dir in ["/exav-no-such-dir", "/"] {
+            let first = format!("{dir}/a.sock");
+            for second in [
+                format!("{dir}//a.sock"),
+                format!("{dir}/./a.sock"),
+                format!("{dir}/a.sock//"),
+                format!("clamd://{dir}/a.sock?mode=660"),
+            ] {
+                assert!(twice(&first, &second).contains("same socket"), "{second}");
+            }
+        }
+        // The health flag reads the same rule.
+        let e = health_listeners_of(&["/run/h.sock".into(), "/run//h.sock".into()]).unwrap_err();
+        assert!(
+            e.contains("--listen-health") && e.contains("same socket"),
+            "{e}"
+        );
+        // And one socket in both flags is refused.
+        let both = |l: &str, h: &str| {
+            apart(
+                &listeners(&[l.into()]).unwrap(),
+                &health_listeners_of(&[h.into()]).unwrap(),
+            )
+        };
+        let e = both("/run/a.sock", "/run//a.sock").unwrap_err();
+        assert!(
+            e.contains("--listen-health") && e.contains("same socket"),
+            "{e}"
+        );
+        assert!(both("0.0.0.0:3310", "0.0.0.0:3310").is_err());
+        assert!(both("0.0.0.0:3310", "0.0.0.0:3311").is_ok());
+        // Other ports and paths, and port 0, which is a free port each time.
+        assert!(listeners(&["0.0.0.0:3310".into(), "0.0.0.0:3311".into()]).is_ok());
+        assert!(listeners(&["/run/a.sock".into(), "/run/b.sock".into()]).is_ok());
+        assert!(listeners(&["127.0.0.1:0".into(), "127.0.0.1:0".into()]).is_ok());
     }
 
     #[test]

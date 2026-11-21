@@ -555,7 +555,8 @@ pub const VERSION_DATA_BASE: [VersionInfo; 41] = [
     },
     VersionInfo {
         data_bytes: 1156,
-        apat: [6, 28, 50, 72, 92, 0, 0],
+        // The last centre is 94, not the 92 rqrr 0.11.0 has (rqrr PR 63).
+        apat: [6, 28, 50, 72, 94, 0, 0],
         ecc: [
             RSParameters {
                 bs: 68,
@@ -1074,3 +1075,18 @@ pub const VERSION_DATA_BASE: [VersionInfo; 41] = [
         ],
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::VERSION_DATA_BASE;
+
+    /// A symbol of version v is 17 + 4 * v modules wide and its last alignment
+    /// pattern centre is 7 from the edge: 4 * v + 10.
+    #[test]
+    fn the_last_alignment_centre_of_every_version_is_seven_from_the_edge() {
+        for (version, info) in VERSION_DATA_BASE.iter().enumerate().skip(2) {
+            let last = info.apat.iter().copied().rfind(|&c| c != 0);
+            assert_eq!(last, Some(4 * version + 10), "version {version}");
+        }
+    }
+}

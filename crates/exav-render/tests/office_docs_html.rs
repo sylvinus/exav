@@ -302,7 +302,12 @@ fn many_raw_text_elements_are_linear() {
     );
     let start = std::time::Instant::now();
     assert!(convert(page.as_bytes(), Format::Html, &Limits::default()).is_ok());
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    // The end tag of each is found by html5gum's tokenizer, which exav's reader
+    // (`exav_unpack::html`) only switches to the raw text state at each start
+    // tag: there is no step of exav's to count, so the bound is wide (the page
+    // takes a fraction of a second; a copy of the page for each element took a
+    // minute).
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
 }
 
 /// A link opened inside a link ends the first, as in HTML: links left open

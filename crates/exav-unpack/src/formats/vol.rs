@@ -63,11 +63,36 @@ impl Vol<'_> {
 /// more is known.
 pub(crate) const UNREADABLE: &str = "file could not be read from the volume";
 
+/// Why a file is reported when a unit the volume stores it in (a physical
+/// cluster) is over the buffer limit. A limit, not damage: [`Got::entry`] and
+/// [`Streamed`] say so.
+pub(crate) const OVER_LIMIT: &str =
+    "file with a physical cluster over the buffer limit (--max-object-bytes)";
+
+/// Why a file is reported when it goes on past the window an LZMA stream could
+/// be given, which is smaller than the dictionary the volume says the stream
+/// was made with. A limit, not damage, as [`OVER_LIMIT`] is.
+pub(crate) const DICT_OVER_LIMIT: &str =
+    "file's LZMA dictionary is over 64 MiB and the buffer limit (--max-object-bytes)";
+
+/// Whether `why` is a limit and not damage.
+fn is_limit(why: &str) -> bool {
+    why == OVER_LIMIT || why == DICT_OVER_LIMIT
+}
+
+/// The kind of reason `why` is, when it is a limit.
+fn limit_kind(why: &str) -> Option<crate::tree::ReasonKind> {
+    is_limit(why).then_some(crate::tree::ReasonKind::OVER_SIZE)
+}
+
 /// What reading a file of a volume came to.
 pub(crate) enum Got<'a> {
     Whole(Vec<u8>),
     /// What could be read of a file that breaks part way, and why it does.
     Partial(Vec<u8>, &'static str),
+    /// A file held as [`Got::Whole`] or [`Got::Partial`] are (with why it
+    /// breaks), that many of whose bytes are holes.
+    Sparse(Vec<u8>, u64, Option<&'static str>),
     /// A file too long to hold, of that many bytes, to be read as it goes. It
     /// fails with an error where the volume stops giving its bytes. The cell
     /// counts the bytes of holes it has given.
@@ -86,8 +111,15 @@ impl Got<'_> {
     pub(crate) fn entry(self, path: String) -> Entry {
         match self {
             Got::Whole(d) => Entry::new(path, d),
+            Got::Sparse(d, holes, why) => Entry {
+                unsupported: why,
+                reason_kind: why.and_then(limit_kind),
+                holes,
+                ..Entry::new(path, d)
+            },
             Got::Partial(d, why) => Entry {
                 unsupported: Some(why),
+                reason_kind: limit_kind(why),
                 ..Entry::new(path, d)
             },
             Got::Stream(_, size, _) => {
@@ -167,10 +199,15 @@ pub(crate) fn drain<'a>(fill: &mut dyn Fill, v: &mut Vol, size: u64) -> Got<'a> 
             other => break other,
         }
     };
-    match end {
-        Step::End if out.len() as u64 == size => Got::Whole(out),
-        Step::Broken(why) => Got::Partial(out, why),
-        _ => Got::Partial(out, UNREADABLE),
+    let why = match end {
+        Step::End if out.len() as u64 == size => None,
+        Step::Broken(why) => Some(why),
+        _ => Some(UNREADABLE),
+    };
+    match (fill.holes(), why) {
+        (0, None) => Got::Whole(out),
+        (0, Some(why)) => Got::Partial(out, why),
+        (holes, why) => Got::Sparse(out, holes, why),
     }
 }
 
@@ -244,6 +281,9 @@ impl Read for Streamed<'_, '_> {
             }
             match self.step {
                 Step::End => return Ok(0),
+                Step::Broken(why) if is_limit(why) => {
+                    return Err(crate::stream::limit_stop_because(why));
+                }
                 Step::Broken(why) => {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, why));
                 }
@@ -610,6 +650,57 @@ mod tests {
         let e = Got::Partial(want, "this file breaks here").entry("f".into());
         assert_eq!(e.unsupported, Some("this file breaks here"));
         assert_eq!(e.data.len(), 20);
+    }
+
+    /// A file broken at a unit over the buffer limit is a limit; one broken
+    /// otherwise is not.
+    #[test]
+    fn a_unit_over_the_limit_is_reported_as_a_limit() {
+        let kind = |why| Got::Partial(Vec::new(), why).entry("f".into()).reason_kind;
+        assert_eq!(kind(OVER_LIMIT), Some(crate::tree::ReasonKind::OVER_SIZE));
+        assert_eq!(
+            kind(DICT_OVER_LIMIT),
+            Some(crate::tree::ReasonKind::OVER_SIZE)
+        );
+        assert_eq!(kind(UNREADABLE), None);
+    }
+
+    /// A file that goes on past the window its LZMA dictionary could be given
+    /// is a limit naming its flag, held or read as it goes, not damage.
+    #[test]
+    fn a_file_past_the_window_of_its_dictionary_is_a_limit() {
+        struct Windowed(u8);
+
+        impl Fill for Windowed {
+            fn fill(&mut self, _: &mut Vol, out: &mut Vec<u8>) -> Step {
+                self.0 = self.0.saturating_add(1);
+                if self.0 == 3 {
+                    return Step::Broken(DICT_OVER_LIMIT);
+                }
+                out.extend_from_slice(&[self.0; 10]);
+                Step::More
+            }
+        }
+
+        let mut c = Cursor::new(Vec::new());
+        let mut v = Vol {
+            disk: &mut c,
+            len: 0,
+            max: 1 << 20,
+        };
+        let Got::Partial(held, why) = read_file(&mut v, Windowed(0), 40, 40) else {
+            panic!("not held short");
+        };
+        assert_eq!(held.len(), 20);
+        assert_eq!(why, DICT_OVER_LIMIT);
+        let Got::Stream(mut r, ..) = read_file(&mut v, Windowed(0), 40, 10) else {
+            panic!("not read as it goes");
+        };
+        let mut out = Vec::new();
+        let err = r.read_to_end(&mut out).expect_err("the file goes on");
+        assert_eq!(out.len(), 20);
+        assert!(crate::stream::is_budget_overflow(&err), "{err}");
+        assert!(err.to_string().contains("--max-object-bytes"), "{err}");
     }
 
     #[test]

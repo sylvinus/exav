@@ -271,6 +271,7 @@ pub struct Mark {
     strokes: usize,
     fills: usize,
     texts: usize,
+    searches: usize,
 }
 
 impl Mark {
@@ -284,6 +285,9 @@ pub struct Scene {
     pub strokes: Vec<Stroke>,
     pub fills: Vec<FillVertex>,
     pub texts: Vec<super::text::TextRun>,
+    /// Text drawn in the stroke font, which is in `strokes` as lines: kept to
+    /// be searched, not drawn, and left out of the extents and the budget.
+    pub search_texts: Vec<super::text::TextRun>,
     /// Clip regions as triangles, a text run's `clip` indexing them from 1.
     pub clips: Vec<Vec<[[f64; 2]; 3]>>,
     /// Draw order counter. AutoCAD paints entities in this sequence, and later
@@ -305,6 +309,7 @@ impl Scene {
             strokes: Vec::new(),
             fills: Vec::new(),
             texts: Vec::new(),
+            search_texts: Vec::new(),
             clips: Vec::new(),
             order: 0,
             edged: 0,
@@ -329,6 +334,19 @@ impl Scene {
         }
         self.grow(run.x, run.y);
         self.texts.push(run);
+    }
+
+    /// Record a run of stroke text, drawn by the caller as lines, for the
+    /// page to search. Nothing about it is drawn or counted in the extents.
+    pub fn push_search_text(&mut self, run: super::text::TextRun) {
+        if ![run.x, run.y, run.u[0], run.u[1], run.v[0], run.v[1]]
+            .iter()
+            .all(|c| c.is_finite())
+            || run.text.is_empty()
+        {
+            return;
+        }
+        self.search_texts.push(run);
     }
 
     #[inline]
@@ -546,6 +564,7 @@ impl Scene {
             strokes: self.strokes.len(),
             fills: self.fills.len(),
             texts: self.texts.len(),
+            searches: self.search_texts.len(),
         }
     }
 
@@ -649,6 +668,20 @@ impl Scene {
                 }
             }
             self.texts.push(r);
+        }
+
+        // The stroke text was cut with the strokes: a run wholly outside the
+        // shape is dropped, the others are kept whole.
+        let tail: Vec<super::text::TextRun> = self.search_texts.drain(mark.searches..).collect();
+        for r in tail {
+            let reach = text_reach(&r);
+            if !(r.x + reach < min[0]
+                || r.x - reach > max[0]
+                || r.y + reach < min[1]
+                || r.y - reach > max[1])
+            {
+                self.search_texts.push(r);
+            }
         }
     }
 
@@ -777,7 +810,7 @@ impl Scene {
 
     /// Text records plus the UTF-8 string blob they index into.
     pub fn text_buffers(&self) -> (Vec<u8>, Vec<u8>) {
-        super::text::encode(&self.texts, self.origin())
+        super::text::encode_with_search(&self.texts, &self.search_texts, self.origin())
     }
 
     /// Centre of the drawing extents, used as the f32 origin.
@@ -1369,6 +1402,7 @@ mod tests {
             strokes: 0,
             fills: 0,
             texts: 0,
+            searches: 0,
         };
         s.clip_since(
             mark,
@@ -1524,6 +1558,42 @@ mod extrusion_tests {
             "the triangle was clipped away entirely"
         );
         assert!(s.fills.len().is_multiple_of(3));
+    }
+
+    #[test]
+    fn stroke_text_kept_for_the_search_follows_the_clip_and_is_not_drawn() {
+        use super::super::font::Face;
+        use super::super::text::{HAlign, TextRun, VAlign};
+        let run = |x: f64| TextRun {
+            x,
+            y: 0.0,
+            u: [1.0, 0.0],
+            v: [0.0, 1.0],
+            rgba: 0,
+            attr: 0,
+            h_align: HAlign::Left,
+            v_align: VAlign::Baseline,
+            text: "A".to_string(),
+            face: Face::Stroke,
+            order: 0,
+            clip: 0,
+        };
+        let mut s = Scene::new();
+        let mark = s.mark();
+        s.push_search_text(run(5.0));
+        s.push_search_text(run(500.0));
+        s.clip_since(
+            mark,
+            &super::super::clip::ClipShape::rect([0.0, 0.0], 10.0, 10.0),
+        );
+        assert_eq!(s.search_texts.len(), 1, "the one outside the window goes");
+        assert_eq!(s.search_texts[0].x, 5.0);
+        // It is not drawn: no run to lay out, nothing in the extents.
+        assert!(s.texts.is_empty() && s.is_empty());
+        let (records, strings) = s.text_buffers();
+        assert_eq!(records.len(), super::super::text::TEXT_RECORD_BYTES);
+        assert_eq!(records[45], 1, "marked for the search alone");
+        assert_eq!(strings, b"A");
     }
 
     #[test]

@@ -25,8 +25,10 @@
 //! are in memory the supervisor maps shared before it forks, each process
 //! writing its own slot of the in-flight gauge, so `STATS` from any process of
 //! the pool reports the pool's totals. A slot is cleared when its process is
-//! reaped. The thread-model daemon (`--workers 0`) and the ICAP listener are
-//! single processes.
+//! reaped. A scan of the ICAP listener runs in a worker like any other, and the
+//! process that holds its connections counts the scans waiting for a worker and
+//! the requests it refused. The thread-model daemon (`--workers threads`) is
+//! one process.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::time::Duration;
@@ -91,10 +93,16 @@ struct Counters {
     slow: AtomicU64,
     infected: AtomicU64,
     partial: AtomicU64,
+    /// ICAP requests answered `503`: no scan worker free in time, or past the
+    /// connection cap.
+    refused: AtomicU64,
     /// Scans running, by process. Apart because a worker killed mid-scan (its
     /// time ran out) would otherwise leave the gauge one too high for good;
     /// the supervisor clears the slot of a child it reaps ([`release`]).
     in_flight: [AtomicU64; SLOTS],
+    /// Scans handed to the pool that no worker has taken yet, by process, for
+    /// the same reason: a front killed while it waits.
+    waiting: [AtomicU64; SLOTS],
     cells: [MatcherCell; CELLS],
 }
 
@@ -108,7 +116,9 @@ impl Counters {
             slow: AtomicU64::new(0),
             infected: AtomicU64::new(0),
             partial: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             in_flight: [const { AtomicU64::new(0) }; SLOTS],
+            waiting: [const { AtomicU64::new(0) }; SLOTS],
             cells: [const { MatcherCell::new() }; CELLS],
         }
     }
@@ -128,6 +138,13 @@ static SHARED: AtomicPtr<Counters> = AtomicPtr::new(std::ptr::null_mut());
 #[cfg(test)]
 thread_local! {
     static OWN: std::cell::Cell<Option<&'static Counters>> = const { std::cell::Cell::new(None) };
+}
+
+/// Gives the calling test's thread counters of its own: the other tests scan
+/// beside it, and move the process's.
+#[cfg(test)]
+pub(crate) fn own_counters() {
+    OWN.with(|o| o.set(Some(Box::leak(Box::new(Counters::new())))));
 }
 
 /// The counters in use.
@@ -184,6 +201,7 @@ pub(crate) fn share_across_fork() -> std::io::Result<()> {
 #[cfg(unix)]
 pub(crate) fn release(pid: i32) {
     c().in_flight[slot_of(pid)].store(0, Ordering::Relaxed);
+    c().waiting[slot_of(pid)].store(0, Ordering::Relaxed);
 }
 
 fn slot_of(pid: i32) -> usize {
@@ -230,33 +248,106 @@ pub(crate) fn in_flight() -> u64 {
         .sum()
 }
 
-/// Log the totals every `interval`, from whichever process is serving.
+/// Scans handed to the pool that wait for a worker to take them.
+pub(crate) fn waiting() -> u64 {
+    c().waiting.iter().map(|n| n.load(Ordering::Relaxed)).sum()
+}
+
+/// Count an ICAP request answered `503`.
+#[cfg(feature = "icap")]
+pub(crate) fn refuse() {
+    c().refused.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A scan waiting for a worker, until this is dropped.
 ///
-/// `STATS` answers only where a clamd listener exists and only for the process
-/// that answers it, and neither is a given: an ICAP-only deployment binds no
-/// clamd port at all, and under the worker pool ICAP is a forked child of its
-/// own. A line in the log is the one channel every arrangement has, which for a
-/// container means `docker logs` answers "how busy, how fast" without anything
-/// being wired up first.
-///
-/// Started per serving process, after any fork, because threads do not survive
-/// one. Silent while nothing is being scanned, so an idle deployment stays quiet.
-pub(crate) fn spawn_reporter(interval: Duration, what: &'static str) {
-    if interval.is_zero() {
-        return;
+/// A guard, as [`ScanTimer`] is, so that a front that gives up or fails
+/// while it waits gives the gauge back.
+#[cfg(all(unix, feature = "icap"))]
+pub(crate) struct Waiting(());
+
+#[cfg(all(unix, feature = "icap"))]
+impl Waiting {
+    pub(crate) fn start() -> Self {
+        c().waiting[my_slot()].fetch_add(1, Ordering::Relaxed);
+        Self(())
     }
-    std::thread::spawn(move || {
-        let mut last = c().scans.load(Ordering::Relaxed);
-        loop {
-            std::thread::sleep(interval);
-            let now = c().scans.load(Ordering::Relaxed);
-            if now == last {
-                continue;
-            }
-            last = now;
+}
+
+#[cfg(all(unix, feature = "icap"))]
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        // Not below zero: a supervisor that cleared this slot after this
+        // process was thought dead must not wrap it.
+        let slot = &c().waiting[my_slot()];
+        if slot.fetch_sub(1, Ordering::Relaxed) == 0 {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The label of the totals lines, whatever the deployment: the thread model and
+/// the pool's supervisor write one process's worth of them, so a log reader
+/// matches one prefix.
+const REPORT_LABEL: &str = "daemon";
+
+/// The totals lines of one serving process, written every `interval`.
+///
+/// `STATS` answers only where a clamd listener exists, and neither is a given:
+/// an ICAP-only deployment binds no clamd port at all. A line in the log is the
+/// one channel every arrangement has, which for a container means `docker logs`
+/// answers "how busy, how fast" without anything being wired up first.
+///
+/// Silent while nothing is being scanned, so an idle deployment stays quiet.
+/// One per deployment: the thread model runs it on a thread
+/// ([`spawn_reporter`]), the pool's supervisor from its own loop
+/// ([`Reporter::poll`]), because it forks and a thread does not survive a fork.
+pub(crate) struct Reporter {
+    interval: Duration,
+    /// Scan count at the last check.
+    last: u64,
+    /// The last check, or the start.
+    since: std::time::Instant,
+}
+
+impl Reporter {
+    /// `None` when `interval` is zero (off).
+    pub(crate) fn new(interval: Duration) -> Option<Self> {
+        (!interval.is_zero()).then(|| Self {
+            interval,
+            last: c().scans.load(Ordering::Relaxed),
+            since: std::time::Instant::now(),
+        })
+    }
+
+    /// Write the totals if the interval has passed and the scan count moved
+    /// since the last check. Returns how long until the next one is due.
+    pub(crate) fn poll(&mut self) -> Duration {
+        let elapsed = self.since.elapsed();
+        if elapsed < self.interval {
+            return self.interval - elapsed;
+        }
+        self.since = std::time::Instant::now();
+        let now = c().scans.load(Ordering::Relaxed);
+        if now != self.last {
+            self.last = now;
             for line in stats_block().lines() {
-                eprintln!("exav: {what}: {line}");
+                eprintln!("exav: {REPORT_LABEL}: {line}");
             }
+        }
+        self.interval
+    }
+}
+
+/// Write the totals every `interval` from a thread of its own, for a process
+/// that serves on threads. Started after any fork.
+pub(crate) fn spawn_reporter(interval: Duration) {
+    let Some(mut reporter) = Reporter::new(interval) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(reporter.poll());
         }
     });
 }
@@ -422,6 +513,8 @@ pub(crate) struct Snapshot {
     infected: u64,
     partial: u64,
     in_flight: u64,
+    waiting: u64,
+    refused: u64,
     profiling: bool,
     /// `(name, ns, calls, bytes)` per matcher that ran.
     matchers: Vec<(&'static str, u64, u64, u64)>,
@@ -438,6 +531,8 @@ fn snapshot() -> Snapshot {
         infected: k.infected.load(Ordering::Relaxed),
         partial: k.partial.load(Ordering::Relaxed),
         in_flight: in_flight(),
+        waiting: waiting(),
+        refused: k.refused.load(Ordering::Relaxed),
         profiling: profiling(),
         matchers: MATCHERS
             .iter()
@@ -475,7 +570,8 @@ fn render(s: &Snapshot) -> String {
     let mut out = format!(
         "SCANSTATS: scans {scans} bytes {bytes} scan-seconds {secs:.3} \
          mean-ms {mean:.3} slowest-ms {slowest:.3} throughput-MBps {tput:.1} \
-         in-flight {inflight} slow {slow} infected {infected} partial {partial}",
+         in-flight {inflight} slow {slow} infected {infected} partial {partial} \
+         waiting {waiting} refused {refused}",
         mean = if scans == 0 {
             0.0
         } else {
@@ -494,6 +590,8 @@ fn render(s: &Snapshot) -> String {
         slow = s.slow,
         infected = s.infected,
         partial = s.partial,
+        waiting = s.waiting,
+        refused = s.refused,
     );
 
     if !s.profiling {
@@ -510,15 +608,114 @@ fn render(s: &Snapshot) -> String {
     out
 }
 
+/// The counters in the Prometheus text exposition format (version 0.0.4), for
+/// `GET /metrics` on a health listener. `workers_max` is the most scans the
+/// daemon runs at once.
+pub(crate) fn prometheus(workers_max: u64) -> String {
+    render_prometheus(&snapshot(), workers_max)
+}
+
+fn render_prometheus(s: &Snapshot, workers_max: u64) -> String {
+    let mut out = String::new();
+    let mut family = |name: &str, kind: &str, help: &str, value: &dyn std::fmt::Display| {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    };
+    let secs = |ns: u64| ns as f64 / 1e9;
+    family("exav_scans_total", "counter", "Scans finished.", &s.scans);
+    family(
+        "exav_scanned_bytes_total",
+        "counter",
+        "Bytes of the objects scanned.",
+        &s.bytes,
+    );
+    family(
+        "exav_scan_seconds_total",
+        "counter",
+        "Seconds spent scanning, summed over the scans; scans run side by side, so it can pass wall time.",
+        &secs(s.ns),
+    );
+    family(
+        "exav_scans_infected_total",
+        "counter",
+        "Scans that found a match.",
+        &s.infected,
+    );
+    family(
+        "exav_scans_partial_total",
+        "counter",
+        "Scans that did not examine the whole object.",
+        &s.partial,
+    );
+    family(
+        "exav_scans_slow_total",
+        "counter",
+        "Scans that took longer than --slow-scan-secs.",
+        &s.slow,
+    );
+    family(
+        "exav_scans_in_flight",
+        "gauge",
+        "Scans running now.",
+        &s.in_flight,
+    );
+    family(
+        "exav_scans_waiting",
+        "gauge",
+        "Scans handed to the worker pool that no worker has taken yet.",
+        &s.waiting,
+    );
+    family(
+        "exav_icap_refused_total",
+        "counter",
+        "ICAP requests answered 503: no scan worker free in time, or past the connection cap.",
+        &s.refused,
+    );
+    family(
+        "exav_scan_slowest_seconds",
+        "gauge",
+        "The longest scan since the daemon started.",
+        &secs(s.slowest_ns),
+    );
+    family(
+        "exav_workers_max",
+        "gauge",
+        "The most scans the daemon runs at once.",
+        &workers_max,
+    );
+    // Only with --profile: without it nothing is timed per matcher.
+    if s.profiling {
+        let columns: [(&str, &str, Vec<String>); 3] = [
+            (
+                "exav_matcher_seconds_total",
+                "Seconds spent in a matcher.",
+                s.matchers.iter().map(|m| secs(m.1).to_string()).collect(),
+            ),
+            (
+                "exav_matcher_calls_total",
+                "Calls of a matcher.",
+                s.matchers.iter().map(|m| m.2.to_string()).collect(),
+            ),
+            (
+                "exav_matcher_bytes_total",
+                "Bytes given to a matcher.",
+                s.matchers.iter().map(|m| m.3.to_string()).collect(),
+            ),
+        ];
+        for (name, help, values) in columns {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+            for (m, value) in s.matchers.iter().zip(values) {
+                out.push_str(&format!("{name}{{matcher=\"{}\"}} {value}\n", m.0));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Gives this test's thread counters of its own: the other tests scan
-    /// beside it, and move the process's.
-    fn own_counters() {
-        OWN.with(|o| o.set(Some(Box::leak(Box::new(Counters::new())))));
-    }
 
     #[test]
     fn every_matcher_has_a_cell_and_a_home() {
@@ -543,6 +740,62 @@ mod tests {
         assert!(block.contains("mean-ms 0.000"), "{block}");
         assert!(block.contains("throughput-MBps 0.0"), "{block}");
         assert!(block.contains("MATCHERSTATS: off"), "{block}");
+    }
+
+    #[test]
+    fn the_prometheus_text_carries_each_counter_under_its_type() {
+        let s = Snapshot {
+            scans: 5,
+            bytes: 4096,
+            ns: 2_500_000_000,
+            slowest_ns: 1_500_000_000,
+            slow: 1,
+            infected: 2,
+            partial: 1,
+            in_flight: 3,
+            waiting: 4,
+            refused: 6,
+            profiling: true,
+            matchers: vec![("yara", 1_000_000_000, 7, 2048)],
+        };
+        let text = render_prometheus(&s, 8);
+        for line in [
+            "exav_scans_total 5",
+            "exav_scanned_bytes_total 4096",
+            "exav_scan_seconds_total 2.5",
+            "exav_scans_infected_total 2",
+            "exav_scans_partial_total 1",
+            "exav_scans_slow_total 1",
+            "exav_scans_in_flight 3",
+            "exav_scans_waiting 4",
+            "exav_icap_refused_total 6",
+            "exav_scan_slowest_seconds 1.5",
+            "exav_workers_max 8",
+            "exav_matcher_seconds_total{matcher=\"yara\"} 1",
+            "exav_matcher_calls_total{matcher=\"yara\"} 7",
+            "exav_matcher_bytes_total{matcher=\"yara\"} 2048",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        // A sample comes after the HELP and TYPE lines of its family, and a
+        // counter is named `_total`.
+        let mut typed = std::collections::HashMap::new();
+        let mut helped = std::collections::HashSet::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                helped.insert(rest.split(' ').next().unwrap());
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest.split_once(' ').unwrap();
+                assert!(helped.contains(name), "{name} has no HELP before its TYPE");
+                assert!(kind != "counter" || name.ends_with("_total"), "{name}");
+                typed.insert(name, kind);
+            } else {
+                let name = line.split(['{', ' ']).next().unwrap();
+                assert!(typed.contains_key(name), "{name} is used before its TYPE");
+            }
+        }
+        // Without --profile nothing is timed per matcher.
+        assert!(!render_prometheus(&Snapshot::default(), 1).contains("exav_matcher"));
     }
 
     #[test]

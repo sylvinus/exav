@@ -5,6 +5,7 @@
 )]
 #[cfg(feature = "decrypt")]
 use super::zip_crypto;
+use crate::zip_dir::{self, Shift, directory_shift_within};
 use crate::zip_end::{EndRecord, end_records};
 use crate::*;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
@@ -24,49 +25,27 @@ pub struct EncryptedMember {
     pub dos_time_hi: Option<u8>,
 }
 
-/// Classify an error from the `zip` crate for one member.
-///
-/// Only a genuine I/O failure is a budget stop. A codec we have no decoder for,
-/// or a header that doesn't parse, is not: the member is present and simply
-/// unread, which is `UNSCANNABLE`. The distinction decides what happens next:
-/// a `corrupt` stop is damage to this archive, while a budget stop aborts the
-/// archive and, with it, the container holding it.
-///
-/// That containing scan is the reason this matters beyond the wording. A Word
-/// document with an embedded ZIP whose central directory points outside the
-/// carved slice raises `InvalidArchive` on entry 0; classifying it as a budget
-/// stop propagated out of the ZIP, out of the OLE walk, and made the whole
-/// document `LIMITS-EXCEEDED`, so its macro artifacts were never scanned and
-/// every `Target:2` `Doc.*` signature was skipped on a document that carried a
-/// live VBA project.
-pub(crate) fn zip_entry_error(i: usize, e: &::zip::result::ZipError) -> LimitHit {
-    let msg = format!("zip entry {i}: {e}");
-    match e {
-        ::zip::result::ZipError::Io(_) => LimitHit::new(msg),
-        _ => LimitHit::corrupt(msg),
-    }
-}
-
 /// Read the raw stored bytes of an encrypted member and classify its encryption
-/// scheme + underlying compression method. For WinZip AES the member's
-/// `compression()` is the `AesCrypto` wrapper, so the *real* method comes from
-/// the 0x9901 AES extra field (parsed from the member's local extra data).
+/// scheme and underlying compression method. For WinZip AES the directory's
+/// method is 99 and the real one is in its 0x9901 extra field; without that
+/// field the method is the directory's when it is Stored or Deflated.
 pub fn read_encrypted_member(
-    file: &mut ::zip::read::ZipFile<'_, impl Read>,
+    entry: &zip_dir::Entry,
+    data: &mut dyn Read,
     max_buffer: u64,
 ) -> Result<EncryptedMember, std::io::Error> {
-    // The `zip` crate models a WinZip-AES member's `compression()` as a special
-    // `Aes` method and stores the real method in the 0x9901 extra field.
-    let (aes_strength, method) = parse_aes_extra(file.extra_data().as_deref())
-        .map(|(s, m)| (Some(s), m))
-        .unwrap_or((None, compression_to_u16(file.compression())));
+    let (aes_strength, method) = match entry.aes {
+        Some((strength, method)) => (Some(strength), method),
+        None if matches!(entry.method, 0 | 8) => (None, entry.method),
+        None => (None, 0xffff),
+    };
     // High byte of the 16-bit DOS mod-time: the ZipCrypto check byte for
-    // data-descriptor archives (captured before the body is consumed).
-    let dos_time_hi = file.last_modified().map(|dt| (dt.timepart() >> 8) as u8);
+    // data-descriptor archives.
+    let dos_time_hi = entry.dos_time_hi();
     // Bound the whole-member ciphertext read by the global peak-buffer limit;
     // the declared member size is attacker-controlled.
     let mut raw = Vec::new();
-    crate::source::read_capped(&mut *file, &mut raw, max_buffer.saturating_add(1))?;
+    crate::source::read_capped(data, &mut raw, max_buffer.saturating_add(1))?;
     if raw.len() as u64 > max_buffer {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -81,49 +60,6 @@ pub fn read_encrypted_member(
     })
 }
 
-/// A member's name for reporting: the decoded name, or the raw bytes read as
-/// lossy UTF-8 when the archive's name does not decode.
-fn member_name<R: Read>(file: &::zip::read::ZipFile<'_, R>) -> String {
-    match file.name() {
-        Ok(n) => n.into_owned(),
-        Err(_) => String::from_utf8_lossy(file.name_raw()).into_owned(),
-    }
-}
-
-/// Map the crate's `CompressionMethod` to the ZIP numeric method code we need
-/// for post-decrypt decompression. Only Store/Deflate are decoded; anything else
-/// is reported as Store (the bytes are passed through and scanned raw).
-pub fn compression_to_u16(m: ::zip::CompressionMethod) -> u16 {
-    match m {
-        ::zip::CompressionMethod::Stored => 0,
-        ::zip::CompressionMethod::Deflated => 8,
-        _ => 0xffff,
-    }
-}
-
-/// The ZIP numeric method code for a `CompressionMethod`, preserving the codec
-/// identity (LZMA/BZIP2/ZSTD/XZ/PPMd) so [`raw_decoder`] can pick the right
-/// decoder (APPNOTE 4.4.5).
-// `CompressionMethod::Unsupported` is deprecated in the `zip` crate, but it is
-// the only way to recover the raw method number for a codec the crate can't
-// decode, which is exactly what we need to route to our own decoders.
-#[allow(deprecated)]
-pub(crate) fn zip_method_code(m: &::zip::CompressionMethod) -> u16 {
-    use ::zip::CompressionMethod as C;
-    // With only the `deflate-flate2` feature the crate collapses every codec it
-    // can't handle (LZMA 14, BZIP2 12, ZSTD 93, XZ 95, PPMd 98, …) into
-    // `Unsupported(code)`, so the real method number comes through there.
-    match m {
-        C::Stored => 0,
-        C::Shrink => 1,
-        C::Reduce(n) => 1 + u16::from(*n),
-        C::Implode => 6,
-        C::Deflated => 8,
-        C::Unsupported(n) => *n,
-        _ => 0xffff,
-    }
-}
-
 /// The general-purpose flags of the local header `head` starts with.
 fn local_flags(head: &[u8]) -> Option<u16> {
     (head.len() >= 8 && head.starts_with(b"PK\x03\x04"))
@@ -135,17 +71,8 @@ fn defined_method(method: u16) -> bool {
     matches!(method, 0..=6 | 8 | 9 | 10 | 12 | 14 | 16 | 18 | 19 | 20 | 93..=99)
 }
 
-/// Shrink, Reduce and Implode (methods 1-6) are decoded whole by the `zip`
-/// crate: it reads the compressed bytes whole, then reserves the declared
-/// size for the output. Both sizes come from the archive, so both have to fit
-/// the buffer limit before the member is opened.
-fn decoded_whole_too_big(method: u16, comp: u64, size: u64, max_buffer: u64) -> bool {
-    (1..=6).contains(&method) && comp.max(size) > max_buffer
-}
-
-/// Deflate64 decoded as it is read. The crate's own reader ends with `Ok(0)`
-/// when its input runs out mid-stream, the same as at the end of the stream;
-/// this one returns `UnexpectedEof`, as [`crate::inflate::Inflate`] does.
+/// Deflate64 decoded as it is read. Input that runs out mid-stream is
+/// `UnexpectedEof`, as [`crate::inflate::Inflate`] gives it.
 struct Deflate64<R> {
     inner: BufReader<R>,
     inflater: Box<deflate64::InflaterManaged>,
@@ -193,20 +120,23 @@ pub(crate) enum RawRefusal {
     Unsupported(&'static str),
     /// The input ends inside the codec's own header, before its stream.
     Truncated,
-    /// Decoding needs more memory than `--max-object-bytes` allows.
+    /// Decoding needs more memory than `--max-object-bytes` allows (an LZMA
+    /// dictionary may reach 64 MiB whatever it is).
     TooBig,
 }
 
-/// A decoder, over a member's RAW compressed bytes, for a method the `zip`
-/// crate itself can't decode, using exav's own decoders, so a payload behind
-/// a codec the crate lacks is still scanned. The member is decoded as it is
-/// read. `usz` is the declared uncompressed size (LZMA's and PPMd's decode
-/// target), `None` when unknown: those two then decode to their end marker.
+/// A decoder, over a member's RAW compressed bytes, for a method other than
+/// Stored and Deflated, using exav's own decoders. The member is decoded as it
+/// is read. `usz` is the declared uncompressed size (LZMA's and PPMd's decode
+/// target, where the PKZIP 1.x methods stop), `None` when unknown: those then
+/// decode to their end marker or their input's end. `flags` are the general
+/// purpose bits of the member's header (Implode's window and trees).
 /// `max_buffer` bounds what a decoder allocates up front.
 #[allow(unused_variables, unused_mut)]
 pub(crate) fn raw_decoder<'a, R: Read + 'a>(
     method: u16,
     mut raw: R,
+    flags: u16,
     usz: Option<u64>,
     max_buffer: u64,
 ) -> Result<Box<dyn Read + 'a>, RawRefusal> {
@@ -217,6 +147,10 @@ pub(crate) fn raw_decoder<'a, R: Read + 'a>(
         _ => MALFORMED,
     };
     match method {
+        // Shrink, Reduce and Implode.
+        1..=6 => {
+            super::zip_legacy::decoder(method, Box::new(raw), flags, usz).map_err(short_header)
+        }
         // Method 9 = Deflate64 ("enhanced deflate"): deflate with a 64 KiB
         // window, length code 285 redefined to take 16 extra bits (lengths up to
         // 65538), and distance codes 30/31 made valid (14 extra bits, distances
@@ -234,13 +168,12 @@ pub(crate) fn raw_decoder<'a, R: Read + 'a>(
             // `u64::MAX` is the decoder's unknown size, which ends at the end
             // marker (flag bit 1 says the stream has one).
             let size = usz.unwrap_or(u64::MAX);
-            // The dictionary is allocated up front. One larger than the output
-            // is never consulted, so the output size bounds it for free; past
-            // that, it is memory this scan may not claim.
-            if u64::from(declared).min(size) > max_buffer {
+            // The dictionary is allocated up front: see `lzma_window` for what
+            // a scan may claim.
+            let (dict, fits) = crate::lzma_window(declared, size, max_buffer);
+            if !fits {
                 return Err(RawRefusal::TooBig);
             }
-            let dict = crate::bounded_dict(declared, size);
             super::lzma::member_reader(raw, size, hdr[4], dict).ok_or(MALFORMED)
         }
         #[cfg(feature = "bzip2")]
@@ -249,7 +182,7 @@ pub(crate) fn raw_decoder<'a, R: Read + 'a>(
         93 => Ok(Box::new(super::zstd::ZstdReader::new(raw))),
         // Method 95 = XZ: the raw member bytes are a complete .xz stream.
         #[cfg(feature = "xz")]
-        95 => Ok(Box::new(super::xz::XzReader::new(raw))),
+        95 => Ok(Box::new(super::xz::XzReader::new(raw, max_buffer))),
         // Method 98 = PPMd variant I revision 1 (PPMd8), not the var.H of 7z:
         // its own model and the Subbotin range coder. The model parameters are
         // a 2-byte little-endian header at the front of the member data
@@ -295,24 +228,6 @@ fn zip_ppmd_params(hdr: [u8; 2]) -> Option<(u32, u32, super::ppmd8::RestoreMetho
     (order >= super::ppmd8::PPMD8_MIN_ORDER).then_some((order, mem_mb << 20, restore))
 }
 
-/// Parse the WinZip-AES 0x9901 extra field: `len(2)=7, ver(2), "AE"(2),
-/// strength(1), method(2)`. Returns `(strength, real_method)`.
-pub(crate) fn parse_aes_extra(extra: Option<&[u8]>) -> Option<(u8, u16)> {
-    let mut data = extra?;
-    while data.len() >= 4 {
-        let id = u16::from_le_bytes([data[0], data[1]]);
-        let len = u16::from_le_bytes([data[2], data[3]]) as usize;
-        let body = crate::bytes::at(data, 4, len)?;
-        if id == 0x9901 && body.len() >= 7 {
-            let strength = body[4];
-            let method = u16::from_le_bytes([body[5], body[6]]);
-            return Some((strength, method));
-        }
-        data = &data[4 + len..];
-    }
-    None
-}
-
 /// The body of the first extra field `id` in `extra`, a run of `id(2),
 /// len(2), body(len)` records (APPNOTE 4.5.1).
 fn extra_field(mut extra: &[u8], id: u16) -> Option<&[u8]> {
@@ -334,6 +249,9 @@ pub enum Decrypted {
     Plain(Vec<u8>),
     /// No password opens it.
     Locked,
+    /// The scan spent its bound on key derivations before every password was
+    /// tried.
+    Stopped,
     /// A password opens it, and its plaintext is over the per-member limit:
     /// it is left out ([`Budget::skip`]).
     Over,
@@ -376,21 +294,26 @@ pub fn decrypt_zip_member(
     // Candidate passwords: the caller/DB pool first, then exav's built-in list of
     // passwords commonly used by malware-distribution ZIPs (the AV-sharing
     // convention "infected", etc.) so a password-protected dropper is cracked with
-    // no configuration, mirroring the Office `VelvetSweatshop` default. Built into
-    // an owned list so it doesn't borrow `budget` across the mutable `reserve()`.
-    let mut candidates: Vec<Vec<u8>> = budget
-        .passwords
-        .iter()
-        .map(|p| p.as_bytes().to_vec())
-        .collect();
-    candidates.extend(
-        super::DEFAULT_ARCHIVE_PASSWORDS
-            .iter()
-            .map(|p| p.as_bytes().to_vec()),
-    );
-    for pw in &candidates {
+    // no configuration, mirroring the Office `VelvetSweatshop` default. Taken by
+    // index so that `budget` is not borrowed across the mutable `reserve()`.
+    let pooled = budget.passwords.len();
+    for i in 0..pooled + super::DEFAULT_ARCHIVE_PASSWORDS.len() {
+        let pw = match budget.passwords.get(i) {
+            Some(p) => p.as_bytes(),
+            None => super::DEFAULT_ARCHIVE_PASSWORDS[i - pooled].as_bytes(),
+        };
         let decrypted = match enc.aes_strength {
-            Some(s) => zip_crypto::decrypt_aes(&enc.raw, s, pw),
+            Some(s) => {
+                // Each derivation is paid for from the scan's bound; once it is
+                // spent the remaining passwords are not tried.
+                let Some(cost) = zip_crypto::aes_kdf_iterations(s) else {
+                    break;
+                };
+                if !budget.kdf.charge_pbkdf2(cost) {
+                    return Ok(Decrypted::Stopped);
+                }
+                zip_crypto::decrypt_aes(&enc.raw, s, pw)
+            }
             None => zip_crypto::decrypt_zipcrypto(&enc.raw, pw, check_bytes),
         };
         let Some(decrypted) = decrypted else { continue };
@@ -459,43 +382,6 @@ pub fn decrypt_zip_member(
     Ok(Decrypted::Locked)
 }
 
-/// Open a ZIP whose offsets may count from an earlier start than the
-/// archive's, as in a self-extractor or an archive appended to another file.
-///
-/// The crate takes the archive's start from the first central header at or
-/// after the declared directory offset. With two archives back to back, that
-/// is the first one's directory, and every member of the second reads at the
-/// wrong place. The directory ends where the end record starts, so its real
-/// position is the end record's less its size, as Info-ZIP reckons it; that is
-/// tried first when a central header is there, and the crate's search after.
-///
-/// Or only the end record's directory offset is wrong, the members' offsets
-/// counting from the start of the file. The crate applies one offset to both,
-/// so it is given the file with the end record pointing where the directory
-/// is. `unzip` reads such an archive, warning of "extra bytes".
-fn open_archive<R: Read + Seek + Clone>(
-    mut reader: R,
-) -> ::zip::result::ZipResult<::zip::ZipArchive<Patched<R>>> {
-    match directory_shift(&mut reader) {
-        Some(Shift::Prepended(n)) => {
-            let config = ::zip::read::Config {
-                archive_offset: ::zip::read::ArchiveOffset::Known(n),
-            };
-            if let Ok(zip) = ::zip::ZipArchive::with_config(config, Patched::new(reader.clone())) {
-                return Ok(zip);
-            }
-        }
-        Some(Shift::Misplaced { field, directory }) => {
-            let patched = Patched::with(reader.clone(), field, directory.to_le_bytes());
-            if let Ok(zip) = ::zip::ZipArchive::new(patched) {
-                return Ok(zip);
-            }
-        }
-        None => {}
-    }
-    ::zip::ZipArchive::new(Patched::new(reader))
-}
-
 /// Where a ZIP begins when it is appended to something else: the bytes before
 /// it count in no offset of its, and `unzip` finds it by its end record, which
 /// is at the end of the file. `None` for a file that is not one, or that starts
@@ -508,6 +394,106 @@ pub fn appended_start(src: &dyn crate::source::ByteSource) -> Option<u64> {
             Some(n)
         }
         _ => None,
+    }
+}
+
+/// Where the ZIP that `src` starts with ends, counted from its start: after
+/// the first end record, going forward, whose central directory runs up to it
+/// from the offset it gives. `None` when no record does: ZIP64, an archive cut
+/// short, or a start that is not the archive's.
+///
+/// Forward, where the reader looks from the end of the file: what follows the
+/// archive may hold end records of its own.
+pub(crate) fn archive_len(src: &dyn crate::source::ByteSource) -> Option<u64> {
+    EndFinder::new(src, &[0]).end_of(0)
+}
+
+/// Where each of several ZIPs in one object ends, from one pass over it
+/// forward. A record belongs to the archive its directory runs back to (the
+/// start its offset and size give it), so each archive takes the first record
+/// that does, and a record is looked at once however many archives there are.
+/// The pass runs as far as the answers asked for need, and no further.
+pub(crate) struct EndFinder<'a> {
+    src: &'a dyn crate::source::ByteSource,
+    /// The starts that begin with a local header, ascending.
+    starts: Vec<u64>,
+    /// The length of the archive at the start of the same index, once its
+    /// record is found.
+    lens: Vec<Option<u64>>,
+    finder: memchr::memmem::Finder<'static>,
+    /// Where the next window is read from; `None` once the pass is over.
+    at: Option<usize>,
+    open: usize,
+}
+
+impl<'a> EndFinder<'a> {
+    const SIG: &'static [u8] = b"PK\x05\x06";
+
+    pub(crate) fn new(src: &'a dyn crate::source::ByteSource, starts: &[u64]) -> Self {
+        let mut starts: Vec<u64> = starts
+            .iter()
+            .copied()
+            .filter(|&s| {
+                usize::try_from(s).is_ok_and(|s| src.window(s, 4).starts_with(b"PK\x03\x04"))
+            })
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        EndFinder {
+            src,
+            lens: vec![None; starts.len()],
+            open: starts.len(),
+            at: starts.first().map(|&s| s as usize),
+            starts,
+            finder: memchr::memmem::Finder::new(Self::SIG).into_owned(),
+        }
+    }
+
+    /// The length of the archive at `start`, as [`archive_len`] gives it.
+    pub(crate) fn end_of(&mut self, start: u64) -> Option<u64> {
+        let i = self.starts.binary_search(&start).ok()?;
+        while self.lens[i].is_none() && self.at.is_some() {
+            self.window();
+        }
+        self.lens[i]
+    }
+
+    /// The records of the next window.
+    fn window(&mut self) {
+        let Some(at) = self.at else {
+            return;
+        };
+        let (src, len) = (self.src, self.src.len());
+        let w = src.window(at, crate::source::CHUNK);
+        for p in self.finder.find_iter(&w) {
+            let here = (at + p) as u64;
+            let Some(end) =
+                EndRecord::parse(here, &src.window(at + p, EndRecord::LEN), len as u64 - here)
+                    .filter(EndRecord::has_directory)
+            else {
+                continue;
+            };
+            // The directory is just before the record, and the archive starts
+            // at the offset 0 that its members' offsets count from.
+            let Some(origin) = end.origin() else {
+                continue;
+            };
+            let Ok(i) = self.starts.binary_search(&origin) else {
+                continue;
+            };
+            if self.lens[i].is_none()
+                && end.offset > 0
+                && src
+                    .window((origin + u64::from(end.offset)) as usize, 4)
+                    .starts_with(b"PK\x01\x02")
+            {
+                self.lens[i] = Some(here + EndRecord::LEN as u64 + u64::from(end.comment) - origin);
+                self.open -= 1;
+            }
+        }
+        // Each window runs into the next, so a record across the seam is seen.
+        self.at = (self.open > 0 && w.len() >= Self::SIG.len() && at + w.len() < len)
+            .then(|| at + w.len() - (Self::SIG.len() - 1));
     }
 }
 
@@ -593,55 +579,51 @@ pub fn directory_in_tail(tail: &[u8], size: u64) -> TailDirectory {
         return TailDirectory::NotZip;
     };
     let missed = std::rc::Rc::new(std::cell::Cell::new(None));
-    let reader = TailReader {
+    let mut reader = TailReader {
         tail,
         start,
         size,
         pos: 0,
         missed: missed.clone(),
     };
-    let Ok(zip) = open_archive(reader) else {
+    let Ok(dir) = zip_dir::open(&mut reader) else {
         return missed
             .get()
             .map_or(TailDirectory::NotZip, TailDirectory::Needs);
     };
-    let mut members = Vec::with_capacity(zip.len());
-    for i in 0..zip.len() {
-        let Ok(m) = zip.by_index_data(i) else {
-            return TailDirectory::NotZip;
-        };
-        members.push(DirectoryMember {
-            name: entry_name(&m),
-            size: m.size(),
-            compressed: m.compressed_size(),
-            header: m.header_start(),
-        });
-    }
+    let members = dir
+        .entries
+        .iter()
+        .map(|e| DirectoryMember {
+            name: entry_name(&e.name),
+            size: e.size,
+            compressed: e.compressed,
+            header: e.header,
+        })
+        .collect();
     let end = tail_end(
         tail,
         start,
         Opened {
-            dir_start: zip.central_directory_start(),
-            archive_start: zip.offset(),
-            entries: zip.len() as u64,
-            comment: zip.comment(),
+            dir_start: dir.start,
+            archive_start: dir.archive_start,
+            entries: dir.entries.len() as u64,
+            comment: &dir.comment,
         },
     );
     TailDirectory::Found(Directory { members, end })
 }
 
 /// The name of a member of an opened directory, as its bytes give it.
-fn entry_name(m: &::zip::read::ZipFileEntry<'_>) -> String {
-    String::from_utf8_lossy(m.name_raw()).into_owned()
+fn entry_name(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).into_owned()
 }
 
 /// The member names of the central directory of `src`, read as `walk` opens
 /// it; `None` when the reader opens none.
 pub fn member_names(src: &dyn crate::source::ByteSource) -> Option<Vec<String>> {
-    let zip = open_archive(crate::source::Reader::new(src)).ok()?;
-    (0..zip.len())
-        .map(|i| zip.by_index_data(i).ok().map(|m| entry_name(&m)))
-        .collect()
+    let dir = zip_dir::open(&mut crate::source::Reader::new(src)).ok()?;
+    Some(dir.entries.iter().map(|e| entry_name(&e.name)).collect())
 }
 
 /// The names of the local headers of `src` that `keep` wants, each header
@@ -775,7 +757,7 @@ impl Read for TailReader<'_> {
             if self.missed.get().is_none() {
                 self.missed.set(Some(self.pos));
             }
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
+            return Err(std::io::Error::other("bytes before the tail are not held"));
         }
         let from = (self.pos - self.start) as usize;
         let n = buf.len().min(self.tail.len() - from);
@@ -795,130 +777,6 @@ impl Seek for TailReader<'_> {
         self.pos = pos.ok_or(std::io::ErrorKind::InvalidInput)?;
         Ok(self.pos)
     }
-}
-
-/// Where a ZIP's central directory is, against where its end record says.
-enum Shift {
-    /// `n` bytes precede the archive, and every offset counts from its start.
-    Prepended(u64),
-    /// The directory is at `directory`, the end record's offset field at
-    /// `field` says otherwise, and the members' offsets are right.
-    Misplaced { field: u64, directory: u32 },
-}
-
-/// A reader over `inner` that reads the four bytes at `at` as `bytes`.
-#[derive(Clone)]
-pub(crate) struct Patched<R> {
-    inner: R,
-    at: u64,
-    bytes: [u8; 4],
-}
-
-impl<R> Patched<R> {
-    fn new(inner: R) -> Self {
-        Self::with(inner, u64::MAX, [0; 4])
-    }
-
-    fn with(inner: R, at: u64, bytes: [u8; 4]) -> Self {
-        Patched { inner, at, bytes }
-    }
-}
-
-impl<R: Read + Seek> Read for Patched<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let pos = self.inner.stream_position()?;
-        let n = self.inner.read(buf)?;
-        for (i, b) in self.bytes.iter().enumerate() {
-            let Some(p) = self.at.checked_add(i as u64) else {
-                break;
-            };
-            if let Some(slot) = p
-                .checked_sub(pos)
-                .and_then(|d| usize::try_from(d).ok())
-                .and_then(|d| buf[..n].get_mut(d))
-            {
-                *slot = *b;
-            }
-        }
-        Ok(n)
-    }
-}
-
-impl<R: Seek> Seek for Patched<R> {
-    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(to)
-    }
-}
-
-/// How the archive sits against its offsets, by the last end-of-central-
-/// directory record in the file whose comment ends within it: the one the
-/// crate tries first. `None` for ZIP64, an empty archive, or no central header
-/// where that record puts the directory.
-fn directory_shift<R: Read + Seek>(r: &mut R) -> Option<Shift> {
-    directory_shift_within(r, u64::MAX)
-}
-
-/// [`directory_shift`] looking at the last `reach` bytes of the file and no
-/// further back. An end record that closes an archive stapled to the end of a
-/// file is within the longest comment of it, so a search for one that reads
-/// the whole of a large file is a pass over it for nothing.
-fn directory_shift_within<R: Read + Seek>(r: &mut R, reach: u64) -> Option<Shift> {
-    use std::io::SeekFrom;
-    const CHUNK: u64 = 1 << 16;
-    let len = r.seek(SeekFrom::End(0)).ok()?;
-    let mut rec = [0u8; EndRecord::LEN];
-    let mut buf = Vec::new();
-    // Chunks back from the end, each running 3 bytes into the next so a
-    // signature across the seam is seen.
-    let mut end = len;
-    let found = 'found: loop {
-        let start = end.saturating_sub(CHUNK);
-        r.seek(SeekFrom::Start(start)).ok()?;
-        buf.clear();
-        r.by_ref().take(end - start).read_to_end(&mut buf).ok()?;
-        for p in memchr::memmem::rfind_iter(&buf, b"PK\x05\x06") {
-            let at = start + p as u64;
-            r.seek(SeekFrom::Start(at)).ok()?;
-            if r.read_exact(&mut rec).is_err() {
-                continue;
-            }
-            if let Some(found) = EndRecord::parse(at, &rec, len - at) {
-                break 'found found;
-            }
-        }
-        if start == 0 || len - start >= reach {
-            return None;
-        }
-        end = start + 3;
-    };
-    if !found.has_directory() {
-        return None;
-    }
-    let at = found.at;
-    let cd = at.checked_sub(u64::from(found.size))?;
-    let n = cd.checked_sub(u64::from(found.offset))?;
-    let mut head = [0u8; 46];
-    r.seek(SeekFrom::Start(cd)).ok()?;
-    r.read_exact(&mut head).ok()?;
-    if !head.starts_with(b"PK\x01\x02") {
-        return None;
-    }
-    // The first member's local header says which: shifted with the directory,
-    // or where its offset puts it.
-    let local = u64::from(u32::from_le_bytes([head[42], head[43], head[44], head[45]]));
-    let mut is_local_header = |at: u64| {
-        let mut sig = [0u8; 4];
-        r.seek(SeekFrom::Start(at)).is_ok()
-            && r.read_exact(&mut sig).is_ok()
-            && sig == *b"PK\x03\x04"
-    };
-    if n > 0 && !is_local_header(local.saturating_add(n)) && is_local_header(local) {
-        return Some(Shift::Misplaced {
-            field: at + 16,
-            directory: u32::try_from(cd).ok()?,
-        });
-    }
-    Some(Shift::Prepended(n))
 }
 
 /// A ZIP whose central directory will not open: the members its local headers
@@ -961,7 +819,13 @@ fn scan_orphan_locals(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::E
 
 /// Byte length of a ZIP local file header before the name/extra fields
 /// (APPNOTE 4.3.7).
-const LFH_LEN: usize = 30;
+pub(crate) const LFH_LEN: usize = 30;
+
+/// Whether the file holds a local header's signature and its fixed part at `at`.
+fn has_local_signature(src: &dyn crate::source::ByteSource, at: u64) -> bool {
+    let h = src.window(crate::bytes::to_usize(at), LFH_LEN);
+    h.len() == LFH_LEN && h.starts_with(b"PK\x03\x04")
+}
 
 /// ZIP compression methods defined by APPNOTE 4.4.5. Used as a plausibility
 /// signal, so it lists methods exav cannot decode as well as those it can.
@@ -1011,11 +875,13 @@ pub fn overlapping_local_records(data: &dyn crate::source::ByteSource) -> usize 
     // in the tool that produced it), while a bare pile of local records carrying
     // no directory is not something a normal writer emits.
     let declared: Option<std::collections::HashSet<usize>> =
-        open_archive(crate::source::Reader::new(data))
+        zip_dir::open(&mut crate::source::Reader::new(data))
             .ok()
-            .map(|mut z| {
-                (0..z.len())
-                    .filter_map(|i| z.by_index_raw(i).ok().map(|f| f.header_start() as usize))
+            .map(|dir| {
+                dir.entries
+                    .iter()
+                    .filter(|e| has_local_signature(data, e.header))
+                    .map(|e| crate::bytes::to_usize(e.header))
                     .collect()
             });
 
@@ -1075,12 +941,8 @@ pub fn overlapping_local_records(data: &dyn crate::source::ByteSource) -> usize 
 /// an earlier start, as they do in an archive appended to another file. ZIP64
 /// is not followed, so answers `false`.
 pub fn directory_is_consistent(data: &[u8]) -> bool {
-    const CDH_LEN: usize = 46;
     let u16_at = |p: usize| {
         crate::bytes::at(data, p, 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
-    };
-    let u32_at = |p: usize| {
-        crate::bytes::at(data, p, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
     };
     let tail = data
         .len()
@@ -1092,33 +954,26 @@ pub fn directory_is_consistent(data: &[u8]) -> bool {
         return false;
     }
     let eocd = end.at as usize;
-    let (entries, cd_size, cd_off) = (
-        usize::from(end.entries),
-        end.size as usize,
-        end.offset as usize,
-    );
-    let Some(cd_start) = eocd.checked_sub(cd_size) else {
+    let entries = usize::from(end.entries);
+    let Some(cd_start) = end
+        .directory_start()
+        .and_then(|start| usize::try_from(start).ok())
+    else {
         return false;
     };
-    // Where offset 0 of the archive's own numbering sits in `data`.
-    let base = cd_start as i64 - cd_off as i64;
+    // Where offset 0 of the archive's own numbering sits in `data`: before it,
+    // when the file lost the start of its archive.
+    let base = cd_start as i64 - i64::from(end.offset);
     let mut p = cd_start;
     for _ in 0..entries {
-        if crate::bytes::at(data, p, 4) != Some(b"PK\x01\x02") {
-            return false;
-        }
-        let (Some(n), Some(e), Some(c), Some(local)) = (
-            u16_at(p + 28),
-            u16_at(p + 30),
-            u16_at(p + 32),
-            u32_at(p + 42),
-        ) else {
+        let Some(head) = data.get(p..).and_then(zip_dir::Header::parse) else {
             return false;
         };
-        let Some(name) = crate::bytes::at(data, p + CDH_LEN, n) else {
+        let n = head.name_len;
+        let Some(name) = crate::bytes::at(data, p + zip_dir::Header::LEN, n) else {
             return false;
         };
-        let Ok(lo) = usize::try_from(base + local as i64) else {
+        let Ok(lo) = usize::try_from(base + i64::from(head.local)) else {
             return false;
         };
         if crate::bytes::at(data, lo, 4) != Some(b"PK\x03\x04")
@@ -1127,7 +982,7 @@ pub fn directory_is_consistent(data: &[u8]) -> bool {
         {
             return false;
         }
-        p += CDH_LEN + n + e + c;
+        p += zip_dir::Header::LEN + head.variable_len();
     }
     p == eocd
 }
@@ -1235,17 +1090,18 @@ fn encryption_flag_is_a_lie(
     method: u16,
     flags: u16,
     crc: u32,
+    max: u64,
 ) -> bool {
     // Bit 3 puts the real CRC in a trailing data descriptor, leaving this field
     // zero: nothing to check against, so the flag stands.
     if flags & 0x08 != 0 || crc == 0 {
         return false;
     }
-    // The probe decodes before any budget is reserved, so bound it. A member
-    // larger than this stays reported-as-encrypted rather than scanned, which is
-    // the safe direction: visible, not silent.
-    const PROBE_MAX: usize = 64 << 20;
-    if comp > PROBE_MAX {
+    // The probe decodes before any budget is reserved, so bound it by the
+    // buffer limit (`--max-object-bytes`). A member larger than this stays
+    // reported-as-encrypted rather than scanned, which is the safe direction:
+    // visible, not silent.
+    if comp as u64 > max {
         return false;
     }
     let Some(raw) = crate::bytes::at(data, data_start, comp) else {
@@ -1253,12 +1109,10 @@ fn encryption_flag_is_a_lie(
     };
     let plain = match method {
         0 => raw.to_vec(),
-        8 => {
-            match bounded_read_salvage(crate::inflate::Inflate::new(raw), PROBE_MAX as u64, true) {
-                Ok(s) if !s.over_cap => s.data,
-                _ => return false,
-            }
-        }
+        8 => match bounded_read_salvage(crate::inflate::Inflate::new(raw), max, true) {
+            Ok(s) if !s.over_cap => s.data,
+            _ => return false,
+        },
         // Anything else we would not decode even in the clear.
         _ => return false,
     };
@@ -1357,7 +1211,8 @@ fn parse_local_member(
     if flags & 0x01 != 0 {
         let crc = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
         let probe = usize::try_from(comp).unwrap_or(usize::MAX);
-        if !encryption_flag_is_a_lie(data, data_start, probe, method, flags, crc) {
+        let max = budget.limits().max_buffer_bytes;
+        if !encryption_flag_is_a_lie(data, data_start, probe, method, flags, crc, max) {
             return report("encrypted zip member (orphan local header)", true, budget);
         }
     }
@@ -1474,12 +1329,12 @@ fn parse_local_member(
             (present.to_vec(), why)
         }
         // Exav's own decoders, salvaging as the deflate arm does.
-        _ => match raw_decoder(method, raw, usz, cap) {
+        _ => match raw_decoder(method, raw, flags, usz, cap) {
             Ok(r) => {
                 // Every stream of a bzip2 member, as the walk reads it.
                 #[cfg(feature = "bzip2")]
                 let r = match method {
-                    12 => super::bzip2::content_reader(&raw, cap),
+                    12 => super::bzip2::content_reader(&raw),
                     _ => r,
                 };
                 let s = bounded_read_salvage(r, cap, true)
@@ -1532,32 +1387,29 @@ const PART_WAY: &str =
 const PAST_END: &str =
     "zip member runs past the end of the data it was found in; the bytes present were scanned";
 
-/// A cleartext member's content. Stored and deflated members are decoded here
-/// rather than by the crate: its deflate reader drops what it decoded in the
-/// call that meets damage, and its CRC-32 failure is not told apart from
-/// damage. Other codecs go through the crate as before. A deflated member
-/// declaring 0 bytes compressed and uncompressed is empty (Civil 3D writes
-/// them; Python's zipfile reads them so), not a stream cut before its first
-/// block.
-#[inline(never)]
-pub(crate) fn member_reader<'a, R: Read + Seek>(
-    zip: &'a mut ::zip::ZipArchive<R>,
-    i: usize,
-) -> ::zip::result::ZipResult<Box<dyn Read + 'a>> {
+/// The bytes of a member in the archive: `compressed` of them from `start`, or
+/// as many as the file holds.
+fn member_bytes(src: &dyn crate::source::ByteSource, start: u64, compressed: u64) -> impl Read {
+    let from = crate::bytes::to_usize(start);
+    crate::source::Reader::range(src, from, src.len()).take(compressed)
+}
+
+/// The content of a Stored or Deflated member whose bytes in the archive are
+/// `raw`, its CRC-32 checked at the end. `empty` is a deflated member that
+/// declares no bytes either way, which is empty and not a stream cut before its
+/// first block (Civil 3D writes them; Python's zipfile reads them so).
+pub(crate) fn plain_reader<'a>(
+    raw: Box<dyn Read + 'a>,
+    stored: bool,
+    crc: u32,
+    empty: bool,
+) -> Box<dyn Read + 'a> {
     use crate::inflate::{CrcCheck, Inflate};
-    use ::zip::CompressionMethod as C;
-    let method = zip.by_index_raw(i)?.compression();
-    if !matches!(method, C::Stored | C::Deflated) {
-        return Ok(Box::new(zip.by_index(i)?));
-    }
-    let raw = zip.by_index_raw(i)?;
-    let crc = raw.crc32();
-    let empty = raw.compressed_size() == 0 && raw.size() == 0;
-    Ok(if method == C::Stored || empty {
+    if stored || empty {
         Box::new(CrcCheck::new(raw, crc))
     } else {
         Box::new(CrcCheck::new(Inflate::new(BufReader::new(raw)), crc))
-    })
+    }
 }
 
 /// A local header's `(compressed, uncompressed)` sizes, and whether it has a
@@ -1640,43 +1492,42 @@ fn self_delimited_extent(tail: &[u8], method: u16) -> Option<u64> {
 }
 
 /// The byte ranges between the members the central directory claims, up to the
-/// directory itself.
+/// directory itself, and the ranges after its entries: before the end record,
+/// and after the record and its comment. Then the starts of the members it
+/// claims. The bytes inside the directory are another walk
+/// ([`zip_dir::next_inside`]).
 ///
-/// A member the directory omits lies in the space between the ones it names, so
-/// those are the only places worth reading. On a well-formed archive, where the
-/// members are laid out end to end, this is empty and costs nothing.
-fn unclaimed_spans<R: Read + Seek>(
-    zip: &mut ::zip::ZipArchive<R>,
-    read: &dyn Fn(u64, usize) -> Vec<u8>,
+/// A member the directory omits lies in the space between the ones it names,
+/// after the directory, or in the bytes of an entry that a reader which does not
+/// know them skips, so those are the only places worth reading. On a
+/// well-formed archive, where the members are laid out end to end and the end
+/// record ends the file, this is empty and costs nothing.
+fn unclaimed_spans(
+    dir: &zip_dir::Directory,
+    src: &dyn crate::source::ByteSource,
 ) -> (Vec<(u64, u64)>, std::collections::HashSet<u64>) {
-    let cd = zip.central_directory_start();
-    let mut claimed: Vec<(u64, u64)> = Vec::with_capacity(zip.len());
-    let mut known = std::collections::HashSet::with_capacity(zip.len());
-    for i in 0..zip.len() {
-        if let Ok(f) = zip.by_index_raw(i) {
-            let start = f.header_start();
-            // A member the local header describes otherwise is read as the
-            // local header says too, by the orphan scan: it is not known, and
-            // it claims no space, least of all the bytes of another member.
-            if !local_header_agrees(
-                read,
-                start,
-                f.name_raw(),
-                zip_method_code(&f.compression()),
-                f.compressed_size(),
-            ) {
-                continue;
-            }
-            known.insert(start);
-            // A member using a trailing data descriptor declares no data start,
-            // so its extent is not knowable here. Claiming only the header
-            // under-counts, which opens a gap that gets read and found to hold
-            // this same member, which `known` is what rejects.
-            let end = f
-                .data_start()
-                .map_or(start, |d| d.saturating_add(f.compressed_size()));
-            claimed.push((start, end.min(cd)));
+    let cd = dir.start;
+    let read = |at: u64, len: usize| {
+        usize::try_from(at).map_or_else(|_| Vec::new(), |at| src.window(at, len).into_owned())
+    };
+    let mut reader = crate::source::Reader::new(src);
+    let mut claimed: Vec<(u64, u64)> = Vec::with_capacity(dir.entries.len());
+    let mut known = std::collections::HashSet::with_capacity(dir.entries.len());
+    for entry in &dir.entries {
+        // A local header that does not read claims nothing.
+        let Some(data_start) = zip_dir::local_data_start(&mut reader, entry.header) else {
+            continue;
+        };
+        let start = entry.header;
+        // A member the local header describes otherwise is read as the
+        // local header says too, by the orphan scan: it is not known, and
+        // it claims no space, least of all the bytes of another member.
+        if !local_header_agrees(&read, start, &entry.name, entry.method, entry.compressed) {
+            continue;
         }
+        known.insert(start);
+        let end = data_start.saturating_add(entry.compressed);
+        claimed.push((start, end.min(cd)));
     }
     claimed.sort_unstable();
 
@@ -1693,6 +1544,17 @@ fn unclaimed_spans<R: Read + Seek>(
     if cd > at {
         gaps.push((at, cd));
     }
+    // The space after the directory: from where its entries end (not from
+    // where the end record says it does, which can be anywhere) to the end
+    // record, and from the end of that record and its comment to the end of the
+    // file.
+    if dir.record > dir.entries_end {
+        gaps.push((dir.entries_end, dir.record));
+    }
+    let after = dir.record_end();
+    if (src.len() as u64) > after {
+        gaps.push((after, src.len() as u64));
+    }
     // A local header is 30 bytes; nothing shorter can hold one.
     gaps.retain(|(a, b)| b - a >= LFH_LEN as u64);
     (gaps, known)
@@ -1702,7 +1564,7 @@ fn unclaimed_spans<R: Read + Seek>(
 /// directory says: its name, its method, and its compressed size when the
 /// header carries one.
 ///
-/// Readers differ in which they believe. The `zip` crate decodes with the
+/// Readers differ in which they believe. The walk decodes with the
 /// directory's method and size, and Info-ZIP `unzip` with the local header's, so
 /// an archive whose two disagree holds one thing for one and another for the
 /// other. `read(offset, len)` returns what is there, short at the end of the
@@ -1784,7 +1646,7 @@ fn find_orphans(
     out
 }
 
-/// Read the given ranges, capped in total by [`MAX_ORPHAN_SCAN`].
+/// Read the given ranges, capped in total by `cap`.
 ///
 /// Runs of bytes the central directory does not claim, each with the absolute
 /// offset it starts at.
@@ -1828,103 +1690,11 @@ fn read_spans<R: Read + Seek>(
     Ok((out, false))
 }
 
-/// How many bytes of unaccounted-for space a seekable ZIP will read looking for
-/// members the central directory omits.
-///
-/// The search is bounded so that a large archive is never read whole: one whose
-/// directory declares one small member and leaves gigabytes unclaimed would
-/// otherwise turn opening it into a full read.
-const MAX_ORPHAN_SCAN: u64 = 16 * 1024 * 1024;
-
-/// When a member was last modified: the Unix time of its extended-timestamp
-/// or NTFS extra field, as `unzip` prefers, else its DOS wall-clock time.
-fn zip_mtime<'a>(
-    extra: impl Iterator<Item = &'a ::zip::ExtraField>,
-    dos: Option<::zip::DateTime>,
-) -> Option<crate::Mtime> {
-    // FILETIME counts 100 ns ticks from 1601; the Unix epoch is this many
-    // seconds later.
-    const FILETIME_EPOCH: i64 = 11_644_473_600;
-    let unix = extra
-        .filter_map(|x| match x {
-            ::zip::ExtraField::ExtendedTimestamp(t) => t.mod_time().map(i64::from),
-            ::zip::ExtraField::Ntfs(n) => i64::try_from(n.mtime() / 10_000_000)
-                .ok()
-                .map(|s| s - FILETIME_EPOCH),
-            _ => None,
-        })
-        .next();
-    unix.map(crate::Mtime::Unix).or_else(|| {
-        dos.map(|d| crate::Mtime::Local {
-            year: d.year(),
-            month: d.month(),
-            day: d.day(),
-            hour: d.hour(),
-            minute: d.minute(),
-            second: d.second(),
-        })
-    })
-}
-
 /// Walk a ZIP off its source. Only the central directory and the members
-/// actually read are fetched. A cleartext member is handed over as the
-/// crate's decompressing reader, so a member decompressing to any size is
-/// never held. An encrypted member is decrypted whole (decryption needs the
-/// full ciphertext), bounded by the buffer limit.
-/// What `walk` takes from the directory entry of a member.
-struct RawEntry {
-    name: String,
-    is_dir: bool,
-    encrypted: bool,
-    comp: u64,
-    size: u64,
-    method: u16,
-    mtime: Option<crate::Mtime>,
-    mode: Option<u32>,
-    local: Option<u16>,
-    /// Where the member's data starts in the source.
-    data_start: Option<u64>,
-}
-
-// The three below open a `ZipFile`, which holds the decoders of every codec
-// inline: tens of kilobytes. Opened in `walk` itself, one would be in its frame
-// for as long as a member is scanned, and a ZIP inside a ZIP inside a ZIP
-// takes that once for each level.
-
-#[inline(never)]
-fn raw_entry<R: Read + Seek>(
-    zip: &mut ::zip::ZipArchive<R>,
-    src: &dyn crate::source::ByteSource,
-    i: usize,
-) -> ::zip::result::ZipResult<RawEntry> {
-    let f = zip.by_index_raw(i)?;
-    Ok(RawEntry {
-        name: member_name(&f),
-        is_dir: f.is_dir(),
-        encrypted: f.encrypted(),
-        comp: f.compressed_size(),
-        size: f.size(),
-        method: zip_method_code(&f.compression()),
-        mtime: zip_mtime(f.extra_data_fields(), f.last_modified()),
-        mode: f.unix_mode(),
-        local: local_flags(&src.window(f.header_start() as usize, 8)),
-        data_start: f.data_start(),
-    })
-}
-
-#[inline(never)]
-fn header_parses<R: Read + Seek>(
-    zip: &mut ::zip::ZipArchive<R>,
-    i: usize,
-) -> ::zip::result::ZipResult<()> {
-    zip.by_index_raw(i).map(|_| ())
-}
-
-#[inline(never)]
-fn member_decodes<R: Read + Seek>(zip: &mut ::zip::ZipArchive<R>, i: usize) -> bool {
-    zip.by_index(i).is_ok()
-}
-
+/// actually read are fetched. A cleartext member is handed over as a
+/// decompressing reader, so a member decompressing to any size is never held.
+/// An encrypted member is decrypted whole (decryption needs the full
+/// ciphertext), bounded by the buffer limit.
 pub(crate) fn walk(
     src: &dyn crate::source::ByteSource,
     budget: &mut Budget,
@@ -1936,65 +1706,55 @@ pub(crate) fn walk(
     // headers are still in the file. Fall back to reading the archive whole
     // and the local-header salvage, so a malformed archive still has its
     // members scanned rather than being written off (matching clamd).
-    let mut zip = match open_archive(crate::source::Reader::new(src)) {
-        Ok(z) => z,
+    let mut reader = crate::source::Reader::new(src);
+    let dir = match zip_dir::open(&mut reader) {
+        Ok(d) => d,
         Err(_) => return whole(Format::Zip, src, budget, visit),
     };
     // A member left unread for a limit is reported after the rest are scanned
     // (`Budget::skip`).
-    for i in 0..zip.len() {
+    for (i, entry) in dir.entries.iter().enumerate() {
         budget.count_entry()?;
-        // Peek metadata with the RAW reader: it never invokes the crate
-        // decryptor, so it succeeds for encrypted members too.
-        // A member whose header will not parse costs only itself. Abandoning
-        // the walk here would strand every later member: `hidden_members`
-        // skips them as listed, so a payload behind one bad directory pointer
-        // would never be scanned.
-        if let Err(e) = header_parses(&mut zip, i) {
-            let hit = zip_entry_error(i, &e);
-            if !hit.is_corrupt() {
-                return Err(hit);
+        // A member whose local header is not there costs only itself.
+        // Abandoning the walk here would strand every later member:
+        // `hidden_members` skips them as listed, so a payload behind one bad
+        // directory pointer would never be scanned.
+        //
+        // Only a failing source is a budget stop, which aborts the archive and
+        // the container holding it. A header that is absent is damage to this
+        // archive (`UNSCANNABLE`): an embedded ZIP whose directory points
+        // outside the carved slice must not make the whole document
+        // `LIMITS-EXCEEDED`, which would skip the scan of its macros.
+        let data_start = match zip_dir::local_header(&mut reader, entry.header) {
+            Ok(Some(start)) => start,
+            Ok(None) => {
+                if let Some(t) = visit_unparsed(i, budget, visit) {
+                    return Ok(Some(t));
+                }
+                continue;
             }
-            let meta = MemberMeta {
-                name: format!("zip entry {i}"),
-                unsupported: Some("ZIP member header will not parse"),
-                ..MemberMeta::default()
-            };
-            if let Some(t) = visit(&meta, None, budget) {
-                return Ok(Some(t));
-            }
-            continue;
-        }
-        let RawEntry {
-            name,
-            is_dir,
-            encrypted,
-            comp,
-            size,
-            method,
-            mtime,
-            mode,
-            local,
-            data_start,
-        } = raw_entry(&mut zip, src, i).map_err(|e| zip_entry_error(i, &e))?;
+            Err(e) => return Err(LimitHit::new(format!("zip entry {i}: i/o error: {e}"))),
+        };
+        let (name, comp, size, method) = (
+            entry.name_text().into_owned(),
+            entry.compressed,
+            entry.size,
+            entry.method,
+        );
+        let (mtime, mode) = (entry.mtime(), entry.unix_mode());
+        let local = local_flags(&src.window(crate::bytes::to_usize(entry.header), 8));
         // `is_dir()` is true purely because the name ends in '/'. A JAR packer
         // buys exactly that: `kingDavid/9.class/` holds a real deflate-compressed
         // class that the JVM loads by name, while every ZIP tool discards it as a
         // folder. Skip only what carries nothing at all: a "directory" with
         // content is content.
-        if is_dir && comp == 0 {
+        if entry.is_dir() && comp == 0 {
             // Counted toward the file budget above, and handed over only to
             // a caller that makes directories.
-            if budget.visit_directories {
-                let meta = MemberMeta {
-                    name,
-                    mtime,
-                    mode: Some(mode.map_or(0o040755, |m| 0o040000 | (m & 0o7777))),
-                    ..MemberMeta::default()
-                };
-                if let Some(t) = visit(&meta, None, budget) {
-                    return Ok(Some(t));
-                }
+            if budget.visit_directories
+                && let Some(t) = visit_directory(name, mtime, mode, budget, visit)
+            {
+                return Ok(Some(t));
             }
             continue;
         }
@@ -2002,47 +1762,32 @@ pub(crate) fn walk(
             name,
             comp_size: comp,
             size: Some(size),
-            encrypted,
+            encrypted: entry.encrypted(),
             zip_local_flags: local,
             mtime,
             mode,
             zip_method: Some(method),
             ..MemberMeta::default()
         };
-        if encrypted {
-            if let Some(t) = walk_encrypted(&mut zip, i, meta, budget, visit)? {
+        if entry.encrypted() {
+            if let Some(t) = walk_encrypted(src, entry, data_start, meta, budget, visit)? {
                 return Ok(Some(t));
             }
             continue;
         }
-        let max_buffer = budget.limits.max_buffer_bytes;
-        if decoded_whole_too_big(method, comp, size, max_buffer) {
-            budget.skip(format_args!(
-                "zip member '{}' is decoded whole and is larger than \
-                 --max-object-bytes {max_buffer}",
-                crate::tree::quoted(&meta.name)
-            ));
+        // Stored and Deflated are read here. Every other method goes to
+        // `walk_raw_decode`, which decodes the raw bytes with exav's own codecs.
+        if !matches!(method, 0 | 8) {
+            if let Some(t) = walk_raw_decode(src, entry, data_start, meta, budget, visit)? {
+                return Ok(Some(t));
+            }
             continue;
         }
-        // A codec the `zip` crate lacks fails here rather than in our own
-        // decoder, so fall back to the raw bytes and decode them ourselves.
-        // Probe first so the borrow of `zip` ends before the fallback needs it.
-        let mut file = match member_decodes(&mut zip, i) {
-            true => member_reader(&mut zip, i).map_err(|e| zip_entry_error(i, &e))?,
-            false => {
-                let out = walk_raw_decode(&mut zip, src, i, meta, budget, visit)?;
-                if let Some(t) = out {
-                    return Ok(Some(t));
-                }
-                continue;
-            }
-        };
-        // A stored member is its bytes in the archive, as `member_reader` reads
-        // them.
-        let out = match data_start {
-            Some(start) if method == 0 => {
-                emit_range(&mut meta, (start, comp), &mut file, budget, visit)?
-            }
+        let raw = Box::new(member_bytes(src, data_start, comp));
+        let mut file = plain_reader(raw, method == 0, entry.crc, comp == 0 && size == 0);
+        // A stored member is its bytes in the archive.
+        let out = match method {
+            0 => emit_range(&mut meta, (data_start, comp), &mut file, budget, visit)?,
             _ => emit_stream(&meta, &mut file, budget, visit)?,
         };
         if let Some(t) = out {
@@ -2051,7 +1796,7 @@ pub(crate) fn walk(
     }
     // Members left out of the central directory while their local headers and
     // data stay in the file, which is what the target extracts.
-    for entry in hidden_members(zip, src, budget)? {
+    for entry in hidden_members(&dir, src, budget)? {
         if let Some(t) = emit_entry(entry, budget, visit)? {
             return Ok(Some(t));
         }
@@ -2059,79 +1804,83 @@ pub(crate) fn walk(
     Ok(None)
 }
 
-/// A member's raw bytes behind the decoder for its method.
-struct RawMember<'a> {
-    method: u16,
-    usz: u64,
-    data_start: Option<u64>,
-    decoder: Result<Box<dyn Read + 'a>, RawRefusal>,
+/// The entry `i` whose local header will not parse, visited as a marker. This
+/// and [`visit_directory`] are out of line: the frame of `walk` is on the stack
+/// once for each level of nesting, and a member's metadata is a large value.
+#[inline(never)]
+fn visit_unparsed(i: usize, budget: &mut Budget, visit: crate::stream::Visit<()>) -> Option<()> {
+    let meta = crate::stream::MemberMeta {
+        name: format!("zip entry {i}"),
+        unsupported: Some("ZIP member header will not parse"),
+        ..crate::stream::MemberMeta::default()
+    };
+    visit(&meta, None, budget)
 }
 
-/// Opens member `i` raw and puts its decoder on it. Kept out of
-/// `walk_raw_decode`: a `ZipFile` is tens of kilobytes, and a frame that held
-/// one would stay on the stack while the member is scanned.
+/// A directory entry, visited for a caller that makes directories.
 #[inline(never)]
-fn raw_member<'a, R: Read + Seek>(
-    zip: &'a mut ::zip::ZipArchive<R>,
-    i: usize,
-    cap: u64,
-) -> Option<RawMember<'a>> {
-    let f = zip.by_index_raw(i).ok()?;
-    let method = zip_method_code(&f.compression());
-    let usz = f.size();
-    let data_start = f.data_start();
-    Some(RawMember {
-        method,
-        usz,
-        data_start,
-        decoder: raw_decoder(method, f, Some(usz), cap),
-    })
+fn visit_directory(
+    name: String,
+    mtime: Option<crate::stream::Mtime>,
+    mode: Option<u32>,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Option<()> {
+    let meta = crate::stream::MemberMeta {
+        name,
+        mtime,
+        mode: Some(mode.map_or(0o040755, |m| 0o040000 | (m & 0o7777))),
+        ..crate::stream::MemberMeta::default()
+    };
+    visit(&meta, None, budget)
 }
 
-/// Decode a member the `zip` crate refused, from its RAW bytes, using exav's own
-/// codec set, as it is read. The member is visited once: decoded, or as a
-/// marker saying why it could not be. A decoder needing more memory than the
-/// buffer limit leaves the member unread, and the limit is left for the walk to
-/// report once the other members are scanned (`Budget::skip`).
+/// Decode a member that is neither Stored nor Deflated, from its RAW bytes,
+/// using exav's own codec set, as it is read. The member is visited once:
+/// decoded, or as a marker saying why it could not be. A decoder needing more
+/// memory than the buffer limit leaves the member unread, and the limit is
+/// left for the walk to report once the other members are scanned
+/// (`Budget::skip`).
 #[inline(never)]
-fn walk_raw_decode<R: Read + Seek>(
-    zip: &mut ::zip::ZipArchive<R>,
+fn walk_raw_decode(
     src: &dyn crate::source::ByteSource,
-    i: usize,
+    entry: &zip_dir::Entry,
+    data_start: u64,
     mut meta: crate::stream::MemberMeta,
     budget: &mut Budget,
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let cap = budget.limits.max_buffer_bytes;
-    let Some(RawMember {
-        method,
-        usz,
-        data_start,
-        decoder,
-    }) = raw_member(zip, i, cap)
-    else {
-        meta.unsupported = Some("ZIP member header will not parse");
-        return Ok(visit(&meta, None, budget));
+    let (method, usz) = (entry.method, entry.size);
+    let raw = member_bytes(src, data_start, entry.compressed);
+    let decoder = raw_decoder(method, raw, entry.flags, Some(usz), cap);
+    // These methods end at the declared size, with nothing in the stream to
+    // say the data is whole: the checksum does.
+    let decoder = match decoder {
+        Ok(d) if (1..=6).contains(&method) => {
+            Ok(Box::new(crate::inflate::CrcCheck::new(d, entry.crc)) as Box<dyn Read + '_>)
+        }
+        d => d,
     };
     match decoder {
         // Every stream of a bzip2 member, as the `.bz2` reader reads them: a
         // reader of the first alone leaves the others undecoded and unsaid.
         #[cfg(feature = "bzip2")]
-        Ok(_) if method == 12 && data_start.is_some() => {
-            let start = crate::bytes::to_usize(data_start.unwrap_or(0));
+        Ok(_) if method == 12 => {
+            let start = crate::bytes::to_usize(data_start);
             let member =
                 crate::source::Sub::new(src, start, crate::bytes::to_usize(meta.comp_size));
-            let mut r = super::bzip2::content_reader(&member, cap);
+            let mut r = super::bzip2::content_reader(&member);
             crate::stream::emit_stream(&meta, &mut r, budget, visit)
         }
         Ok(mut r) => crate::stream::emit_stream(&meta, &mut r, budget, visit),
-        Err(RawRefusal::Unsupported(_)) if !defined_method(method) && data_start.is_some() => {
+        Err(RawRefusal::Unsupported(_)) if !defined_method(method) => {
             // A method no ZIP specification defines is no codec at all.
             // Android's reader takes such a member as stored, its declared
             // uncompressed size long, and APK packers give the manifest a
             // made-up method so that other readers skip it. Read it as
             // Android does.
-            let start = data_start.unwrap_or(0) as usize;
+            let start = crate::bytes::to_usize(data_start);
             let len = (usz as usize).min(src.len().saturating_sub(start));
             let name = crate::tree::quoted(&meta.name);
             let member = format_args!("zip member '{name}'");
@@ -2166,13 +1915,20 @@ fn walk_raw_decode<R: Read + Seek>(
     }
 }
 
+/// An encrypted member whose passwords were not all tried: the scan reached
+/// its bound on key derivations.
+#[cfg(feature = "decrypt")]
+const ZIP_KDF_STOPPED: &str = "encrypted ZIP member: the passwords were not all tried, the scan's \
+                               bound on key derivations (--max-kdf-rounds) was reached";
+
 /// One encrypted ZIP member: try the password pool and hand over the
 /// plaintext on success, else a metadata-only unsupported member, so the
 /// caller reports it without masking later members.
 #[inline(never)]
-fn walk_encrypted<R: Read + Seek>(
-    zip: &mut ::zip::ZipArchive<R>,
-    i: usize,
+fn walk_encrypted(
+    src: &dyn crate::source::ByteSource,
+    entry: &zip_dir::Entry,
+    data_start: u64,
     meta: crate::stream::MemberMeta,
     budget: &mut Budget,
     visit: crate::stream::Visit<()>,
@@ -2186,11 +1942,11 @@ fn walk_encrypted<R: Read + Seek>(
     // Disprove the flag BEFORE any `decrypt` gating: the check decrypts nothing,
     // it proves by CRC-32 that these bytes were never ciphertext.
     let max_buffer = budget.limits.max_buffer_bytes;
-    let (crc, enc) = {
-        let mut f = zip.by_index_raw(i).map_err(|e| zip_entry_error(i, &e))?;
-        let crc = f.crc32();
-        match read_encrypted_member(&mut f, max_buffer) {
-            Ok(e) => (crc, e),
+    let crc = entry.crc;
+    let enc = {
+        let mut data = member_bytes(src, data_start, entry.compressed);
+        match read_encrypted_member(entry, &mut data, max_buffer) {
+            Ok(e) => e,
             Err(_) => return Ok(visit(&unsupported_meta, None, budget)),
         }
     };
@@ -2220,36 +1976,70 @@ fn walk_encrypted<R: Read + Seek>(
                 emit_bytes(&meta, Some(plain), budget, visit)
             }
             Decrypted::Locked => Ok(visit(&unsupported_meta, None, budget)),
+            Decrypted::Stopped => {
+                let stopped_meta = MemberMeta {
+                    unsupported: Some(ZIP_KDF_STOPPED),
+                    reason_kind: Some(crate::tree::ReasonKind::KDF_BOUND),
+                    ..unsupported_meta
+                };
+                Ok(visit(&stopped_meta, None, budget))
+            }
             Decrypted::Over => Ok(None),
         }
     }
 }
 
-/// The members `zip`'s central directory omits, decoded, for a walk that has
+/// The members the central directory `dir` omits, decoded, for a walk that has
 /// already been through the ones it lists.
 ///
-/// Over the same bounded search [`ZipMembers`] uses: only the space the
-/// directory leaves unaccounted for is read, up to [`MAX_ORPHAN_SCAN`], and a
-/// search that stops there yields a member saying so.
+/// Only the space the directory leaves unaccounted for is read. Outside the
+/// directory that is up to the buffer limit (`--max-object-bytes`), so that a
+/// large archive is never read whole, and a search that stops there yields a
+/// member saying so. Inside it, the names and comments of the entries
+/// and the bytes of them that no known field accounts for are read whole, a
+/// batch of entries at a time, and are not charged to that limit: a legitimate
+/// directory can hold more of them than any limit that would not fail it (a
+/// million entries with a 40-byte name each), and they are read once, in order,
+/// with the directory they are part of. The walk keeps nothing per entry: it
+/// finds the headers again from where the entries start.
 #[inline(never)]
-pub(crate) fn hidden_members<Rd: Read + Seek>(
-    mut zip: ::zip::ZipArchive<Rd>,
+pub(crate) fn hidden_members(
+    dir: &zip_dir::Directory,
     src: &dyn crate::source::ByteSource,
     budget: &mut Budget,
 ) -> Result<Vec<Entry>, LimitHit> {
-    let (gaps, known) = unclaimed_spans(&mut zip, &|at, len| {
-        usize::try_from(at).map_or_else(|_| Vec::new(), |at| src.window(at, len).into_owned())
-    });
-    if gaps.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut reader = zip.into_inner();
-    let (unclaimed, truncated) = read_spans(&mut reader, &gaps, MAX_ORPHAN_SCAN)?;
+    let (gaps, known) = unclaimed_spans(dir, src);
+    let mut reader = crate::source::Reader::new(src);
+    let (unclaimed, truncated) = read_spans(&mut reader, &gaps, budget.limits().max_buffer_bytes)?;
     let mut out = Vec::new();
     for (span, off) in find_orphans(&unclaimed, &known) {
-        // A span ends where a listed member or the directory starts.
+        // A span ends where a listed member, the directory or the end record
+        // starts, or at the end of the file.
         if let Some(entry) = parse_local_member(&unclaimed[span].1, off, false, budget)? {
             out.push(entry);
+        }
+    }
+    let mut walk = dir.inside();
+    while let Some(batch) = zip_dir::next_inside(&mut reader, &mut walk)
+        .map_err(|e| LimitHit::corrupt(format!("zip: read: {e}")))?
+    {
+        // Each run is its own span: a member lies inside one, not across the
+        // headers between.
+        let runs: Vec<(u64, Vec<u8>)> = batch
+            .runs
+            .iter()
+            .filter_map(|&(a, b)| {
+                let from = usize::try_from(a - batch.first).ok()?;
+                let to = usize::try_from(b - batch.first)
+                    .ok()?
+                    .min(batch.bytes.len());
+                Some((a, batch.bytes.get(from..to)?.to_vec()))
+            })
+            .collect();
+        for (span, off) in find_orphans(&runs, &known) {
+            if let Some(entry) = parse_local_member(&runs[span].1, off, false, budget)? {
+                out.push(entry);
+            }
         }
     }
     if truncated {
@@ -2259,7 +2049,7 @@ pub(crate) fn hidden_members<Rd: Read + Seek>(
             0,
             false,
             "the search for members hidden from the central directory \
-             reached its size limit with space left unexamined",
+             reached the buffer limit (--max-object-bytes) with space left unexamined",
         ));
     }
     Ok(out)
@@ -2572,9 +2362,9 @@ mod directory_tests {
     use std::io::Write;
 
     fn two_member_zip() -> Vec<u8> {
-        let mut z = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut z = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["a.txt", "b.txt"] {
-            z.start_file(name, ::zip::write::SimpleFileOptions::default())
+            z.start_file(name, crate::zip_write::FileOptions::default())
                 .unwrap();
             z.write_all(b"hello").unwrap();
         }
@@ -2595,6 +2385,403 @@ mod directory_tests {
             let v = u32::from_le_bytes(zip[p..p + 4].try_into().unwrap()) + by;
             zip[p..p + 4].copy_from_slice(&v.to_le_bytes());
         }
+    }
+
+    /// A member whose local header is not where the directory says costs only
+    /// itself: it is listed as one that will not parse, the others are read, and
+    /// the member behind the bad pointer comes from the search of the space the
+    /// directory leaves unclaimed.
+    #[test]
+    fn a_member_with_no_local_header_costs_only_itself() {
+        let mut z = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [("a.txt", "first"), ("b.txt", "second"), ("c.txt", "third")] {
+            z.start_file(name, crate::zip_write::FileOptions::default())
+                .unwrap();
+            z.write_all(data.as_bytes()).unwrap();
+        }
+        let mut zip = z.finish().unwrap().into_inner();
+        let second = zip
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"PK\x01\x02")
+            .map(|(p, _)| p)
+            .nth(1)
+            .unwrap();
+        // Into the data of the first member, 35 bytes in.
+        zip[second + 42..second + 46].copy_from_slice(&36u32.to_le_bytes());
+        let mut budget = Budget::new(Limits::default());
+        let entries = crate::extract(Format::Zip, &zip, &mut budget).unwrap();
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.unsupported, &e.data[..]))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a.txt", None, &b"first"[..]),
+                (
+                    "zip entry 1",
+                    Some("ZIP member header will not parse"),
+                    &b""[..]
+                ),
+                ("c.txt", None, &b"third"[..]),
+                ("b.txt", None, &b"second"[..]),
+            ]
+        );
+    }
+
+    /// An extra field that cannot be read costs the entry its value only: the
+    /// directory still opens, and the entry whose local header is not there is
+    /// reported as unreadable.
+    #[test]
+    fn an_entry_with_a_malformed_extra_field_stays_in_the_walk() {
+        let mut z = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [("a.txt", "first"), ("b.txt", "second"), ("c.txt", "third")] {
+            z.start_file(name, crate::zip_write::FileOptions::default())
+                .unwrap();
+            z.write_all(data.as_bytes()).unwrap();
+        }
+        let mut zip = z.finish().unwrap().into_inner();
+        let second = zip
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"PK\x01\x02")
+            .map(|(p, _)| p)
+            .nth(1)
+            .unwrap();
+        // Into the data of the first member, 35 bytes in.
+        zip[second + 42..second + 46].copy_from_slice(&36u32.to_le_bytes());
+        // An NTFS field of 3 bytes after the name of that entry.
+        let extra = b"\x0a\0\x03\0abc";
+        let at = second + 46 + "b.txt".len();
+        zip.splice(at..at, extra.iter().copied());
+        zip[second + 30..second + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        let mut budget = Budget::new(Limits::default());
+        let entries = crate::extract(Format::Zip, &zip, &mut budget).unwrap();
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.unsupported))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a.txt", None),
+                ("zip entry 1", Some("ZIP member header will not parse")),
+                ("c.txt", None),
+                ("b.txt", None),
+            ]
+        );
+    }
+
+    /// A deflated ZIP of `members` in three parts: the members, the directory
+    /// and the end record.
+    fn parts(members: &[(&str, &[u8])]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut z = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in members {
+            z.start_file(name, crate::zip_write::FileOptions::default())
+                .unwrap();
+            z.write_all(data).unwrap();
+        }
+        let zip = z.finish().unwrap().into_inner();
+        let directory = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        (
+            zip[..directory].to_vec(),
+            zip[directory..end].to_vec(),
+            zip[end..].to_vec(),
+        )
+    }
+
+    /// The names and contents of what the walk lists of `zip`.
+    fn listed(zip: &dyn crate::source::ByteSource) -> Vec<(String, Vec<u8>)> {
+        listed_under(zip, Limits::default())
+    }
+
+    fn listed_under(zip: &dyn crate::source::ByteSource, limits: Limits) -> Vec<(String, Vec<u8>)> {
+        let mut budget = Budget::new(limits);
+        let entries = crate::extract(Format::Zip, zip, &mut budget).unwrap();
+        entries.into_iter().map(|e| (e.name, e.data)).collect()
+    }
+
+    fn named(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// A central header with no name and nothing after its fixed part, a
+    /// method no one defines, for the local header at `local`.
+    fn junk_header(local: u32) -> Vec<u8> {
+        let mut junk = b"PK\x01\x02\x14\0\x14\0\0\0".to_vec();
+        junk.extend_from_slice(&56701u16.to_le_bytes());
+        junk.extend_from_slice(&[0; 8]);
+        junk.extend_from_slice(&0x9a71_c66bu32.to_le_bytes());
+        junk.extend_from_slice(&117_452u32.to_le_bytes());
+        junk.extend_from_slice(&[0; 6]);
+        junk.extend_from_slice(&[0; 8]);
+        junk.extend_from_slice(&local.to_le_bytes());
+        junk
+    }
+
+    /// The one entry of `directory` with `extra` and `comment` after its name.
+    fn grow(directory: &[u8], extra: &[u8], comment: &[u8]) -> Vec<u8> {
+        let at = 46 + usize::from(u16::from_le_bytes([directory[28], directory[29]]));
+        let mut out = directory[..at].to_vec();
+        out.extend_from_slice(extra);
+        out.extend_from_slice(comment);
+        out.extend_from_slice(&directory[at..]);
+        out[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        out[32..34].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        out
+    }
+
+    /// An end record of a directory of `entries` entries (`total` of them in
+    /// all) at `offset`.
+    fn end_of(here: u16, total: u16, size: u32, offset: u32) -> Vec<u8> {
+        let mut end = b"PK\x05\x06\0\0\0\0".to_vec();
+        end.extend_from_slice(&here.to_le_bytes());
+        end.extend_from_slice(&total.to_le_bytes());
+        end.extend_from_slice(&size.to_le_bytes());
+        end.extend_from_slice(&offset.to_le_bytes());
+        end.extend_from_slice(&[0, 0]);
+        end
+    }
+
+    /// What the walk lists of `zip` under a `.txt` name.
+    fn texts(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let zip = zip.to_vec();
+        listed(&zip)
+            .into_iter()
+            .filter(|(name, _)| name.ends_with(".txt"))
+            .collect()
+    }
+
+    fn first_and_second() -> Vec<(String, Vec<u8>)> {
+        vec![
+            ("a.txt".to_string(), b"first".to_vec()),
+            ("b.txt".to_string(), b"second".to_vec()),
+        ]
+    }
+
+    /// Members that no directory lists lie after one that opens early: its
+    /// one entry is a junk header at offset 9, with an end record to match. The
+    /// space after the directory is searched like the space before it.
+    #[test]
+    fn members_after_a_directory_that_opens_early_are_found() {
+        let (members, _, _) = parts(&[("a.txt", b"first"), ("b.txt", b"second")]);
+        // The end record's size is what the entry takes; a size past the file
+        // changes nothing about where the entries end.
+        for (local, size) in [(0u32, 54u32), (0x7fff_0000, 54), (0, 1 << 20)] {
+            // An extra field whose second length runs past the entry.
+            let cut = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+            let mut zip = b"PK\x03\x04\0\0\0\0\0".to_vec();
+            zip.extend_from_slice(&grow(&junk_header(local), &cut, b""));
+            zip.extend_from_slice(&members);
+            zip.extend_from_slice(&end_of(1, 512, size, 9));
+            assert_eq!(texts(&zip), first_and_second(), "{local} {size}");
+        }
+    }
+
+    /// Members that no directory lists lie in the bytes of an entry that no
+    /// field it knows accounts for: after a frame that does not hold, in its
+    /// comment, and in the body of a field of an id nobody reads.
+    #[test]
+    fn members_inside_a_directory_entry_are_found() {
+        let (a, _, _) = parts(&[("a.txt", b"first")]);
+        let (b, _, _) = parts(&[("b.txt", b"second")]);
+        let cut = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        let junk = |extra: &[u8], comment: &[u8]| {
+            let entry = grow(&junk_header(0), extra, comment);
+            let end = end_of(1, 512, entry.len() as u32, 9);
+            [&b"PK\x03\x04\0\0\0\0\0"[..], &entry, &end].concat()
+        };
+        // In the rest of the extra field and in the comment.
+        let zip = junk(&[&cut[..], &a].concat(), &b);
+        assert_eq!(texts(&zip), first_and_second());
+        // Wholly in the comment.
+        let zip = junk(&cut, &[&a[..], &b].concat());
+        assert_eq!(texts(&zip), first_and_second());
+        // In a field of an id nobody reads, of an archive with a directory
+        // that is well formed.
+        let (members, directory, end) = parts(&[("a.txt", b"first")]);
+        let mut field = vec![0xfe, 0xca];
+        field.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        field.extend_from_slice(&b);
+        let zip = [&members[..], &grow(&directory, &field, b""), &end].concat();
+        assert_eq!(texts(&zip), first_and_second());
+    }
+
+    /// A member inside the name of an entry of an archive that is well formed
+    /// otherwise: the same name in the local header and in the directory.
+    #[test]
+    fn a_member_inside_the_name_of_an_entry_is_found() {
+        let (members, directory, end) = parts(&[("a.txt", b"first")]);
+        let (hidden, _, _) = parts(&[("h.txt", b"hidden")]);
+        let name = [&b"prefix-"[..], &hidden, b"-suffix"].concat();
+        let length = (name.len() as u16).to_le_bytes();
+        // The local header and the entry with the name in place of "a.txt".
+        let local = [
+            &members[..26],
+            &length,
+            &members[28..30],
+            &name,
+            &members[35..],
+        ]
+        .concat();
+        let entry = [&directory[..28], &length, &directory[30..46], &name].concat();
+        let mut end = end;
+        end[16..20].copy_from_slice(&(local.len() as u32).to_le_bytes());
+        let zip = [&local[..], &entry, &end].concat();
+        assert_eq!(texts(&zip), [("h.txt".to_string(), b"hidden".to_vec())]);
+    }
+
+    #[test]
+    fn long_ordinary_paths_hold_no_hidden_member() {
+        let paths = [
+            "a/very/long/directory/path/with/many/parts/one.txt",
+            "a/very/long/directory/path/with/many/parts/two.txt",
+            "another/long/path/that/is/longer/than/a/local/header.txt",
+        ];
+        let members: Vec<(&str, &[u8])> = paths.iter().map(|p| (*p, p.as_bytes())).collect();
+        let (members, directory, end) = parts(&members);
+        let zip = [&members[..], &directory, &end].concat();
+        let names: Vec<_> = listed(&zip).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, named(&paths));
+    }
+
+    /// What an entry holds that is not a member is no member: a field of zeros
+    /// of an alignment, a comment of text, one that names a signature.
+    #[test]
+    fn what_a_directory_entry_holds_that_is_not_a_member_is_not_listed() {
+        let (members, directory, end) = parts(&[("a.txt", b"first")]);
+        let mut alignment = vec![0x35, 0xd9];
+        alignment.extend_from_slice(&4096u16.to_le_bytes());
+        alignment.extend_from_slice(&[0; 4096]);
+        let text: &[u8] = b"a comment of plain text, longer than a local header";
+        // A member whose version no writer gives: not a credible header.
+        let (mut implausible, _, _) = parts(&[("h.txt", b"hidden")]);
+        implausible[4..6].copy_from_slice(&[0xff, 0xff]);
+        let cases: [(&[u8], &[u8]); 3] = [(&alignment, b""), (b"", text), (b"", &implausible)];
+        for (extra, comment) in cases {
+            let zip = [&members[..], &grow(&directory, extra, comment), &end].concat();
+            let names: Vec<_> = listed(&zip).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(names, named(&["a.txt"]));
+        }
+    }
+
+    /// The bytes inside a directory are not charged to the limit of the search
+    /// outside it: a directory whose entries hold more of them than that limit
+    /// is not a search that stopped.
+    #[test]
+    fn a_large_directory_of_unread_fields_is_not_a_search_that_stopped() {
+        let (members, directory, end) = parts(&[("a.txt", b"first")]);
+        let mut field = vec![0x35, 0xd9];
+        field.extend_from_slice(&60_000u16.to_le_bytes());
+        field.extend_from_slice(&vec![0; 60_000]);
+        // 300 entries of 60 KB each, all for the one member: 18 MB, past the
+        // 1 MiB of the search outside the directory set below.
+        let mut all = Vec::new();
+        for i in 0..300 {
+            let mut entry = grow(&directory, &field, b"");
+            if i > 0 {
+                // Another name, the same member.
+                entry[46..51].copy_from_slice(format!("{i:05}").as_bytes());
+            }
+            all.extend_from_slice(&entry);
+        }
+        let mut end = end;
+        end[8..12].copy_from_slice(&[44, 1, 44, 1]);
+        let zip = [&members[..], &all, &end].concat();
+        let limits = Limits {
+            max_buffer_bytes: 1 << 20,
+            ..Limits::default()
+        };
+        assert!(zip.len() as u64 > limits.max_buffer_bytes);
+        let names: Vec<_> = listed_under(&zip, limits)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names.len(), 300);
+        assert!(
+            !names.iter().any(|n| n == HIDDEN_SEARCH_TRUNCATED),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_member_between_the_directory_and_the_end_record_is_found() {
+        let (members, directory, end) = parts(&[("a.txt", b"first")]);
+        let (hidden, _, _) = parts(&[("h.txt", b"hidden")]);
+        let zip = [&members[..], &directory, &hidden, &end].concat();
+        assert_eq!(
+            listed(&zip),
+            [
+                ("a.txt".to_string(), b"first".to_vec()),
+                ("h.txt".to_string(), b"hidden".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_after_the_end_record_is_found() {
+        let (members, directory, end) = parts(&[("a.txt", b"first")]);
+        let (hidden, _, _) = parts(&[("h.txt", b"hidden")]);
+        let zip = [&members[..], &directory, &end, &hidden].concat();
+        assert_eq!(
+            listed(&zip),
+            [
+                ("a.txt".to_string(), b"first".to_vec()),
+                ("h.txt".to_string(), b"hidden".to_vec())
+            ]
+        );
+    }
+
+    /// What lies in a listed member's data, or in the end record's comment, is
+    /// not a member the directory left out.
+    #[test]
+    fn a_nested_archive_and_a_comment_hold_no_hidden_member() {
+        let (members, directory, end) = parts(&[("a.txt", b"first")]);
+        let inner = [&members[..], &directory, &end].concat();
+        let mut z = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            crate::zip_write::FileOptions::default().method(crate::zip_write::Method::Stored);
+        z.start_file("inner.zip", stored).unwrap();
+        z.write_all(&inner).unwrap();
+        let outer = z.finish().unwrap().into_inner();
+        let names: Vec<_> = listed(&outer).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, named(&["inner.zip"]));
+        // A whole member in the comment.
+        let (hidden, _, _) = parts(&[("h.txt", b"hidden")]);
+        let (members, directory, mut end) = parts(&[("a.txt", b"first")]);
+        end[20..22].copy_from_slice(&(hidden.len() as u16).to_le_bytes());
+        let zip = [&members[..], &directory, &end, &hidden].concat();
+        let names: Vec<_> = listed(&zip).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, named(&["a.txt"]));
+    }
+
+    /// A member whose size runs to the end of the file reads the end record as
+    /// the file has it, though the directory was found by the way a record
+    /// that points elsewhere is read.
+    #[test]
+    fn a_member_running_into_the_end_record_reads_the_files_own_bytes() {
+        let mut z = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            crate::zip_write::FileOptions::default().method(crate::zip_write::Method::Stored);
+        z.start_file("a.txt", stored).unwrap();
+        z.write_all(b"hello").unwrap();
+        let mut zip = z.finish().unwrap().into_inner();
+        let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        let entry = zip.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        // The record's directory offset is wrong, the member's right.
+        let directory = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap());
+        zip[end + 16..end + 20].copy_from_slice(&(directory - 7).to_le_bytes());
+        // The member's sizes take it to the end of the file.
+        let to_end = (zip.len() - 35) as u32;
+        zip[entry + 20..entry + 24].copy_from_slice(&to_end.to_le_bytes());
+        zip[entry + 24..entry + 28].copy_from_slice(&to_end.to_le_bytes());
+        let mut budget = Budget::new(Limits::default());
+        let entries = crate::extract(Format::Zip, &zip, &mut budget).unwrap();
+        let first = &entries[0];
+        assert_eq!(first.name, "a.txt");
+        assert_eq!(&first.data[..], &zip[35..]);
     }
 
     #[test]
@@ -2638,8 +2825,8 @@ mod directory_tests {
 
     #[test]
     fn a_directory_is_checked_against_the_limits_an_extraction_has() {
-        let mut z = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options = ::zip::write::SimpleFileOptions::default();
+        let mut z = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = crate::zip_write::FileOptions::default();
         z.start_file("zeros.bin", options).unwrap();
         z.write_all(&vec![0u8; 5 << 20]).unwrap();
         for name in ["a", "b"] {
@@ -2685,7 +2872,7 @@ mod directory_tests {
     }
 }
 
-/// The walk over a member of a codec the `zip` crate does not decode.
+/// The walk over a member that is neither Stored nor Deflated.
 #[cfg(all(test, feature = "bzip2"))]
 mod raw_codec_tests {
     use super::*;
@@ -2808,7 +2995,7 @@ mod zip_ppmd_tests {
         usz: Option<u64>,
         cap: u64,
     ) -> Option<crate::Salvaged> {
-        match raw_decoder(method, raw, usz, cap) {
+        match raw_decoder(method, raw, 0, usz, cap) {
             Ok(r) => bounded_read_salvage(r, cap, true).ok(),
             Err(RawRefusal::TooBig) => Some(crate::Salvaged {
                 data: Vec::new(),
@@ -2860,7 +3047,7 @@ mod zip_ppmd_tests {
         let s = decode_zip_raw(98, &raw, Some(64), 1 << 20).unwrap();
         assert!(s.over_cap && s.data.is_empty() && !s.undecoded);
         assert!(matches!(
-            raw_decoder(98, &raw[..], Some(64), 1 << 20),
+            raw_decoder(98, &raw[..], 0, Some(64), 1 << 20),
             Err(RawRefusal::TooBig)
         ));
     }

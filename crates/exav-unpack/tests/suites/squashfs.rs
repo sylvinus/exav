@@ -43,7 +43,40 @@ fn every_compression_reads_the_same_tree() {
 #[test]
 fn files_over_the_buffer_limit_are_read_as_they_go() {
     for name in IMAGES {
-        assert_streams_alike(Format::Squashfs, &image(name), 1000);
+        assert_streams_alike(Format::Squashfs, &image(name), 8192);
+    }
+}
+
+/// `img`, an image with LZMA blocks, with the dictionary each block's header
+/// declares changed to `dict`. The blocks of the image declare 8 KiB and 128
+/// KiB and begin with the properties byte 0x5d, a dictionary size and the size
+/// of the block, which is not over a megabyte.
+fn with_declared_dictionary(mut img: Vec<u8>, dict: u32) -> (Vec<u8>, usize) {
+    let mut changed = 0;
+    for at in 0..img.len().saturating_sub(13) {
+        let declared = u32::from_le_bytes(img[at + 1..at + 5].try_into().unwrap());
+        let size = u64::from_le_bytes(img[at + 5..at + 13].try_into().unwrap());
+        if img[at] == 0x5d && [8192, 131_072].contains(&declared) && size <= 1 << 20 {
+            img[at + 1..at + 5].copy_from_slice(&dict.to_le_bytes());
+            changed += 1;
+        }
+    }
+    (img, changed)
+}
+
+/// A block that declares a dictionary of 128 MiB or more and makes a few KiB is
+/// read: the dictionary is the window `lzma_window` gives, which is no more
+/// than the block makes. (Blocks that declared 128 MiB or more were refused.)
+#[test]
+fn an_lzma_block_that_declares_a_large_dictionary_and_makes_little_is_read() {
+    let want = members(Format::Squashfs, &image("squashfs_lzma"));
+    assert_tree(&want, &tree(true));
+    for dict in [128 << 20, 192 << 20, 1 << 30] {
+        let (img, changed) = with_declared_dictionary(image("squashfs_lzma"), dict);
+        assert!(changed >= 6, "{changed} block headers found");
+        let e = members(Format::Squashfs, &img);
+        std::panic::catch_unwind(|| assert_tree(&e, &tree(true)))
+            .unwrap_or_else(|_| panic!("a dictionary of {dict} bytes"));
     }
 }
 

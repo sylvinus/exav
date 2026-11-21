@@ -105,6 +105,41 @@ fn packheader_layout_is_routed_not_ignored() {
     );
 }
 
+/// A UPX image whose packed data does not decompress still has its archive
+/// read, as it would be in an executable that is not UPX: the archive lies
+/// inside the image (its section covers it), so a search of the bytes after the
+/// image does not find it. The unread image stays reported.
+#[cfg(feature = "sfx")]
+#[test]
+fn an_archive_in_an_unreadable_upx_image_is_still_read() {
+    let mut blob = packed_pe();
+    let zip_at = blob.len();
+    let mut zip = exav_unpack::zip_write::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = exav_unpack::zip_write::FileOptions::default()
+        .method(exav_unpack::zip_write::Method::Stored);
+    zip.start_file("a.txt", stored).unwrap();
+    std::io::Write::write_all(&mut zip, b"local-header::MALWARETEST::body").unwrap();
+    blob.extend_from_slice(&zip.finish().unwrap().into_inner());
+    // The one section ends where the file does.
+    let st = 0x80 + 24 + 224;
+    let size = (blob.len() - 0x400) as u32;
+    blob[st + 16..st + 20].copy_from_slice(&size.to_le_bytes());
+    blob[st + 20..st + 24].copy_from_slice(&0x400u32.to_le_bytes());
+    assert!(exav_unpack::is_upx(&blob));
+
+    let mut budget = Budget::new(Limits::default());
+    let entries = extract(Format::Upx, &blob, &mut budget).expect("extract");
+    assert!(
+        entries.iter().any(|e| e.unsupported.is_some()),
+        "the unread image must stay reported"
+    );
+    let payload = entries
+        .iter()
+        .find(|e| e.name == "sfx-payload")
+        .expect("the archive in the image was not read");
+    assert_eq!(payload.data, &blob[zip_at..]);
+}
+
 /// The "compressed" bytes do not decode to the size the header records (and
 /// its Adler-32 is wrong too), so nothing may be handed over as though it
 /// decoded. A run that decodes in full is handed over whatever its Adler-32

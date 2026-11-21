@@ -15,12 +15,14 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::rc::Rc;
 
 use crate::stream::Disk;
 
-/// Bytes a [`BlockCache`] reads at a time. The HTTP range reader fetches the
-/// same size, so a block is one request.
-pub const BLOCK_SIZE: usize = 64 * 1024;
+/// Bytes a [`BlockCache`] reads at a time by default, and the default of
+/// `--object-cache-block-bytes` in every exav command and of the scanner's
+/// `object_cache_block_bytes`.
+pub const BLOCK_SIZE: usize = 1024 * 1024;
 
 /// Bytes a [`BlockCache`] holds by default, and the default of
 /// `--object-cache-bytes` in every exav command and of the scanner's
@@ -111,6 +113,18 @@ pub trait ByteSource {
     /// Why a read from the source failed, if one did. Everything read after it
     /// came back short, so a scan that saw one did not see the whole object.
     fn read_error(&self) -> Option<String> {
+        None
+    }
+
+    /// The limit that stopped the source, if one did. Everything read after it
+    /// came back short ([`Self::read_error`] tells so), which is a bound
+    /// reached and not damage: a walk of the object ends with it.
+    ///
+    /// A source that reads through others (a range, a join of parts, a
+    /// lowercased view) gives their [`Self::read_error`] and `limit_hit` as
+    /// its own: what it lays over them is not a reason to hide that they
+    /// failed.
+    fn limit_hit(&self) -> Option<crate::LimitHit> {
         None
     }
 
@@ -303,6 +317,10 @@ impl Blocks {
         self.map.len()
     }
 
+    fn has(&self, idx: usize) -> bool {
+        self.map.contains_key(&idx)
+    }
+
     fn unlink(&mut self, s: usize) {
         let (hotter, colder, l) = (
             self.slots[s].hotter,
@@ -410,6 +428,30 @@ impl<R: Read + Seek> BlockCache<R> {
     /// A cache over `src`, whose length is taken now.
     pub fn new(src: R) -> std::io::Result<Self> {
         Self::with_sizes(src, BLOCK_SIZE, CACHE_BYTES)
+    }
+
+    /// Whether the block that `off` lies in is held.
+    pub(crate) fn holds(&self, off: usize) -> bool {
+        self.cache.blocks.borrow().has(off / self.cache.block)
+    }
+
+    /// Hold block `idx` as a reader of the source made it (as long as a block
+    /// is, but the last: it ends where the source does), unless it is held.
+    pub(crate) fn put(&self, idx: usize, data: Vec<u8>) {
+        let mut blocks = self.cache.blocks.borrow_mut();
+        if !blocks.has(idx) {
+            blocks.insert(idx, data.into_boxed_slice(), self.cache.max_blocks);
+        }
+    }
+
+    /// Record that a read of the source failed, as one of the cache would.
+    pub(crate) fn fail(&self, why: String) {
+        self.cache.error.borrow_mut().get_or_insert(why);
+    }
+
+    /// What the source says, without a read.
+    pub(crate) fn with_source<T>(&self, f: impl FnOnce(&R) -> T) -> T {
+        f(&self.src.borrow())
     }
 
     /// As [`Self::new`], with the block and cache sizes. A source longer than
@@ -642,6 +684,15 @@ impl ByteSource for Sub<'_> {
         self.inner.window(self.base + off, len)
     }
 
+    fn chunks(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, &[u8]) -> bool) {
+        let to = to.min(self.len);
+        if from < to {
+            let base = self.base;
+            self.inner
+                .chunks(base + from, base + to, &mut |at, c| f(at - base, c));
+        }
+    }
+
     fn as_slice(&self) -> Option<&[u8]> {
         self.inner
             .as_slice()
@@ -660,6 +711,10 @@ impl ByteSource for Sub<'_> {
 
     fn read_error(&self) -> Option<String> {
         self.inner.read_error()
+    }
+
+    fn limit_hit(&self) -> Option<crate::LimitHit> {
+        self.inner.limit_hit()
     }
 
     fn identity(&self) -> (usize, usize) {
@@ -683,6 +738,23 @@ impl<B: ByteSource + ?Sized> ByteSource for Lower<'_, B> {
         Cow::Owned(w)
     }
 
+    fn chunks(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, &[u8]) -> bool) {
+        let mut low = Vec::new();
+        self.0.chunks(from, to, &mut |at, c| {
+            low.clear();
+            low.extend(c.iter().map(u8::to_ascii_lowercase));
+            f(at, &low)
+        });
+    }
+
+    fn read_error(&self) -> Option<String> {
+        self.0.read_error()
+    }
+
+    fn limit_hit(&self) -> Option<crate::LimitHit> {
+        self.0.limit_hit()
+    }
+
     fn identity(&self) -> (usize, usize) {
         self.0.identity()
     }
@@ -691,11 +763,28 @@ impl<B: ByteSource + ?Sized> ByteSource for Lower<'_, B> {
 /// A `Read + Seek` cursor over a source, for the extractors that take one.
 #[derive(Clone)]
 pub struct Reader<'a> {
-    src: &'a dyn ByteSource,
+    src: Held<'a>,
     pos: u64,
     /// Where in `src` the reader's offset 0 is, and how many bytes it covers.
     base: u64,
     len: u64,
+}
+
+/// The source of a [`Reader`]: borrowed, or shared with the readers cloned
+/// from it, so that one that owns its source is the same type as the others.
+#[derive(Clone)]
+enum Held<'a> {
+    Borrowed(&'a dyn ByteSource),
+    Shared(Rc<dyn ByteSource + 'a>),
+}
+
+impl Held<'_> {
+    fn get(&self) -> &dyn ByteSource {
+        match self {
+            Held::Borrowed(s) => *s,
+            Held::Shared(s) => &**s,
+        }
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -703,12 +792,23 @@ impl<'a> Reader<'a> {
         Self::range(src, 0, src.len())
     }
 
+    /// A reader over a source it shares with its clones, rather than borrows.
+    pub fn shared(src: Rc<dyn ByteSource + 'a>) -> Self {
+        let len = src.len() as u64;
+        Reader {
+            src: Held::Shared(src),
+            pos: 0,
+            base: 0,
+            len,
+        }
+    }
+
     /// A reader over `[from, to)` of `src` only, its offsets counted from `from`.
     pub fn range(src: &'a dyn ByteSource, from: usize, to: usize) -> Self {
         let to = to.min(src.len());
         let from = from.min(to);
         Reader {
-            src,
+            src: Held::Borrowed(src),
             pos: 0,
             base: from as u64,
             len: (to - from) as u64,
@@ -723,11 +823,11 @@ impl Read for Reader<'_> {
             return Ok(0);
         }
         let want = buf.len().min((len - self.pos) as usize).min(CHUNK);
-        let w = self.src.window((self.base + self.pos) as usize, want);
+        let src = self.src.get();
+        let w = src.window((self.base + self.pos) as usize, want);
         if w.is_empty() {
             return Err(std::io::Error::other(
-                self.src
-                    .read_error()
+                src.read_error()
                     .unwrap_or_else(|| "the source ended early".to_string()),
             ));
         }
@@ -842,6 +942,71 @@ impl Bytes for Stepper<'_> {
     }
 }
 
+/// A window of [`windows`]: `bytes` begin at `from` and cover what is asked
+/// for the stretch `base..end`, with what lies around it.
+pub struct Window<'a> {
+    pub base: usize,
+    pub end: usize,
+    pub from: usize,
+    pub bytes: &'a [u8],
+}
+
+/// The windows a loop over `base = range.start, range.start + step, ...` below
+/// `range.end` reads of `src`: `around.0` bytes ahead of `base` to `around.1`
+/// bytes past `base + step`, cut at the ends of the object. They are read in
+/// one pass over the object ([`ByteSource::chunks`]) in place of a read each,
+/// which for a source that has to decode again to go back is one decoding.
+///
+/// `f` gets each [`Window`] and returns `false` to stop. The result is `false`
+/// when the source gave less than a window needs (`read_error` says why).
+pub fn windows(
+    src: &dyn ByteSource,
+    range: std::ops::Range<usize>,
+    step: usize,
+    around: (usize, usize),
+    f: &mut dyn FnMut(Window<'_>) -> bool,
+) -> bool {
+    let len = src.len();
+    let ((start, stop), (before, after)) = ((range.start, range.end.min(len)), around);
+    let step = step.max(1);
+    if start >= stop {
+        return true;
+    }
+    let wanted = |base: usize| {
+        let end = base.saturating_add(step).min(stop);
+        let (from, to) = (base.saturating_sub(before), end.saturating_add(after));
+        (end, from, to.min(len))
+    };
+    let mut base = start;
+    let (mut end, mut from, mut to) = wanted(base);
+    let (mut buf, mut buf_at, mut finished) = (Vec::new(), from, false);
+    src.chunks(from, len, &mut |at, chunk| {
+        if buf.is_empty() {
+            buf_at = at;
+        }
+        buf.extend_from_slice(chunk);
+        while to <= buf_at + buf.len() && from >= buf_at {
+            let more = f(Window {
+                base,
+                end,
+                from,
+                bytes: &buf[from - buf_at..to - buf_at],
+            });
+            base = end;
+            if !more || base >= stop {
+                finished = true;
+                return false;
+            }
+            (end, from, to) = wanted(base);
+            let cut = from.saturating_sub(buf_at).min(buf.len());
+            buf.drain(..cut);
+            buf_at += cut;
+        }
+        true
+    });
+    finished
+}
+
 /// Every byte in `[from, to)`, in order, read a chunk at a time.
 pub fn bytes<'a, B: ByteSource + ?Sized>(
     src: &'a B,
@@ -888,6 +1053,42 @@ pub(crate) fn short_source(data: &[u8], claimed: u64) -> BlockCache<impl Read + 
         }
     }
     BlockCache::with_sizes(Short(std::io::Cursor::new(data.to_vec()), claimed), 64, 256).unwrap()
+}
+
+/// For the tests of every source that reads through others.
+#[cfg(test)]
+pub(crate) mod stopped {
+    use super::ByteSource;
+    use std::borrow::Cow;
+
+    /// A source a limit stopped: it gives nothing, and says why.
+    pub(crate) struct Stopped(pub usize);
+
+    impl ByteSource for Stopped {
+        fn len(&self) -> usize {
+            self.0
+        }
+        fn window(&self, _: usize, _: usize) -> Cow<'_, [u8]> {
+            Cow::Borrowed(&[])
+        }
+        fn read_error(&self) -> Option<String> {
+            Some("read at 0 failed".to_string())
+        }
+        fn limit_hit(&self) -> Option<crate::LimitHit> {
+            Some(crate::scan_spent(7, "--the-flag"))
+        }
+        fn identity(&self) -> (usize, usize) {
+            (0, self.0)
+        }
+    }
+
+    /// What every source that reads through another says of it: that it
+    /// failed, and that a limit stopped it.
+    pub(crate) fn says_what_the_source_under_it_says(src: &dyn ByteSource) {
+        assert!(src.read_error().is_some(), "the failure is hidden");
+        let hit = src.limit_hit().expect("the limit is hidden");
+        assert!(hit.reason.contains("--the-flag"), "{}", hit.reason);
+    }
 }
 
 #[cfg(test)]
@@ -1140,6 +1341,138 @@ mod tests {
         read_capped(&mut &d[..], &mut big, 1 << 20).unwrap();
         assert_eq!(big.len(), 1 << 20);
         assert_eq!(big.capacity(), 1 << 20);
+    }
+
+    /// A source in memory that says it is not, and counts the reads of a
+    /// window and the passes over a range.
+    struct Spy<'a>(&'a [u8], std::cell::Cell<usize>, std::cell::Cell<usize>);
+
+    impl ByteSource for Spy<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn window(&self, off: usize, len: usize) -> Cow<'_, [u8]> {
+            self.1.set(self.1.get() + 1);
+            self.0.window(off, len)
+        }
+        fn chunks(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, &[u8]) -> bool) {
+            self.2.set(self.2.get() + 1);
+            let (mut at, to) = (from, to.min(self.0.len()));
+            while at < to {
+                let w = &self.0[at..(at + CHUNK).min(to)];
+                if !f(at, w) {
+                    return;
+                }
+                at += w.len();
+            }
+        }
+        fn identity(&self) -> (usize, usize) {
+            self.0.identity()
+        }
+    }
+
+    /// A range of a source, and its lowercased view, are read as the source is
+    /// asked to read: as a pass over the range, not a window at a time.
+    #[test]
+    fn a_range_and_a_lowercased_view_pass_over_a_source_as_it_is_read() {
+        let d: Vec<u8> = data(3 * CHUNK + 50)
+            .iter()
+            .map(|b| b.max(&b'A') % 128)
+            .collect();
+        let spy = Spy(&d, Default::default(), Default::default());
+        let sub = Sub::new(&spy, 100, 3 * CHUNK);
+        let mut got = Vec::new();
+        sub.chunks(10, usize::MAX, &mut |at, c| {
+            assert_eq!(at, 10 + got.len());
+            got.extend_from_slice(c);
+            true
+        });
+        assert!(got == d[110..]);
+        let low = Lower(&spy);
+        let mut got = Vec::new();
+        low.chunks(0, usize::MAX, &mut |at, c| {
+            assert_eq!(at, got.len());
+            got.extend_from_slice(c);
+            true
+        });
+        assert!(got == d.to_ascii_lowercase());
+        assert_eq!((spy.1.get(), spy.2.get()), (0, 2));
+    }
+
+    /// What a loop over `window` reads, in the shape `windows` gives it.
+    fn by_window(
+        src: &dyn ByteSource,
+        (start, stop, step): (usize, usize, usize),
+        (before, after): (usize, usize),
+    ) -> Vec<(usize, usize, usize, Vec<u8>)> {
+        let (len, stop) = (src.len(), stop.min(src.len()));
+        let (mut base, mut out) = (start, Vec::new());
+        while base < stop {
+            let end = (base + step).min(stop);
+            let from = base.saturating_sub(before);
+            let to = (end + after).min(len);
+            out.push((base, end, from, src.window(from, to - from).into_owned()));
+            base = end;
+        }
+        out
+    }
+
+    /// The windows are the ones a loop over `window` reads, whatever the
+    /// steps, the bytes around them and the range, and the source is read
+    /// once, in order, a chunk at a time.
+    #[test]
+    fn windows_are_what_a_loop_over_window_reads() {
+        let d = data(30_000);
+        let cache = BlockCache::with_sizes(Cursor::new(d.clone()), 1000, 5000).unwrap();
+        for src in [&d as &dyn ByteSource, &cache] {
+            for range in [(0, 30_000), (3000, 29_900), (0, 100), (30_000, 30_000)] {
+                for step in [1000, 4096, 5000, 100_000] {
+                    for around in [(0, 0), (7, 9), (5000, 4500), (0, 20_000)] {
+                        let mut got = Vec::new();
+                        let done = windows(src, range.0..range.1, step, around, &mut |w| {
+                            got.push((w.base, w.end, w.from, w.bytes.to_vec()));
+                            true
+                        });
+                        let want = by_window(src, (range.0, range.1, step), around);
+                        assert!(done, "{range:?} {step} {around:?}");
+                        assert!(got == want, "{range:?} {step} {around:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A pass ends when `f` says so, and is not a failure.
+    #[test]
+    fn windows_stop_when_asked_and_fail_when_the_source_is_short() {
+        let d = data(30_000);
+        let mut seen = 0;
+        let done = windows(&d, 0..30_000, 1000, (3, 3), &mut |_| {
+            seen += 1;
+            seen < 4
+        });
+        assert!(done && seen == 4);
+        // A source that claims more than it gives: the windows past its end
+        // are not read, and the pass says so.
+        let short = short_source(&d[..2000], 4000);
+        let mut seen = 0;
+        let done = windows(&short, 0..4000, 1000, (0, 0), &mut |_| {
+            seen += 1;
+            true
+        });
+        assert!(!done && seen == 2 && short.read_error().is_some());
+    }
+
+    #[test]
+    fn a_source_over_another_says_what_the_other_says() {
+        use super::stopped::{Stopped, says_what_the_source_under_it_says};
+        let stopped = Stopped(100);
+        says_what_the_source_under_it_says(&Sub::new(&stopped, 10, 50));
+        says_what_the_source_under_it_says(&Lower(&stopped));
+        // A source that was not stopped says nothing, whatever lies over it.
+        let fine = vec![1u8; 100];
+        assert!(Sub::new(&fine, 10, 50).limit_hit().is_none());
+        assert!(Lower(&fine).read_error().is_none());
     }
 
     #[test]

@@ -168,7 +168,9 @@ impl Pins {
     /// Hand `f` every place a pinned body of `bodies` could match in `buf`,
     /// as `(body, anchor start)`, for the bodies `wanted` keeps: its anchor's
     /// first two bytes are there, or for a wide window, the whole anchor.
-    /// `lower` is `buf` lowercased. `false` when `f` asks to stop.
+    /// `lower` is `buf` lowercased. `false` when `f` asks to stop. Out of
+    /// line: inlined into the walk, its loops are slower.
+    #[inline(never)]
     pub(super) fn visit<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         &self,
         bodies: &[Body],

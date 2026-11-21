@@ -60,15 +60,25 @@ pub use xref::MAX_BOUND_ENTITIES;
 /// (the room a list grows into while the drawing is read is not counted).
 pub const ENTITY_BYTES: u64 = 512;
 
-/// Limits for a drawing that may take about `memory` bytes: its entities and
-/// what the compressed sections of a DWG expand to are each bound by it.
+/// Limits for a drawing that may take about `memory` bytes: its entities (one
+/// for [`ENTITY_BYTES`] of it) and what the compressed sections of a DWG
+/// expand to are each bound by it, and the items of one entity, one string and
+/// the warnings kept are shares of it that give [`Limits::default`] at
+/// `exav_unpack::DEFAULT_MAX_BUFFER_BYTES` and grow and shrink in proportion
+/// to `memory`. `u64::MAX` lifts them all.
 pub fn limits_within(memory: u64) -> Limits {
     let default = Limits::default();
+    let share = |at_default| exav_unpack::object_share_len(memory, at_default);
     Limits {
-        max_entities: usize::try_from(memory / ENTITY_BYTES)
-            .map_or(default.max_entities, |n| n.min(default.max_entities)),
+        max_entities: if memory == u64::MAX {
+            usize::MAX
+        } else {
+            usize::try_from(memory / ENTITY_BYTES).unwrap_or(usize::MAX)
+        },
+        max_items: share(default.max_items),
+        max_string_bytes: share(default.max_string_bytes),
+        max_warnings: share(default.max_warnings),
         max_decompressed_bytes: memory,
-        ..default
     }
 }
 

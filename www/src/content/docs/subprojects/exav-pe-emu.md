@@ -23,6 +23,27 @@ match report.unpacked {
 }
 ```
 
+## The PE reader
+
+The crate also holds the PE reader that exav's scanner, its unpacker and the
+emulator share, as `exav_pe_emu::pe`: the headers, where an address in memory is
+in the file (by the Windows loader's rule, clamscan's or yara-x's), and the
+import, export and resource tables. It is always built, with no dependency and no
+`unsafe`. The emulator is behind the `emu` feature, on by default: a crate that
+wants the reader alone depends on exav-pe-emu with `default-features = false`,
+and compiles no emulator, no `exav-x86` and no `rustc-hash`.
+
+```rust
+use exav_pe_emu::pe::{Pe, Reading, RvaMap};
+
+let file = std::fs::read("program.exe")?;
+if let Some(pe) = Pe::parse(&file) {
+    let map = RvaMap::new(&pe, Reading::Loader);
+    let entry = pe.optional.as_ref().and_then(|o| map.offset(o.entry_point));
+    println!("{} sections, entry point at file offset {entry:?}", pe.sections.len());
+}
+```
+
 ## CLI
 
 The crate also ships an `exav-pe-emu` command. It is in each
@@ -37,12 +58,17 @@ exav-pe-emu -o out.exe packed.exe      # choose the output path (one input only)
 exav-pe-emu -d out/ a.exe b.exe        # write each image into out/
 exav-pe-emu --report-only packed.exe   # write nothing
 exav-pe-emu --trace packed.exe         # also print the Windows calls and the last instructions
-exav-pe-emu --ticks 500000000 big.exe  # instruction budget per file (default 120 million)
+exav-pe-emu --max-pe-stub-steps 2000000000 big.exe  # instruction budget per file (default 1000000000)
+exav-pe-emu --max-pe-idle-steps off packed.exe      # instructions without a new page written (default 64 million)
 ```
 
 It prints what the stub did for each input, and also writes any other PE image
 found in memory the stub allocated (`<input>.allocation-N`). Exit status: `0` if
 every input gave back an image, `1` if any did not, `2` on a usage or I/O error.
+Both budgets take a number or `off` (in any case; `0` too), as the scanner's
+do, and `EXAV_MAX_PE_STUB_STEPS` and `EXAV_MAX_PE_IDLE_STEPS` set them as well;
+a flag wins over its variable. With both `off`, a stub that never ends is never
+stopped.
 
 `cargo install exav-pe-emu --profile fast-build` is a shorter build that needs
 less memory, for a larger and slower binary (see
@@ -83,8 +109,8 @@ Enough Windows that a stub cannot tell, and nothing more:
   file that resolves is the one passed in, read-only. Malware here is
   interpreted, never executed.
 * **No virtualizing protectors** (VMProtect, Themida, Enigma): they translate the
-  protected code to a private bytecode at build time, so no original code exists
-  in memory to capture.
+  functions they protect to a private bytecode at build time, so those never
+  exist as native code in memory to capture.
 * **No `unsafe`.** `#![forbid(unsafe_code)]`: every access is bounds-checked and
   every stop is a value, never a panic. Decoding is
   [`exav-x86`](/subprojects/exav-x86/), itself dependency-free and
@@ -92,9 +118,13 @@ Enough Windows that a stub cannot tell, and nothing more:
 
 ## Bounds
 
-An instruction budget, a resident-page cap, a dump-size cap, and a progress check
-that ends a stub spinning in an anti-emulation delay loop, all set through
-`EmuLimits`. The defaults (200 million instructions, 192 MiB of pages, a 64 MiB
-dump) suit one sample on its own; the scanner uses tighter per-stub budgets
-(120 million, 64 MiB, 32 MiB) and also caps the total across every packed
+An instruction budget, a resident-page cap, a dump-size cap, and an idle window
+(`max_idle_ticks`) that ends a stub spinning in an anti-emulation delay loop, all
+set through `EmuLimits`. The defaults (1,000,000,000 instructions, 192 MiB of
+pages, a 64 MiB dump, 64,000,000 instructions without a new page written) suit
+one sample on its own; the two step budgets are the scanner's
+(`--max-pe-stub-steps`, `--max-pe-idle-steps`). The scanner runs each stub with
+a quarter of `--max-object-bytes` for pages and an eighth for the dump (64 and
+32 MiB at the default), the rebuilt image may take half of it, and it names the
+flag when one runs out. It also caps the total across every packed
 executable in one file (`--max-pe-emulation-steps`).

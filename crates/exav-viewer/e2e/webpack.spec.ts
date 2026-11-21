@@ -16,6 +16,7 @@ import webpack from "webpack";
 
 import { decodePng, find } from "./pixels.js";
 import { SAMPLES } from "./samples.js";
+import { skipWithoutWebGL } from "./webgl.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const samples = SAMPLES;
@@ -101,6 +102,7 @@ test.afterAll(async () => {
 });
 
 test("webpack, unconfigured, emits what a DWG needs and the plan is drawn whole", async ({ page }) => {
+  await skipWithoutWebGL(page, "plan.dwg");
   await page.goto(`${base}?file=plan.dwg`);
   await expect(page.locator("body")).toHaveAttribute("data-phase", "ready");
   await expect
@@ -114,6 +116,7 @@ test("webpack, unconfigured, emits what a DWG needs and the plan is drawn whole"
 // The engine counts what a budget leaves out; the view refits to what was
 // drawn, so pixels cannot tell a part from the whole.
 test("maxPrimitives reaches the engine: a small budget draws part of the plan and says so", async ({ page }) => {
+  await skipWithoutWebGL(page, "plan.dwg");
   await page.goto(`${base}?file=plan.dwg`);
   await expect(page.locator("body")).toHaveAttribute("data-phase", "ready");
   await expect(page.locator("body")).toHaveAttribute("data-warnings", "");
@@ -126,6 +129,7 @@ test("maxPrimitives reaches the engine: a small budget draws part of the plan an
 // plan.dwg is a 2018 DWG: its compressed sections expand to some tens of
 // kilobytes, past a limit of 1000 bytes and within the default.
 test("maxDecompressedBytes reaches the engine: below what the plan's sections expand to, it is refused", async ({ page }) => {
+  await skipWithoutWebGL(page, "plan.dwg");
   await page.goto(`${base}?file=plan.dwg&maxDecompressedBytes=1000000`);
   await expect(page.locator("body")).toHaveAttribute("data-phase", "ready");
 
@@ -135,6 +139,7 @@ test("maxDecompressedBytes reaches the engine: below what the plan's sections ex
 
 // plan.dwg holds about twenty entities: more than 10, fewer than 100000.
 test("maxEntities reaches the engine: below what the plan holds, the rest is left out and said so", async ({ page }) => {
+  await skipWithoutWebGL(page, "plan.dwg");
   await page.goto(`${base}?file=plan.dwg&maxEntities=100000`);
   await expect(page.locator("body")).toHaveAttribute("data-phase", "ready");
   await expect(page.locator("body")).not.toHaveAttribute("data-warnings", /scene_truncated/);

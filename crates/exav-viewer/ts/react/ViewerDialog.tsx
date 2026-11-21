@@ -34,6 +34,16 @@ export interface ViewerDialogProps<Meta = unknown> {
   actions?: (item: ViewerDialogItem<Meta>) => ReactNode;
   /** The body's handle (`ViewerBodyHandle`): to a page or a highlight of the file shown. */
   ref?: Ref<ViewerBodyHandle>;
+  /**
+   * Who takes Left and Right (previous and next) when a model or drawing has
+   * the focus. "canvas" (default): the canvas, which moves its view with them;
+   * the dialog takes the keys the canvas leaves. "dialog": the dialog always
+   * takes them, and the canvas keeps Up, Down, Shift and an arrow, `+`, `-`
+   * and `0`. A frame's canvas does not see this prop: set `arrowKeys:
+   * "vertical"` in `sandbox.options` (`cad`, `ifc`, `model`) there. The
+   * canvases' own `arrowKeys` option has the same effect in the page.
+   */
+  arrows?: "canvas" | "dialog";
 }
 
 /** The URL a source has, when it is a plain one. */
@@ -55,12 +65,13 @@ async function download(resolve: () => Promise<string>, fileName?: string) {
 
 /**
  * A stack of files in a dialog: prev and next (buttons, and ArrowLeft and
- * ArrowRight on the window, since a canvas takes focus when touched), the
+ * ArrowRight on the window, since a canvas takes focus when touched; see
+ * `arrows` for who wins when the canvas has it), the
  * "2 / 11" counter, "Page 4 / 9" beside it when the body reports pages,
  * "open in a new tab" for a URL that outlives the page, download, Escape to
  * close. Every control is at least 44px.
  */
-export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, width = "full", notice, onDownloadError, actions, ref }: ViewerDialogProps<Meta>) {
+export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, width = "full", notice, onDownloadError, actions, ref, arrows = "canvas" }: ViewerDialogProps<Meta>) {
   const { t } = useViewerContext();
   const open = index !== null;
   const item = index === null ? null : (items[index] ?? null);
@@ -79,15 +90,31 @@ export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, widt
   );
   useEffect(() => {
     if (!open) return;
+    // A text box (the drawing's find) takes the arrows to move its caret.
+    const typing = (e: KeyboardEvent) => e.target instanceof Element && e.target.closest("input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]");
+    // Left and Right taken before the canvas sees them (`arrows: "dialog"`); the event goes no further, the listener below included.
+    const early = (e: KeyboardEvent) => {
+      if (arrows !== "dialog" || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || typing(e)) return;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.stopPropagation();
+      go(e.key === "ArrowLeft" ? -1 : 1);
+    };
     const onKey = (e: KeyboardEvent) => {
+      // A canvas that took the arrow to move its view (a 3D model, a drawing).
+      if (e.defaultPrevented) return;
+      if (typing(e)) return;
       if (e.key === "ArrowLeft") go(-1);
       else if (e.key === "ArrowRight") go(1);
       // Escape handed back by a sandboxed frame: the dialog closes only on one the browser saw.
       else if (e.key === "Escape" && !e.isTrusted && e.target instanceof HTMLIFrameElement) onIndexChange(null);
     };
+    window.addEventListener("keydown", early, true);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, go, onIndexChange]);
+    return () => {
+      window.removeEventListener("keydown", early, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, go, onIndexChange, arrows]);
 
   const url = item ? urlOf(item) : null;
   const save = () => {

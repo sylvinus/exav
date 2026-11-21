@@ -30,6 +30,30 @@ backups/2026-01.tar.gz!gzip-content!db/dump.sql:412:AKIAIOSFODNN7EXAMPLE
 suspicious.jar!kingDavid/00.class/!java-class-strings:65:java/lang/ProcessBuilder
 ```
 
+A file name or a line that is not UTF-8 is written as its bytes, as ripgrep
+does.
+
+A mail is searched by its parts, with the attachments decoded, named as
+[`exav-unpack`](/unpack/) lists them. The lines that no part holds (the header
+block, the headers of each part, the delimiters, and the text before the first
+part and after the last) are searched as one of their own, `file!headers`,
+numbered as in the mail, so that every line of the mail is found once: in a
+part when a part holds it, in `headers` when none does. A message attached to
+a message has its own, `file!email-part-1/headers`, numbered from its first
+line. A mailbox is split by message, whatever its size, at the `From ` lines
+that a message follows: `file!mbox-3/headers`, numbered from the `From ` line.
+A file is a mail when the scanner types it as one, which goes by its first
+header and not by its name:
+
+```text
+$ exav-grep "Q3 figures" report.eml
+report.eml!email-part-2:14:Q3 figures attached
+$ exav-grep "^Subject:" report.eml
+report.eml!headers:3:Subject: Q3 figures
+$ exav-grep "filename=" report.eml
+report.eml!headers:12:Content-Disposition: attachment; filename="q3.xlsx"
+```
+
 ## Exit codes
 
 | Code | Meaning |
@@ -49,14 +73,16 @@ cargo add exav-grep
 ```
 
 ```rust
+use std::io::Write;
 use exav_grep::{Matcher, Options, Searcher};
 
 let matcher = Matcher::fixed("password", false)?;
 let mut searcher = Searcher::new(matcher, Options::default());
-// The sink returns `true` to keep going, `false` to stop the search.
+let mut out = std::io::stdout().lock();
+// The sink returns `true` to keep going, `false` to stop the search. A path
+// and a line are bytes: `write_to` writes them as they are.
 searcher.search_path(std::path::Path::new("backup.zip"), &mut |ev| {
-    println!("{ev}");
-    true
+    ev.write_to(&mut out).and_then(|()| out.write_all(b"\n")).is_ok()
 })?;
 ```
 
@@ -76,24 +102,37 @@ needs:
 
 | Flag | Purpose |
 |---|---|
-| `--passwords <PASSWORD>` | Try on encrypted members (repeatable), before the [built-in passwords](/unpack/formats/#encryption-support) |
+| `--passwords <PW>` | Try on encrypted members (repeatable, comma-separated in `EXAV_PASSWORDS`), before the [built-in passwords](/unpack/formats/#encryption-support) |
+| `--passwords-from <FILE>` | Passwords from a file, one per line, kept verbatim, after `--passwords` (`EXAV_PASSWORDS_FROM`) |
 | `--max-object-bytes <SIZE\|off>` | The most held in memory at once for one file or member (default 256 MiB); K/M/G/T suffixes, `off` or `0` sets no limit; see [Memory](#memory). Environment: `EXAV_MAX_OBJECT_BYTES` |
 | `--max-extracted-bytes <SIZE\|off>` | The most bytes of members that a format decodes into memory itself (PDF streams, OLE streams, RTF objects and the like), summed over one file (default 1 GiB); K/M/G/T suffixes, `off` or `0` sets no limit. The bytes a PDF is read again to follow its objects count too. A file that reaches it is reported unreadable. Environment: `EXAV_MAX_EXTRACTED_BYTES` |
 | `--object-cache-bytes <SIZE\|off>` | Memory of the block cache of an object that is read where it lies (default 32 MiB, one cache per such object being searched, nested ones included); never below two blocks, `off` or `0` is that least. Environment: `EXAV_OBJECT_CACHE_BYTES` |
 | `--object-cache-block-bytes <SIZE\|off>` | One block of that cache (default 1 MiB); `off` or `0` is a byte. Environment: `EXAV_OBJECT_CACHE_BLOCK_BYTES` |
-| `--max-members <N\|off>` | Cap on members visited inside each input file; `off` or `0` sets no limit. Environment: `EXAV_MAX_MEMBERS` |
+| `--max-matcher-bytes <SIZE\|off>` | The most bytes searched for one file named on the command line, its members summed (default 10 GiB), and the bytes a container in a member with no spill file is decoded again for: a CPU and time bound, not a memory one. A file that reaches it is reported unreadable. K/M/G/T suffixes, `off` or `0` sets no limit. Environment: `EXAV_MAX_MATCHER_BYTES` |
+| `--max-hole-bytes <SIZE\|off>` | The most bytes of holes (the unwritten stretches of a sparse file in a filesystem image) searched as zeros for one file named on the command line (default 10 GiB); they count here instead of toward `--max-matcher-bytes`. K/M/G/T suffixes, `off` or `0` sets no limit. Environment: `EXAV_MAX_HOLE_BYTES` |
+| `--max-members <N\|off>` | Cap on members visited inside each input file (default 100000); `off` or `0` sets no limit. Environment: `EXAV_MAX_MEMBERS` |
 | `--max-compression-ratio <N\|off>` | A member that decodes to more than N times its size in its container (default 1000), once it is past `--max-object-bytes`, is left out and reported unreadable; the other members are still searched. Below `--max-object-bytes` a member is held in memory, so with `--max-object-bytes off` the ratio never acts. `off` or `0` sets no limit. Environment: `EXAV_MAX_COMPRESSION_RATIO` |
+| `--max-pe-emulation-steps <N\|off>` | Most x86 instructions the emulator that unpacks packed executables may run for one file named on the command line, summed over every packed executable in it (default 1000000000); a file that runs out is reported unreadable. `off` or `0` sets no limit. Environment: `EXAV_MAX_PE_EMULATION_STEPS` |
+| `--max-pe-stub-steps <N\|off>` | Most x86 instructions that emulator may run for one packed executable (default 1000000000); what the stub rebuilt by then is still searched, and the file is reported unreadable. `off` or `0` sets no limit. Environment: `EXAV_MAX_PE_STUB_STEPS` |
+| `--max-pe-idle-steps <N\|off>` | Most instructions a packed executable's stub may run in that emulator without writing a page it has not written before (default 64000000); a stub that goes that long is looping on nothing, and the run stops. `off` or `0` sets no limit. Environment: `EXAV_MAX_PE_IDLE_STEPS` |
+| `--max-page-assets <N\|off>` | The most base64 assets (`data:` URIs, inline images) decoded from one page of HTML or flat-XML Office, and the most Script Encoder scripts decoded from one text (default 16); a further one is left out and the file is reported unreadable. `off` or `0` sets no limit. Environment: `EXAV_MAX_PAGE_ASSETS` |
+| `--max-page-links <N\|off>` | The most links whose label differs from their target kept from one document for its visible text (default 4096); a further one is dropped and the file is reported unreadable. `off` or `0` sets no limit. Environment: `EXAV_MAX_PAGE_LINKS` |
+| `--max-kdf-rounds <N\|off>` | The password derivation work one file named on the command line may spend, in PBKDF2 iterations (default 4194304; 7z and RAR 3 derivations count a sixteenth of their rounds). A derivation past it is not made and the member is reported unreadable, with a reason naming the flag. `off` or `0` sets no limit. Environment: `EXAV_MAX_KDF_ROUNDS` |
 | `--max-unpack-depth <N>` | Cap on archive-within-archive nesting; `0` opens no archive, and each file is searched as it stands. There is no `off`. Environment: `EXAV_MAX_UNPACK_DEPTH` |
 | `--spill-dir <DIR\|off>` | Where a container inside a member over `--max-object-bytes` is written to be opened (default: the system temporary directory); `off` writes nothing. See [Memory](#memory). Environment: `EXAV_SPILL_DIR` |
 | `--max-total-spill-bytes <SIZE\|off>` | The most the spill files open at once may hold (default 2 GiB); K/M/G/T suffixes, `off` or `0` sets no ceiling. Environment: `EXAV_MAX_TOTAL_SPILL_BYTES` |
 | `--quiet-unreadable` | Suppress unreadable-member reports |
 | `--text` | Search the text a reader sees rather than the bytes, for the files that have one ([below](#searching-the-text)). Needs the `text` feature, which is a default. A text cut at its size limit is reported unreadable (exit `3`) |
-| `--qr` | Search the payloads of the QR codes in images as well as their bytes ([below](#qr-codes)). Needs the `qr` feature, which is not a default |
+| `--qr` | Search the payloads of the QR codes in images as well as their bytes ([below](#qr-codes)). Needs the `qr` feature, which is a default |
 | `--max-qr-pixels <N\|off>` | Pixels an image may have for `--qr` to read it (default 50000000); a larger one is reported unreadable. Environment: `EXAV_MAX_QR_PIXELS` |
-| `--max-qr-millis <MS\|off>` | Milliseconds `--qr` may spend on one image (default 5000); one cut short is reported unreadable. Environment: `EXAV_MAX_QR_MILLIS` |
+| `--max-qr-millis <MS\|off>` | Milliseconds `--qr` may spend on one frame of an image (a picture has one, each frame of an animation or an icon file its own; default 5000); one cut short is reported unreadable. Environment: `EXAV_MAX_QR_MILLIS` |
 | `--max-qr-codes <N\|off>` | QR codes `--qr` may read in one image (default 64); an image with more is reported unreadable. Environment: `EXAV_MAX_QR_CODES` |
 | `--max-qr-finders <N\|off>` | Finder patterns `--qr` may find in one image (default 1000); an image with more is reported unreadable. Environment: `EXAV_MAX_QR_FINDERS` |
 | `--max-qr-grids <N\|off>` | Groups of three finder patterns `--qr` may try as a QR code in one image (default 256); an image with more is reported unreadable. Environment: `EXAV_MAX_QR_GRIDS` |
+| `--max-qr-frames <N\|off>` | Frames or entries `--qr` may read from one image file that holds several (a GIF, an animated PNG or WebP, an ICO), each under the limits above (default 64); a file with more is reported unreadable. Environment: `EXAV_MAX_QR_FRAMES` |
+| `--max-qr-draw-ops <N\|off>` | Shapes (each polygon a shape is made of counts, and each dictionary looked at for a form or picture hidden by default) `--qr` may keep of one page of a PDF it reads for the codes the page draws (default 2000000); a page with more is reported unreadable. Environment: `EXAV_MAX_QR_DRAW_OPS` |
+| `--max-qr-pages <N\|off>` | Pages of one PDF whose drawing `--qr` reads (default 32); a file with more is reported unreadable. Environment: `EXAV_MAX_QR_PAGES` |
+| `--max-qr-grid-cells <N\|off>` | Cells (squares of one module's size) of the grid a drawn code is read in (default 4000000); a larger one is reported unreadable. Environment: `EXAV_MAX_QR_GRID_CELLS` |
 
 The limits are the scanner's decompression-bomb budget, spelled as
 [`exav`](/scanner/reference/cli/#scan-limits) spells them, so pointing it at a hostile
@@ -112,14 +151,25 @@ container inside such a member cannot be opened without seeking in it, so it is
 written to an anonymous temporary file in `--spill-dir`, opened from there, and
 the file is deleted when its search ends; the spill files open at once hold at
 most `--max-total-spill-bytes`. With `--spill-dir off`, or past that budget, the
-container is reported unreadable (exit `3`), never skipped quietly, and so is a
-line longer than the limit. A format the extractor [reads
+member is not written anywhere: the container in it is opened over the member
+decoded again from its start where a read goes back, and what is decoded again
+counts toward `--max-matcher-bytes`, past which the file is reported unreadable
+(exit `3`), never skipped quietly, as is a line longer than the limit. A format
+the extractor [reads
 whole](/unpack/formats/#size-what-is-read-as-it-goes-and-what-is-read-whole)
 is reported unreadable past the limit, as it is by the scanner.
 
 A member that is decoded as it is read is held whole, whatever
 `--max-object-bytes` is, when it ends or fails within 4 MiB + 1 KiB: the start
 that is read to tell what it is. A limit under that does not make it smaller.
+
+For `--text` and `--qr`, some bounds inside the readers are shares of
+`--max-object-bytes`, in proportion to it from their values at the default
+256 MiB, and `off` lifts them: the room the text of a document has beyond four
+times its size (64 KiB), a picture of a PDF read for its text (134,217,728
+pixels), and in a drawing the entities (524,288, one for 512 bytes), the items
+of one entity (4,000,000), one string (1 MiB) and the warnings kept (1,000). A text or a file that reaches one is
+reported unreadable.
 
 A decoded member over `--max-object-bytes` is searched as it is read, before
 it is known whether its end makes it a container (a disk image whose footer is
@@ -176,15 +226,29 @@ cargo install exav-grep --features text-office
 ## QR codes
 
 `--qr` reads the QR codes in every image the viewer's decoders read (PNG,
-JPEG, GIF, BMP, TIFF, WebP and the others), in an archive or a document too,
-and the images of a PDF (JPEG, raw samples, CCITT, JBIG2), and searches their
-payloads, one to a line, under `image.png!qr`. The image's bytes are searched
+JPEG, GIF, BMP, TIFF, WebP and the others), in an archive, a document or a
+mail (its attachments, decoded) too, and the images of a PDF (JPEG, raw
+samples, CCITT, JBIG2), and searches their payloads, one to a line, under `image.png!qr`. The image's bytes are searched
 as well. An image past `--max-qr-pixels`, whose reading takes longer than
 `--max-qr-millis`, or that holds more than `--max-qr-codes` codes,
 `--max-qr-finders` finder patterns or `--max-qr-grids` candidate grids, is
-reported unreadable. An image that does not decode, or a PDF image in a color
-space or with a predictor that is not read, is reported unreadable (exit `3`)
-like one past a limit. For all five, `off` or `0` sets no limit. To print the
+reported unreadable. Every frame of an animation and every entry of an icon file
+is read, up to `--max-qr-frames`, and so is every picture a file stores beside
+its own (the thumbnail of a JPEG, the previews of a camera file, the pages of a
+TIFF), which are members of the file. A build with the `text-pdf` feature also
+reads the pages of a PDF for the codes they draw (shapes, glyphs, pictures
+inline in the content), searched under `file.pdf!qr`, up to `--max-qr-pages`
+pages, `--max-qr-draw-ops` shapes to a page and `--max-qr-grid-cells` cells to
+a grid. An image that does not decode, a PDF image in a color space that is not
+read, an inline image of a PDF in a build without `text-pdf`, a PDF page that
+is not examined (an encrypted PDF that does not open with the empty password,
+a PDF that cannot be opened, a soft mask or a shading over what may be a code,
+a layer hidden by default, a form or picture hidden by its own `/OC` entry,
+Type 3 glyphs or tiling patterns drawn inside each other more than 16 deep, an
+inline picture whose filter is not decoded), and the frames
+of a JPEG XL animation or the pages of a JBIG2 file past the first, is reported
+unreadable (exit `3`) like one past a limit. For all of these limits, `off` or
+`0` sets no limit. To print the
 payloads rather than search them, use [exav-qr](/subprojects/exav-qr/).
 
 ```text
@@ -192,9 +256,8 @@ $ exav-grep --qr evil.example mail.zip
 mail.zip!scan.png!qr:1:https://evil.example/login
 ```
 
-```bash
-cargo install exav-grep --features qr
-```
+A default build has it: `cargo install exav-grep` installs `exav-qr` too, and
+a build with `--no-default-features` has neither `--qr` nor the command.
 
 ## What it searches
 

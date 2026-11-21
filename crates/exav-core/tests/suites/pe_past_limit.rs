@@ -367,19 +367,20 @@ fn the_structure_checks_run_on_a_pe_whose_debug_record_is_in_the_overlay() {
     );
 }
 
-/// What an address of a section maps to in the file is in the image: the
-/// padding that the file alignment adds after the section's data too.
+/// The `pe` module maps an address to the raw data of a section and no further
+/// (yara-x does the same): the padding the file alignment adds after it is not
+/// in the image, so an export directory there is not read, held in memory or
+/// read through the cache.
 #[cfg(feature = "yara")]
 #[test]
-fn the_yara_pe_module_reads_the_padding_after_a_section() {
+fn the_yara_pe_module_does_not_read_the_padding_after_a_section() {
     let f = pe_with_exports_in_the_padding();
     let rule = "import \"pe\"\nrule Exports { condition: pe.number_of_exports == 1 }\n";
-    found(
-        &db(&[("a.yar", rule)]),
-        &f,
-        ScanOptions::default(),
-        "YARA.Exports",
-    );
+    let db = db(&[("a.yar", rule)]);
+    let mem = held(&db, &f, &ScanOptions::default());
+    assert_eq!(infected(&mem), None, "held in memory: {mem:?}");
+    let v = streamed(&db, &f, ScanOptions::default());
+    assert_eq!(infected(&v), None, "over the limit: {v:?}");
 }
 
 #[cfg(feature = "yara")]
@@ -440,9 +441,10 @@ rule Dotnet_Module { condition: dotnet.is_dotnet and dotnet.number_of_streams > 
 /// The signed fixture with `n` bytes of overlay between its last section and
 /// its certificate table (which stays at the end of the file, as the signing
 /// tools put it), and the table's address in the headers moved to match. With
-/// `covering`, the digest the signature carries is the one of the new file,
-/// as goblin lists its ranges: it ends with the zeros that pad a file whose
-/// length is not a multiple of 8.
+/// `covering`, the digest the signature carries is the one of the new file:
+/// everything before the certificate table but the checksum and the table's
+/// entry in the headers, and the zeros that pad a file whose length is not a
+/// multiple of 8.
 fn signed_with_overlay(n: usize, covering: bool) -> Vec<u8> {
     let base = fixture("signed_mismatch.exe");
     // The certificate table's entry: `e_lfanew` + 24 + 96 (PE32) + 4 * 8.
@@ -454,9 +456,16 @@ fn signed_with_overlay(n: usize, covering: bool) -> Vec<u8> {
     f.extend_from_slice(&base[at..]);
     put32(&mut f, entry, moved as u32);
     if covering {
-        let parsed = goblin::pe::PE::parse(&f).expect("goblin parses it");
+        // The checksum is at `e_lfanew` + 24 + 64, the table's entry at `entry`.
         let mut h = Sha256::new();
-        parsed.authenticode_ranges().for_each(|r| h.update(r));
+        for (from, to) in [
+            (0, 0x40 + 24 + 64),
+            (0x40 + 24 + 68, entry),
+            (entry + 8, moved),
+        ] {
+            h.update(&f[from..to]);
+        }
+        h.update(&[0u8; 7][..(8 - f.len() % 8) % 8]);
         let digest = h.finalize();
         // The signature's digest is of other bytes: the one it was built with.
         let was = Sha256::digest(b"hello authenticode");
@@ -636,11 +645,11 @@ fn passes_over(db: &Scanner, file: &[u8], opts: ScanOptions) -> f64 {
 
 /// What a PE past the limit costs to read, the cache holding a few blocks of
 /// a file of 1 MiB: detection reads the start of the object, which is all of
-/// it up to 4 MiB, and the search for a UPX header reads it again, which the
-/// cache cannot keep here; the one read serves the signature sweep, carving,
-/// the prefilter and with `--detect exav-heuristics` the static model's byte
-/// counts. Each bound allows a fifth of a read more, for the headers and the
-/// image, read again by each check that needs them.
+/// it up to 4 MiB, and says from that read whether it holds a UPX header; the
+/// one read serves the signature sweep, carving, the prefilter and with
+/// `--detect exav-heuristics` the static model's byte counts. Each bound
+/// allows a fifth of a read more, for the headers and the image, read again
+/// by each check that needs them.
 #[test]
 fn a_pe_with_an_overlay_is_read_a_few_times() {
     let mut f = small_pe(0x200);
@@ -648,8 +657,8 @@ fn a_pe_with_an_overlay_is_read_a_few_times() {
     let mut heuristics = ScanOptions::default();
     heuristics.heuristics = true;
     for (what, opts, bound) in [
-        ("default", ScanOptions::default(), 3.0),
-        ("heuristics", heuristics, 3.0),
+        ("default", ScanOptions::default(), 2.0),
+        ("heuristics", heuristics, 2.0),
     ] {
         let passes = passes_over(&near_misses(), &f, opts);
         assert!(
@@ -661,7 +670,8 @@ fn a_pe_with_an_overlay_is_read_a_few_times() {
 
 /// UPX's pack header is looked for in an executable's start, and the check is
 /// made on the image of a PE too large to hold: so the start past the image is
-/// searched for one, and what the image cannot unpack is not OK.
+/// searched for one, and what the image cannot unpack is not OK, as it is not
+/// when the file is held in memory.
 #[cfg(feature = "all-formats")]
 #[test]
 fn a_upx_header_past_the_image_of_a_pe_is_not_ok() {
@@ -678,14 +688,56 @@ fn a_upx_header_past_the_image_of_a_pe_is_not_ok() {
         Verdict::Clean,
         "held in memory, UPX is looked for in its start"
     );
-    match streamed(&db, &f, ScanOptions::default()) {
-        Verdict::LimitsExceeded { .. } => {}
-        other => panic!("expected LIMITS-EXCEEDED, got {other:?}"),
-    }
+    // Over the limit the image is read and the header found alike, and the
+    // stub that would unpack it is then not given room to run: 16 KiB of
+    // emulated memory is the limit, which is not a clean scan.
+    let Verdict::LimitsExceeded { reason } = streamed(&db, &f, ScanOptions::default()) else {
+        panic!("a stub with no room to run is a limit");
+    };
+    assert!(reason.contains("--max-object-bytes"), "{reason}");
     // A magic that no header goes with is not one.
     let mut f = pe_with_overlay();
     f[at + 4..at + 8].copy_from_slice(b"UPX!");
     assert_eq!(streamed(&db, &f, ScanOptions::default()), Verdict::Clean);
+}
+
+/// The installer of a PE over the limit is read where its data is: EICAR in
+/// it is found, as when the file is held in memory, where all of the file was
+/// held or the scan was `LIMITS-EXCEEDED`.
+#[cfg(feature = "all-formats")]
+#[test]
+fn an_installer_in_a_pe_past_the_limit_is_read() {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+    let eicar = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    // Padded, so that deflate compresses it and does not store it.
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(eicar).unwrap();
+    enc.write_all(&[b' '; 256]).unwrap();
+    let block = enc.finish().unwrap();
+    // The firstheader at the end of the image: its flags, the signature, the
+    // size of the header and the size of the installer (from the firstheader
+    // through the CRC-32), then one compressed block.
+    let mut f = small_pe(0x200);
+    f.extend_from_slice(&0u32.to_le_bytes());
+    f.extend_from_slice(&[0xEF, 0xBE, 0xAD, 0xDE]);
+    f.extend_from_slice(b"NullsoftInst");
+    f.extend_from_slice(&0u32.to_le_bytes());
+    f.extend_from_slice(&((0x1c + 4 + block.len() + 4) as u32).to_le_bytes());
+    f.extend_from_slice(&(block.len() as u32 | 0x8000_0000).to_le_bytes());
+    f.extend_from_slice(&block);
+    f.extend_from_slice(&0u32.to_le_bytes());
+    f.extend(overlay(3 * LIMIT as usize));
+    assert!(
+        !f.windows(eicar.len()).any(|w| w == eicar),
+        "EICAR is in the file as it is: only the installer's reader finds it"
+    );
+    found(
+        &Scanner::builtin(),
+        &f,
+        ScanOptions::default(),
+        "Exav.Test.EICAR",
+    );
 }
 
 // A PE whose directories are not all readable: held in memory, as past the
@@ -843,38 +895,71 @@ fn a_pe_whose_import_table_does_not_parse_is_not_a_clean_scan() {
     assert!(unscannable, "{outcome:?}");
 }
 
-/// The same for the `pe` module, which reads the export table as well; the
-/// modules that read the headers only (`dotnet`, `entrypoint`) are not
-/// affected.
+/// A table that yara-x cannot read and the Windows loader cannot either is read
+/// by the `pe` module as yara-x does (the table is empty, a descriptor that
+/// does not read is left out) and the scan goes on: it is not UNSCANNABLE, as
+/// it is for the import hash, which reads the table as clamscan does.
 #[cfg(feature = "yara")]
 #[test]
-fn a_pe_whose_tables_do_not_parse_is_not_a_clean_scan_under_the_pe_module() {
-    let pe = "import \"pe\"\nrule R { condition: pe.number_of_sections == 9999 }\n";
+fn a_table_the_loader_cannot_read_either_is_a_clean_scan_under_the_pe_module() {
     let no_imports = with_dir(small_pe(0x200), 1, 0x9000, 40);
     let no_exports = with_dir(small_pe(0x200), 0, 0x9000, 40);
-    unscannable_everywhere(
-        &db(&[("a.yar", pe)]),
-        &no_imports,
-        ScanOptions::default(),
-        "import table",
-    );
-    unscannable_everywhere(
-        &db(&[("a.yar", pe)]),
-        &no_exports,
-        ScanOptions::default(),
-        "export table",
-    );
-    // The import hash does not read the exports.
-    let imp = db(&[("a.imp", &format!("{}:{}:Sig.Imp\n", imphash(), IMPHASH_LEN))]);
-    found_everywhere(&imp, &no_exports, "Sig.Imp");
-    // A rule that reads the headers only is not held up by either.
-    let headers = r#"import "dotnet"
-rule R { condition: dotnet.is_dotnet or uint8(entrypoint) == 77 }
+    let imports = r#"import "pe"
+rule R { condition: pe.number_of_imports == 0 and pe.number_of_exports == 0 }
 "#;
-    let headers = db(&[("a.yar", headers)]);
-    for f in [&no_imports, &no_exports] {
-        assert_eq!(held(&headers, f, &ScanOptions::default()), Verdict::Clean);
-    }
+    found_everywhere(&db(&[("a.yar", imports)]), &no_imports, "YARA.R");
+    let exports = r#"import "pe"
+rule R { condition: pe.number_of_imports == 1 and pe.number_of_exports == 0 }
+"#;
+    found_everywhere(&db(&[("a.yar", exports)]), &no_exports, "YARA.R");
+    // The import hash reads the table as clamscan does, and is held up by it.
+    let imp = db(&[("a.imp", &format!("{}:{}:Sig.Imp\n", imphash(), IMPHASH_LEN))]);
+    unscannable_everywhere(&imp, &no_imports, ScanOptions::default(), "import table");
+    found_everywhere(&imp, &no_exports, "Sig.Imp");
+
+    // A descriptor whose library name maps nowhere is left out, and the one
+    // before it is listed: the directory is sized for two descriptors.
+    let mut skipped = with_dir(small_pe(0x200), 1, 0x2000, 60);
+    put32(&mut skipped, 0x414 + 12, 0x9000);
+    put32(&mut skipped, 0x414 + 16, 0x2060);
+    let listed = r#"import "pe"
+rule R { condition: pe.number_of_imports == 1 and pe.imports("kernel32.dll") == 1 }
+"#;
+    found_everywhere(&db(&[("a.yar", listed)]), &skipped, "YARA.R");
+}
+
+/// `f` with a section that has no data over `size` bytes at `address`: yara-x
+/// takes the section that starts last, and so reads nothing there, where the
+/// loader takes the first that holds the address and reads `.idata`.
+fn with_hidden_range(mut f: Vec<u8>, address: u32, size: u32) -> Vec<u8> {
+    put16(&mut f, 0x46, 3);
+    let at = 0x58 + 0xe0 + 80;
+    put(&mut f, at, b".hide");
+    put32(&mut f, at + 8, size);
+    put32(&mut f, at + 12, address);
+    f
+}
+
+/// Where the loader reads a table and yara-x does not, the scan is not clean:
+/// the module lists nothing of a table the program has. The directory of
+/// each table, and a descriptor of the import table, are such a place here.
+#[cfg(feature = "yara")]
+#[test]
+fn a_table_the_loader_reads_and_yara_x_does_not_is_not_a_clean_scan_under_the_pe_module() {
+    let pe = "import \"pe\"\nrule R { condition: pe.number_of_sections == 9999 }\n";
+    let rule = db(&[("a.yar", pe)]);
+    let opts = ScanOptions::default;
+    // The import directory and its descriptor, in the range hidden.
+    let imports = with_hidden_range(small_pe(0x200), 0x2000, 0x200);
+    unscannable_everywhere(&rule, &imports, opts(), "import table");
+    // The export directory, with no import table to read first.
+    let mut exports = with_hidden_range(small_pe(0x200), 0x2100, 0x100);
+    exports = with_dir(exports, 1, 0, 0);
+    exports = with_dir(exports, 0, 0x2100, 40);
+    unscannable_everywhere(&rule, &exports, opts(), "export table");
+    // Only the name of the library, which the descriptor names.
+    let named = with_hidden_range(small_pe(0x200), 0x2080, 0x40);
+    unscannable_everywhere(&rule, &named, opts(), "import table");
 }
 
 /// Some bytes of a host, then `pe`: a PE carved out of the host runs to the
@@ -887,23 +972,15 @@ fn in_a_host(pe: &[u8]) -> Vec<u8> {
 /// them. Whole, such a file is cut and not clean. Carved out of a host, the
 /// copy of a header that a packer keeps (its sections are those of the file it
 /// came from) has nothing unread. Any other table that does not read is still
-/// not clean, carved or not.
+/// not clean, carved or not, for the checks that read it as clamscan does (the
+/// `pe` module of YARA is held up only where the loader reads what it does not).
 #[test]
 fn an_import_directory_past_the_bytes_of_a_carved_pe_is_absent_not_unread() {
     let mut heuristics = ScanOptions::default();
     heuristics.heuristics = true;
     let imp = db(&[("a.imp", &format!("{}:{}:Sig.Imp\n", imphash(), IMPHASH_LEN))]);
-    #[allow(unused_mut)]
-    let mut checks: Vec<(Scanner, ScanOptions)> =
+    let checks: Vec<(Scanner, ScanOptions)> =
         vec![(imp, ScanOptions::default()), (db(&[]), heuristics)];
-    #[cfg(feature = "yara")]
-    checks.push((
-        db(&[(
-            "a.yar",
-            "import \"pe\"\nrule R { condition: pe.number_of_sections == 9999 }\n",
-        )]),
-        ScanOptions::default(),
-    ));
 
     // The data of `.idata` is not in the bytes: the directory points at their end.
     let cut = small_pe(0x200)[..0x400].to_vec();
@@ -983,8 +1060,8 @@ fn an_import_table_that_would_take_too_much_to_parse_is_over_the_limit() {
 
 /// `f` with its PE header moved to offset 0x0c, inside the DOS header, as some
 /// packers lay it out (Windows loads it, and so does ClamAV). `e_lfanew` at
-/// 0x3c is then the `BaseOfData` of a PE32's optional header, and goblin's
-/// strict parse refuses the file.
+/// 0x3c is then the `BaseOfData` of a PE32's optional header, which a parse that
+/// wants a whole DOS header refuses.
 fn with_header_in_the_dos_header(f: &[u8]) -> Vec<u8> {
     let mut g = f.to_vec();
     g[0x0c..0x1cc].copy_from_slice(&f[0x40..0x200]);

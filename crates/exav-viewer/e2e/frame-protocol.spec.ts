@@ -11,6 +11,7 @@ import { expect, test, type Frame, type Page, type Worker } from "@playwright/te
 
 import { failOnViolations } from "./csp.js";
 import { openSample } from "./samples.js";
+import { skipWithoutWebGL } from "./webgl.js";
 
 failOnViolations();
 
@@ -97,6 +98,7 @@ const FILES = ["report.pdf", "notes.docx", "visit.pptx", "quote.xlsx", "quote.cs
 
 for (const name of FILES) {
   test(`${name}: a session that does not use the viewport never watches it`, async ({ page }) => {
+    await skipWithoutWebGL(page, name);
     await open(page, name);
     await page.waitForTimeout(1000);
     expect(await sent(page, "watch", "unwatch")).toEqual([]);

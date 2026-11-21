@@ -65,7 +65,7 @@ use crate::fancy_regex::parse_flags::*;
 #[cfg(false)]
 use crate::fancy_regex::vm::OPTION_LEFTMOST_LONGEST;
 use crate::fancy_regex::vm::{Prog, OPTION_FIND_NOT_EMPTY, OPTION_NOT_CONTINUED_FROM_PREVIOUS_MATCH};
-pub use crate::fancy_regex::vm::STEP_BYTES;
+pub use crate::fancy_regex::vm::{MAX_STACK, STEP_BYTES};
 
 pub use crate::fancy_regex::bytes::MatchBytes;
 pub use crate::fancy_regex::error::{CompileError, Error, ParseError, Result, RuntimeError};

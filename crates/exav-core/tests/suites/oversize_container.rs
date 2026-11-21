@@ -17,6 +17,7 @@ use exav_core::{
     AllMatchOutcome, ScanOptions, Scanner, Verdict, analyze_all_seekable, loader, scan_path,
     scan_seekable,
 };
+use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -94,9 +95,8 @@ fn scan_path_refuses_the_same_container() {
 fn an_oversize_streamed_container_or_member_is_a_limit() {
     let db = scanner();
     let zip_of = |members: &[(String, Vec<u8>)]| {
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = FileOptions::default().method(Method::Stored);
         for (name, body) in members {
             z.start_file(name.as_str(), stored).unwrap();
             z.write_all(body).unwrap();
@@ -174,11 +174,13 @@ fn an_oversize_disk_image_has_its_files_scanned() {
         "/../exav-unpack/tests/fixtures/dmg/hfs_plus_udzo.dmg"
     );
     let blob = std::fs::read(path).unwrap();
-    assert!(blob.len() > 4096);
     assert!(!blob.windows(10).any(|w| w == b"hello hfs+"), "compressed");
     let size = blob.len() as u64;
-    let report =
-        scan_seekable(&db, std::io::Cursor::new(blob), size, &tiny_object_limit()).expect("scan");
+    // The disk is 640 KiB, its largest run 460 KiB: a run is decoded whole,
+    // so the limit is over the run and under the disk.
+    let mut opts = tiny_object_limit();
+    opts.limits.max_buffer_bytes = 512 * 1024;
+    let report = scan_seekable(&db, std::io::Cursor::new(blob), size, &opts).expect("scan");
     match report.verdict {
         Verdict::Infected { signature, .. } => assert_eq!(signature, "Zzz.InDmg"),
         other => panic!("expected the file on the image to be found, got {other:?}"),
@@ -186,12 +188,12 @@ fn an_oversize_disk_image_has_its_files_scanned() {
 }
 
 /// A file inside a filesystem that is past the limit is read as it goes and
-/// scanned from spill space, or is the size limit where there is none. The
-/// image is compressed, so the signature is in no byte of it: only the file
-/// holds it.
+/// scanned from spill space, or decoded again where a read needs it when there
+/// is none. The image is compressed, so the signature is in no byte of it: only
+/// the file holds it.
 #[cfg(feature = "all-formats")]
 #[test]
-fn an_oversize_file_in_a_filesystem_is_scanned_from_spill_space() {
+fn an_oversize_file_in_a_filesystem_is_scanned_with_or_without_spill_space() {
     // `frag.bin` of the fixture tree: 100000 bytes, made by `pat` with seed 9.
     let pat = |seed: u32, n: usize| -> Vec<u8> {
         (0..n)
@@ -240,14 +242,13 @@ fn an_oversize_file_in_a_filesystem_is_scanned_from_spill_space() {
         other => panic!("expected the file to be found, got {other:?}"),
     }
 
+    // With no spill space the file is decoded again where a read needs it.
     let report =
         scan_seekable(&db, std::io::Cursor::new(image), size, &tiny_object_limit()).expect("scan");
     match report.verdict {
-        Verdict::LimitsExceeded { reason } => {
-            assert!(reason.contains("--max-object-bytes"), "{reason}")
-        }
+        Verdict::Infected { signature, .. } => assert_eq!(signature, "Zzz.InFile"),
         other => panic!(
-            "expected LIMITS-EXCEEDED without spill space, got {other:?} {:?}",
+            "expected the file to be found without spill space, got {other:?} {:?}",
             report.findings
         ),
     }
@@ -519,15 +520,11 @@ fn a_byte_split_set_in_a_tar_with_every_part_over_the_hold_limit_is_never_ok() {
     let gz = gzips(Some(150_000)).whole;
     let binary: Vec<u8> = (0..90_000u32).map(|i| (i * 7 % 251) as u8).collect();
     let mut wrong = Vec::new();
-    // What is reported with no spill: the gzip part, over the limit when
-    // decoded too, ranks above the set.
-    for (what, parts, without_spill) in [
-        ("gzip in parts", three_parts("p.gz", &gz), "limit"),
-        (
-            "other bytes in parts",
-            three_parts("p.bin", &binary),
-            "unscannable",
-        ),
+    // The gzip part, over the limit when decoded too, is decoded again with no
+    // spill: the set is what is reported, spill or none.
+    for (what, parts) in [
+        ("gzip in parts", three_parts("p.gz", &gz)),
+        ("other bytes in parts", three_parts("p.bin", &binary)),
     ] {
         assert!(
             parts.iter().all(|(_, p)| p.len() as u64 > HOLD),
@@ -544,11 +541,8 @@ fn a_byte_split_set_in_a_tar_with_every_part_over_the_hold_limit_is_never_ok() {
                 ("first match", first_match(&tar, &opts)),
                 ("all matches", all_matches(&tar, &opts)),
             ] {
-                let ok = match (&got, spill, without_spill) {
-                    (Got::Unscannable(r), _, "unscannable") | (Got::Unscannable(r), true, _) => {
-                        r.contains("could not be held for rejoining")
-                    }
-                    (Got::Limits(r), false, "limit") => r.contains("could not be spilled"),
+                let ok = match &got {
+                    Got::Unscannable(r) => r.contains("could not be held for rejoining"),
                     _ => false,
                 };
                 if !ok {
@@ -581,12 +575,13 @@ fn a_spilled_member_that_fails_to_decode_is_reported_when_checksums_are_verified
     }
 }
 
-/// A member over the hold limit that cannot be spilled has the bytes already
-/// read scanned: a detection in them is reported, and if there is none the
-/// size limit is, as for a file over `--max-input-bytes`.
+/// A member over the hold limit that cannot be spilled is not cut at the
+/// limit: it is decoded again where a read needs it, and a detection anywhere
+/// in it is reported. The spill is off, cannot make a file, cannot write one,
+/// or has no room for the member (past `--max-spill-bytes`).
 #[test]
-fn a_member_that_cannot_be_spilled_has_its_first_bytes_scanned() {
-    let spills: [(&str, Option<Arc<dyn Spill>>); 3] = [
+fn a_member_that_cannot_be_spilled_is_decoded_again_and_scanned_whole() {
+    let spills: [(&str, Option<Arc<dyn Spill>>); 4] = [
         ("spilling off", None),
         (
             "no spill file",
@@ -596,13 +591,18 @@ fn a_member_that_cannot_be_spilled_has_its_first_bytes_scanned() {
             "spill write fails",
             Some(Arc::new(BrokenSpill { at_create: false })),
         ),
+        (
+            "no room for the member",
+            Some(Arc::new(MemSpill::with_file_limit(50_000))),
+        ),
     ];
     let mut wrong = Vec::new();
     for (label, spill) in spills {
         let mut opts = ScanOptions::default();
         opts.limits.max_buffer_bytes = HOLD;
         opts.spill = spill;
-        for at in [1000, 10_000] {
+        // Near the start, past the hold limit, and in the last bytes.
+        for at in [1000, 10_000, 199_900] {
             // Whole, cut short and damaged: the bytes read are the same.
             let gz = gzips(Some(at));
             for (how, bad) in [
@@ -615,16 +615,7 @@ fn a_member_that_cannot_be_spilled_has_its_first_bytes_scanned() {
                         ("first match", first_match(&blob, &opts)),
                         ("all matches", all_matches(&blob, &opts)),
                     ] {
-                        let ok = match (&got, at) {
-                            (Got::Found, 1000) => true,
-                            (Got::Limits(r), 10_000) => {
-                                r.contains("could not be spilled")
-                                    && r.contains("--max-object-bytes")
-                                    && r.contains(&format!("first {HOLD} bytes"))
-                            }
-                            _ => false,
-                        };
-                        if !ok {
+                        if got != Got::Found {
                             wrong.push(format!(
                                 "{label}, EICAR at {at}, {how}, {where_}, {walk}: {got:?}"
                             ));
@@ -637,17 +628,124 @@ fn a_member_that_cannot_be_spilled_has_its_first_bytes_scanned() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Under `--alert-exceeds-max` the size alert is the report for a member whose
-/// first bytes hold nothing, and a detection in them still wins.
+/// `n` bytes that do not compress, from `seed`.
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 32) as u8
+        })
+        .collect()
+}
+
+/// A ZIP of `members`, each deflated: what a member holds is in no byte of it.
+fn zip_deflated(members: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, body) in members {
+        z.start_file(
+            name.as_str(),
+            FileOptions::default().method(Method::Deflated),
+        )
+        .unwrap();
+        z.write_all(body).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+fn gzip_of(data: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(data).unwrap();
+    gz.finish().unwrap()
+}
+
+/// Two blocks of 1 KiB of cache, and `HOLD` bytes held: a member read again is
+/// read behind the decoder at once, and keeps one block of what follows.
+fn tiny_cache(spill: Option<Arc<dyn Spill>>) -> ScanOptions {
+    let mut o = ScanOptions::default();
+    o.limits.max_buffer_bytes = HOLD;
+    o.object_cache_block_bytes = 1024;
+    o.object_cache_bytes = 2048;
+    o.spill = spill;
+    o
+}
+
+/// A container in a member over the hold limit that cannot be spilled is
+/// opened: the member is decoded again, from its start, for the reads that
+/// go back (its directory is at the end, its members are in front of it). The
+/// EICAR in it is deflated, so only opening the ZIP finds it.
 #[test]
-fn a_detection_in_the_first_bytes_of_an_unspilled_member_wins_over_the_size_alert() {
+fn a_container_in_a_member_decoded_again_is_opened() {
+    let eicar = exav_core::unpack::eicar();
+    let text = [&[b'x'; 2000][..], eicar, &[b'y'; 2000]].concat();
+    let members = [
+        ("eicar.com".to_string(), text),
+        ("pad.bin".to_string(), noise(60_000, 7)),
+    ];
+    let zip = zip_deflated(&members);
+    assert!(!zip.windows(eicar.len()).any(|w| w == eicar), "deflated");
+    assert!(zip.len() as u64 > HOLD);
+    let gz = gzip_of(&zip);
+    let spills: [(&str, Option<Arc<dyn Spill>>); 2] = [
+        ("spilling off", None),
+        // Past `--max-spill-bytes`: a file that takes less than the member.
+        ("no room", Some(Arc::new(MemSpill::with_file_limit(10_000)))),
+    ];
+    for (label, spill) in spills {
+        for (where_, blob) in nested(&gz) {
+            let opts = tiny_cache(spill.clone());
+            for (walk, got) in [
+                ("first match", first_match(&blob, &opts)),
+                ("all matches", all_matches(&blob, &opts)),
+            ] {
+                assert_eq!(got, Got::Found, "{label}, {where_}, {walk}");
+            }
+        }
+    }
+}
+
+/// What a member decodes again is charged to `--max-matcher-bytes`: a member
+/// whose reads keep going back ends `LIMITS-EXCEEDED` naming it, where the same
+/// scan with the room is complete, as it is from a spill file.
+#[test]
+fn a_member_that_forces_many_goings_back_ends_limits_exceeded_naming_the_matcher_bytes() {
+    let members: Vec<_> = (0..100)
+        .map(|i| (format!("m{i}.bin"), noise(2000, i + 1)))
+        .collect();
+    let gz = gzip_of(&zip_deflated(&members));
+    let mut roomy = tiny_cache(None);
+    assert_eq!(first_match(&gz, &roomy), Got::Clean, "with the room");
+    assert_eq!(all_matches(&gz, &roomy), Got::Clean, "with the room");
+
+    // The member is 200 KB: a megabyte covers its decoding and scanning once.
+    roomy.limits.max_scanned_bytes = 1 << 20;
+    for (walk, got) in [
+        ("first match", first_match(&gz, &roomy)),
+        ("all matches", all_matches(&gz, &roomy)),
+    ] {
+        match got {
+            Got::Limits(r) => assert!(r.contains("--max-matcher-bytes"), "{walk}: {r}"),
+            other => panic!("{walk}: {other:?}"),
+        }
+    }
+    // A spill file has no goings back to charge.
+    let spilling = tiny_cache(Some(Arc::new(MemSpill::new())));
+    let mut spilling = spilling;
+    spilling.limits.max_scanned_bytes = 1 << 20;
+    assert_eq!(first_match(&gz, &spilling), Got::Clean, "from a spill");
+}
+
+/// A member decoded again is a member of its own: a detection in it is
+/// reported as one under `--alert-exceeds-max`, wherever it is, with no size
+/// alert in its place.
+#[test]
+fn a_detection_in_a_member_decoded_again_is_the_report_under_the_size_alert() {
     let mut opts = ScanOptions::default();
     opts.limits.max_buffer_bytes = HOLD;
     opts.alert_exceeds_max = true;
-    for (at, want) in [
-        (1000, "EICAR"),
-        (10_000, "Heuristics.Limits.Exceeded.MaxFileSize"),
-    ] {
+    for at in [1000, 10_000] {
         let gz = gzips(Some(at));
         for (where_, blob) in nested(&gz.whole) {
             let report = scan_seekable(
@@ -659,9 +757,7 @@ fn a_detection_in_the_first_bytes_of_an_unspilled_member_wins_over_the_size_aler
             .expect("scan");
             match report.verdict {
                 Verdict::Infected { signature, .. } => assert!(
-                    signature
-                        .to_ascii_uppercase()
-                        .contains(&want.to_ascii_uppercase()),
+                    signature.to_ascii_uppercase().contains("EICAR"),
                     "EICAR at {at}, {where_}: {signature}"
                 ),
                 other => panic!("EICAR at {at}, {where_}: {other:?}"),

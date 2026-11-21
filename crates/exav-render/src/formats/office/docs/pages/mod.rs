@@ -14,6 +14,7 @@
 use crate::formats::office::common::iwa::Store;
 use crate::formats::office::common::iwa::proto::{Msg, Val};
 use crate::formats::office::common::package::Zip;
+use crate::formats::office::docs::cost::{LIST_BYTES, num_bytes};
 use crate::formats::office::docs::error::{Error, Result};
 use crate::formats::office::docs::limits::Budget;
 use crate::formats::office::docs::model::*;
@@ -124,12 +125,23 @@ impl<'t> Cursor<'t> {
     /// The entry in force at character `at`, which is not below the one
     /// asked before. An entry with no object keeps the one before it.
     fn at(&mut self, at: u32) -> Option<u64> {
+        #[cfg(test)]
+        ENTRIES_LOOKED_AT.with(|c| c.set(c.get() + 1));
         while let Some(e) = self.t.get(self.next).filter(|e| e.0 <= at) {
             self.cur = e.1.or(self.cur);
             self.next += 1;
+            #[cfg(test)]
+            ENTRIES_LOOKED_AT.with(|c| c.set(c.get() + 1));
         }
         self.cur
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The table entries the cursors have looked at on this thread, for the
+    /// tests that count them.
+    static ENTRIES_LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A PostScript font name to a family and its weight and slant.
@@ -443,6 +455,9 @@ impl<'a> Pages<'a> {
             }
             levels.push(level);
         }
+        // Past the memory limit the list is not numbered, and the conversion
+        // ends at the next charge.
+        self.b.alloc(LIST_BYTES + num_bytes(&[])).ok()?;
         let abs = self.doc.numbering.abstracts.len() as u32;
         self.doc.numbering.abstracts.push(AbstractNum {
             id: abs,
@@ -580,9 +595,13 @@ mod tests {
             doc: Document::default(),
             nums: HashMap::new(),
         };
-        let t = std::time::Instant::now();
+        ENTRIES_LOOKED_AT.with(|c| c.set(0));
         r.storage(Msg(&storage.0)).unwrap();
-        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+        // Each entry of the tables is looked at once as the characters go by,
+        // and one more for the end of each lookup: a few looks a character.
+        let looked = ENTRIES_LOOKED_AT.with(|c| c.get());
+        assert!(looked > 1 << 17, "the count reaches the cursors: {looked}");
+        assert!(looked <= 4 << 17, "{looked} entries looked at");
         assert_eq!(r.doc.body.len(), 1);
     }
 

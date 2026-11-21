@@ -1,0 +1,66 @@
+[
+ {
+  "pdf": "jpx-2comps-devicen.pdf",
+  "stream": "layout-2comps.j2k",
+  "filter": "jpx",
+  "numComponents": 2,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ },
+ {
+  "pdf": "jpx-2comps-asked-4.pdf",
+  "stream": "layout-2comps.j2k",
+  "filter": "jpx",
+  "numComponents": 4,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ },
+ {
+  "pdf": "jpx-5comps-devicen.pdf",
+  "stream": "layout-5comps.j2k",
+  "filter": "jpx",
+  "numComponents": 5,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ },
+ {
+  "pdf": "jpx-grey-devicergb.pdf",
+  "stream": "grey.j2k",
+  "filter": "jpx",
+  "numComponents": 3,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ },
+ {
+  "pdf": "jpx-sub-all.pdf",
+  "stream": "layout-sub-all.j2k",
+  "filter": "jpx",
+  "numComponents": 1,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ },
+ {
+  "pdf": "jpx-sub-mixed.pdf",
+  "stream": "layout-sub-mixed.j2k",
+  "filter": "jpx",
+  "numComponents": 2,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ },
+ {
+  "pdf": "jpx-ycc420.pdf",
+  "stream": "layout-ycc420.j2k",
+  "filter": "jpx",
+  "numComponents": 3,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ },
+ {
+  "pdf": "jpx-ycc420-offset.pdf",
+  "stream": "layout-ycc420-offset.j2k",
+  "filter": "jpx",
+  "numComponents": 3,
+  "isIndexedColormap": false,
+  "smaskInData": false
+ }
+]

@@ -115,7 +115,9 @@ the checksums and inflate under PNG and TIFF (`crc32fast`, `simd-adler32`,
 `zerocopy`). `moxcms`, `image`'s colour management, is compiled in but not
 reached.
 
-Decoding is bounded by
+Decoding with the grey copy made beside the pixels (none for 8-bit grey, and
+for RGB, which is greyed in place), and then the resize (the grey pixels and
+what the resize allocates beside them), are each bounded by
 `max_decode_bytes` (`Error::TooLarge` past it), and a decoder panicking on a
 crafted file is caught and reported as `Error::Undecodable`. The decoders are
 pinned to the versions libclamav links, for the hashes as much as for

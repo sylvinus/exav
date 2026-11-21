@@ -3,10 +3,11 @@
 
 use std::io::{self, Read};
 
+use super::redecode::{Plan, ReadAgain};
 use super::{End, Reason, ReasonKind, Reasons};
 use crate::Settled;
 use crate::source::{ByteSource, Sub, read_capped};
-use crate::spill::{Spill, Spilled, spill_stream};
+use crate::spill::{Spill, Spilled, spill_stream, spool};
 use crate::{Budget, Member, MemberMeta, decode_error_hides_content, is_budget_overflow};
 
 /// What a walk holds of a member in memory, and where the rest may go.
@@ -32,7 +33,9 @@ pub enum Large {
     /// other is handed over as a stream, read as it is decoded, so that what
     /// is held does not grow with it (a search). Whether it is a container is
     /// told from its first bytes as far as detection reaches (4 MiB and a
-    /// little), which are read even when that is past the hold limit.
+    /// little), which are read even when that is past the hold limit, and
+    /// from its last bytes once a consumer has read the stream to its end: a
+    /// container there is decoded again into the spill and opened.
     StreamLeaves,
 }
 
@@ -43,21 +46,31 @@ pub enum Body<'a> {
     Mem(Vec<u8>),
     /// Too large to hold, and written to the spill.
     Spilled(Spilled),
-    /// Too large to hold, and not spilled: the first `Hold::limit` bytes,
-    /// which are scanned before `reason` is reported.
+    /// Too large to hold, and neither spilled nor decoded again: the first
+    /// `Hold::limit` bytes, which are scanned before `reason` is reported.
     Prefix {
         data: Vec<u8>,
         reason: String,
     },
+    /// Too large to hold, and written nowhere: to be decoded again where a
+    /// read needs it, as [`Body::Redecoded`] once the walk reads its
+    /// container a second time (only the walk makes it, and visits it as
+    /// that).
+    Redecode(Plan),
+    /// A member decoded again where a read needs it.
+    Redecoded(&'a dyn ReadAgain),
     /// Too large to hold, and a range of its container as it stands: read
     /// there, through the container's own reads.
     Range(Sub<'a>),
     /// Too large to hold, and not a container (so far as its start says): what
     /// was read of it. The rest of the stream is [`Intake::rest`]. `unchecked`
-    /// says why it was not told for certain, when it was not.
+    /// says why it was not told for certain, when it was not; `by_end` that
+    /// it is its end that would tell, which is known only once the stream has
+    /// been read.
     Stream {
         head: Vec<u8>,
         unchecked: Option<Reason>,
+        by_end: bool,
     },
 }
 
@@ -86,7 +99,12 @@ impl Body<'_> {
                     );
                 }
             }
-            Body::None | Body::Mem(_) | Body::Prefix { .. } | Body::Stream { .. } => {}
+            Body::Redecoded(src) => return src.unread(),
+            Body::None
+            | Body::Mem(_)
+            | Body::Prefix { .. }
+            | Body::Redecode(_)
+            | Body::Stream { .. } => {}
         }
         reasons
     }
@@ -128,13 +146,28 @@ pub enum Declined {
 /// the container, charged to the scan budget by its length. Any other stream
 /// is read into memory up to `hold.limit`, else written to the spill with
 /// what was already read first; with no spill, or if it fails, the prefix is
-/// given as a [`Body::Prefix`].
+/// given as a [`Body::Prefix`] (the walk, which can read its container a second
+/// time, has such a member decoded again instead: see [`intake_with`]).
 pub fn intake<'a, 's>(
     meta: &MemberMeta,
     content: Option<Member<'s>>,
     hold: &Hold<'_>,
     budget: &mut Budget,
     container: &'a dyn ByteSource,
+) -> Result<Intake<'a, 's>, Declined> {
+    intake_with(meta, content, hold, budget, container, false)
+}
+
+/// [`intake`], for a walk that can read the container again: a member over the
+/// hold limit that goes to no spill is counted and given as a
+/// [`Body::Redecode`], and not as its prefix.
+pub(super) fn intake_with<'a, 's>(
+    meta: &MemberMeta,
+    content: Option<Member<'s>>,
+    hold: &Hold<'_>,
+    budget: &mut Budget,
+    container: &'a dyn ByteSource,
+    redecode: bool,
 ) -> Result<Intake<'a, 's>, Declined> {
     let verify = budget.should_verify_checksums();
     let range = range_member(container, meta, hold.limit, verify);
@@ -144,18 +177,12 @@ pub fn intake<'a, 's>(
     let body = match (content, range) {
         (None, _) => Body::None,
         (Some(Member::Bytes(data)), _) => Body::Mem(data),
-        (Some(Member::Stream(_)), Some(sub)) => {
-            // Charged here: the walk counts only what is read of the stream.
-            if budget.charge_scan(sub.len() as u64).is_err() {
-                return Err(Declined::Stopped);
-            }
-            Body::Range(sub)
-        }
+        (Some(Member::Stream(_)), Some(sub)) => Body::Range(sub),
         (Some(Member::Stream(rdr)), None) => match hold.large {
-            Large::Source => read_member(hold, rdr, verify, &mut reasons, &mut end)?,
+            Large::Source => read_member(hold, rdr, verify, &mut reasons, &mut end, redecode)?,
             Large::StreamLeaves => {
                 let (body, left) =
-                    read_member_or_stream(hold, rdr, verify, &mut reasons, &mut end)?;
+                    read_member_or_stream(hold, rdr, verify, &mut reasons, &mut end, redecode)?;
                 rest = left;
                 body
             }
@@ -170,6 +197,13 @@ pub fn intake<'a, 's>(
     // member, so the comparison is rarely made.
     if is_fixed_point(&body, container) {
         return Err(Declined::Same);
+    }
+    // A range read in place is charged here, once taken: the walk counts only
+    // what is read of the stream.
+    if let Body::Range(sub) = &body
+        && budget.charge_scan(sub.len() as u64).is_err()
+    {
+        return Err(Declined::Stopped);
     }
     // A range that runs past the end of the container is cut there, held or
     // read in place: the rest is absent, not hidden.
@@ -210,7 +244,12 @@ fn is_fixed_point(body: &Body<'_>, container: &dyn ByteSource) -> bool {
         // The range is clipped to the container, so one as long as the
         // container starts at its first byte.
         Body::Range(sub) => sub.len() == container.len(),
-        Body::None | Body::Spilled(_) | Body::Prefix { .. } | Body::Stream { .. } => false,
+        Body::None
+        | Body::Spilled(_)
+        | Body::Prefix { .. }
+        | Body::Redecode(_)
+        | Body::Redecoded(_)
+        | Body::Stream { .. } => false,
     }
 }
 
@@ -265,6 +304,7 @@ fn read_member<'a>(
     verify_checksums: bool,
     reasons: &mut Reasons,
     end: &mut End,
+    redecode: bool,
 ) -> Result<Body<'a>, Declined> {
     let cap = hold.limit;
     let keep = usize::try_from(cap).unwrap_or(usize::MAX);
@@ -288,7 +328,7 @@ fn read_member<'a>(
         Ok(_) if buf.len() as u64 <= cap => return Ok(Body::Mem(buf)),
         Ok(_) => {}
     }
-    spill_rest(hold, buf, rdr, verify_checksums, reasons, end)
+    spill_rest(hold, buf, rdr, verify_checksums, reasons, end, redecode)
 }
 
 /// [`read_member`] for a walk that hands over a member too large to hold as a
@@ -307,6 +347,7 @@ fn read_member_or_stream<'a, 's>(
     verify_checksums: bool,
     reasons: &mut Reasons,
     end: &mut End,
+    redecode: bool,
 ) -> Result<(Body<'a>, Option<&'s mut dyn Read>), Declined> {
     let cap = hold.limit;
     // One byte past the cap tells a member that fits from one that does not;
@@ -338,7 +379,7 @@ fn read_member_or_stream<'a, 's>(
         crate::detect_head(&buf)
     };
     if matches!(settled, Settled::Is(_)) {
-        let body = spill_rest(hold, buf, rdr, verify_checksums, reasons, end)?;
+        let body = spill_rest(hold, buf, rdr, verify_checksums, reasons, end, redecode)?;
         return Ok((body, None));
     }
     let unchecked = match settled {
@@ -360,13 +401,15 @@ fn read_member_or_stream<'a, 's>(
         Body::Stream {
             head: buf,
             unchecked,
+            by_end: settled == Settled::Unsettled,
         },
         Some(rdr),
     ))
 }
 
 /// A member over the hold limit, of which `buf` is what was read and `rest`
-/// the rest: written to the spill, or given as its prefix.
+/// the rest: written to the spill, or given as its prefix, or, when the walk
+/// can read its container again, to be decoded again.
 fn spill_rest<'a>(
     hold: &Hold<'_>,
     buf: Vec<u8>,
@@ -374,26 +417,13 @@ fn spill_rest<'a>(
     verify_checksums: bool,
     reasons: &mut Reasons,
     end: &mut End,
+    redecode: bool,
 ) -> Result<Body<'a>, Declined> {
-    let cap = hold.limit;
-    let keep = usize::try_from(cap).unwrap_or(usize::MAX);
-    // What was read is given though the rest cannot be kept. When only a
-    // container is written to the spill, that is what this one is: its prefix
-    // is not a file to look at, and its members are what was not examined.
-    let left = match hold.large {
-        Large::Source => format!("only its first {cap} bytes were examined"),
-        Large::StreamLeaves => "it is a container, and its members were not examined".to_string(),
-    };
-    let not_spilled = |mut buf: Vec<u8>, why: &str| {
-        buf.truncate(keep);
-        Ok(Body::Prefix {
-            data: buf,
-            reason: format!(
-                "a member is over the {cap}-byte limit (--max-object-bytes) and could not \
-                 be spilled to disk ({why}): {left}"
-            ),
-        })
-    };
+    if redecode {
+        return spool_rest(hold, buf, rest, verify_checksums, reasons, end);
+    }
+    let not_spilled =
+        |buf: Vec<u8>, why: &str| Ok(prefix_body(hold, buf, &format!("spilled to disk ({why})")));
     let Some(spill) = hold.spill else {
         return not_spilled(buf, "spilling to disk is off");
     };
@@ -418,6 +448,68 @@ fn spill_rest<'a>(
         }
         Err(why) => not_spilled(buf, &why),
     }
+}
+
+/// What is given of a member over the hold limit that nothing takes beyond
+/// that: its first bytes, and the reason, which says what `cannot` be done with
+/// the member.
+///
+/// What was read is given though the rest cannot be kept. When only a
+/// container is written to the spill, that is what this one is: its prefix is
+/// not a file to look at, and its members are what was not examined.
+pub(super) fn prefix_body<'a>(hold: &Hold<'_>, mut buf: Vec<u8>, cannot: &str) -> Body<'a> {
+    let cap = hold.limit;
+    buf.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
+    let left = match hold.large {
+        Large::Source => format!("only its first {cap} bytes were examined"),
+        Large::StreamLeaves => "it is a container, and its members were not examined".to_string(),
+    };
+    Body::Prefix {
+        data: buf,
+        reason: format!(
+            "a member is over the {cap}-byte limit (--max-object-bytes) and could not \
+             be {cannot}: {left}"
+        ),
+    }
+}
+
+/// [`spill_rest`] for a walk that can read the container again: the member is
+/// written to the spill when that takes it. When there is none, or it cannot
+/// take it all, the rest of the member is counted, and it is to be decoded
+/// again.
+fn spool_rest<'a>(
+    hold: &Hold<'_>,
+    mut buf: Vec<u8>,
+    rest: &mut dyn Read,
+    verify_checksums: bool,
+    reasons: &mut Reasons,
+    end: &mut End,
+) -> Result<Body<'a>, Declined> {
+    let keep = Plan::keep(hold.cache);
+    let done = spool(
+        hold.spill,
+        &mut io::Cursor::new(&buf[..]).chain(rest),
+        hold.cache,
+        keep,
+        true,
+    );
+    if let Some(e) = &done.error {
+        if is_budget_overflow(e) {
+            return Err(Declined::Stopped);
+        }
+        *end = End::from_error(e);
+        if verify_checksums {
+            drop_for(reasons, end, "member stream error", e);
+            return Ok(Body::None);
+        }
+    }
+    Ok(match done.spilled {
+        Ok(spilled) => Body::Spilled(spilled),
+        Err(_) => {
+            buf.truncate(usize::try_from(hold.limit).unwrap_or(usize::MAX));
+            Body::Redecode(Plan::new(buf, done.len, done.tail, hold.cache))
+        }
+    })
 }
 
 #[cfg(test)]
@@ -530,6 +622,8 @@ mod tests {
             Body::Mem(_) => "mem",
             Body::Spilled(_) => "spilled",
             Body::Prefix { .. } => "prefix",
+            Body::Redecode(_) => "redecode",
+            Body::Redecoded(_) => "redecoded",
             Body::Range(_) => "range",
             Body::Stream { .. } => "stream",
         }
@@ -542,7 +636,7 @@ mod tests {
             Body::Spilled(s) => s.window(0, s.len()).into_owned(),
             Body::Range(s) => s.window(0, s.len()).into_owned(),
             Body::Stream { head, .. } => head.clone(),
-            Body::None => panic!("no body"),
+            Body::None | Body::Redecode(_) | Body::Redecoded(_) => panic!("no body"),
         }
     }
 
@@ -649,6 +743,72 @@ mod tests {
             ),
             "{reason}"
         );
+    }
+
+    /// A member the spill does not take is, for a walk that can read its
+    /// container again, counted and left to be decoded again: not cut to its
+    /// prefix.
+    #[test]
+    fn a_stream_no_spill_takes_is_counted_when_the_walk_can_decode_it_again() {
+        let data = bytes(100);
+        let container = bytes(300);
+        let full = MemSpill::with_file_limit(10);
+        let room = MemSpill::new();
+        for (what, spill, expected) in [
+            ("no spill", None, "redecode"),
+            (
+                "a spill with no room",
+                Some(&full as &dyn Spill),
+                "redecode",
+            ),
+            ("a spill with room", Some(&room as &dyn Spill), "spilled"),
+        ] {
+            let mut rdr = Cursor::new(data.clone());
+            let i = intake_with(
+                &meta("m"),
+                Some(Member::Stream(&mut rdr)),
+                &hold(8, spill),
+                &mut budget(),
+                &container,
+                true,
+            )
+            .map_err(|declined| format!("{declined:?}"))
+            .unwrap();
+            assert_eq!(shape(&i.body), expected, "{what}");
+            if let Body::Redecode(plan) = &i.body {
+                assert_eq!(plan.len(), 100, "{what}");
+            }
+            assert!(i.end.is_complete() && i.reasons.is_empty(), "{what}");
+        }
+        // One that fails is counted up to the failure, and ends cut.
+        let mut rdr = failing_after(&data, eof);
+        let i = intake_with(
+            &meta("m"),
+            Some(Member::Stream(&mut rdr)),
+            &hold(8, None),
+            &mut budget(),
+            &container,
+            true,
+        )
+        .map_err(|declined| format!("{declined:?}"))
+        .unwrap();
+        let Body::Redecode(plan) = &i.body else {
+            panic!("{}", shape(&i.body));
+        };
+        assert_eq!(plan.len(), 100);
+        assert!(matches!(i.end, End::Cut(_)), "{:?}", i.end);
+        // One past what the budget has left stops the walk, as it does spilled.
+        let mut src = Cursor::new(bytes(50));
+        let mut capped = BudgetReader::new(&mut src, 10);
+        let taken = intake_with(
+            &meta("m"),
+            Some(Member::Stream(&mut capped)),
+            &hold(4, None),
+            &mut budget(),
+            &container,
+            true,
+        );
+        assert!(matches!(taken, Err(Declined::Stopped)));
     }
 
     #[test]
@@ -833,7 +993,7 @@ mod tests {
         };
         assert_eq!(shape(&i.body), "spilled");
         assert_eq!(contents(&i.body), container[20..80]);
-        assert_eq!(b.scanned, 0);
+        assert_eq!(b.scanned.get(), 0);
     }
 
     #[test]
@@ -853,7 +1013,7 @@ mod tests {
         };
         assert_eq!(shape(&i.body), "range");
         assert_eq!(contents(&i.body), container[20..80]);
-        assert_eq!(b.scanned, 60);
+        assert_eq!(b.scanned.get(), 60);
         assert!(i.end.is_complete() && i.reasons.is_empty());
         assert!(i.body.unread().is_empty());
     }
@@ -874,7 +1034,7 @@ mod tests {
         };
         assert_eq!(shape(&i.body), "mem");
         assert_eq!(contents(&i.body), container[20..60]);
-        assert_eq!(b.scanned, 0);
+        assert_eq!(b.scanned.get(), 0);
     }
 
     #[test]
@@ -1009,6 +1169,8 @@ mod tests {
             let got = same(&stored("m", off, len), Member::Stream(&mut rdr), &h);
             assert_eq!(got, expected, "range {off}+{len}");
         }
+        // A copy not taken is not charged; only the two ranges taken are.
+        assert_eq!(b.scanned.get(), 299 + 299);
     }
 
     #[test]
@@ -1156,7 +1318,10 @@ mod tests {
             &leaves(8, None),
             &container,
         );
-        let Body::Stream { head, unchecked } = &i.body else {
+        let Body::Stream {
+            head, unchecked, ..
+        } = &i.body
+        else {
             panic!("not a stream: {}", shape(&i.body));
         };
         // All of it was read, to find it is over the limit, and it is known to
@@ -1179,7 +1344,10 @@ mod tests {
             &leaves(8, None),
             &container,
         );
-        let Body::Stream { head, unchecked } = &i.body else {
+        let Body::Stream {
+            head, unchecked, ..
+        } = &i.body
+        else {
             panic!("not a stream: {}", shape(&i.body));
         };
         assert_eq!(head, &exe);
@@ -1204,7 +1372,10 @@ mod tests {
             &leaves(8, None),
             &container,
         );
-        let Body::Stream { head, unchecked } = &i.body else {
+        let Body::Stream {
+            head, unchecked, ..
+        } = &i.body
+        else {
             panic!("not a stream: {}", shape(&i.body));
         };
         assert_eq!(head.len(), crate::DETECT_HEAD);

@@ -31,6 +31,31 @@ if ! grep -q 'extraEnv must not set' <<< "$guard"; then
   exit 1
 fi
 
+guard=$(helm template exav "$chart" -f "$chart/ci/allow-no-db-values.yaml" \
+  --set 'probes.healthListen=clamd://127.0.0.1:3310' 2>&1 || true)
+if ! grep -q 'probes.healthListen must not use' <<< "$guard"; then
+  echo "helm template must fail when probes.healthListen takes the clamd port" >&2
+  exit 1
+fi
+
+# The probes run `/exav --ping` beside a health listener: all three probes, and
+# the variable that --ping reads, which an empty value turns off.
+rendered=$(helm template exav "$chart" -f "$chart/ci/allow-no-db-values.yaml")
+if [ "$(grep -c -- 'command: \["/exav", "--ping"\]' <<< "$rendered")" != 3 ]; then
+  echo "rendered manifest must run /exav --ping in the startup, liveness and readiness probes" >&2
+  exit 1
+fi
+if ! grep -A1 -- 'name: EXAV_LISTEN_HEALTH$' <<< "$rendered" | grep -q 'value: "clamd://127.0.0.1:3311"'; then
+  echo "rendered manifest must set EXAV_LISTEN_HEALTH to the loopback health listener" >&2
+  exit 1
+fi
+rendered=$(helm template exav "$chart" -f "$chart/ci/allow-no-db-values.yaml" \
+  --set probes.healthListen=)
+if ! grep -A1 -- 'name: EXAV_LISTEN_HEALTH$' <<< "$rendered" | grep -q 'value: ""'; then
+  echo "probes.healthListen set to an empty string must render an empty EXAV_LISTEN_HEALTH" >&2
+  exit 1
+fi
+
 for f in "$chart"/ci/*-values.yaml; do
   echo "== $f"
   helm lint --strict "$chart" -f "$f"

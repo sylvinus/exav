@@ -60,7 +60,20 @@ That mode serves one built-in EICAR test signature.
 
 ## Startup and probes
 
-The chart's only probe is `/exav --ping`, an exec probe. Nothing answers on
+The chart's only probe is `/exav --ping`, an exec probe, and it asks a health
+listener on the pod's loopback address (`probes.healthListen`, default
+`clamd://127.0.0.1:3311`), not the scan port. A scan worker answers a `PING`
+only between jobs, so a ping to the scan port with every worker busy would time
+out and restart a pod that is only loaded. The health listener waits for no
+worker. It is bound after the signatures are loaded, so the startup and
+readiness probes still fail until the pod serves.
+
+The chart keeps an exec probe rather than an `httpGet` on `/healthz` because an
+`httpGet` goes through the pod IP: the listener would have to be on `0.0.0.0`,
+an `http://` listener also serves `/metrics` to whoever reaches the port, and a
+`networkPolicy` would need a rule for it. The exec costs one short process per
+probe period. To scrape `/metrics`, set `probes.healthListen` to an `http://`
+address: `--ping` probes it too. Nothing answers on
 the clamd or ICAP port until signatures finish loading. The startup probe
 allows about 40 minutes by default, which covers the fetch and the first
 load, and the Deployment progress deadline follows the same window.
@@ -93,9 +106,20 @@ verdict at all. With a limit, exav reports `LIMITS-EXCEEDED` instead.
 Always set `resources.limits.memory`. Use about `6Gi` for raw sources. Use
 about `3Gi` for a prebuilt database. Add headroom for scans in flight.
 
+On cgroup v2 the kubelet sets `memory.oom.group` on each container. Unless its
+`singleProcessOOMKill` setting is `true`, an OOM kills every process of the
+container, so the kernel's preference for killing a worker first does not
+apply: the pod restarts and every scan in flight is lost. The worker's own
+memory cap (`RLIMIT_AS`, from `--max-process-bytes`) is what keeps the kernel
+out of it, so leave the memory limit the headroom above.
+
 Workers default to the number of available CPUs, and this count honors a
 cpu limit but not a cpu request. Set `resources.limits.cpu`, or set
-`workers` yourself, on a large node.
+`workers` yourself, on a large node. With a small memory limit and many
+CPUs, the workers at their 256 MiB minimum plus the database can pass the
+limit, and the start log says so: `exav: 64 workers x 256 MiB per job, plus
+the 512 MiB database, is more than the 4096 MiB of memory this host or
+container has`. Set `workers` (`EXAV_WORKERS`) or a cpu limit to bring it back.
 
 ## Security
 
@@ -106,7 +130,7 @@ profile: non-root uid/gid/fsGroup 65532, all capabilities dropped,
 The image runs as the same uid and needs neither root nor a capability. exav
 writes only to `/var/lib/exav` (an `emptyDir`, or the PVC) for the signatures
 and to `/tmp` (an `emptyDir`) for objects too large to hold in RAM while
-scanned.
+scanned, and for the worker pool's private socket when ICAP is served.
 
 On OpenShift, the `restricted-v2` SCC assigns each namespace its own uid
 range and refuses a pod that asks for 65532. Set
@@ -121,8 +145,11 @@ restrict which namespaces can reach the Service.
 ## ICAP
 
 Set `icap.enabled: true` to add an ICAP listener on port 1344, next to the
-clamd listener, over the same loaded signature database. See the
-[ICAP guide](/scanner/guides/icap/) for the service names and the verdict mapping.
+clamd listener, over the same loaded signature database and the same pool of
+workers: the pod's memory and CPU limits size both (see
+[sizing a server](/scanner/guides/sizing/#adding-icap)). See the
+[ICAP guide](/scanner/guides/icap/) for the service names, the verdict mapping
+and what a request gets when every worker is busy.
 
 ## Upgrades
 

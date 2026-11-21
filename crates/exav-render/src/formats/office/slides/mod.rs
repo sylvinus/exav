@@ -4,9 +4,8 @@
 //! draw. OpenDocument drawings (ODG, OTG, FODG) and Visio drawings (VSDX,
 //! VSDM, VSTX, VSTM) too: each page is a slide, named as the page is.
 
-mod error;
+mod cost;
 mod keynote;
-mod limits;
 mod model;
 mod odp;
 mod package;
@@ -15,6 +14,9 @@ mod pptx;
 mod text;
 mod vsdx;
 
+// The error and the limits are shared with `docs` and `sheets`.
+use super::common::{error, limits};
+pub use super::detect::{Detected, HEAD};
 pub use error::Error;
 pub use limits::Limits;
 pub use package::Source;
@@ -69,6 +71,40 @@ impl Format {
             Format::Vsdx => "vsdx",
         }
     }
+}
+
+/// What a file is to this converter, by its start (`head`, [`HEAD`] bytes of
+/// it at most are looked at) and by what its container says it may be:
+/// `kinds` are the formats of `officeKinds` of the viewer's sniff module, none
+/// for a compound file that could not be looked into. A compound file or a
+/// ZIP is told by them alone, PowerPoint 2 to 4 (which has neither) by them
+/// too; flat OpenDocument by its bytes.
+pub fn detect(head: &[u8], kinds: Option<&[&str]>) -> Option<Detected<Format>> {
+    use super::detect::{Container, container, flat_odf};
+    let order = ["ppt", "pptx", "vsdx", "key", "odp", "odg"];
+    match container(head, kinds, &order) {
+        Container::Unread => return Some(Detected::Convert(Format::Ppt)),
+        Container::Kind(i) => {
+            return i.map(|i| match i {
+                0 => Detected::Convert(Format::Ppt),
+                1 => Detected::Package,
+                2 => Detected::Convert(Format::Vsdx),
+                3 => Detected::Convert(Format::Keynote),
+                4 => Detected::Convert(Format::Odp),
+                _ => Detected::Convert(Format::Odg),
+            });
+        }
+        Container::Neither => {}
+    }
+    // PowerPoint 2 to 4, as a file or as BinHex text.
+    if kinds.is_some_and(|k| k.contains(&"ppt")) {
+        return Some(Detected::Convert(Format::Ppt));
+    }
+    if flat_odf(head, &["opendocument.presentation"]) {
+        return Some(Detected::Convert(Format::Fodp));
+    }
+    flat_odf(head, &["opendocument.graphics", "opendocument.drawing"])
+        .then_some(Detected::Convert(Format::Fodg))
 }
 
 /// A converted document.
@@ -138,7 +174,7 @@ pub fn text(
     }
     let mut budget = limits::Budget::new(*limits);
     let p = read(input, format, &mut budget)?;
-    let mut out = crate::formats::office::text::Out::new(cap);
+    let mut out = crate::formats::office::text::Out::new(cap).with_max_links(limits.max_links);
     text::lines(&p, &mut out);
     Ok(out.finish())
 }
@@ -202,4 +238,53 @@ fn finish(mut p: model::Presentation, budget: &limits::Budget) -> Result<Convert
         total_slides: p.total_slides.max(p.slides.len()),
         warnings: p.warnings,
     })
+}
+
+#[cfg(test)]
+mod detect_tests {
+    use super::*;
+
+    #[test]
+    fn a_container_tells_a_compound_file_and_a_zip() {
+        let cfb = [0xd0, 0xcf, 0x11, 0xe0, 0, 0];
+        let ppt = Some(Detected::Convert(Format::Ppt));
+        assert_eq!(detect(&cfb, Some(&["doc", "xls", "ppt"])), ppt);
+        assert_eq!(detect(&cfb, Some(&["xls"])), None);
+        assert_eq!(detect(&cfb, None), ppt);
+        let zip = |kinds: &[&str]| detect(b"PK\x03\x04", Some(kinds));
+        assert_eq!(zip(&["pptx"]), Some(Detected::Package));
+        assert_eq!(zip(&["vsdx", "key"]), Some(Detected::Convert(Format::Vsdx)));
+        assert_eq!(zip(&["key"]), Some(Detected::Convert(Format::Keynote)));
+        assert_eq!(zip(&["odp"]), Some(Detected::Convert(Format::Odp)));
+        assert_eq!(zip(&["odg"]), Some(Detected::Convert(Format::Odg)));
+        assert_eq!(zip(&["docx", "numbers"]), None);
+    }
+
+    /// PowerPoint 2 to 4 is neither a compound file nor a ZIP; the container
+    /// reader says it is one.
+    #[test]
+    fn powerpoint_2_to_4_is_told_by_the_kinds_alone() {
+        let old = [0xed, 0xde, 0xad, 0x0b, 2, 0, 0, 0];
+        assert_eq!(
+            detect(&old, Some(&["ppt"])),
+            Some(Detected::Convert(Format::Ppt))
+        );
+        assert_eq!(detect(&old, Some(&[])), None);
+    }
+
+    #[test]
+    fn flat_opendocument_is_told_by_its_start() {
+        let flat = |kind: &str| {
+            format!(
+                r#"<?xml version="1.0"?><office:document office:mimetype="application/vnd.oasis.opendocument.{kind}">"#
+            )
+        };
+        let of = |kind: &str| detect(flat(kind).as_bytes(), Some(&[]));
+        assert_eq!(of("presentation"), Some(Detected::Convert(Format::Fodp)));
+        assert_eq!(of("graphics"), Some(Detected::Convert(Format::Fodg)));
+        assert_eq!(of("drawing"), Some(Detected::Convert(Format::Fodg)));
+        assert_eq!(of("text"), None);
+        assert_eq!(detect(b"<html><body>", Some(&[])), None);
+        assert_eq!(detect(b"", Some(&[])), None);
+    }
 }

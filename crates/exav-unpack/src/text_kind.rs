@@ -71,6 +71,38 @@ pub fn text_keeps(fmt: Format, head: &[u8]) -> Option<TextKind> {
     keeps.then_some(own)
 }
 
+/// A flat XML Office 2003 document, which is one file of text (no ZIP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatOffice {
+    Word,
+    Excel,
+}
+
+/// The flat XML Office document the text starting with `head` is, told by what
+/// Office writes in its first 4096 bytes. Not the zipped `.docx` and `.xlsx`.
+pub fn flat_office(head: &[u8]) -> Option<FlatOffice> {
+    let head = &head[..head.len().min(4096)];
+    let has = |needle: &[u8]| memchr::memmem::find(head, needle).is_some();
+    if has(b"progid=\"Word.Document\"") || has(b"<w:wordDocument") {
+        return Some(FlatOffice::Word);
+    }
+    if has(b"progid=\"Excel.Sheet\"") || has(b"<x:ExcelWorkbook") {
+        return Some(FlatOffice::Excel);
+    }
+    None
+}
+
+/// Whether the object that starts with `head` is a page or a flat XML Office
+/// document, which carry images in their text (a `data:` URI, a base64 element
+/// body) that the scanner decodes and reads as objects of their own.
+pub fn has_markup_assets(head: &[u8]) -> bool {
+    match text_kind(head) {
+        Some(TextKind::Page) => true,
+        Some(TextKind::Plain | TextKind::Script) => flat_office(head).is_some(),
+        Some(TextKind::Message) | None => false,
+    }
+}
+
 /// True if the head looks like text (ASCII *or* UTF-8) rather than binary.
 /// Generous on purpose: a NUL byte or a high density of non-whitespace control
 /// bytes marks binary, but high bytes (0x80..=0xff) are accepted so non-ASCII
@@ -168,7 +200,7 @@ pub fn starts_like_mail(buf: &[u8]) -> bool {
 }
 
 /// How much of the start is read to judge a message by its headers.
-const EMAIL_HEAD: usize = 64 * 1024;
+pub(crate) const EMAIL_HEAD: usize = 64 * 1024;
 
 /// The length of the name of the header field `line` starts with, when it
 /// starts with one: some visible characters and a colon.

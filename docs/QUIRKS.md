@@ -150,6 +150,16 @@ whether it is held in memory or, over `--max-object-bytes`, read where it lies.
 exav-unpack, an extractor, reports such a member as an error (`-t`, `-x`, `-p`),
 as tar and unzip do.
 
+A RAR member cut by the end of its archive follows the same rule, whatever its
+codec: the decoder gives every byte whose code lies wholly in the bytes present,
+and none from the code the end cuts. A filter block cut by the end is filtered
+as if whole and gives the leading bytes no missing byte reaches (the x86 filters
+hold back their last 16). Under a password the headers confirm (RAR4
+`-hp`, a RAR5 check value) it is read the same; a RAR4 member under `-p` alone,
+cut before its CRC, has nothing that confirms its password and is reported as
+encrypted. A RAR block header that fails its CRC (CRC-32 in RAR5, CRC-16 in
+RAR4) is read as it stands and reported once the members are visited.
+
 > Nuance for indexed formats: a truncated *zip* is subtler than a truncated
 > gzip/tar: a cut central directory can leave *present* member data that a
 > naive reader never enumerates, so "clean" would be a claim about bytes nobody

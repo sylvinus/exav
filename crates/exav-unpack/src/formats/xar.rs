@@ -29,9 +29,6 @@ const STYLE_NOT_READ: &str =
 /// How much of what is read from the source for a member is buffered.
 const BUFFER: usize = 64 * 1024;
 
-/// The most the table of contents inflates to.
-const TOC_CAP: u64 = 64 * 1024 * 1024;
-
 fn be_u16(d: &[u8], p: usize) -> u64 {
     crate::bytes::at(d, p, 2)
         .map(|b| u64::from(u16::from_be_bytes([b[0], b[1]])))
@@ -67,17 +64,30 @@ pub(crate) fn walk(
     }
     let heap_start = toc_end;
 
-    // Inflate the TOC (bounded by its declared uncompressed size, capped).
+    // Inflate the TOC (bounded by its declared uncompressed size, capped). The
+    // members past a cut are named by nothing, so the cut is reported.
+    let toc_cap = budget.limits().max_buffer_bytes;
+    if toc_uncomp > toc_cap {
+        budget.skip(format_args!(
+            "xar: table of contents is {toc_uncomp} bytes, only the first {toc_cap} are read \
+             (--max-object-bytes)"
+        ));
+    }
+    // What it inflates to is charged to the scan as it goes: a table of
+    // contents is decoded to be read and handed to no one.
     let mut toc = Vec::new();
-    crate::source::read_capped(
-        &mut ZlibDecoder::new(BufReader::with_capacity(
+    let mut charged = crate::stream::Charging::new(
+        ZlibDecoder::new(BufReader::with_capacity(
             BUFFER,
             Reader::range(src, toc_start, toc_end),
         )),
-        &mut toc,
-        toc_uncomp.min(TOC_CAP),
-    )
-    .map_err(|e| LimitHit::corrupt(format!("xar: TOC inflate: {e}")))?;
+        budget,
+    );
+    let read = crate::source::read_capped(&mut charged, &mut toc, toc_uncomp.min(toc_cap));
+    if let Some(hit) = charged.take_hit() {
+        return Err(hit);
+    }
+    read.map_err(|e| LimitHit::corrupt(format!("xar: TOC inflate: {e}")))?;
     let toc = String::from_utf8_lossy(&toc);
 
     for (label, blk) in DataBlocks::new(&toc) {
@@ -126,15 +136,18 @@ pub(crate) fn walk(
             },
             Style::Bzip2 => {
                 let block = Sub::new(src, off, end - off);
-                let mut bz = super::bzip2::content_reader(&block, budget.limits().max_buffer_bytes);
+                let mut bz = super::bzip2::content_reader(&block);
                 emit_stream(&meta, &mut bz, budget, &mut *visit)?
             }
             Style::Lzma => {
                 let mut lz: Box<dyn Read + '_> =
                     if src.window(off, XZ_MAGIC.len()).as_ref() == XZ_MAGIC {
-                        Box::new(super::xz::XzReader::new(raw))
+                        Box::new(super::xz::XzReader::new(
+                            raw,
+                            budget.limits().max_buffer_bytes,
+                        ))
                     } else {
-                        super::lzmaalone::content_reader(raw)
+                        super::lzmaalone::content_reader(raw, budget.limits().max_buffer_bytes)
                     };
                 emit_stream(&meta, &mut *lz, budget, &mut *visit)?
             }
@@ -266,10 +279,16 @@ impl<'a> Iterator for DataBlocks<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let toc = self.toc;
-        let data_open = self.search + toc[self.search..].find("<data>")?;
+        let found = toc[self.search..].find("<data>");
+        crate::work::note(
+            crate::work::Work::TocBytes,
+            found.map_or(toc.len() - self.search, |r| r + "<data>".len()),
+        );
+        let data_open = self.search + found?;
         // A `<name>` after those already seen, or one cut by where the last
         // look stopped.
         let from = back(toc, self.name_scan, "<name>".len() - 1);
+        crate::work::note(crate::work::Work::TocBytes, data_open - from);
         if let Some(r) = toc[from..data_open].rfind("<name>") {
             let text = from + r + "<name>".len();
             self.open = Some((text, text));
@@ -277,6 +296,7 @@ impl<'a> Iterator for DataBlocks<'a> {
         self.name_scan = data_open;
         if let Some((text, looked)) = self.open {
             let from = back(toc, looked, "</name>".len() - 1).max(text);
+            crate::work::note(crate::work::Work::TocBytes, data_open - from);
             match toc[from..data_open].find("</name>") {
                 Some(r) => {
                     self.name = &toc[text..from + r];
@@ -289,6 +309,7 @@ impl<'a> Iterator for DataBlocks<'a> {
             .find("</data>")
             .map(|r| data_open + r)
             .unwrap_or(toc.len());
+        crate::work::note(crate::work::Work::TocBytes, data_close - data_open);
         let block = &toc[data_open..data_close];
         let offset = inner_text(block, "offset")
             .and_then(|s| s.trim().parse().ok())
@@ -421,7 +442,7 @@ mod tests {
             ("stored.bin", &big, false),
             ("small.txt", b"small", true),
         ]);
-        let got = off_a_source(&buf, 100);
+        let got = off_a_source(&buf, 1000);
         assert_eq!(
             got,
             [
@@ -437,7 +458,7 @@ mod tests {
         let big: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
         let mut buf = archive(&[("stored.bin", &big, false)]);
         buf.truncate(buf.len() - 1000);
-        let got = off_a_source(&buf, 100);
+        let got = off_a_source(&buf, 1000);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, big[..big.len() - 1000]);
     }
@@ -456,6 +477,95 @@ mod tests {
         buf
     }
 
+    /// A table of contents is inflated to be read and handed to no one: what
+    /// it inflates to is charged to the scan as it goes, and ends the walk as
+    /// the limit where the scan has less.
+    #[test]
+    fn a_table_of_contents_is_charged_as_it_is_inflated() {
+        let toc = format!("<xar><toc><!--{}--></toc></xar>", " ".repeat(3 << 20));
+        let buf = with_toc(&toc, b"");
+        assert!(buf.len() < 20_000, "{} bytes of archive", buf.len());
+        let run = |max: u64| {
+            let mut budget = Budget::new(Limits {
+                max_scanned_bytes: max,
+                scanned_bytes_flag: "--flag",
+                ..Limits::default()
+            });
+            let end =
+                crate::walk::<()>(Format::Xar, &buf.as_slice(), &mut budget, &mut |_, _, _| {
+                    None
+                });
+            (end, budget.scanned.get())
+        };
+        let (end, charged) = run(u64::MAX);
+        assert!(end.is_ok(), "{end:?}");
+        assert_eq!(charged, toc.len() as u64);
+        let (end, under) = run(1 << 20);
+        let hit = end.expect_err("the table is inflated past the scan limit");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+        assert!(under < 2 << 20, "{under}");
+    }
+
+    #[test]
+    fn a_table_of_contents_over_the_cap_is_reported() {
+        let mut buf = archive(&[("a.txt", b"hello", true)]);
+        // The cap is the object limit.
+        let limits = Limits {
+            max_buffer_bytes: 1000,
+            ..Limits::default()
+        };
+        buf[16..24].copy_from_slice(&1001u64.to_be_bytes());
+        let mut budget = Budget::new(limits);
+        let mut seen = Vec::new();
+        let end = crate::walk::<()>(Format::Xar, &buf.as_slice(), &mut budget, &mut |m, _, _| {
+            seen.push(m.name.clone());
+            None
+        });
+        assert_eq!(seen, ["a.txt"]);
+        let hit = end.unwrap_err();
+        assert!(!hit.is_corrupt(), "{}", hit.reason);
+        assert!(hit.reason.contains("table of contents"), "{}", hit.reason);
+        assert!(hit.reason.contains("--max-object-bytes"), "{}", hit.reason);
+    }
+
+    /// An xz block whose dictionary is over 64 MiB is not decoded, and the
+    /// walk ends with that limit, whatever the visitor does with the failed
+    /// read. One of 64 MiB is decoded under any object limit.
+    #[test]
+    fn an_xz_block_whose_dictionary_is_over_64_mib_is_reported() {
+        // Made by `xz -9`: a 64 MiB dictionary.
+        const XZ: &[u8] = include_bytes!("../../tests/fixtures/real_xz_stream.xz");
+        let run = |xz: &[u8], max_buffer_bytes| {
+            let toc = format!(
+                "<xar><toc><file><name>a.xz</name><data><offset>0</offset><length>{}</length>\
+                 <size>1</size><encoding style=\"application/x-lzma\"/></data></file></toc></xar>",
+                xz.len()
+            );
+            let buf = with_toc(&toc, xz);
+            let mut budget = Budget::new(Limits {
+                max_buffer_bytes,
+                ..Limits::default()
+            });
+            crate::walk::<()>(
+                Format::Xar,
+                &buf.as_slice(),
+                &mut budget,
+                &mut |_, content, _| {
+                    if let Some(Member::Stream(r)) = content {
+                        let _ = r.read_to_end(&mut Vec::new());
+                    }
+                    None
+                },
+            )
+        };
+        assert_eq!(run(XZ, 1 << 20).unwrap(), None);
+        // Property 29 is 96 MiB.
+        let hit = run(&super::super::xz::declaring_dict_prop(XZ, 29), 256 << 20).unwrap_err();
+        assert!(!hit.is_corrupt(), "{}", hit.reason);
+        assert!(hit.reason.contains("64 MiB"), "{}", hit.reason);
+    }
+
     fn names(buf: Vec<u8>) -> Vec<String> {
         let mut budget = Budget::new(Limits::default());
         let entries = extract(Format::Xar, &buf, &mut budget).unwrap();
@@ -464,26 +574,24 @@ mod tests {
 
     #[test]
     fn a_table_of_many_blocks_is_read_once() {
-        // Blocks with no name before them, then a file. Read once this takes
-        // milliseconds; a search of the table for each block, minutes. The
-        // time allowed is far above the first, and the loop stops at it.
-        const BLOCKS: usize = 400_000;
+        // Blocks with no name before them, then a file. Read once, the bytes of
+        // the table looked at are a few times its size; a search of the table
+        // for each block, as many times as there are blocks.
+        const BLOCKS: usize = 50_000;
         let mut toc = "<xar><toc>".to_string();
         toc += &"<data></data>".repeat(BLOCKS);
         toc += "<data><offset>0</offset><length>1</length></data></toc></xar>";
-        let t = std::time::Instant::now();
+        crate::work::reset();
         let mut n = 0;
         let mut last = None;
         for (label, block) in DataBlocks::new(&toc) {
             assert_eq!(label, "xar-file");
-            assert!(
-                t.elapsed().as_secs() < 10,
-                "{n} blocks in {:?}",
-                t.elapsed()
-            );
             n += 1;
             last = Some(block);
         }
+        let looked = crate::work::count(crate::work::Work::TocBytes);
+        assert!(looked > toc.len() as u64, "the count reaches the table");
+        assert!(looked <= 4 * toc.len() as u64, "{looked} bytes looked at");
         assert_eq!(n, BLOCKS + 1);
         let last = last.unwrap();
         assert_eq!((last.offset, last.length), (0, 1));
@@ -588,11 +696,13 @@ mod tests {
     /// go.
     #[test]
     fn bzip2_and_lzma_members_are_read_as_they_go_from_a_source_not_in_memory() {
-        let big: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        // The members, and the 8 MiB dictionary of the xz stream, are larger
+        // than the limit (`--max-object-bytes`).
+        let big: Vec<u8> = (0..400_000u32).map(|i| (i * 31 % 251) as u8).collect();
         let (bz, lz) = (style("application/x-bzip2"), style("application/x-lzma"));
         let (bzipped, xzipped) = (bzip2(&big), xz(&big));
         let buf = archive_of(&[(&bz, &bzipped[..]), (&lz, &xzipped[..]), (&lz, LZMA_ALONE)]);
-        let got = off_a_source(&buf, 100);
+        let got = off_a_source(&buf, 300_000);
         assert_eq!(
             got,
             [

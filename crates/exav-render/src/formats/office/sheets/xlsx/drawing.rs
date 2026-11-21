@@ -16,7 +16,7 @@ fn off(frac: i64, px: f64) -> i64 {
     (frac.clamp(0, 1_000_000) as f64 / 1e6 * px * EMU_PER_PX).round() as i64
 }
 
-fn anchor_xml(d: &mut String, sh: &Sheet, a: &Anchor, edit_as: &str) {
+fn anchor_xml(d: &mut String, sh: &Sheet, cols: &ColIndex, a: &Anchor, edit_as: &str) {
     let (fc, fr, fdx, fdy) = a.from;
     let (tc, tr, tdx, tdy) = a.to;
     let (fc, fr, tc, tr) = (
@@ -28,9 +28,9 @@ fn anchor_xml(d: &mut String, sh: &Sheet, a: &Anchor, edit_as: &str) {
     let _ = write!(
         d,
         "<xdr:twoCellAnchor editAs=\"{edit_as}\"><xdr:from><xdr:col>{fc}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{fr}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from><xdr:to><xdr:col>{tc}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{tr}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:to>",
-        off(fdx, col_px(sh, fc)),
+        off(fdx, col_px(sh, cols, fc)),
         off(fdy, row_px(sh, fr)),
-        off(tdx, col_px(sh, tc)),
+        off(tdx, col_px(sh, cols, tc)),
         off(tdy, row_px(sh, tr))
     );
 }
@@ -58,18 +58,15 @@ fn chart_frame(d: &mut String, id: usize, name: &str, rid: &str) {
     );
 }
 
-fn shape_xml(d: &mut String, sh: &Sheet, grid: &Grid, shp: &Shape, id: usize) {
-    anchor_xml(d, sh, &shp.anchor, "absolute");
+fn shape_xml(d: &mut String, sh: &Sheet, cols: &ColIndex, grid: &Grid, shp: &Shape, id: usize) {
+    anchor_xml(d, sh, cols, &shp.anchor, "absolute");
     let a = &shp.anchor;
     let emu = |px: f64| (px * EMU_PER_PX) as i64;
     let (x0, y0) = (
-        emu(grid.x(sh, a.from.0, a.from.2)),
+        emu(grid.x(a.from.0, a.from.2)),
         emu(grid.y(sh, a.from.1, a.from.3)),
     );
-    let (x1, y1) = (
-        emu(grid.x(sh, a.to.0, a.to.2)),
-        emu(grid.y(sh, a.to.1, a.to.3)),
-    );
+    let (x1, y1) = (emu(grid.x(a.to.0, a.to.2)), emu(grid.y(sh, a.to.1, a.to.3)));
     // Lines are shapes too (not connection shapes), which readers draw.
     let line = shp.geom == "line" || shp.geom == "straightConnector1";
     let tag = "sp";
@@ -209,6 +206,7 @@ pub(crate) fn drawing(
         "{XML_HEAD}<xdr:wsDr xmlns:xdr=\"{NS_XDR}\" xmlns:a=\"{NS_A}\" xmlns:r=\"{NS_R}\">"
     );
     let mut drels = Rels::default();
+    let cols = ColIndex::new(&sh.cols);
     let mut id = 1usize;
     for img in &sh.images {
         n.image += 1;
@@ -216,7 +214,7 @@ pub(crate) fn drawing(
         pkg.put(&format!("xl/media/image{}.{ext}", n.image), &img.data)?;
         pkg.default_type(ext, mime(ext));
         let rid = drels.add("image", format!("../media/image{}.{ext}", n.image), false);
-        anchor_xml(&mut d, sh, &img.anchor, "oneCell");
+        anchor_xml(&mut d, sh, &cols, &img.anchor, "oneCell");
         id += 1;
         let _ = write!(
             d,
@@ -232,7 +230,7 @@ pub(crate) fn drawing(
             "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
         )?;
         let rid = drels.add("chart", format!("../charts/chart{}.xml", n.chart), false);
-        anchor_xml(&mut d, sh, &ch.anchor, "oneCell");
+        anchor_xml(&mut d, sh, &cols, &ch.anchor, "oneCell");
         id += 1;
         chart_frame(&mut d, id, &format!("Chart {}", i + 1), &rid);
         d.push_str("<xdr:clientData/></xdr:twoCellAnchor>");
@@ -241,7 +239,7 @@ pub(crate) fn drawing(
         let grid = Grid::for_anchors(sh, sh.shapes.iter().map(|s| s.anchor));
         for shp in &sh.shapes {
             id += 1;
-            shape_xml(&mut d, sh, &grid, shp, id);
+            shape_xml(&mut d, sh, &cols, &grid, shp, id);
         }
     }
     d.push_str("</xdr:wsDr>");
@@ -309,4 +307,105 @@ pub(crate) fn chartsheet(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml",
     )?;
     Ok(rels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::office::common::covering::PROBES;
+    use crate::formats::office::common::package::Zip;
+    use crate::formats::office::sheets::geom::chars_to_px;
+
+    /// A sheet of 16,000 column definitions and 2,000 shapes: the column of
+    /// each corner of a shape is found by a search of the definitions, not by
+    /// walking them from the first. The count of what the searches looked at
+    /// stays a few for each column and corner, where a walk would look at each
+    /// definition before the column's. The first definition of a column is its
+    /// own: a wider one that follows them all gives the columns after them.
+    #[test]
+    fn many_shapes_find_their_columns_without_a_walk() {
+        const COLUMNS: u32 = 16_000;
+        const SHAPES: u32 = 2_000;
+        let width = |c: u32| {
+            if c < COLUMNS {
+                f64::from(c % 5 + 1)
+            } else {
+                99.0
+            }
+        };
+        let mut sh = Sheet::new("S".into());
+        sh.cols = (0..COLUMNS)
+            .map(|c| ColInfo {
+                first: c,
+                last: c,
+                width: Some(width(c)),
+                ..ColInfo::default()
+            })
+            .collect();
+        sh.cols.push(ColInfo {
+            first: 0,
+            last: 20_000,
+            width: Some(99.0),
+            ..ColInfo::default()
+        });
+        let column = |i: u32| i * 8 % 16_300;
+        sh.shapes = (0..SHAPES)
+            .map(|i| {
+                let c = column(i);
+                let anchor = Anchor {
+                    from: (c, 0, 500_000, 0),
+                    to: (c + 1, 3, 250_000, 0),
+                };
+                Shape::new(anchor, "rect")
+            })
+            .collect();
+        let mut wb = Workbook::new(Style::default());
+        wb.sheets.push(sh);
+        PROBES.with(|c| c.set(0));
+        let bytes = super::super::write(&wb, 1 << 30).unwrap();
+        let probes = PROBES.with(|c| c.get());
+        let xml = Zip::open(&bytes)
+            .unwrap()
+            .read("xl/drawings/drawing1.xml", 1 << 28)
+            .unwrap()
+            .unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        // The left edge of each column, as the sum of the widths before it.
+        let mut left = vec![0.0f64];
+        for c in 0..16_400 {
+            left.push(left[c as usize] + chars_to_px(width(c)));
+        }
+        for i in (0..SHAPES).step_by(37) {
+            let c = column(i);
+            let px = chars_to_px(width(c));
+            let (from, to) = (
+                format!(
+                    "<xdr:col>{c}</xdr:col><xdr:colOff>{}</xdr:colOff>",
+                    off(500_000, px)
+                ),
+                format!(
+                    "<xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff>",
+                    c + 1,
+                    off(250_000, chars_to_px(width(c + 1)))
+                ),
+            );
+            assert!(xml.contains(&from), "from of shape {i}");
+            assert!(xml.contains(&to), "to of shape {i}");
+            let x0 = ((left[c as usize] + 500_000f64 / 1e6 * px) * EMU_PER_PX) as i64;
+            assert!(
+                xml.contains(&format!("<a:off x=\"{x0}\" y=\"0\"/>")),
+                "x of shape {i}"
+            );
+        }
+        // The columns of the grid, and two for each shape.
+        let looked_up = u64::from(16_300 + 2 * SHAPES);
+        assert!(
+            probes >= looked_up,
+            "the count reaches the searches: {probes}"
+        );
+        assert!(
+            probes <= 32 * looked_up,
+            "{probes} entries looked at for {looked_up} columns"
+        );
+    }
 }

@@ -47,6 +47,9 @@ where
     S: ImageBuffer,
 {
     let mut res = Vec::new();
+    if img.width() == 0 {
+        return res;
+    }
 
     for y in 0..img.height() {
         if !img.meter.charge(img.width() as u64) {
@@ -254,10 +257,10 @@ where
                 ..
             },
         ) => {
-            let ratio = stone_count * 100 / ring_count;
             // Verify that left is connected to right, and that stone is not connected
             // Also that the pixel counts roughly respect the 37.5% ratio
-            ring_color != stone_color && 10 < ratio && ratio < 70
+            let ratio = stone_count.saturating_mul(100).checked_div(ring_count);
+            ring_color != stone_color && ratio.is_some_and(|r| 10 < r && r < 70)
         }
         _ => false,
     }
@@ -307,7 +310,9 @@ where
 struct FirstCornerFinder {
     initial: Point,
     best: Point,
-    score: i32,
+    /// Squared distances and the dot products below are in `i128`: a
+    /// coordinate is an `i32`, and the products of two of them overflow it.
+    score: i128,
 }
 
 impl FirstCornerFinder {
@@ -326,9 +331,9 @@ impl FirstCornerFinder {
 
 impl AreaFiller for FirstCornerFinder {
     fn update(&mut self, row: Row) {
-        let dy = (row.y as i32) - self.initial.y;
-        let l_dx = (row.left as i32) - self.initial.x;
-        let r_dx = (row.right as i32) - self.initial.x;
+        let dy = (row.y as i128) - i128::from(self.initial.y);
+        let l_dx = (row.left as i128) - i128::from(self.initial.x);
+        let r_dx = (row.right as i128) - i128::from(self.initial.x);
 
         let l_dist = l_dx * l_dx + dy * dy;
         let r_dist = r_dx * r_dx + dy * dy;
@@ -361,20 +366,23 @@ impl AreaFiller for FirstCornerFinder {
 /// those that are the farthest left and right from the reference line.
 #[derive(Debug, Eq, PartialEq, Clone)]
 struct AllCornerFinder {
-    baseline: Point,
+    /// The corner less the initial point, in `i64`: the two are coordinates.
+    baseline: (i64, i64),
     best: [Point; 4],
-    scores: [i32; 4],
+    scores: [i128; 4],
 }
 
 impl AllCornerFinder {
     pub fn new(initial: Point, corner: Point) -> Self {
-        let baseline = Point {
-            x: corner.x - initial.x,
-            y: corner.y - initial.y,
-        };
+        let baseline = (
+            i64::from(corner.x) - i64::from(initial.x),
+            i64::from(corner.y) - i64::from(initial.y),
+        );
 
-        let parallel_score = initial.x * baseline.x + initial.y * baseline.y;
-        let orthogonal_score = -initial.x * baseline.y + initial.y * baseline.x;
+        let (ix, iy) = (i128::from(initial.x), i128::from(initial.y));
+        let (bx, by) = (i128::from(baseline.0), i128::from(baseline.1));
+        let parallel_score = ix * bx + iy * by;
+        let orthogonal_score = -ix * by + iy * bx;
 
         AllCornerFinder {
             baseline,
@@ -395,12 +403,14 @@ impl AllCornerFinder {
 
 impl AreaFiller for AllCornerFinder {
     fn update(&mut self, row: Row) {
-        let l_par_score = (row.left as i32) * self.baseline.x + (row.y as i32) * self.baseline.y;
-        let l_ort_score = -(row.left as i32) * self.baseline.y + (row.y as i32) * self.baseline.x;
+        let (bx, by) = (i128::from(self.baseline.0), i128::from(self.baseline.1));
+        let y = row.y as i128;
+        let l_par_score = (row.left as i128) * bx + y * by;
+        let l_ort_score = -(row.left as i128) * by + y * bx;
         let l_scores = [l_par_score, l_ort_score, -l_par_score, -l_ort_score];
 
-        let r_par_score = (row.right as i32) * self.baseline.x + (row.y as i32) * self.baseline.y;
-        let r_ort_score = -(row.right as i32) * self.baseline.y + (row.y as i32) * self.baseline.x;
+        let r_par_score = (row.right as i128) * bx + y * by;
+        let r_ort_score = -(row.right as i128) * by + y * bx;
         let r_scores = [r_par_score, r_ort_score, -r_par_score, -r_ort_score];
 
         for j in 0..4 {
@@ -728,5 +738,45 @@ mod tests {
     fn test_cap_size() {
         let caps = load_and_find(include_bytes!("test_data/cap_size.png"));
         assert_eq!(0, caps.len());
+    }
+
+    #[test]
+    fn the_corner_finders_take_rows_far_from_where_they_start() {
+        // The squares and products of coordinates this far do not fit an i32.
+        let far = 100_000;
+        let mut first = FirstCornerFinder::new(Point { x: 0, y: 0 });
+        first.update(Row {
+            left: far,
+            right: far,
+            y: far,
+        });
+        assert_eq!(
+            first.best(),
+            Point {
+                x: far as i32,
+                y: far as i32
+            }
+        );
+        let mut all = AllCornerFinder::new(
+            Point {
+                x: far as i32,
+                y: far as i32,
+            },
+            Point { x: 0, y: 0 },
+        );
+        all.update(Row {
+            left: 70_000,
+            right: 80_000,
+            y: 90_000,
+        });
+        assert_eq!(all.best().len(), 4);
+    }
+
+    #[test]
+    fn an_image_with_no_pixels_has_no_capstone() {
+        for (w, h) in [(0, 3), (3, 0)] {
+            let mut img = PreparedImage::prepare_from_greyscale(w, h, |_, _| 0);
+            assert!(capstones_from_image(&mut img).is_empty());
+        }
     }
 }

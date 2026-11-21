@@ -10,6 +10,8 @@
 //! exav-pe-emu --report-only packed.exe   # just say what happened
 //! exav-pe-emu --trace packed.exe         # every Windows call, then the last
 //!                                        # instructions before it stopped
+//! exav-pe-emu --max-pe-stub-steps 2000000000 big.exe
+//!                                        # a larger instruction budget
 //! ```
 //!
 //! Nothing about the emulated program reaches the host: no syscalls, no
@@ -18,23 +20,40 @@
 
 #![forbid(unsafe_code)]
 
-use exav_pe_emu::{EmuLimits, unpack};
+use exav_pe_emu::{DEFAULT_MAX_IDLE_STEPS, DEFAULT_MAX_STUB_STEPS, EmuLimits, unpack};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "\
+/// The variables of the scanner's `--max-pe-stub-steps` and
+/// `--max-pe-idle-steps`.
+const STUB_VAR: &str = "EXAV_MAX_PE_STUB_STEPS";
+const IDLE_VAR: &str = "EXAV_MAX_PE_IDLE_STEPS";
+
+fn usage() -> String {
+    format!(
+        "\
 usage: exav-pe-emu [options] FILE...
 
-  -o, --output PATH   write the recovered image here (single input only)
-  -d, --dir DIR       write recovered images into DIR, named after each input
-      --report-only   do not write anything
-      --trace         print the Windows calls and the last instructions
-      --ticks N       instruction budget per file (default 120000000)
-  -h, --help          this
-  -V, --version       print the version
+  -o, --output PATH         write the recovered image here (single input only)
+  -d, --dir DIR             write recovered images into DIR, named after each input
+      --report-only         do not write anything
+      --trace               print the Windows calls and the last instructions
+      --max-pe-stub-steps N|off
+                            instruction budget per file (default {DEFAULT_MAX_STUB_STEPS})
+      --max-pe-idle-steps N|off
+                            instructions a stub may run without writing a new
+                            page before the run stops (default {DEFAULT_MAX_IDLE_STEPS})
+  -h, --help                this
+  -V, --version             print the version
+
+`off` or 0 sets no limit. The two budgets are also read from {STUB_VAR} and
+{IDLE_VAR}; a flag wins over its variable.
 
 Exit status: 0 if every input gave back an image, 1 if any did not, 2 on a
-usage or I/O error.";
+usage or I/O error."
+    )
+}
 
 struct Opts {
     files: Vec<PathBuf>,
@@ -42,7 +61,44 @@ struct Opts {
     dir: Option<PathBuf>,
     report_only: bool,
     trace: bool,
-    ticks: u64,
+    stub_steps: u64,
+    idle_steps: u64,
+}
+
+/// A step count read as the scanner's flags and variables are: a number or
+/// `off` in any case, and `0` is no limit as well. `shown` names the flag or
+/// variable in an error. The scanner's parsers are private to crates that
+/// depend on this one, so this one is written again.
+fn parse_steps(shown: &str, value: &str) -> Result<u64, String> {
+    if value.eq_ignore_ascii_case("off") {
+        return Ok(u64::MAX);
+    }
+    match value.parse::<u64>() {
+        Ok(0) => Ok(u64::MAX),
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!(
+            "{shown}: expected a number or `off`, got `{value}`"
+        )),
+    }
+}
+
+/// The value that follows a step-count flag.
+fn step_flag(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<u64, String> {
+    let value = args
+        .next()
+        .ok_or_else(|| format!("{flag} needs a number or `off`"))?;
+    parse_steps(flag, &value.to_string_lossy())
+}
+
+/// A budget, as the scanner resolves its own: the flag if it was given, else the
+/// variable if it is set (an empty one is read, and refused), else `default`.
+/// A variable is not read at all when its flag is there.
+fn step_budget(flag: Option<u64>, var: &str, default: u64) -> Result<u64, String> {
+    match (flag, std::env::var_os(var)) {
+        (Some(n), _) => Ok(n),
+        (None, Some(value)) => parse_steps(var, &value.to_string_lossy()),
+        (None, None) => Ok(default),
+    }
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -52,11 +108,15 @@ fn parse_args() -> Result<Opts, String> {
         dir: None,
         report_only: false,
         trace: false,
-        ticks: 120_000_000,
+        stub_steps: DEFAULT_MAX_STUB_STEPS,
+        idle_steps: DEFAULT_MAX_IDLE_STEPS,
     };
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
+    let (mut stub_flag, mut idle_flag) = (None, None);
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        // Flags are read as text; a path keeps its bytes.
+        let a = arg.to_string_lossy();
+        match a.as_ref() {
             "-h" | "--help" => return Err(String::new()),
             "-V" | "--version" => {
                 println!("exav-pe-emu {}", env!("CARGO_PKG_VERSION"));
@@ -66,17 +126,16 @@ fn parse_args() -> Result<Opts, String> {
             "-d" | "--dir" => o.dir = Some(args.next().ok_or("-d needs a path")?.into()),
             "--report-only" => o.report_only = true,
             "--trace" => o.trace = true,
-            "--ticks" => {
-                o.ticks = args
-                    .next()
-                    .ok_or("--ticks needs a number")?
-                    .parse()
-                    .map_err(|_| "--ticks needs a number")?
+            "--max-pe-stub-steps" => {
+                stub_flag = Some(step_flag(&mut args, "--max-pe-stub-steps")?);
+            }
+            "--max-pe-idle-steps" => {
+                idle_flag = Some(step_flag(&mut args, "--max-pe-idle-steps")?);
             }
             other if other.starts_with('-') && other.len() > 1 => {
                 return Err(format!("unknown option {other}"));
             }
-            other => o.files.push(other.into()),
+            _ => o.files.push(arg.clone().into()),
         }
     }
     if o.files.is_empty() {
@@ -85,6 +144,8 @@ fn parse_args() -> Result<Opts, String> {
     if o.output.is_some() && o.files.len() > 1 {
         return Err("-o takes a single input; use -d for several".to_string());
     }
+    o.stub_steps = step_budget(stub_flag, STUB_VAR, DEFAULT_MAX_STUB_STEPS)?;
+    o.idle_steps = step_budget(idle_flag, IDLE_VAR, DEFAULT_MAX_IDLE_STEPS)?;
     Ok(o)
 }
 
@@ -95,7 +156,7 @@ fn main() -> ExitCode {
             if !msg.is_empty() {
                 eprintln!("exav-pe-emu: {msg}\n");
             }
-            eprintln!("{USAGE}");
+            eprintln!("{}", usage());
             return if msg.is_empty() {
                 ExitCode::SUCCESS
             } else {
@@ -111,7 +172,8 @@ fn main() -> ExitCode {
     }
 
     let limits = EmuLimits {
-        max_ticks: opts.ticks,
+        max_ticks: opts.stub_steps,
+        max_idle_ticks: opts.idle_steps,
         trace: opts.trace,
         ..Default::default()
     };

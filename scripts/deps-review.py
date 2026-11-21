@@ -8,12 +8,24 @@
 
 The process around it, and what each flag means, is in docs/DEPENDENCIES.md
 ("Lifecycle"). The hand-kept inputs are docs/dependencies.toml (vendored code,
-pins, patches). Output is Markdown on stdout; nothing in the tree is changed.
-Needs cargo, and network access for crates.io, GitHub and PyPI unless
---offline.
+pins, patches, feature switches). Output is Markdown on stdout; nothing in the
+tree is changed. Needs cargo, and network access for crates.io, GitHub and PyPI
+unless --offline.
+
+The `unsafe` totals count the `unsafe` tokens of each crate, read with the Rust
+lexer of scripts/rustlex.py that scripts/stats.py counts with (comments and
+strings do not count; tests, benches, examples and code compiled for tests only
+are left out), so code behind a feature that exav leaves off still counts. The
+`[[switch]]` entries record that code (the feature, off or on, and its tokens,
+for one version of the crate); the totals are printed again without it, for each
+feature that `cargo tree` shows as recorded in the build as the release workflow
+makes it. An entry whose feature is not as recorded in a build (another crate
+turned it on or off), or whose crate is locked at another version than the one
+counted, is flagged and takes nothing off.
 """
 
 import argparse
+import functools
 import json
 import re
 import subprocess
@@ -24,6 +36,11 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+# `python3 -I` leaves the script's directory out of the path: add it last, so that
+# only rustlex is found there.
+sys.path.append(str(Path(__file__).resolve().parent))
+from rustlex import RustFile, count_rust, crate_sources, dependency_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "docs" / "dependencies.toml"
@@ -41,7 +58,7 @@ WORKSPACES = {
 
 # A crate whose newest release is older than this is reported as stale.
 STALE_DAYS = 730
-# Shipped crates with at least this many `unsafe` keywords are listed.
+# Shipped crates with at least this many `unsafe` tokens are listed.
 UNSAFE_LIST_MIN = 1
 UNSAFE_TOP = 30
 
@@ -135,11 +152,15 @@ class Graph:
         return (self.normal - seen) - self.macros
 
     def external(self, ids):
-        return [self.pkgs[i] for i in ids if i not in self.members and self.pkgs[i]["source"]]
+        """Registry packages of `ids`, by name and version (`ids` is a set: its
+        order changes from one run to the next)."""
+        found = [self.pkgs[i] for i in ids if i not in self.members and self.pkgs[i]["source"]]
+        return sorted(found, key=lambda p: (p["name"], p["version"]))
 
     def local(self, ids):
-        """Path packages outside the workspace (vendored patches)."""
-        return [self.pkgs[i] for i in ids if i not in self.members and not self.pkgs[i]["source"]]
+        """Path packages outside the workspace (vendored patches), by name and version."""
+        found = [self.pkgs[i] for i in ids if i not in self.members and not self.pkgs[i]["source"]]
+        return sorted(found, key=lambda p: (p["name"], p["version"]))
 
     def role(self, pid):
         if pid in self.normal:
@@ -155,38 +176,205 @@ class Graph:
 
 # ---------------------------------------------------------------- unsafe
 
-_BLOCK = re.compile(r"/\*.*?\*/", re.S)
-_LINE = re.compile(r"//.*$", re.M)
-_UNSAFE = re.compile(r"\bunsafe\b")
-_FORBID = re.compile(r"#!\[(forbid|deny)\(\s*unsafe_code\s*\)\]")
-_GATED = re.compile(r"#!\[cfg_attr\(([^\]]*?),\s*(?:forbid|deny)\(\s*unsafe_code\s*\)\s*\)\]", re.S)
+def by_unsafe(counted):
+    """(count, package) pairs, most `unsafe` first, equal counts by name and version."""
+    return sorted(counted, key=lambda t: (-t[0], t[1]["name"], t[1]["version"]))
+
+
+def cfg_text(toks):
+    """A cfg predicate written back from its tokens: `not(feature = "x")`."""
+    return "".join({"=": " = ", ",": ", "}.get(t, t) for t in toks).replace(", )", ",)").strip()
+
+
+def forbids(inner):
+    """How the inner attributes of a crate root (token lists) forbid
+    `unsafe_code`: "forbid", "deny", "forbid when <cfg>" for a crate that forbids
+    it only under a condition (its SIMD feature off), or ""."""
+    for attr in inner:
+        if attr[0:1] in (["forbid"], ["deny"]) and attr[1:] == ["(", "unsafe_code", ")"]:
+            return attr[0]
+    for attr in inner:
+        if (attr[:2] == ["cfg_attr", "("] and attr[-6:-5] == [","] and attr[-5] in ("forbid", "deny")
+                and attr[-4:] == ["(", "unsafe_code", ")", ")"]):
+            return "forbid when " + cfg_text(attr[2:-6])
+    return ""
+
+
+def count_unsafe(files):
+    """(`unsafe` in a crate, how it is forbidden): `files` is {<crate>-<version>/<path>:
+    text}, as rustlex.crate_sources gives it.
+
+    The count is scripts/stats.py's (rustlex.count_rust): the tokens of what a
+    build can link, with no tests, benches, examples or build script and no code
+    compiled for tests only, and what the `unsafe_code` lint flags without the
+    keyword in edition 2021 code (`#[no_mangle]`, `#[export_name]`,
+    `#[link_section]`, `global_asm!`). A plain `extern` block is not counted:
+    calling what it declares needs `unsafe`. When the crate forbids
+    `unsafe_code` only under a condition, the count is code that may not be
+    compiled in.
+    """
+    n = count_rust(files, dependency_group)[1].get("dependencies", 0)
+    note = ""
+    for path, text in files.items():
+        if path.split("/", 1)[1] in ("src/lib.rs", "src/main.rs"):
+            # A module can allow what `deny` refuses, not what `forbid` does.
+            found = forbids(RustFile(text).inner)
+            if found and (not note or not found.startswith("forbid when")):
+                note = found
+    return n, note
+
+
+@functools.cache
+def _unsafe_in(directory, name, version):
+    return count_unsafe(crate_sources(name, version, directory))
 
 
 def unsafe_uses(pkg):
-    """(count of the `unsafe` keyword in src/ with comments stripped, how it is forbidden).
+    """count_unsafe of a package of `cargo metadata`."""
+    return _unsafe_in(str(Path(pkg["manifest_path"]).parent), pkg["name"], pkg["version"])
 
-    The second is "", "forbid", "deny", or "forbid when <cfg>" for a crate that forbids
-    it only under a condition (its SIMD feature off): then the count is code
-    that may not be compiled in.
-    """
-    src = Path(pkg["manifest_path"]).parent / "src"
-    n, note = 0, ""
-    if not src.is_dir():
-        return 0, ""
-    for f in src.rglob("*.rs"):
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
+
+# ---------------------------------------------------------------- switches
+
+# The binaries the release workflow builds (.github/workflows/release.yml), each
+# as the cargo arguments that choose its package and features. Features unify
+# inside one build only, so a feature is on or off in each of them.
+RELEASE_BUILDS = {
+    "exav": ["-p", "exav"],
+    "exav-unpack": ["-p", "exav-unpack"],
+    "exav-grep": ["-p", "exav-grep"],
+    "exav-qr": ["-p", "exav-grep"],
+    "exav-pe-emu": ["-p", "exav-pe-emu"],
+    "exav-imagehash": ["-p", "exav-imagehash"],
+}
+
+
+def builds_of(name, modules):
+    """The builds the totals of a workspace are made on, as {label: cargo tree
+    arguments}, and the labels whose union is the default total."""
+    if name == "root":
+        builds, default, every = dict(RELEASE_BUILDS), ["exav"], ["--workspace", "--all-features"]
+    elif name == "viewer":
+        builds = {f: ["--no-default-features", "--features", f] for f in modules}
+        default, every = list(modules), ["--all-features"]
+    else:
+        builds, default, every = {"default": []}, ["default"], ["--all-features"]
+    builds["every feature"] = every
+    return builds, default
+
+
+def parse_tree(text):
+    """{(name, version): features} of the crates a build links, from the output
+    of `cargo tree --prefix none --format "{p}|{f}"` (one line for each crate
+    and set of features: a crate built twice with different features has two)."""
+    linked = {}
+    for line in text.splitlines():
+        pkg, _, feats = line.rpartition("|")
+        if pkg:
+            name, version = pkg.split()[:2]
+            linked.setdefault((name, version.removeprefix("v")), set()).update(
+                set(feats.removesuffix(" (*)").split(",")) - {""})
+    return linked
+
+
+def tree_features(manifest, target, args):
+    """parse_tree of one build. `no-proc-macro` leaves out the proc macros and
+    the copies of crates they build for themselves, which are not linked."""
+    return parse_tree(sh(["cargo", "tree", "--locked", "--manifest-path", manifest, "--target", target,
+                          "-e", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}|{f}"] + args))
+
+
+def lock_versions(manifest):
+    """{crate: [versions]} of the Cargo.lock beside a manifest."""
+    lock = tomllib.loads((ROOT / manifest).with_name("Cargo.lock").read_text())
+    out = {}
+    for p in lock.get("package", []):
+        out.setdefault(p["name"], []).append(p["version"])
+    return out
+
+
+def wanted(s):
+    """[(feature, `unsafe` it holds, must be on)] of a `[[switch]]` entry: the
+    features of its `off` table must be off, those of its `on` table on."""
+    return ([(f, n, False) for f, n in (s.get("off") or {}).items()]
+            + [(f, n, True) for f, n in (s.get("on") or {}).items()])
+
+
+def switch_flags(s, locks):
+    """What is wrong with a `[[switch]]` entry before any build is looked at:
+    a field to record, or a locked version that is not the one counted."""
+    out = []
+    if not s.get("version"):
+        out.append("record `version`: the release the counts were taken on")
+    if not wanted(s):
+        out.append("record `off` or `on`: each feature, with the `unsafe` it holds")
+    found = {w: v[s["crate"]] for w, v in locks.items() if s["crate"] in v}
+    if not found:
+        out.append("in no lock file")
+    for w, versions in found.items():
+        if s.get("version") and s["version"] not in versions:
+            out.append(f"locked {', '.join(versions)} in {w}, counted on {s['version']}")
+    return out
+
+
+def switch_states(switches, linked):
+    """{(crate, version, feature): {build: True when the feature is as the entry
+    wants it}}, for the builds that link the crate at the version its count was
+    taken on."""
+    out = {}
+    for s in switches:
+        key = (s["crate"], s.get("version"))
+        for feature, _, want in wanted(s):
+            for label, feats in linked.items():
+                if key in feats:
+                    out.setdefault((*key, feature), {})[label] = (feature in feats[key]) == want
+    return out
+
+
+def switch_rows(workspace, switches, states, locked):
+    """(table rows, flags) of the entries whose crate is in a workspace, where
+    `locked` is {crate: versions}. A feature that is not as the entry wants it in
+    a build, or a crate locked at another version, is flagged."""
+    rows, flags = [], []
+    for s in switches:
+        if s["crate"] not in locked:
             continue
-        text = _LINE.sub("", _BLOCK.sub("", text))
-        n += len(_UNSAFE.findall(text))
-        if f.name in ("lib.rs", "main.rs"):
-            if m := _FORBID.search(text):
-                # A module can allow what `deny` refuses, not what `forbid` does.
-                note = m.group(1)
-            elif not note and (g := _GATED.search(text)):
-                note = "forbid when " + " ".join(g.group(1).split())
-    return n, note
+        have = sorted(locked[s["crate"]], key=vkey)
+        for feature, n, want in wanted(s):
+            built = states.get((s["crate"], s.get("version"), feature), {})
+            held = [label for label, v in built.items() if v]
+            broken = [label for label, v in built.items() if not v]
+            fl = ""
+            if s.get("version") not in have:
+                fl = f"locked {', '.join(have)}, counted on {s.get('version', '?')}: not taken off"
+            elif broken:
+                fl = f"{'off' if want else 'on'} in {', '.join(broken)}"
+                flags.append(f"`{s['crate']}` `{feature}` should be {'on' if want else 'off'} and is "
+                             f"{'off' if want else 'on'} in {', '.join(broken)} (workspace `{workspace}`)")
+            rows.append((f"`{s['crate']}`", s.get("version", "?"), f"`{feature}` {'on' if want else 'off'}", n,
+                         ", ".join(held) or "-", ", ".join(broken) or "-", f"**{fl}**" if fl else ""))
+    return rows, flags
+
+
+def switch_removed(switches, states, shipped, labels):
+    """(`unsafe` the entries take off a total, one note for each entry). `shipped`
+    holds the (name, version) of the crates the total counts. A feature counts
+    when it is as the entry wants it in every build of `labels` that links the
+    crate."""
+    removed, notes = 0, []
+    for s in switches:
+        key = (s["crate"], s.get("version"))
+        if key not in shipped:
+            continue
+        n = 0
+        for feature, count, _ in wanted(s):
+            seen = [v for v in (states.get((*key, feature), {}).get(label) for label in labels) if v is not None]
+            if seen and all(seen):
+                n += count
+        if n:
+            removed += n
+            notes.append(f"`{s['crate']}` -{n}")
+    return removed, notes
 
 
 # ---------------------------------------------------------------- registries
@@ -391,7 +579,7 @@ def age(d):
     return f"{days / 365:.1f}y" if days >= 365 else f"{days}d"
 
 
-def report_register(net, reg):
+def report_register(net, reg, flags):
     print("## Register\n")
     manifests = manifest_files()
     pins = declared_pins(manifests)
@@ -438,13 +626,28 @@ def report_register(net, reg):
         rows.append((f"`{v['path']}`", v["upstream"], ours, up or "not tracked", v["kind"], flag))
     print(table(["where", "upstream", "vendored", "upstream now", "kind", "flag"], rows))
 
+    print("### Switches (`[[switch]]`)\n")
+    locks = {w: lock_versions(m) for w, (m, _) in WORKSPACES.items()}
+    rows = []
+    for s in reg.get("switch", []):
+        locked = "; ".join(f"{w} {', '.join(v[s['crate']])}" for w, v in locks.items() if s["crate"] in v)
+        fl = switch_flags(s, locks)
+        flags += [f"`{s['crate']}`: {f}" for f in fl]
+        rows.append((f"`{s['crate']}`", s.get("version", "?"), locked or "-",
+                     ", ".join(f"`{f}` {'on' if want else 'off'}: {n}" for f, n, want in wanted(s)) or "?",
+                     "**" + "; ".join(fl) + "**" if fl else ""))
+    print(table(["crate", "counted on", "locked", "feature and the `unsafe` it holds", "flag"], rows))
 
-def report_workspace(name, manifest, platform, net):
+
+def report_workspace(name, manifest, platform, net, reg, flags):
     print(f"## Workspace `{name}`\n")
     msrv = msrv_of("Cargo.toml")
     g_def = Graph(manifest, False, platform)
     g_all = Graph(manifest, True, platform)
     ext_all = g_all.external(g_all.any)
+    modules = []
+    if name == "viewer":
+        modules = [f for f in tomllib.loads((ROOT / manifest).read_text())["features"] if f != "default"]
     if manifest == "Cargo.toml":
         # What `cargo build -p exav` links: the members' features do not unify.
         out = sh(["cargo", "tree", "--locked", "-p", "exav", "-e", "normal", "--prefix", "none",
@@ -455,9 +658,8 @@ def report_workspace(name, manifest, platform, net):
     elif name == "viewer":
         # One wasm module per feature: what ships is their union, and each
         # module carries only its own crates.
-        features = [f for f in tomllib.loads((ROOT / manifest).read_text())["features"] if f != "default"]
         per_module, union = [], set()
-        for f in features:
+        for f in modules:
             g = Graph(manifest, [f], platform)
             keys = {(p["name"], p["version"]) for p in g.external(g.normal)}
             per_module.append((f, keys))
@@ -489,9 +691,29 @@ def report_workspace(name, manifest, platform, net):
         if g_all.role(p["id"]) == "shipped":
             shipped_names.setdefault(p["name"], []).append(p["version"])
     twice = sum(1 for v in shipped_names.values() if len(v) > 1)
+
+    # The switches: what each build links is read from cargo, only when a crate
+    # of the register is in the workspace at all.
+    switches = reg.get("switch", [])
+    names = {p["name"] for p in ext_all}
+    builds, default_labels = builds_of(name, modules)
+    linked = {}
+    if any(s["crate"] in names for s in switches):
+        target = host_triple() if platform == "host" else platform
+        linked = {label: tree_features(manifest, target, args) for label, args in builds.items()}
+    states = switch_states(switches, linked)
+    in_default = {(g_all.pkgs[i]["name"], g_all.pkgs[i]["version"]) for i in default_ids}
+    in_all = {(p["name"], p["version"]) for p in ext_all if g_all.role(p["id"]) == "shipped"}
+    cut_default, notes_default = switch_removed(switches, states, in_default, default_labels)
+    cut_all, notes_all = switch_removed(switches, states, in_all, ["every feature"])
+    default_after, all_after = default_unsafe - cut_default, all_unsafe - cut_all
+
+    def after(n, notes):
+        return f"{n} after the switches" + (f" ({', '.join(notes)})" if notes else "")
+
     print(f"- Shipped for `{platform}` with default features: {len(default_ids)} crates, "
-          f"{default_unsafe} `unsafe` keywords in them; every feature on: "
-          f"{sum(len(v) for v in shipped_names.values())} crates, {all_unsafe}; "
+          f"{default_unsafe} `unsafe` tokens in them, {after(default_after, notes_default)}; every feature on: "
+          f"{sum(len(v) for v in shipped_names.values())} crates, {all_unsafe}, {after(all_after, notes_all)}; "
           f"{twice} crates at two versions.")
     local = [p for p in g_all.local(g_all.any) if "/vendor/" in p["manifest_path"]]
     if local:
@@ -502,6 +724,17 @@ def report_workspace(name, manifest, platform, net):
         print("### Per wasm module\n")
         print(table(["module", "crates", "unsafe"],
                     [(f"`{f}`", len(k), sum(by_key.get(x, 0) for x in k)) for f, k in per_module]))
+
+    print("### Switches\n")
+    print("The `[[switch]]` features of the register, in each build of this workspace that links the crate "
+          "(`cargo tree -e normal,no-proc-macro`). A feature that is as the entry wants it takes its "
+          "`unsafe` off the totals above; the tables below count every crate whole.\n")
+    locked = {}
+    for p in ext_all:
+        locked.setdefault(p["name"], []).append(p["version"])
+    rows, found = switch_rows(name, switches, states, locked)
+    flags += found
+    print(table(["crate", "counted on", "feature", "`unsafe`", "as wanted in", "not in", "flag"], rows))
 
     # The name a crate is used by is its library target's, not its package's.
     lib_name = {}
@@ -572,13 +805,12 @@ def report_workspace(name, manifest, platform, net):
     print("`alone`: crates that leave the shipped tree with it, and the `unsafe` in them.\n")
     print(table(["crate", "req", "locked", "latest", "age", "rel/yr", "unsafe", "alone", "license", "declared by"], rows))
 
-    stats = {"crates": len(default_ids), "unsafe": default_unsafe,
+    stats = {"crates": len(default_ids), "unsafe": default_unsafe, "unsafe_after": default_after,
              "crates_all": sum(len(v) for v in shipped_names.values()), "unsafe_all": all_unsafe,
-             "twice": twice}
+             "unsafe_all_after": all_after, "twice": twice}
 
     print("### Most `unsafe` in the shipped tree\n")
-    top = sorted(((unsafe[p["id"]][0], p) for p in ext_all if g_all.role(p["id"]) == "shipped"),
-                 key=lambda t: -t[0])
+    top = by_unsafe((unsafe[p["id"]][0], p) for p in ext_all if g_all.role(p["id"]) == "shipped")
     rows = []
     for u, p in top[:UNSAFE_TOP]:
         if u < UNSAFE_LIST_MIN:
@@ -602,12 +834,13 @@ def main():
     reg = load_register()
     print(f"# Dependency review, {NOW:%Y-%m-%d}\n")
     last = {r["workspace"]: r for r in reg.get("review", [])}
+    flags = []
     if args.only in (None, "register"):
-        report_register(net, reg)
+        report_register(net, reg, flags)
     records = []
     for name, (manifest, platform) in WORKSPACES.items():
         if args.only in (None, name):
-            stats = report_workspace(name, manifest, platform, net)
+            stats = report_workspace(name, manifest, platform, net, reg, flags)
             before = last.get(name)
             print("### Against the last review\n")
             if before:
@@ -616,6 +849,8 @@ def main():
             else:
                 print("_no `[[review]]` entry for this workspace yet_\n")
             records.append((name, stats))
+    print("## Flagged switches\n")
+    print("\n".join(f"- {f}" for f in flags) + "\n" if flags else "_none_\n")
     if records and args.only != "register":
         version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         print("## To record in docs/dependencies.toml at the end of the late pass\n")

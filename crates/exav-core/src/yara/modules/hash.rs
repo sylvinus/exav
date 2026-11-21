@@ -12,7 +12,9 @@ use sha1::Sha1;
 use sha2::Sha256;
 
 use super::FuncId;
+use super::ranges::Ranges;
 use crate::byte_source::ByteSource;
+use crate::hashes::Digests;
 use crate::yara::ir::Value;
 
 /// The `hash` module exposes only functions, so its root is an empty struct.
@@ -20,33 +22,48 @@ pub(crate) fn root() -> Value {
     Value::Struct(Rc::new(HashMap::new()))
 }
 
-pub(crate) fn call(func: FuncId, data: &dyn ByteSource, args: &[Value]) -> Option<Value> {
+pub(crate) fn call(
+    func: FuncId,
+    data: &dyn ByteSource,
+    args: &[Value],
+    ranges: &Ranges,
+) -> Option<Value> {
     use FuncId::*;
     match func {
-        HashMd5Data => hex_over_range::<Md5>(data, args).map(Value::Str),
+        HashMd5Data => {
+            hex_over_range::<Md5>(func, data, args, ranges, |d| d.md5.as_ref().map(|d| &d[..]))
+        }
         HashMd5Str => Some(Value::Str(hex::<Md5>(args[0].as_bytes()?))),
-        HashSha1Data => hex_over_range::<Sha1>(data, args).map(Value::Str),
+        HashSha1Data => hex_over_range::<Sha1>(func, data, args, ranges, |d| {
+            d.sha1.as_ref().map(|d| &d[..])
+        }),
         HashSha1Str => Some(Value::Str(hex::<Sha1>(args[0].as_bytes()?))),
-        HashSha256Data => hex_over_range::<Sha256>(data, args).map(Value::Str),
+        HashSha256Data => hex_over_range::<Sha256>(func, data, args, ranges, |d| {
+            d.sha256.as_ref().map(|d| &d[..])
+        }),
         HashSha256Str => Some(Value::Str(hex::<Sha256>(args[0].as_bytes()?))),
         HashCrc32Data => {
             let (start, end) = range(data, args)?;
-            let mut h = crc32fast::Hasher::new();
-            data.chunks(start, end, &mut |_, c| {
-                h.update(c);
-                true
-            });
-            Some(Value::Int(h.finalize() as i64))
+            ranges.kept((func, start, end, 0), || {
+                let mut h = crc32fast::Hasher::new();
+                data.chunks(start, end, &mut |_, c| {
+                    h.update(c);
+                    true
+                });
+                Some(Value::Int(h.finalize() as i64))
+            })
         }
         HashCrc32Str => Some(Value::Int(crc32fast::hash(args[0].as_bytes()?) as i64)),
         HashChecksum32Data => {
             let (start, end) = range(data, args)?;
-            let mut sum = 0u32;
-            data.chunks(start, end, &mut |_, c| {
-                sum = sum.wrapping_add(checksum32(c));
-                true
-            });
-            Some(Value::Int(sum as i64))
+            ranges.kept((func, start, end, 0), || {
+                let mut sum = 0u32;
+                data.chunks(start, end, &mut |_, c| {
+                    sum = sum.wrapping_add(checksum32(c));
+                    true
+                });
+                Some(Value::Int(sum as i64))
+            })
         }
         HashChecksum32Str => Some(Value::Int(checksum32(args[0].as_bytes()?) as i64)),
         _ => unreachable!("non-hash FuncId dispatched to hash::call"),
@@ -64,14 +81,35 @@ fn range(data: &dyn ByteSource, args: &[Value]) -> Option<(usize, usize)> {
     (start <= end && end <= data.len()).then_some((start, end))
 }
 
-fn hex_over_range<D: Digest>(data: &dyn ByteSource, args: &[Value]) -> Option<Vec<u8>> {
+/// The digest of a range, in hex: the one the read of the object made when
+/// the range is all of it (`whole` takes it out of the digests), else worked
+/// out.
+fn hex_over_range<D: Digest>(
+    func: FuncId,
+    data: &dyn ByteSource,
+    args: &[Value],
+    ranges: &Ranges,
+    whole: fn(&Digests) -> Option<&[u8]>,
+) -> Option<Value> {
     let (start, end) = range(data, args)?;
-    let mut d = D::new();
-    data.chunks(start, end, &mut |_, c| {
-        d.update(c);
-        true
-    });
-    Some(crate::hexsig::encode_hex(&d.finalize()).into_bytes())
+    ranges.kept((func, start, end, 0), || {
+        let read = ranges
+            .digests()
+            .filter(|_| (start, end) == (0, data.len()))
+            .and_then(whole);
+        let hex = match read {
+            Some(d) => crate::hexsig::encode_hex(d),
+            None => {
+                let mut d = D::new();
+                data.chunks(start, end, &mut |_, c| {
+                    d.update(c);
+                    true
+                });
+                crate::hexsig::encode_hex(&d.finalize())
+            }
+        };
+        Some(Value::Str(hex.into_bytes()))
+    })
 }
 
 /// One-shot digest of `data` with `D`, lowercase-hex-encoded (as YARA returns
@@ -182,7 +220,7 @@ mod tests {
     #[test]
     fn a_range_read_in_chunks_hashes_as_the_slice_does() {
         use super::super::FuncId::*;
-        use super::{Value, call};
+        use super::{Ranges, Value, call};
         use crate::byte_source::{BlockCache, CHUNK};
 
         let h: Vec<u8> = (0..3 * CHUNK + 5).map(|i| (i * 31 % 251) as u8).collect();
@@ -203,8 +241,8 @@ mod tests {
                 HashCrc32Data,
                 HashChecksum32Data,
             ] {
-                let want = format!("{:?}", call(func, &h, &args));
-                let got = format!("{:?}", call(func, &cache, &args));
+                let want = format!("{:?}", call(func, &h, &args, &Ranges::default()));
+                let got = format!("{:?}", call(func, &cache, &args, &Ranges::default()));
                 assert_eq!(want, got, "{func:?} over {off}+{len}");
             }
         }

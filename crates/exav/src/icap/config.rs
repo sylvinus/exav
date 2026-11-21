@@ -8,6 +8,9 @@ pub(super) const DEFAULT_PORT: u16 = 1344;
 
 use crate::endpoint::InfectionHeader;
 
+/// Default of `?queue-secs=`: how long a request waits for a scan worker.
+pub(super) const DEFAULT_QUEUE: Duration = Duration::from_secs(30);
+
 /// Everything an operator can tune about the ICAP listener.
 ///
 /// The column on the right of each field names the `c-icap.conf` /
@@ -36,6 +39,10 @@ pub(crate) struct IcapConfig {
     /// Concurrent connections accepted, and the value advertised as
     /// `Max-Connections`. c-icap `MaxServers` x `ThreadsPerChild`.
     pub max_connections: usize,
+    /// How long a request waits for a scan worker when every one is busy,
+    /// before it is answered `503`; `None` for as long as it takes. Read only
+    /// under the worker pool, where the scans are the workers'.
+    pub queue: Option<Duration>,
     /// Seconds a client may cache the `OPTIONS` answer (`Options-TTL`). `None`
     /// leaves the header out, which RFC 3507 reads as never expiring.
     pub options_ttl: Option<u32>,
@@ -102,6 +109,7 @@ impl Default for IcapConfig {
             preview_size: Some(4096),
             transfer_preview: true,
             max_connections: 100,
+            queue: Some(DEFAULT_QUEUE),
             options_ttl: Some(3600),
             keepalive_requests: 100,
             idle_timeout: Duration::from_secs(600),

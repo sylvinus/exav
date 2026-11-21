@@ -26,6 +26,8 @@ pub enum DeriveKind {
     Base64Runs,
     /// The `data:` assets and base64 element bodies of a markup document.
     MarkupAssets,
+    /// The Script Encoder scripts of a text, wherever they lie.
+    ScriptBlobs,
 }
 
 /// What a derived child is made of.
@@ -68,7 +70,7 @@ impl<'a> DerivedChild<'a> {
 /// The children found, in the order they are entered.
 pub struct Derived<'a> {
     pub children: Vec<DerivedChild<'a>>,
-    /// More were there than the kind returns.
+    /// More were there than the kind returns, or one too large to decode.
     pub capped: bool,
 }
 
@@ -111,32 +113,49 @@ pub fn derive<'a>(src: &'a dyn ByteSource, kind: DeriveKind, limits: &Limits) ->
             None => Derived::none(),
         },
         #[cfg(feature = "base64scan")]
-        DeriveKind::Base64Runs => payloads(
+        DeriveKind::Base64Runs => from_found(
+            kind,
             crate::base64_payloads_capped(
                 src,
                 limits.max_buffer_bytes,
                 limits.max_base64_payloads,
                 limits.max_base64_runs,
             ),
-            EncodedKind::Base64Run,
-            "base64-payload",
         ),
         #[cfg(feature = "base64scan")]
-        DeriveKind::MarkupAssets => payloads(
+        DeriveKind::MarkupAssets => from_found(
+            kind,
             crate::markup_embedded_payloads_capped(
                 src,
                 limits.max_buffer_bytes,
                 limits.max_page_assets,
             ),
-            EncodedKind::MarkupAsset,
-            "embedded-asset",
+        ),
+        #[cfg(feature = "base64scan")]
+        DeriveKind::ScriptBlobs => from_found(
+            kind,
+            crate::script_blobs_capped(src, limits.max_buffer_bytes, limits.max_page_assets),
         ),
         // Without the `base64scan` feature nothing is decoded out of a text.
         #[cfg(not(feature = "base64scan"))]
-        DeriveKind::Base64Runs | DeriveKind::MarkupAssets => {
+        DeriveKind::Base64Runs | DeriveKind::MarkupAssets | DeriveKind::ScriptBlobs => {
             let _ = limits;
             Derived::none()
         }
+    }
+}
+
+/// What [`derive`] makes of `kind` from the payloads a search of the text
+/// found and whether it stopped at its limit: for a search made as the text
+/// went by with another ([`crate::payload_scan`]). Empty for a kind that is
+/// not a payload of a text.
+#[cfg(feature = "base64scan")]
+pub fn from_found<'a>(kind: DeriveKind, found: (Vec<Vec<u8>>, bool)) -> Derived<'a> {
+    match kind {
+        DeriveKind::Base64Runs => payloads(found, EncodedKind::Base64Run, "base64-payload"),
+        DeriveKind::MarkupAssets => payloads(found, EncodedKind::MarkupAsset, "embedded-asset"),
+        DeriveKind::ScriptBlobs => payloads(found, EncodedKind::ScriptBlob, "screnc-decoded"),
+        DeriveKind::AppendedZip | DeriveKind::AlsoReadsAs(_) => Derived::none(),
     }
 }
 

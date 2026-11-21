@@ -840,6 +840,37 @@ fn a_virtual_volume_over_the_limit_that_is_no_filesystem_is_reported() {
     assert!(r.unsupported.is_some() && r.data.is_empty(), "{r:?}");
 }
 
+/// A volume over the limit that starts with a partition table is walked
+/// through that table, in a raw disk and in a virtual one.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_partition_table_inside_a_partition_is_walked() {
+    let mut inner = vec![0u8; 2 * MIB as usize];
+    for (at, bytes) in mbr_disk(MIB, gunzipped_fat(), 0x01) {
+        inner[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
+    }
+    let outer = mbr_disk(60 * GIB, inner.clone(), 0x83);
+    let disk = SparseDisk {
+        len: (64 * GIB) as usize,
+        pieces: outer.clone(),
+    };
+    let (e, end) = walked_src(Format::Partition, &disk, limits(64 * KIB));
+    end.unwrap();
+    unreported(&e);
+    let p = named(&e, "mbr-part-1/mbr-part-1/sub/p.zip");
+    assert_eq!(sha256_hex(&p.data), FAT_PAYLOAD);
+
+    let blob = qcow2(64 * GIB, 16, &outer, Packing::Stored);
+    let (e, end) = walked(Format::Qcow2, &blob, limits(64 * KIB));
+    end.unwrap();
+    unreported(&e);
+    let p = named(&e, "mbr-part-1/mbr-part-1/sub/p.zip");
+    assert_eq!(sha256_hex(&p.data), FAT_PAYLOAD);
+    let boot = named(&e, "mbr-part-1/<boot-area>");
+    assert_eq!(boot.data.len(), 64 * KIB as usize);
+    assert_eq!(boot.data[510..512], [0x55, 0xAA]);
+}
+
 /// A partition table with no partition in it holds nothing, which is not a
 /// disk that could not be read.
 #[test]

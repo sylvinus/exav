@@ -2,7 +2,7 @@
 //!
 //! For every RAR4-signature sample in `$EXAV_DEBUG_RAR_CORPUS/*.bin` this
 //! parses the RAR4 file blocks, decompresses each unpack29 LZ member through the
-//! crate's `extract_rar`, and compares the output's CRC-32 against the
+//! crate's `unpack29`, and compares the output's CRC-32 against the
 //! FILE_CRC stored in the file header.
 //!
 //! Run with: `cargo run -q -p exav-unpack --features rar5-crc-check --example rar3_check`

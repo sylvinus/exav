@@ -1,8 +1,8 @@
 {
   "name": "@exav/viewer",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "type": "module",
-  "description": "An embeddable file viewer for the browser: PDF, images (TIFF, BMP and more through memory-safe WebAssembly), DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STL, OBJ, PLY and glTF models, video, audio, and what is inside an archive. Each format's engine loads only when a file of that format is opened.",
+  "description": "An embeddable file viewer for the browser: PDF, images (TIFF, BMP and more through memory-safe WebAssembly), DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STL, OBJ, PLY, glTF and 3MF models, video, audio, and what is inside an archive. Each format's engine loads only when a file of that format is opened.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -164,8 +164,10 @@
     "@types/react-dom": "^19.3.0",
     "@types/three": "^0.186.0",
     "esbuild": "0.28.2",
+    "fast-check": "4.10.2",
     "jsdom": "^30.1.3",
-    "pdfjs-dist": "^6.4.299",
+    "pdfjs-dist": "6.4.299",
+    "pdfjs-dist-6.5": "npm:pdfjs-dist@6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "three": "^0.186.1",

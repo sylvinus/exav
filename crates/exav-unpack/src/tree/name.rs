@@ -78,6 +78,23 @@ pub fn shown_text(text: &str) -> Cow<'_, str> {
     )
 }
 
+/// A path as the bytes the file system stores, for an output that is not
+/// text: the name of a file that is not UTF-8 is written as it is. Where a path
+/// is not bytes (Windows), its text, with U+FFFD for what is not valid.
+#[cfg(unix)]
+pub fn path_bytes(path: &std::path::Path) -> Cow<'_, [u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    Cow::Borrowed(path.as_os_str().as_bytes())
+}
+
+/// A path as the bytes the file system stores, for an output that is not
+/// text: the name of a file that is not UTF-8 is written as it is. Where a path
+/// is not bytes (Windows), its text, with U+FFFD for what is not valid.
+#[cfg(not(unix))]
+pub fn path_bytes(path: &std::path::Path) -> Cow<'_, [u8]> {
+    Cow::Owned(path.display().to_string().into_bytes())
+}
+
 /// A stored name as a reason quotes it: [`Name::shown`].
 pub(crate) fn quoted(raw: &str) -> Cow<'_, str> {
     Name::stored(raw).shown()
@@ -239,6 +256,15 @@ mod tests {
         }
         // What a file system refuses is for a file name: it shows.
         assert_eq!(shown("a<b>:\"|?*c"), "a<b>:\"|?*c");
+    }
+
+    /// The bytes of a file name are kept whatever they are, without a copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"dir/caf\xe9.txt"));
+        assert!(matches!(path_bytes(path), Cow::Borrowed(b) if b == b"dir/caf\xe9.txt"));
     }
 
     #[test]

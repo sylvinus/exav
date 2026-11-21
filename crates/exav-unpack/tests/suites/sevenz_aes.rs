@@ -50,6 +50,7 @@ struct Got {
     streamed: bool,
     encrypted: bool,
     unsupported: Option<&'static str>,
+    reason_kind: Option<exav_unpack::tree::ReasonKind>,
 }
 
 impl std::fmt::Debug for Got {
@@ -116,6 +117,7 @@ fn try_walk(
                 streamed,
                 encrypted: meta.encrypted,
                 unsupported: meta.unsupported,
+                reason_kind: meta.reason_kind,
             });
             None::<()>
         },
@@ -198,6 +200,32 @@ fn a_wrong_or_missing_password_is_reported_for_every_member() {
         got.iter()
             .all(|m| m.unsupported == Some("7z: wrong or missing password"))
     );
+}
+
+/// A folder or a header whose passwords were not all tried because the scan
+/// spent its bound on key derivations says so, and names the flag.
+#[test]
+fn passwords_not_all_tried_for_the_bound_on_derivations_are_said() {
+    let mut l = limits(64 * 1024);
+    l.max_kdf_rounds = 1;
+    for name in ["aes_solid_crc.7z", "aes_big_mhe.7z"] {
+        let blob = fixture(name);
+        let got = try_walk(&blob.as_slice(), &["hunter2"], l.clone()).unwrap();
+        assert!(!got.is_empty(), "{name}");
+        for m in &got {
+            assert!(m.encrypted && m.data.is_empty(), "{name}: {m:?}");
+            assert!(
+                m.unsupported
+                    .is_some_and(|w| w.contains("--max-kdf-rounds")),
+                "{name}: {m:?}"
+            );
+            assert_eq!(
+                m.reason_kind,
+                Some(exav_unpack::tree::ReasonKind::KDF_BOUND),
+                "{name}"
+            );
+        }
+    }
 }
 
 const FIRST: &[u8] = b"first member, a line of text that repeats....................\n";

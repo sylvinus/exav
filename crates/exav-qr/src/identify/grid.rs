@@ -56,30 +56,34 @@ impl SkewedGridLocation {
          * the left of this line.
          */
         let h0 = group.0.center;
-        let mut hd = Point {
-            x: group.2.center.x - group.0.center.x,
-            y: group.2.center.y - group.0.center.y,
-        };
+        // Differences of coordinates, in `i64`: two `i32` have no difference
+        // of their own type, and the products below go in `i128`.
+        let mut hd = (
+            i64::from(group.2.center.x) - i64::from(group.0.center.x),
+            i64::from(group.2.center.y) - i64::from(group.0.center.y),
+        );
 
         /* Make sure A-B-C is clockwise */
-        if (group.1.center.x - h0.x) * -hd.y + (group.1.center.y - h0.y) * hd.x > 0 {
+        let side = (i128::from(group.1.center.x) - i128::from(h0.x)) * i128::from(-hd.1)
+            + (i128::from(group.1.center.y) - i128::from(h0.y)) * i128::from(hd.0);
+        if side > 0 {
             mem::swap(&mut group.0, &mut group.2);
-            hd.x = -hd.x;
-            hd.y = -hd.y
+            hd = (-hd.0, -hd.1);
         }
 
         /* Rotate each capstone so that corner 0 is top-left with respect
-         * to the grid.
+         * to the grid. A capstone whose corners make no perspective in the
+         * new order is no capstone of a grid.
          */
-        rotate_capstone(&mut group.0, &h0, &hd);
-        rotate_capstone(&mut group.1, &h0, &hd);
-        rotate_capstone(&mut group.2, &h0, &hd);
+        rotate_capstone(&mut group.0, &h0, hd)?;
+        rotate_capstone(&mut group.1, &h0, hd)?;
+        rotate_capstone(&mut group.2, &h0, hd)?;
 
         /* Check the timing pattern. This doesn't require a perspective
          * transform.
          */
         let grid_size = measure_timing_pattern(img, &group);
-        if img.meter.is_stopped() {
+        if img.meter.is_stopped() || grid_size == 0 {
             return None;
         }
 
@@ -98,7 +102,8 @@ impl SkewedGridLocation {
         if grid_size > 21 {
             /* Try to find the actual location of the alignment pattern. */
             align = find_alignment_pattern(img, align, &group.0, &group.2)?;
-            let score = -hd.y * align.x + hd.x * align.y;
+            let score =
+                i128::from(-hd.1) * i128::from(align.x) + i128::from(hd.0) * i128::from(align.y);
             let finder = LeftMostFinder {
                 line_p: hd,
                 best: align,
@@ -132,7 +137,7 @@ impl SkewedGridLocation {
 /// The returned version can be used to fetch the VersionInfo for the given grid
 /// size.
 fn version_from_grid_size(grid_size: usize) -> usize {
-    (grid_size - 17) / 4
+    grid_size.saturating_sub(17) / 4
 }
 
 /// A Grid that references a bigger image
@@ -182,18 +187,17 @@ where
     Some(jiggle_perspective(img, initial, grid_size))
 }
 
-fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: &Point) {
-    let (best_idx, _) = cap
-        .corners
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, a)| (a.x - h0.x) * (-hd.y) + (a.y - h0.y) * hd.x)
-        .expect("corners cannot be empty");
+/// `None` when the corners, in their new order, make no perspective.
+fn rotate_capstone(cap: &mut CapStone, h0: &Point, hd: (i64, i64)) -> Option<()> {
+    let (best_idx, _) = cap.corners.iter().enumerate().min_by_key(|(_, a)| {
+        (i128::from(a.x) - i128::from(h0.x)) * i128::from(-hd.1)
+            + (i128::from(a.y) - i128::from(h0.y)) * i128::from(hd.0)
+    })?;
 
     /* Rotate the capstone */
     cap.corners.rotate_left(best_idx);
-    cap.c = geometry::Perspective::create(&cap.corners, 7.0, 7.0)
-        .expect("rotated perspective can't fail");
+    cap.c = geometry::Perspective::create(&cap.corners, 7.0, 7.0)?;
+    Some(())
 }
 
 //* Try the measure the timing pattern for a given QR code. This does
@@ -224,8 +228,11 @@ where
         return 0;
     }
 
-    /* Choose the nearest allowable grid size */
-    assert!(scan >= 1);
+    /* Choose the nearest allowable grid size. No color change along either
+     * line is no timing pattern. */
+    if scan < 1 {
+        return 0;
+    }
     let size = scan + 13;
     let ver = (size as f64 - 15.0).floor() as usize / 4;
     ver * 4 + 17
@@ -269,18 +276,19 @@ where
     let a = c0.c.map(u, v + 1.0);
     let (u, v) = c2.c.unmap(&align_seed);
     let c = c2.c.map(u + 1.0, v);
-    let size_estimate = ((a.x - align_seed.x) * -(c.y - align_seed.y)
-        + (a.y - align_seed.y) * (c.x - align_seed.x))
-        .unsigned_abs() as usize;
+    let (seed_x, seed_y) = (i128::from(align_seed.x), i128::from(align_seed.y));
+    let area = (i128::from(a.x) - seed_x) * -(i128::from(c.y) - seed_y)
+        + (i128::from(a.y) - seed_y) * (i128::from(c.x) - seed_x);
+    let size_estimate = usize::try_from(area.unsigned_abs()).unwrap_or(usize::MAX);
 
     /* Spiral outwards from the estimate point until we find something
      * roughly the right size. Don't look too far from the estimate
      * point.
      */
     let mut dir = 0;
-    let mut step_size = 1;
+    let mut step_size: usize = 1;
 
-    while step_size * step_size < size_estimate * 100 {
+    while step_size.saturating_mul(step_size) < size_estimate.saturating_mul(100) {
         const DX_MAP: [i32; 4] = [1, 0, -1, 0];
         const DY_MAP: [i32; 4] = [0, -1, 0, 1];
         for _pass in 0..step_size {
@@ -299,13 +307,13 @@ where
                 };
 
                 // Matches expected size of alignment pattern
-                if count >= size_estimate / 2 && count <= size_estimate * 2 {
+                if count >= size_estimate / 2 && count <= size_estimate.saturating_mul(2) {
                     return Some(align_seed);
                 }
             }
 
-            align_seed.x += DX_MAP[dir];
-            align_seed.y += DY_MAP[dir];
+            align_seed.x = align_seed.x.saturating_add(DX_MAP[dir]);
+            align_seed.y = align_seed.y.saturating_add(DY_MAP[dir]);
         }
 
         // Cycle directions
@@ -318,15 +326,16 @@ where
 }
 
 struct LeftMostFinder {
-    line_p: Point,
+    line_p: (i64, i64),
     best: Point,
-    score: i32,
+    score: i128,
 }
 
 impl AreaFiller for LeftMostFinder {
     fn update(&mut self, row: Row) {
-        let left_d = -self.line_p.y * (row.left as i32) + self.line_p.x * row.y as i32;
-        let right_d = -self.line_p.y * (row.right as i32) + self.line_p.x * row.y as i32;
+        let (px, py) = (i128::from(self.line_p.0), i128::from(self.line_p.1));
+        let left_d = -py * (row.left as i128) + px * row.y as i128;
+        let right_d = -py * (row.right as i128) + px * row.y as i128;
 
         if left_d < self.score {
             self.score = left_d;
@@ -507,4 +516,86 @@ where
     fitness_cell(img, perspective, x + 3, y + 3) + fitness_ring(img, perspective, x + 3, y + 3, 1)
         - fitness_ring(img, perspective, x + 3, y + 3, 2)
         + fitness_ring(img, perspective, x + 3, y + 3, 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A capstone at `at` whose perspective is the identity.
+    fn capstone(at: Point, corners: [Point; 4]) -> CapStone {
+        CapStone {
+            corners,
+            center: at,
+            c: geometry::Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+        }
+    }
+
+    fn square(x: i32, y: i32) -> [Point; 4] {
+        [
+            Point { x, y },
+            Point { x: x + 7, y },
+            Point { x: x + 7, y: y + 7 },
+            Point { x, y: y + 7 },
+        ]
+    }
+
+    #[test]
+    fn a_timing_pattern_without_a_change_of_color_is_no_grid() {
+        let img = PreparedImage::prepare_from_bitmap(30, 30, |_, _| false);
+        let group = CapStoneGroup(
+            capstone(Point { x: 3, y: 3 }, square(0, 0)),
+            capstone(Point { x: 20, y: 3 }, square(17, 0)),
+            capstone(Point { x: 3, y: 20 }, square(0, 17)),
+        );
+        assert_eq!(measure_timing_pattern(&img, &group), 0);
+    }
+
+    #[test]
+    fn a_group_of_capstones_at_the_ends_of_the_range_is_read_without_overflow() {
+        let mut img = PreparedImage::prepare_from_bitmap(30, 30, |_, _| false);
+        let at = |x, y| capstone(Point { x, y }, square(0, 0));
+        let group = CapStoneGroup(at(i32::MIN, i32::MIN), at(0, 0), at(i32::MAX, i32::MAX));
+        assert!(SkewedGridLocation::from_group(&mut img, group).is_none());
+    }
+
+    #[test]
+    fn corners_that_make_no_perspective_when_rotated_are_no_capstone() {
+        let mut cap = capstone(Point { x: 3, y: 3 }, [Point { x: 5, y: 5 }; 4]);
+        assert!(rotate_capstone(&mut cap, &Point { x: 0, y: 0 }, (1, 1)).is_none());
+    }
+
+    #[test]
+    fn the_leftmost_finder_takes_rows_far_from_the_origin() {
+        let mut finder = LeftMostFinder {
+            line_p: (100_000, 100_000),
+            best: Point { x: 0, y: 0 },
+            score: i128::MAX,
+        };
+        finder.update(Row {
+            left: 100_000,
+            right: 100_000,
+            y: 100_000,
+        });
+        assert_eq!(
+            finder.best,
+            Point {
+                x: 100_000,
+                y: 100_000
+            }
+        );
+    }
+
+    #[test]
+    fn the_search_for_an_alignment_pattern_starts_at_the_end_of_the_range() {
+        // The seed is two columns from the end of the plane (a size estimate
+        // of one pixel), and the spiral steps past it.
+        let mut img = PreparedImage::prepare_from_bitmap(30, 30, |_, _| false);
+        let c = capstone(Point { x: 3, y: 3 }, square(0, 0));
+        let seed = Point {
+            x: i32::MAX - 2,
+            y: 10,
+        };
+        assert_eq!(find_alignment_pattern(&mut img, seed, &c, &c), None);
+    }
 }

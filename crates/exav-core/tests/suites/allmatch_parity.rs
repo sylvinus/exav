@@ -16,6 +16,7 @@
 //! This test pins the invariant rather than the one bug.
 
 use exav_core::{ScanOptions, Scanner, analyze, analyze_all, loader};
+use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 use std::io::Write;
 
 /// A macro-stream signature: `Target:2` (OLE2) with a literal body, the exact
@@ -232,9 +233,8 @@ fn zip_with_oversized_member(payload_tail: &[u8]) -> Vec<u8> {
     body.extend_from_slice(payload_tail);
     let mut out = Vec::new();
     {
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
-        let o = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let mut z = ZipWriter::new(std::io::Cursor::new(&mut out));
+        let o = FileOptions::default().method(Method::Deflated);
         z.start_file("big.bin", o).unwrap();
         std::io::Write::write_all(&mut z, &body).unwrap();
         z.finish().unwrap();
@@ -343,14 +343,11 @@ fn a_streamed_container_gets_the_whole_object_checks_too() {
 }
 
 /// A stored-only ZIP of `n` distinct members.
+#[cfg(feature = "zip")]
 fn zip_of_members(n: usize) -> Vec<u8> {
     let mut members = Vec::new();
     for i in 0..n {
-        // Distinct bodies so nothing can be deduplicated by content, and large
-        // enough that re-scanning the archive once per member dominates the
-        // timing. At 4 KiB the quadratic term is only a few hundred milliseconds
-        // against this suite's EICAR-only database: small enough that the
-        // assertion below would not fire.
+        // Distinct bodies so nothing can be deduplicated by content.
         members.push((
             format!("member{i:04}.bin"),
             vec![b'a' + (i % 26) as u8; 65536],
@@ -416,8 +413,10 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
+#[cfg(feature = "zip")]
 #[test]
 fn allmatch_does_not_re_carve_a_container_into_itself() {
+    use exav_core::{AllMatchOutcome, analyze_all_with_outcome};
     // The superset invariant above says all-match must not do LESS than a normal
     // scan. This is the other side: it must not do vastly MORE of the same work.
     //
@@ -426,39 +425,23 @@ fn allmatch_does_not_re_carve_a_container_into_itself() {
     // from each member in turn (O(members^2)) and finds nothing extraction
     // has not already reached. A container's contents come from opening it.
     //
-    // Asserted as a RATIO against the first-match walk over the identical input,
-    // rather than an absolute time: the two do comparable work when this holds,
-    // so the machine cancels out. The quadratic form is ~25x on this fixture,
-    // loose enough not to be flaky and tight enough to catch.
+    // Asserted as a count: the bytes the walk feeds the matcher for the members
+    // are charged to `max_scanned_bytes`, which is set to twice the archive's
+    // size. The linear walk feeds each member once, the archive's size; the
+    // quadratic re-carve fed it ~140 times, and is stopped by the cap.
     let db = scanner();
-    // 150 x 64 KiB ~= 9.8 MB. Linear feeds the matcher ~20 MB; the quadratic
-    // re-carve feeds it ~1.4 GB, which is well inside the default 10 GB
-    // scan-byte cap and so runs to completion rather than being masked by it.
+    // 150 x 64 KiB ~= 9.8 MB.
     let blob = zip_of_members(150);
-    let opts = ScanOptions::default();
-
-    // Warm both paths so neither pays a one-off setup cost in the measurement.
-    let _ = analyze(&db, &blob, &opts);
-    let _ = analyze_all(&db, &blob, &opts);
-
-    let t0 = std::time::Instant::now();
-    let _ = analyze(&db, &blob, &opts);
-    let first_match = t0.elapsed();
-
-    let t1 = std::time::Instant::now();
-    let _ = analyze_all(&db, &blob, &opts);
-    let all_match = t1.elapsed();
-
-    // Guard the premise: if the first-match walk is immeasurably fast the ratio
-    // is meaningless, so compare against a floor as well.
-    let floor = std::time::Duration::from_millis(1);
-    let base = first_match.max(floor);
-    assert!(
-        all_match < base * 25,
-        "all-match took {all_match:?} against {first_match:?} for the same \
-         150-member ZIP. That is the quadratic re-carve returning: a container's \
-         members are reached by extraction, so the embedded-archive carve must \
-         not also run on a buffer that was opened as a container."
+    let mut opts = ScanOptions::default();
+    opts.limits.max_scanned_bytes = 2 * blob.len() as u64;
+    let (_, outcome) = analyze_all_with_outcome(&db, &blob, &opts);
+    assert_eq!(
+        outcome,
+        AllMatchOutcome::Complete,
+        "all-match fed the matcher over twice the bytes of the 150-member \
+         ZIP. That is the quadratic re-carve returning: a container's members \
+         are reached by extraction, so the embedded-archive carve must not also \
+         run on a buffer that was opened as a container."
     );
 }
 
@@ -520,11 +503,10 @@ fn allmatch_reports_every_signature_inside_a_single_streamed_member() {
     // not Stored: a stored member's bytes appear verbatim in the container, so
     // the top-level raw scan would find both signatures without the walk ever
     // being involved, and the test would pass no matter what the walk did.
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     z.start_file(
         "payload.txt",
-        zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated),
+        FileOptions::default().method(Method::Deflated),
     )
     .expect("start zip member");
     z.write_all(&member).expect("write zip member");

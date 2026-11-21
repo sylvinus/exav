@@ -12,18 +12,20 @@
 //! `infected` is among the passwords exav tries on its own; `secret` is not.
 
 use super::extract_each;
+use exav_unpack::tree::ReasonKind;
 use exav_unpack::{Budget, Entry, Format, Limits};
 
 const A: &str = "2673a5a4fd9870c942d8e1b56cf883e472b4b428ce2c4c7b87032049373768a5";
 const B: &str = "ee730c5a2e41032d0c296b26b958ff26c81e710e7c30271184a4f5019aca4eff";
 
 fn members(name: &str, passwords: &[&str]) -> Vec<Entry> {
+    members_under(name, passwords, Limits::default())
+}
+
+fn members_under(name: &str, passwords: &[&str], limits: Limits) -> Vec<Entry> {
     let p = format!("{}/tests/fixtures/rar5/{name}", env!("CARGO_MANIFEST_DIR"));
     let blob = std::fs::read(&p).unwrap_or_else(|e| panic!("read {p}: {e}"));
-    let mut b = Budget::with_passwords(
-        Limits::default(),
-        passwords.iter().map(|s| s.to_string()).collect(),
-    );
+    let mut b = Budget::with_passwords(limits, passwords.iter().map(|s| s.to_string()).collect());
     let mut out = Vec::new();
     let _ = extract_each(
         Format::Rar,
@@ -97,6 +99,38 @@ fn encrypted_headers_without_the_password_are_reported() {
         decrypted("enc_headers_unknown.rar", &["secret"]),
         [("a.txt".into(), A.into(), true)]
     );
+}
+
+/// Members and headers whose passwords were not all tried because the scan
+/// spent its bound on key derivations say so, and name the flag; the same
+/// kinds with a password nobody tries do not.
+#[test]
+fn passwords_not_all_tried_for_the_bound_on_derivations_are_said() {
+    let mut limits = Limits::default();
+    limits.max_kdf_rounds = 1;
+    for name in ["enc_data.rar", "enc_headers.rar", "enc_stored_unknown.rar"] {
+        let e = members_under(name, &["secret"], limits.clone());
+        assert!(!e.is_empty(), "{name}");
+        for m in &e {
+            assert!(m.encrypted && m.data.is_empty(), "{name}: {m:?}");
+            assert!(
+                m.unsupported
+                    .is_some_and(|w| w.contains("--max-kdf-rounds")),
+                "{name}: {:?}",
+                m.unsupported
+            );
+            assert_eq!(m.reason_kind, Some(ReasonKind::KDF_BOUND), "{name}");
+        }
+    }
+    for name in ["enc_headers_unknown.rar", "enc_stored_unknown.rar"] {
+        let e = members(name, &[]);
+        assert!(
+            e[0].unsupported
+                .is_some_and(|w| !w.contains("--max-kdf-rounds")),
+            "{name}: {:?}",
+            e[0].unsupported
+        );
+    }
 }
 
 /// A stored member under a password exav does not have was handed over as

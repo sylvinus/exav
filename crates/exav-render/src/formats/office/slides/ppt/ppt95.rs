@@ -41,6 +41,7 @@
 //!   percent of the text, negative is points.
 
 use crate::formats::office::common::bytes::Cur;
+use crate::formats::office::common::covering::Ends;
 use crate::formats::office::slides::error::{Error, Result};
 use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
@@ -229,6 +230,7 @@ pub(crate) fn read(stream: &[u8], budget: &mut Budget) -> Result<Presentation> {
             shapes,
             hidden: false,
             show_master_shapes: true,
+            notes: Vec::new(),
         });
     }
     Ok(r.p)
@@ -504,6 +506,8 @@ impl Reader<'_> {
         if text.iter().all(|&b| b == b'\r' || b == 0) {
             return Ok(None);
         }
+        let para_ends = Ends::new(&mut para_runs.iter().map(|r| r.0));
+        let char_ends = Ends::new(&mut char_runs.iter().map(|r| r.0));
         let mut paras = vec![];
         let mut start = 0usize;
         loop {
@@ -511,15 +515,15 @@ impl Reader<'_> {
                 .iter()
                 .position(|&b| b == b'\r')
                 .map_or(text.len(), |i| start + i);
-            let pp = run_at(&para_runs, start);
-            let first = run_at(&char_runs, start).map(|p| self.run_props(p, scheme));
+            let pp = run_at(&para_runs, &para_ends, start);
+            let first = run_at(&char_runs, &char_ends, start).map(|p| self.run_props(p, scheme));
             let size = first.as_ref().and_then(|r| r.size).unwrap_or(1800);
             let props = self.para_props(pp, size, scheme);
             let mut runs: Vec<Run> = vec![];
             let mut i = start;
             while i < end {
-                let (n, cp) = run_span(&char_runs, i);
-                let stop = (i + n.max(1)).min(end);
+                let (n, cp) = run_span(&char_runs, &char_ends, i);
+                let stop = i.saturating_add(n.max(1)).min(end);
                 let rp = cp.map(|p| self.run_props(p, scheme)).unwrap_or_default();
                 let s = crate::formats::office::slides::package::latin1(&text[i..stop]);
                 match runs.last_mut() {
@@ -670,28 +674,20 @@ impl Reader<'_> {
     }
 }
 
-/// The run of `runs` (counts of characters) covering character `at`.
-fn run_at<'a>(runs: &[(usize, &'a [u8])], at: usize) -> Option<&'a [u8]> {
-    let mut start = 0usize;
-    for (n, p) in runs {
-        if at < start.saturating_add(*n) {
-            return Some(p);
-        }
-        start = start.saturating_add(*n);
-    }
-    runs.last().map(|r| r.1)
+/// The run of `runs` (counts of characters, `ends` their ends) covering
+/// character `at`; the last when none does.
+fn run_at<'a>(runs: &[(usize, &'a [u8])], ends: &Ends, at: usize) -> Option<&'a [u8]> {
+    runs.get(ends.index(at)).or(runs.last()).map(|r| r.1)
 }
 
-/// The characters left in the run covering `at`, and its properties.
-fn run_span<'a>(runs: &[(usize, &'a [u8])], at: usize) -> (usize, Option<&'a [u8]>) {
-    let mut start = 0usize;
-    for (n, p) in runs {
-        if at < start.saturating_add(*n) {
-            return (start + n - at, Some(p));
-        }
-        start = start.saturating_add(*n);
+/// The characters left in the run covering `at`, and its properties; a very
+/// large count and the last run when none covers it.
+fn run_span<'a>(runs: &[(usize, &'a [u8])], ends: &Ends, at: usize) -> (usize, Option<&'a [u8]>) {
+    let k = ends.index(at);
+    match (runs.get(k), ends.end(k)) {
+        (Some(r), Some(end)) => (end - at, Some(r.1)),
+        _ => (usize::MAX / 2, runs.last().map(|r| r.1)),
     }
-    (usize::MAX / 2, runs.last().map(|r| r.1))
 }
 
 /// A shape's geometry from its code.
@@ -764,5 +760,169 @@ fn fill_of(d: &[u8], scheme: &[Rgb; 8]) -> Fill {
         }),
         // A picture: not read.
         _ => Fill::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::office::common::covering::PROBES;
+    use crate::formats::office::slides::Limits;
+
+    /// A record: its header, then `data`.
+    fn rec(typ: u32, flag: u32, id: u32, data: &[u8]) -> Vec<u8> {
+        let mut v = vec![];
+        for field in [typ, flag, data.len() as u32, id] {
+            v.extend_from_slice(&field.to_le_bytes());
+        }
+        v.extend_from_slice(data);
+        v
+    }
+
+    /// A run: its count of characters, its type, 4 bytes, the size of its
+    /// properties, a pointer, then the properties.
+    fn run(count: u32, typ: u32, props: &[u8]) -> Vec<u8> {
+        let mut v = vec![];
+        for field in [count, typ, 0, props.len() as u32, 0] {
+            v.extend_from_slice(&field.to_le_bytes());
+        }
+        v.extend_from_slice(props);
+        v
+    }
+
+    /// Counts that fill a `usize` (4 billion characters in a run on a 32-bit
+    /// target): the characters left in a run are its end minus the place, not
+    /// a sum of the start and the count that overflows.
+    #[test]
+    fn counts_that_fill_usize_do_not_overflow() {
+        let (a, b): (&[u8], &[u8]) = (b"a", b"b");
+        let runs = [(1usize, a), (usize::MAX, b)];
+        let ends = Ends::new(&mut runs.iter().map(|r| r.0));
+        assert_eq!(run_span(&runs, &ends, 0), (1, Some(a)));
+        assert_eq!(run_span(&runs, &ends, 1), (usize::MAX - 1, Some(b)));
+        assert_eq!(run_at(&runs, &ends, 1), Some(b));
+        // The end of the second run stops at `usize::MAX`: past it no run
+        // covers, and the last one answers.
+        assert_eq!(
+            run_span(&runs, &ends, usize::MAX),
+            (usize::MAX / 2, Some(b))
+        );
+        assert_eq!(run_at(&runs, &ends, usize::MAX), Some(b));
+    }
+
+    /// A text of `PARAGRAPHS` paragraphs of 3 letters, with character runs of
+    /// 3 characters (so a paragraph starts at any place of a run and takes
+    /// the end of it) and a paragraph run for each paragraph. The run of a
+    /// character is found by a search of the ends of the runs, not by walking
+    /// the runs from the first for each paragraph and each run: the entries
+    /// the searches look at stay a few for each character, where a walk would
+    /// look at runs for each.
+    #[test]
+    fn the_runs_a_character_is_in_are_found_without_a_walk() {
+        const PARAGRAPHS: usize = 10_000;
+        let letter = |p: usize| b'a' + (p % 26) as u8;
+        // Paragraph k is the characters 4k to 4k + 2 of the text and a CR
+        // (none after the last).
+        let mut chars = vec![];
+        for k in 0..PARAGRAPHS {
+            chars.extend((4 * k..4 * k + 3).map(letter));
+            chars.push(b'\r');
+        }
+        chars.pop();
+        let n = chars.len();
+        // A size, bold on the even runs and a colour: two runs next to each
+        // other never have the same properties.
+        let mut cf = vec![];
+        for j in 0..n.div_ceil(3) {
+            let mut props = [0u8; 20];
+            props[4..6].copy_from_slice(&((10 + j % 40) as u16).to_le_bytes());
+            props[8..10].copy_from_slice(&u16::from(j.is_multiple_of(2)).to_le_bytes());
+            props[10..14].copy_from_slice(&[(j % 251) as u8, 7, 9, 0xFE]);
+            cf.extend(run(3, 0x0FE2, &props));
+        }
+        // An alignment and a space before of 100% of the text's size.
+        let mut pf = vec![];
+        for k in 0..PARAGRAPHS {
+            let mut props = [0u8; 44];
+            props[28..32].copy_from_slice(&((k % 3) as u32).to_le_bytes());
+            props[36..40].copy_from_slice(&100i32.to_le_bytes());
+            pf.extend(run(4, 0x0FE3, &props));
+        }
+        let runs = |bytes: &[u8]| rec(0x07EC, 0xFFFF, 0, &rec(0x07EE, 0, 0, bytes));
+        let mut body = rec(0x07EE, 0, 53, &chars);
+        body.extend(runs(&cf));
+        body.extend(runs(&pf));
+        let data = rec(0x0FA2, 0xFFFF, 0, &rec(0x0FE0, 0xFFFF, 0, &body));
+        let t = Rec {
+            typ: 0x0FA1,
+            flag: 0xFFFF,
+            id: 0,
+            data: &data,
+        };
+        let mut reader = Reader {
+            fonts: vec![],
+            width: 5760,
+            height: 4320,
+            p: Presentation::default(),
+            _marker: std::marker::PhantomData,
+        };
+        let mut budget = Budget::new(Limits::default());
+        PROBES.with(|c| c.set(0));
+        let text = reader
+            .text(&t, &DEFAULT_SCHEME, None, &mut budget)
+            .unwrap()
+            .unwrap();
+        let probes = PROBES.with(|c| c.get());
+
+        // The properties of character run j.
+        let props_of = |j: usize| {
+            (
+                Some((10 + j % 40) as u32 * 100),
+                Some(j.is_multiple_of(2)),
+                Some(Color::rgb(((j % 251) as u32) << 16 | 7 << 8 | 9)),
+            )
+        };
+        assert_eq!(text.paras.len(), PARAGRAPHS);
+        for (k, para) in text.paras.iter().enumerate() {
+            assert_eq!(para.props.align, [None, Some("ctr"), Some("r")][k % 3]);
+            let first = 4 * k / 3;
+            assert_eq!(
+                para.props.space_before,
+                Some(Spacing::Pts((10 + first % 40) as i32 * 100)),
+                "paragraph {k}"
+            );
+            assert_eq!(
+                (para.end.size, para.end.bold),
+                (props_of(first).0, props_of(first).1),
+                "paragraph {k}"
+            );
+            // The letters, cut where a run of characters ends.
+            let mut want: Vec<(String, usize)> = vec![];
+            for p in 4 * k..4 * k + 3 {
+                let c = char::from(letter(p));
+                match want.last_mut() {
+                    Some((s, j)) if *j == p / 3 => s.push(c),
+                    _ => want.push((c.to_string(), p / 3)),
+                }
+            }
+            assert_eq!(para.runs.len(), want.len(), "paragraph {k}");
+            for (run, (s, j)) in para.runs.iter().zip(&want) {
+                assert_eq!(run.kind, RunKind::Text(s.clone()), "paragraph {k}");
+                assert_eq!(
+                    (run.props.size, run.props.bold, run.props.color),
+                    props_of(*j),
+                    "paragraph {k}"
+                );
+            }
+        }
+        let n = n as u64;
+        assert!(
+            probes >= n,
+            "the count reaches the searches: {probes} for {n} characters"
+        );
+        assert!(
+            probes <= 32 * n,
+            "{probes} entries looked at for {n} characters"
+        );
     }
 }

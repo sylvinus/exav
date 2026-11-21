@@ -13,6 +13,18 @@ The JPEG and TIFF decoders this crate hashes through (adapted from image
 licenses and notices.
 
 
+image, MIT OR Apache-2.0 (source derivative)
+--------------------------------------------
+
+src/lanczos.rs holds image 0.25.9's Lanczos3 resize (src/imageops/sample.rs)
+for an 8-bit grey image: the same operations in the same order, over one
+channel and contiguous rows. Used under the MIT License, whose text is in
+src/LICENSE-image.
+
+Upstream: https://github.com/image-rs/image
+The image-rs Developers.
+
+
 rustdct, MIT OR Apache-2.0 (source derivative)
 ----------------------------------------------
 

@@ -11,8 +11,10 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { failOnViolations } from "./csp.js";
 import { bands, decodePng, difference, find, type Pixels } from "./pixels.js";
 import { openSample, sample } from "./samples.js";
+import { needsWebGL } from "./webgl.js";
 
 failOnViolations();
+needsWebGL();
 
 const ink = (r: number, g: number, b: number) => r < 160 && g < 160 && b < 160;
 
@@ -34,6 +36,9 @@ async function shot(target: Locator): Promise<Pixels> {
 /** Two screenshots in a row that agree: the canvas has settled. */
 async function settled(target: Locator): Promise<Pixels> {
   // A zoom scales the canvas as drawn until it pauses: its box is not its own.
+  // WebKit gives the page the wheel after `mouse.wheel` has returned: let it
+  // arrive, or a screenshot of the canvas is taken at the zoom's scale.
+  await target.page().waitForTimeout(200);
   await expect.poll(() => target.evaluate((e) => (e as HTMLElement).style.transform)).toBe("");
   let last = await shot(target);
   for (let i = 0; i < 20; i++) {
@@ -113,6 +118,18 @@ test.describe("what is not drawn", () => {
     const warnings = page.locator(".demo-frame .exav-viewer-warnings");
     await expect(warnings).toContainText("3 objects are of a kind not drawn here. 3DSOLID (2), REGION");
     await expect(warnings).toContainText("3 external references are not drawn. photo.png, walls.dwg");
+  });
+
+  test("in the sandboxed frame, a file named past the protocol's limit is said cut, beside the drawing's controls", async ({ page }) => {
+    // The xref's file named with 300 letters.
+    const long = `${"w".repeat(300)}.dwg`;
+    const dxf = sample("cad-not_drawn.dxf").toString("latin1").replaceAll("walls.dwg", long);
+    await page.goto("./?lang=en");
+    await page.getByTestId("file-input").setInputFiles({ name: "long-xref.dxf", mimeType: "", buffer: Buffer.from(dxf, "latin1") });
+    await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+    const warnings = page.locator(".demo-frame .exav-viewer-warnings");
+    await expect(warnings).toContainText(`3 external references are not drawn. photo.png, ${"w".repeat(255)}…`);
+    await expect(page.locator(".demo-frame .exav-viewer-tools")).toBeVisible();
   });
 
   test("a drawing with nothing drawn here keeps the thumbnail it was saved with", async ({ page }) => {
@@ -275,7 +292,8 @@ test.describe("paper", () => {
     const canvas = await open(page, "cad-sheets.dxf");
     const surround = (r: number, g: number, b: number) => Math.abs(r - 224) < 8 && Math.abs(g - 224) < 8 && Math.abs(b - 224) < 8;
     const white = (r: number, g: number, b: number) => r > 250 && g > 250 && b > 250;
-    expect(find(await settled(canvas), surround).count).toBe(0);
+    // Not a pixel of it but the odd one a line's soft edge lands on (WebKit has a few).
+    expect(find(await settled(canvas), surround).count).toBeLessThan(50);
     await layout(page, "Metric");
     const p = await settled(canvas);
     expect(find(p, surround).count).toBeGreaterThan(1000);

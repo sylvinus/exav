@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import { expect, test, type FrameLocator, type Locator, type Page } from "@playwright/test";
 
-import { failOnViolations, screenshotting } from "./csp.js";
+import { failOnViolations } from "./csp.js";
 import { decodePng, find } from "./pixels.js";
 
 const CONVERTER = process.env.EXAV_EXTERNAL_CONVERTER;
@@ -40,7 +40,6 @@ for (const mode of ["sandbox", "page"] as const) {
 
   /** Dark pixels on the surface: the document is drawn, not a blank page. */
   const drawn = async (page: Page) => {
-    screenshotting(page);
     return find(decodePng(await page.locator(".demo-frame .exav-viewer-surface").screenshot()), ink).count;
   };
 

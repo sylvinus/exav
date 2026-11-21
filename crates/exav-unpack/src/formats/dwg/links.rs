@@ -29,7 +29,7 @@ use super::{Decoder, Dwg, EedValue, Text, code_page_name, trim_zeros};
 const APPID: u16 = 0x43;
 
 /// The application name AutoCAD stores hyperlinks under.
-const APP: &str = "PE_URL";
+pub const APP: &str = "PE_URL";
 
 /// A hyperlink of an object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -123,8 +123,11 @@ fn collect(found: impl IntoIterator<Item = Hyperlink>, max: usize, mut room: usi
 }
 
 /// The links in one application's items (`(code, value)` as
-/// [`Eed::items`](super::Eed::items) gives them).
-fn parse(items: &[(i16, EedValue<'_>)], decoder: &Decoder) -> Vec<Hyperlink> {
+/// [`Eed::items`](super::Eed::items) gives them): what the DWG reader makes of
+/// an object's extended data, and a DXF reader of the groups after the
+/// record's `1001` group named [`APP`], a `1002` group's `{` or `}` being
+/// `EedValue::Open(true)` or `Open(false)`.
+pub fn parse(items: &[(i16, EedValue<'_>)], decoder: &Decoder) -> Vec<Hyperlink> {
     let text = |v: &EedValue<'_>| -> Option<String> {
         match v {
             EedValue::Unicode(s) => Some(s.trim_end_matches('\0').to_string()),

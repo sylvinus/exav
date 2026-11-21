@@ -406,18 +406,16 @@ pub(crate) fn prefixed_zip(p: &Probe) -> bool {
     if !end.has_directory() {
         return false;
     }
-    let Some(cd_start) = (end.at as usize).checked_sub(end.size as usize) else {
+    let (Some(cd_start), Some(prefix)) = (end.directory_start(), end.origin()) else {
         return false;
     };
-    let Some(prefix) = cd_start.checked_sub(end.offset as usize) else {
+    let (Ok(cd_start), Ok(prefix)) = (usize::try_from(cd_start), usize::try_from(prefix)) else {
         return false;
     };
-    let entry = p.window(cd_start, 46);
-    if !entry.starts_with(b"PK\x01\x02") || entry.len() < 46 {
+    let Some(entry) = crate::zip_dir::Header::parse(&p.window(cd_start, 46)) else {
         return false;
-    }
-    let local = u32::from_le_bytes([entry[42], entry[43], entry[44], entry[45]]) as usize;
-    p.window(prefix.saturating_add(local), 4)
+    };
+    p.window(prefix.saturating_add(entry.local as usize), 4)
         .starts_with(b"PK\x03\x04")
 }
 

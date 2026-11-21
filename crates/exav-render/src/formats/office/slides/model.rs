@@ -4,6 +4,8 @@
 //! shapes their own geometry, so that the PPTX does not depend on how a
 //! renderer resolves inheritance.
 
+use crate::formats::office::common::pictures::Pictures;
+
 /// English Metric Units: 914400 per inch, 12700 per point.
 pub type Emu = i64;
 
@@ -20,20 +22,22 @@ pub struct Presentation {
     /// Slides in the document, those not converted included.
     pub total_slides: usize,
     pub media: Vec<Media>,
+    /// Where the pictures of `media` are, for [`Presentation::add_media`].
+    pub(crate) pictures: Pictures,
     pub warnings: Vec<String>,
 }
 
 impl Presentation {
     /// Adds a picture, returning its index; identical bytes are kept once.
     pub fn add_media(&mut self, ext: &'static str, data: Vec<u8>) -> usize {
-        if let Some(i) = self
-            .media
-            .iter()
-            .position(|m| m.ext == ext && m.data == data)
-        {
-            return i;
-        }
+        let hash = match self.pictures.find(ext, &data, &|i| {
+            self.media[i].ext == ext && self.media[i].data == data
+        }) {
+            Ok(i) => return i,
+            Err(hash) => hash,
+        };
         self.media.push(Media { ext, data });
+        self.pictures.added(hash, self.media.len() - 1);
         self.media.len() - 1
     }
 
@@ -108,6 +112,9 @@ pub struct Slide {
     pub shapes: Vec<Shape>,
     pub hidden: bool,
     pub show_master_shapes: bool,
+    /// The speaker notes, a paragraph to an entry. Read from PPT and ODP
+    /// files; the other readers leave it empty.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -593,5 +600,38 @@ pub struct ListStyle {
 impl ListStyle {
     pub fn is_empty(&self) -> bool {
         self.levels.iter().all(Option::is_none)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::office::common::key::COMPARED;
+
+    /// A picture is found by a hash of its bytes: one that comes again
+    /// compares one key, and a new one compares none (now and then one that
+    /// meets another hash's tag); never one for each picture before it.
+    #[test]
+    fn many_pictures_are_kept_once_without_a_scan() {
+        const PICTURES: usize = 20_000;
+        // The second half of the pictures repeat the first.
+        let bytes = |i: usize| ((i % (PICTURES / 2)) as u32).to_le_bytes().to_vec();
+        let mut p = Presentation::default();
+        COMPARED.with(|c| c.set(0));
+        for i in 0..PICTURES {
+            assert_eq!(p.add_media("png", bytes(i)), i % (PICTURES / 2));
+        }
+        // The same bytes with another extension are another picture.
+        assert_eq!(p.add_media("gif", bytes(0)), PICTURES / 2);
+        let compared = COMPARED.with(|c| c.get());
+        assert_eq!(p.media.len(), PICTURES / 2 + 1);
+        assert!(
+            compared >= (PICTURES / 2) as u64,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 2 * PICTURES as u64,
+            "{compared} comparisons for {PICTURES} pictures"
+        );
     }
 }

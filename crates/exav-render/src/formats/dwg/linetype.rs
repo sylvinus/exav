@@ -195,12 +195,29 @@ fn drawn_intervals(len: f64, pattern: &Pattern) -> Option<Vec<(f64, f64)>> {
     Some(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The vertices looked at to place dashes on this thread, for the tests
+    /// that count them.
+    static VERTICES_LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Note `n` vertices looked at, for the tests that count them.
+#[inline]
+fn looked_at(n: usize) {
+    #[cfg(test)]
+    VERTICES_LOOKED_AT.with(|c| c.set(c.get() + n as u64));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
 /// Point at arc-length `s` along the polyline, plus the segment index.
 fn point_at(pts: &[[f64; 2]], cum: &[f64], s: f64) -> [f64; 2] {
     // cum[i] is the arc-length at pts[i].
     let mut lo = 0usize;
     let mut hi = cum.len() - 1;
     while lo + 1 < hi {
+        looked_at(1);
         let mid = (lo + hi) / 2;
         if cum[mid] <= s {
             lo = mid;
@@ -248,8 +265,12 @@ pub fn dash_polyline(
         let mut prev = point_at(&path, &cum, s0);
         // The vertices past `s0`: found by search, as a scan from the start
         // for every dash is quadratic in a long polyline.
-        let first = cum.partition_point(|&c| c <= s0);
+        let first = cum.partition_point(|&c| {
+            looked_at(1);
+            c <= s0
+        });
         for i in first..path.len() {
+            looked_at(1);
             if cum[i] >= s1 {
                 break;
             }
@@ -478,15 +499,20 @@ mod tests {
 
     /// Each dash looked for its vertices from the start of the polyline, so
     /// the dashes of a polyline of a million vertices took minutes. The
-    /// bound is wide: the pass is a few milliseconds.
+    /// vertices looked at are counted: those the dashes run over, and about 20
+    /// more for each search of a dash's start or end.
     #[test]
-    #[cfg_attr(target_family = "wasm", ignore = "timing")]
     fn the_dashes_of_a_long_polyline_do_not_each_scan_all_its_vertices() {
         let pts: Vec<[f64; 2]> = (0..=1_000_000).map(|i| [f64::from(i), 0.0]).collect();
         let p = Pattern::new(&[50.0, -50.0], 1.0).unwrap();
-        let t = std::time::Instant::now();
+        VERTICES_LOOKED_AT.with(|c| c.set(0));
         let dashes = dash_polyline(&pts, false, &p).unwrap();
-        assert!(t.elapsed().as_millis() < 400, "took {:?}", t.elapsed());
+        let looked = VERTICES_LOOKED_AT.with(|c| c.get());
+        assert!(looked > 500_000, "the count reaches the dashes: {looked}");
+        assert!(
+            looked <= 2 * pts.len() as u64,
+            "{looked} vertices looked at"
+        );
         // 10,000 dashes of 50 unit segments each.
         assert_eq!(dashes.len(), 10_000 * 50);
         assert_eq!(dashes[0], [[0.0, 0.0], [1.0, 0.0]]);

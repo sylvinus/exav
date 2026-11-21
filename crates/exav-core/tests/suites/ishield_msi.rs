@@ -31,13 +31,13 @@ fn zlib(data: &[u8]) -> Vec<u8> {
 
 /// How a file is stored: coded in blocks and inflated, as the real ones are, or as it is.
 #[derive(Clone, Copy)]
-enum Stored {
+pub(super) enum Stored {
     Packed,
     Plain,
 }
 
 /// A setup executable: a stub, the header, and a record and the data of each file.
-fn setup(count: u16, files: &[(&str, &[u8], Stored)]) -> Vec<u8> {
+pub(super) fn setup(count: u16, files: &[(&str, &[u8], Stored)]) -> Vec<u8> {
     let mut out = b"MZ".to_vec();
     out.resize(0x1000, 0x90);
     out.extend_from_slice(b"InstallShield\0");

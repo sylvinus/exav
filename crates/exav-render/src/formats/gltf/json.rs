@@ -48,6 +48,13 @@ impl Value {
         }
     }
 
+    pub fn bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     /// A whole number from 0 to 2^53.
     pub fn usize(&self) -> Option<usize> {
         let n = self.f64()?;

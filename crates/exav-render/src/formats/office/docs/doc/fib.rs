@@ -1,131 +1,25 @@
-//! The file information block and the text it locates: the piece table
-//! ([MS-DOC] 2.5, 2.9.38).
+//! The file information block, read by `exav_unpack::fib`, and the text it
+//! locates: the piece table ([MS-DOC] 2.5, 2.9.38).
 
 use crate::formats::office::common::bytes::{Cur, u16_at, u32_at};
 use crate::formats::office::docs::error::{Error, Result};
+pub use exav_unpack::fib::{Fib, idx};
 
-pub struct Fib {
-    pub n_fib: u16,
-    pub which_table: bool,
-    pub encrypted: bool,
-    pub ccp_text: i64,
-    pub ccp_ftn: i64,
-    pub ccp_hdd: i64,
-    pub ccp_atn: i64,
-    pub ccp_edn: i64,
-    pub ccp_txbx: i64,
-    pub ccp_hdr_txbx: i64,
-    /// The (fc, lcb) pairs of FibRgFcLcb97, as many as the file has.
-    pub pairs: Vec<(u32, u32)>,
+/// The block at the start of a `WordDocument` stream.
+pub fn read(wd: &[u8]) -> Result<Fib> {
+    use exav_unpack::fib::Error as E;
+    Fib::read(wd).map_err(|e| match e {
+        E::TooShort => Error::Malformed("the WordDocument stream is too short".into()),
+        E::NotWord(ident) => Error::Unsupported(format!(
+            "Word document of an unknown kind (identifier {ident:#06x})"
+        )),
+        E::Cut => Error::Malformed("the file information block is too short".into()),
+    })
 }
 
 /// A sum of character counts as a character position, saturating.
 pub fn cp(sum: i64) -> u32 {
     u32::try_from(sum).unwrap_or(u32::MAX)
-}
-
-/// Indexes into FibRgFcLcb97's pairs.
-pub mod idx {
-    pub const STSHF: usize = 1;
-    pub const PLCFFND_REF: usize = 2;
-    pub const PLCFFND_TXT: usize = 3;
-    pub const PLCFAND_REF: usize = 4;
-    pub const PLCFAND_TXT: usize = 5;
-    pub const PLCF_SED: usize = 6;
-    pub const PLCF_HDD: usize = 11;
-    pub const PLCF_BTE_CHPX: usize = 12;
-    pub const PLCF_BTE_PAPX: usize = 13;
-    pub const STTBF_FFN: usize = 15;
-    pub const STTBF_BKMK: usize = 21;
-    pub const PLCF_BKF: usize = 22;
-    pub const PLCF_BKL: usize = 23;
-    pub const DOP: usize = 31;
-    pub const CLX: usize = 33;
-    pub const GRP_XST_ATN_OWNERS: usize = 36;
-    pub const PLC_SPA_MOM: usize = 40;
-    pub const PLC_SPA_HDR: usize = 41;
-    pub const PLCF_ATN_BKF: usize = 42;
-    pub const PLCF_ATN_BKL: usize = 43;
-    pub const PLCFEND_REF: usize = 46;
-    pub const PLCFEND_TXT: usize = 47;
-    pub const DGG_INFO: usize = 50;
-    pub const PLCFTXBX_TXT: usize = 56;
-    pub const PLCF_HDR_TXBX_TXT: usize = 58;
-    pub const PLF_LST: usize = 73;
-    pub const PLF_LFO: usize = 74;
-}
-
-impl Fib {
-    pub fn read(wd: &[u8]) -> Result<Fib> {
-        if wd.len() < 154 {
-            return Err(Error::Malformed(
-                "the WordDocument stream is too short".into(),
-            ));
-        }
-        let w_ident = u16_at(wd, 0);
-        if w_ident != 0xA5EC {
-            return Err(Error::Unsupported(format!(
-                "Word document of an unknown kind (identifier {w_ident:#06x})"
-            )));
-        }
-        let n_fib = u16_at(wd, 2);
-        let flags = u16_at(wd, 10);
-        let csw = usize::from(u16_at(wd, 32));
-        let w_lw = 34 + csw * 2;
-        let cslw = usize::from(u16_at(wd, w_lw));
-        let lw = w_lw + 2;
-        let w_fc = lw + cslw * 4;
-        let cb = usize::from(u16_at(wd, w_fc));
-        let mut pairs = Vec::with_capacity(cb.min(512));
-        for i in 0..cb.min(512) {
-            let p = w_fc + 2 + 8 * i;
-            if p + 8 > wd.len() {
-                break;
-            }
-            pairs.push((u32_at(wd, p), u32_at(wd, p + 4)));
-        }
-        let lwv = |i: usize| i64::from(u32_at(wd, lw + 4 * i) as i32);
-        if cslw < 15 {
-            return Err(Error::Malformed(
-                "the file information block is too short".into(),
-            ));
-        }
-        Ok(Fib {
-            n_fib,
-            which_table: flags & 0x0200 != 0,
-            encrypted: flags & 0x0100 != 0,
-            ccp_text: lwv(3).max(0),
-            ccp_ftn: lwv(4).max(0),
-            ccp_hdd: lwv(5).max(0),
-            ccp_atn: lwv(7).max(0),
-            ccp_edn: lwv(8).max(0),
-            ccp_txbx: lwv(9).max(0),
-            ccp_hdr_txbx: lwv(10).max(0),
-            pairs,
-        })
-    }
-
-    /// The (offset, size) of a structure in the table stream; (0, 0) when the
-    /// file has no such pair.
-    pub fn at(&self, i: usize) -> (usize, usize) {
-        self.pairs
-            .get(i)
-            .map(|p| (p.0 as usize, p.1 as usize))
-            .unwrap_or((0, 0))
-    }
-
-    /// Total characters of all the parts of the document.
-    pub fn total_cp(&self) -> i64 {
-        let parts = self.ccp_text
-            + self.ccp_ftn
-            + self.ccp_hdd
-            + self.ccp_atn
-            + self.ccp_edn
-            + self.ccp_txbx
-            + self.ccp_hdr_txbx;
-        // One more paragraph mark closes the last non-empty part.
-        parts + i64::from(parts > self.ccp_text)
-    }
 }
 
 /// One piece of text: characters `cp0..cp1`, at byte `fc` of the
@@ -298,5 +192,11 @@ mod tests {
     fn a_piece_table_without_pieces_is_refused() {
         assert!(read_clx(&[2, 4, 0, 0, 0, 0, 0, 0, 0], 0, 9).is_err());
         assert!(read_clx(&[7], 0, 1).is_err());
+    }
+
+    #[test]
+    fn a_block_that_is_not_one_says_why() {
+        assert!(matches!(read(&[0; 100]), Err(Error::Malformed(_))));
+        assert!(matches!(read(&[0; 200]), Err(Error::Unsupported(_))));
     }
 }

@@ -2,7 +2,7 @@
 # target directory), so values are explicit.
 [package]
 name = "exav-viewer"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sylvinus/exav"
@@ -13,16 +13,20 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# Eleven modules are built from this crate, one per feature, so that a page
+# Twelve modules are built from this crate, one per feature, so that a page
 # downloads only the engine of what it opens (`scripts/build-wasm.sh`).
 [features]
 default = []
 # exav-render's image decoders, for the formats browsers do not draw.
-image = ["exav-render/image", "exav-render/webp", "exav-render/ico", "exav-render/pnm", "exav-render/qoi", "exav-render/dds", "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2", "exav-render/jxl", "exav-render/raw"]
+image = ["exav-render/image", "exav-render/webp", "exav-render/ico", "exav-render/pnm", "exav-render/qoi", "exav-render/dds", "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2", "exav-render/ccitt", "exav-render/jxl", "exav-render/raw"]
 # DWG and DXF, parsed and tessellated.
 dwg = ["exav-render/dwg"]
 # IFC, STL, OBJ, PLY and glTF models, meshed.
 model = ["exav-render/ifc", "exav-render/stl", "exav-render/obj", "exav-render/ply", "exav-render/gltf"]
+# 3MF models, meshed, in a module of their own that a page loads for a 3MF
+# only: the file is a ZIP package, read by exav-unpack's package reader behind
+# exav-render's `threemf`, which the other models do not need.
+threemf = ["exav-render/threemf"]
 # Markdown, read into a tree of blocks and inlines; JSON and XML indented and a
 # diff's lines marked; and how a file's bytes are read as text by exav-unpack's
 # rule (encoding and binary check; the page decodes).
@@ -49,23 +53,26 @@ pdf-jbig2 = ["exav-render/jbig2", "exav-render/ccitt"]
 # central directory, read by exav-unpack's ZIP reader from the last bytes of
 # the file, for the Office page and for the limits on a ZIP's directory; and
 # which Office formats a compound file, a ZIP or a PowerPoint 2 to 4 file is
-# (exav-unpack's compound file reader and BinHex header).
+# (exav-unpack's compound file reader and BinHex header), and which of them
+# each converter reads it as (exav-render's `detect` of the three: only those
+# are reached, the converters are not linked).
 sniff = [
     "dep:exav-unpack", "exav-unpack/zip", "exav-unpack/text", "exav-unpack/chm",
     "exav-unpack/tnef", "exav-unpack/rtf", "exav-unpack/dxf", "exav-unpack/dwg", "exav-unpack/iso",
     "exav-unpack/arc", "exav-unpack/ole", "exav-unpack/binhex",
+    "exav-render/office-docs", "exav-render/office-sheets", "exav-render/office-slides",
     "exav-render/ifc", "exav-render/ply", "exav-render/gltf",
     "exav-render/image", "exav-render/webp", "exav-render/ico", "exav-render/pnm", "exav-render/qoi", "exav-render/dds", "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2", "exav-render/jxl", "exav-render/raw",
 ]
 
 [dependencies]
-exav-render = { path = "../exav-render", version = "0.0.3", default-features = false }
-exav-unpack = { path = "../exav-unpack", version = "0.0.3", default-features = false, optional = true }
+exav-render = { path = "../exav-render", version = "0.0.4", default-features = false }
+exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, optional = true }
 wasm-bindgen = "=0.2.129"
 
 # The compound files of the sniff module's tests.
 [dev-dependencies]
-exav-unpack = { path = "../exav-unpack", version = "0.0.3", default-features = false, features = ["test-util"] }
+exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, features = ["test-util"] }
 
 # zenjxl-decoder reads `std::time::Instant` for every frame, which panics on
 # this target: the copy here reads a clock that says zero there, and is the

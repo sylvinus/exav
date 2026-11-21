@@ -4,8 +4,9 @@
  *
  * - Fit: inside the container (`min(cw / nw, ch / nh)`), centred; again on
  *   every resize of the container.
- * - Wheel (see `wheelAction`): `1 ± wheelStep` about the pointer, or with
- *   `wheel: "pan"` a move of the sheet. A ctrl+wheel is a trackpad pinch in
+ * - Wheel (see `wheelAction`): `1 ± wheelStep` about the pointer, with
+ *   `wheel: "pan"` a move of the sheet, with `"page"` nothing (the page
+ *   scrolls). A ctrl+wheel is a trackpad pinch in
  *   Chrome and Firefox, and Safari's own gesture events are one too: both
  *   zoom continuously about the pointer.
  * - Two pointers pinch about their midpoint and pan with it, one update per
@@ -17,13 +18,14 @@
  */
 import { writable } from "../core/store.js";
 import type { DetailSource, ImageSurface, Region, ViewState, ZoomController } from "../core/types.js";
+import { wheelDoes, wheelPixels, type CanvasWheel } from "../core/wheel.js";
 
 export interface SurfaceOptions {
   minScale: number;
   maxScale: number;
   wheelStep: number;
   /** What a plain wheel does. Default "zoom". */
-  wheel?: "zoom" | "pan";
+  wheel?: CanvasWheel;
   tapSlop: number;
   detailDelayMs: number;
   detailMargin: number;
@@ -40,21 +42,21 @@ const MAX_ZOOM_DELTA = 30;
  * Firefox sends Ctrl) it zooms by `exp(-delta / 100)`, the delta brought to
  * pixels and clamped to `MAX_ZOOM_DELTA`, so that one notch of a mouse is
  * about ×1.35 and not ×2.7; small pinch deltas pass unchanged. Without,
- * it zooms by `1 ± wheelStep`, or with `wheel: "pan"` moves the sheet by the
- * delta, as a document reader scrolls. `deltaMode` is lines (Firefox) or
- * pages. `pageHeight` is the container's.
+ * it zooms by `1 ± wheelStep`, with `wheel: "pan"` moves the sheet by the
+ * delta, as a document reader scrolls, and with `wheel: "page"` does nothing
+ * (null): the page scrolls. `deltaMode` is lines (Firefox) or pages.
+ * `pageHeight` is the container's.
  */
 export function wheelAction(
   e: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode" | "ctrlKey" | "metaKey">,
-  wheel: "zoom" | "pan",
+  wheel: CanvasWheel,
   wheelStep: number,
   pageHeight: number,
-): { pan: { dx: number; dy: number } } | { zoom: number } {
+): { pan: { dx: number; dy: number } } | { zoom: number } | null {
   const modifier = e.ctrlKey || e.metaKey;
-  if (wheel === "pan" && !modifier) {
-    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? pageHeight : 1;
-    return { pan: { dx: e.deltaX * unit, dy: e.deltaY * unit } };
-  }
+  const does = wheelDoes(wheel, e);
+  if (does === "page") return null;
+  if (does === "pan") return { pan: wheelPixels(e, pageHeight) };
   if (!modifier) return { zoom: 1 + (e.deltaY > 0 ? -1 : 1) * wheelStep };
   const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
   const delta = Math.max(-MAX_ZOOM_DELTA, Math.min(MAX_ZOOM_DELTA, e.deltaY * unit));
@@ -341,10 +343,12 @@ export function createSurface(
   };
 
   const onWheel = (e: WheelEvent) => {
-    e.preventDefault();
-    const p = local(e.clientX, e.clientY);
     const v = view.get();
     const action = wheelAction(e, options.wheel ?? "zoom", options.wheelStep, v.container.height);
+    // Left to the page, which scrolls and hears the event.
+    if (!action) return;
+    e.preventDefault();
+    const p = local(e.clientX, e.clientY);
     if ("pan" in action) setView({ x: v.x - action.pan.dx, y: v.y - action.pan.dy });
     else zoomAbout(v.scale * action.zoom, p.x, p.y);
   };

@@ -4,7 +4,8 @@
 //! archive appended after the program image (or embedded within it). The stub
 //! unpacks itself at runtime; a scanner must find and unpack that archive
 //! statically. The first archive magic past the stub's header is looked for in
-//! the executable's start, else in the bytes after its image ([`payload_at`]),
+//! the executable's start, else in the bytes after its image, else in its
+//! `CABINET` resource ([`payload_at`]),
 //! and the slice from that magic to EOF is emitted as a single member, so the
 //! engine re-dispatches it to the matching extractor (7z, RAR, ZIP, CAB, ARJ).
 //! This complements exav's existing embedded-PE carving.
@@ -17,18 +18,22 @@
 //! The carve is a single `[off..]` slice, so hostile input can neither panic
 //! nor blow the budget.
 
+use crate::bytes::vint;
 use crate::*;
 
 /// Archive magics we look for embedded in an executable stub, each paired with a
-/// short label for diagnostics. The 2-byte ARJ magic is the loosest and can
-/// false-positive inside a stub, so we always take the *earliest* match across
-/// all signatures and emit only that one (bounded work, one member).
-const SIGS: &[(&[u8], &str)] = &[
-    (b"7z\xBC\xAF\x27\x1C", "7z"),
-    (b"Rar!\x1a\x07", "rar"),
-    (b"PK\x03\x04", "zip"),
-    (b"MSCF", "cab"),
-    (&[0x60, 0xEA], "arj"),
+/// short label for diagnostics and the check of the header the magic starts.
+/// The 2-byte ARJ magic is the loosest and can false-positive inside a stub,
+/// so we always take the *earliest* match across all signatures and emit only
+/// that one (bounded work, one member).
+type Check = fn(&[u8], usize) -> bool;
+const SIGS: &[(&[u8], &str, Check)] = &[
+    (b"7z\xBC\xAF\x27\x1C", "7z", plausible_7z_header),
+    (b"Rar!\x1a\x07", "rar", plausible_rar_header),
+    (b"PK\x03\x04", "zip", plausible_zip_header),
+    (b"MSCF", "cab", plausible_cab_header),
+    (b"ITSF", "chm", plausible_chm_header),
+    (&[0x60, 0xEA], "arj", plausible_arj_header),
 ];
 
 /// Minimum offset an embedded archive magic must sit at for the input to be
@@ -41,9 +46,6 @@ fn starts_with_exe(data: &[u8]) -> bool {
     data.starts_with(b"MZ") || data.starts_with(b"\x7fELF")
 }
 
-/// Locate the *earliest* embedded archive magic strictly past offset 0. Returns
-/// `(offset, label)` or `None`. Searching from offset 1 skips the container's
-/// own magic so a bare archive isn't reported as its own SFX payload.
 /// Does a plausible ARJ main header start here?
 ///
 /// `60 EA` is two bytes, so across a megabyte of executable it turns up by
@@ -55,6 +57,10 @@ fn starts_with_exe(data: &[u8]) -> bool {
 /// by the format at 2600 bytes, the first header is at least the 30 bytes of
 /// fixed fields and cannot exceed the header holding it, and the host OS is one
 /// of a dozen defined values.
+///
+/// Those three fields still pass for some chance hits, and a few megabytes of
+/// compressed data hold enough of them. The header settles it: its bytes (the
+/// `basic_size` after the size field) are followed by their CRC-32.
 fn plausible_arj_header(data: &[u8], off: usize) -> bool {
     let Some(h) = crate::bytes::at(data, off, 11) else {
         return false;
@@ -64,10 +70,18 @@ fn plausible_arj_header(data: &[u8], off: usize) -> bool {
     // After the archiver version (5) and the minimum version to extract (6);
     // byte 8 is the flags.
     let host_os = h[7];
-    (30..=2600).contains(&basic_size)
+    if !((30..=2600).contains(&basic_size)
         && first_size >= 30
         && first_size <= basic_size
-        && host_os <= 11
+        && host_os <= 11)
+    {
+        return false;
+    }
+    let Some(header) = crate::bytes::at(data, off + 4, basic_size + 4) else {
+        return false;
+    };
+    let (bytes, crc) = header.split_at(basic_size);
+    crc32fast::hash(bytes) == u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]])
 }
 
 /// Does a 7z start header begin here? Its CRC-32 over the 20 bytes after it
@@ -93,6 +107,167 @@ fn plausible_cab_header(data: &[u8], off: usize) -> bool {
     h[24..26] == [3, 1] && size >= 36 && (36..=size).contains(&files)
 }
 
+/// Does a CHM header begin here? `ITSF` is in the code of programs that handle
+/// help files. The header is version 2 or 3 with the length that version has,
+/// the GUID of the format, and the section table, whose second section is the
+/// directory: it starts with `ITSP`, version 1, and its own length.
+fn plausible_chm_header(data: &[u8], off: usize) -> bool {
+    const GUID: [u8; 16] = [
+        0x10, 0xFD, 0x01, 0x7C, 0xAA, 0x7B, 0xD0, 0x11, 0x9E, 0x0C, 0x00, 0xA0, 0xC9, 0x22, 0xE6,
+        0xEC,
+    ];
+    let Some(h) = crate::bytes::at(data, off, 0x60) else {
+        return false;
+    };
+    let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
+    let header = match u32_at(4) {
+        2 => 0x58,
+        3 => 0x60,
+        _ => return false,
+    };
+    if u32_at(8) != header || h[0x18..0x28] != GUID {
+        return false;
+    }
+    // Where the directory is, from the start of the file.
+    let directory = u64::from_le_bytes([
+        h[0x48], h[0x49], h[0x4a], h[0x4b], h[0x4c], h[0x4d], h[0x4e], h[0x4f],
+    ]);
+    let Some(itsp) = usize::try_from(directory)
+        .ok()
+        .and_then(|d| off.checked_add(d))
+        .and_then(|at| crate::bytes::at(data, at, 12))
+    else {
+        return false;
+    };
+    itsp.starts_with(b"ITSP")
+        && itsp[4..8] == 1u32.to_le_bytes()
+        && itsp[8..12] == 0x54u32.to_le_bytes()
+}
+
+/// Bits of the general purpose flags of a ZIP entry that the format leaves
+/// unused or reserved (7 to 10, 12, 14 and 15).
+const ZIP_RESERVED_FLAGS: u16 = 0xD780;
+
+/// The compression methods a ZIP entry names: those PKWARE's specification
+/// lists (93 and up are Zstandard, xz, PPMd and the like) and WinZip's AES
+/// (99).
+const ZIP_METHODS: &[u16] = &[
+    0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 14, 18, 19, 20, 93, 94, 95, 96, 97, 98, 99,
+];
+
+/// Does a ZIP local file header begin here? `PK\x03\x04` is four bytes and is
+/// in the data of programs that handle ZIP files, and the header has no
+/// checksum, so its fields are held to what writers produce: the version, the
+/// flags and the method are defined values, the time and date are a time and
+/// a date, the name has no control character, the extra fields fit, and when
+/// the sizes are in the header, what follows the entry's data is another ZIP
+/// record. A window that ends before that record is not held against it.
+fn plausible_zip_header(data: &[u8], off: usize) -> bool {
+    let Some(h) = crate::bytes::at(data, off, 30) else {
+        return false;
+    };
+    let u16_at = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
+    let (version, flags, method) = (u16_at(4), u16_at(6), u16_at(8));
+    if version > 99 || flags & ZIP_RESERVED_FLAGS != 0 || !ZIP_METHODS.contains(&method) {
+        return false;
+    }
+    let (time, date) = (u16_at(10), u16_at(12));
+    let (month, day) = ((date >> 5) & 15, date & 31);
+    let date_ok = date == 0 || ((1..=12).contains(&month) && (1..=31).contains(&day));
+    if !date_ok || time >> 11 > 23 || (time >> 5) & 63 > 59 || time & 31 > 29 {
+        return false;
+    }
+    let (compressed, size) = (u32_at(18), u32_at(22));
+    let (name_len, extra_len) = (usize::from(u16_at(26)), usize::from(u16_at(28)));
+    let Some(var) = crate::bytes::at(data, off + 30, name_len + extra_len) else {
+        return false;
+    };
+    let (name, mut extra) = var.split_at(name_len);
+    if name.is_empty() || name.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    while !extra.is_empty() {
+        let Some(&[_, _, a, b]) = extra.get(..4) else {
+            return false;
+        };
+        let Some(rest) = extra.get(4 + usize::from(u16::from_le_bytes([a, b]))..) else {
+            return false;
+        };
+        extra = rest;
+    }
+    // Sizes in the header: not with a data descriptor, not a ZIP64 entry.
+    if flags & 8 != 0 || compressed == u32::MAX {
+        return true;
+    }
+    if method == 0 && flags & 1 == 0 && compressed != size {
+        return false;
+    }
+    let after = (off + 30 + name_len + extra_len).saturating_add(compressed as usize);
+    match crate::bytes::at(data, after, 4) {
+        Some(next) => matches!(
+            next,
+            b"PK\x03\x04"
+                | b"PK\x01\x02"
+                | b"PK\x05\x06"
+                | b"PK\x06\x06"
+                | b"PK\x06\x08"
+                | b"PK\x05\x05"
+        ),
+        None => true,
+    }
+}
+
+/// Does a RAR archive header begin here, after the marker the match is? Both
+/// formats checksum their main header: RAR 5's is a CRC-32 over the size and
+/// the header, RAR 4's the low half of a CRC-32 over the header after its own
+/// CRC field. The marker is in the data of programs that handle RAR files.
+fn plausible_rar_header(data: &[u8], off: usize) -> bool {
+    match data.get(off + 6) {
+        // RAR 4: the 7-byte marker, then a main header of 13 bytes or more.
+        Some(0) => {
+            let Some(h) = crate::bytes::at(data, off + 7, 13) else {
+                return false;
+            };
+            let size = usize::from(u16::from_le_bytes([h[5], h[6]]));
+            if h[2] != 0x73 || size < 13 {
+                return false;
+            }
+            let Some(header) = crate::bytes::at(data, off + 7, size) else {
+                return false;
+            };
+            u32::from(u16::from_le_bytes([h[0], h[1]])) == crc32fast::hash(&header[2..]) & 0xFFFF
+        }
+        // RAR 5: the 8-byte marker, the CRC-32, the header size and the header,
+        // which is of type 1 (main) or 4 (the encryption header of an archive
+        // whose headers are encrypted).
+        Some(1) if data.get(off + 7) == Some(&0) => {
+            let start = off + 8;
+            let Some(crc) = crate::bytes::at(data, start, 4) else {
+                return false;
+            };
+            let Some((size, n)) = vint(data, start + 4) else {
+                return false;
+            };
+            let Some(len) = usize::try_from(size)
+                .ok()
+                .filter(|&s| s as u64 <= super::RAR5_MAX_HEADER)
+            else {
+                return false;
+            };
+            let Some(header) = crate::bytes::at(data, start + 4, n + len) else {
+                return false;
+            };
+            vint(header, n).is_some_and(|(kind, _)| matches!(kind, 1 | 4))
+                && crc32fast::hash(header) == u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]])
+        }
+        _ => false,
+    }
+}
+
+/// Locate the *earliest* embedded archive magic strictly past offset 0. Returns
+/// `(offset, label)` or `None`. Searching from offset 1 skips the container's
+/// own magic so a bare archive isn't reported as its own SFX payload.
 fn find_embedded_archive(data: &[u8]) -> Option<(usize, &'static str)> {
     find_archive_from(data, 1)
 }
@@ -101,17 +276,10 @@ fn find_embedded_archive(data: &[u8]) -> Option<(usize, &'static str)> {
 fn find_archive_from(data: &[u8], from: usize) -> Option<(usize, &'static str)> {
     let hay = data.get(from..)?;
     let mut best: Option<(usize, &'static str)> = None;
-    for &(sig, name) in SIGS {
-        // ARJ's, 7z's and a cabinet's matches are walked until one carries a
-        // header that checks out: ARJ's magic is weak enough that the first
-        // hit is often noise, and the others are in the code of tools that
-        // handle the format. The other signatures are taken as they come.
-        let plausible: fn(&[u8], usize) -> bool = match name {
-            "arj" => plausible_arj_header,
-            "7z" => plausible_7z_header,
-            "cab" => plausible_cab_header,
-            _ => |_, _| true,
-        };
+    for &(sig, name, plausible) in SIGS {
+        // A format's matches are walked until one carries a header that checks
+        // out: ARJ's magic is weak enough that the first hit is often noise,
+        // and the others are in the code of tools that handle the format.
         let found = memchr::memmem::find_iter(hay, sig)
             .map(|rel| rel + from)
             .find(|&off| plausible(data, off));
@@ -127,17 +295,95 @@ fn find_archive_from(data: &[u8], from: usize) -> Option<(usize, &'static str)> 
 /// Where a self-extractor's archive starts, in an object of `len` bytes whose
 /// first [`crate::DETECT_HEAD`] bytes are `start`: the first archive magic
 /// past the stub's header in that start, else in the bytes after the
-/// executable's image, which `window` reads. Detection and the reader find it
-/// so, and nowhere else.
-pub(crate) fn payload_at(start: &[u8], window: &crate::pe::Window, len: usize) -> Option<usize> {
-    let off = match find_embedded_archive(start) {
-        Some((off, _)) => off,
-        None => {
-            let (end, after) = crate::after_image(window, len, start.len())?;
-            end + find_archive_from(&after, 0)?.0
-        }
+/// executable's image, which `window` reads, else the cabinet in the `CABINET`
+/// resource of a PE. Detection and the reader find it so, and nowhere else.
+///
+/// A PE with a UPX header is searched after its image only: its sections hold
+/// compressed data, where the short magics turn up by chance, and the file is
+/// UPX's to read. So is a packed executable, which the typer sends to the
+/// reader of its packer ([`emit_payload`] surfaces its archive).
+pub(crate) fn payload_at(
+    start: &[u8],
+    window: &exav_pe_emu::pe::Window,
+    len: usize,
+) -> Option<usize> {
+    let off = if start.starts_with(b"MZ") && crate::is_upx_start(start, len) {
+        overlay_in(window, len, 0)?
+    } else {
+        archive_in(start, window, len)?
     };
     (off > MIN_SFX_OFFSET).then_some(off)
+}
+
+/// The first archive magic in the bytes after the executable's image (the end
+/// of a PE's last section, or of an ELF's last segment or section), which
+/// `window` reads, when `searched` bytes of its start were searched already.
+fn overlay_in(window: &exav_pe_emu::pe::Window, len: usize, searched: usize) -> Option<usize> {
+    let (end, after) = crate::after_image(window, len, searched)
+        .or_else(|| crate::elf::after_image(window, len, searched))?;
+    Some(end + find_archive_from(&after, 0)?.0)
+}
+
+/// [`payload_at`] for an executable that is not UPX-packed: the first archive
+/// magic in the start, else in the bytes after the image, else the cabinet in
+/// the `CABINET` resource, which is where IExpress keeps its payload.
+fn archive_in(start: &[u8], window: &exav_pe_emu::pe::Window, len: usize) -> Option<usize> {
+    match find_embedded_archive(start) {
+        Some((off, _)) => Some(off),
+        None => overlay_in(window, len, start.len()).or_else(|| cabinet_resource(window)),
+    }
+}
+
+/// Where the `CABINET` resource (RCDATA) of the executable `window` reads
+/// holds a cabinet: its data starts with one.
+fn cabinet_resource(window: &exav_pe_emu::pe::Window) -> Option<usize> {
+    crate::pe_resource::named_resource_offsets(window, crate::pe_resource::RT_RCDATA, "CABINET")?
+        .into_iter()
+        .find(|&at| window(at, 4).starts_with(b"MSCF") && plausible_cab_header(&window(at, 26), 0))
+}
+
+/// Surface the archive of a packed executable `src` as the member
+/// `sfx-payload`, for the reader of its packer, streamed from where it lies as
+/// [`walk`] does.
+///
+/// The typer gives a packed executable to that reader and not to [`walk`], so
+/// that its image is unpacked or reported, and the reader calls this for what
+/// the self-extractor reader would have found. Only the bytes after the image
+/// are searched when the image was read in full: its sections hold what the
+/// packer made of them, where the short magics turn up by chance. When
+/// `unread` (the image was not unpacked, or not all of it) the whole file is
+/// searched, as for any executable.
+#[cfg(any(feature = "upx", feature = "pepack"))]
+pub(crate) fn emit_payload(
+    src: &dyn crate::source::ByteSource,
+    unread: bool,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    let len = src.len();
+    if !starts_with_exe(&src.window(0, 4)) {
+        return Ok(None);
+    }
+    let window = |o: usize, n: usize| src.window(o, n);
+    let start = src.window(0, len.min(crate::DETECT_HEAD));
+    let found = if unread {
+        archive_in(&start, &window, len)
+    } else {
+        overlay_in(&window, len, 0)
+    };
+    let Some(off) = found.filter(|&off| off > MIN_SFX_OFFSET) else {
+        return Ok(None);
+    };
+    crate::stream::stream_stored_ranges(
+        src,
+        budget,
+        visit,
+        crate::stream::Region::list(vec![(
+            "sfx-payload".to_string(),
+            off as u64,
+            (len - off) as u64,
+        )]),
+    )
 }
 
 /// True when the object looks like a self-extracting archive: an executable
@@ -166,16 +412,25 @@ pub(crate) fn walk(
 /// The payload `[off, end)` of the self-extractor `src`, where [`payload_at`]
 /// finds it, as detection does.
 fn regions(src: &dyn crate::source::ByteSource) -> Vec<(String, u64, u64)> {
-    let len = src.len();
-    let start = src.window(0, len.min(crate::DETECT_HEAD));
-    match payload_at(&start, &|o, n| src.window(o, n), len) {
-        Some(off) => vec![("sfx-payload".to_string(), off as u64, (len - off) as u64)],
+    match stub_len(src) {
+        Some(off) => vec![(
+            "sfx-payload".to_string(),
+            off as u64,
+            (src.len() - off) as u64,
+        )],
         None => Vec::new(),
     }
 }
 
+/// The length of the stub of the self-extractor `src`: where its payload starts.
+pub(crate) fn stub_len(src: &dyn crate::source::ByteSource) -> Option<usize> {
+    let len = src.len();
+    let start = src.window(0, len.min(crate::DETECT_HEAD));
+    payload_at(&start, &|o, n| src.window(o, n), len)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn looks_like_sfx(data: &[u8]) -> bool {
@@ -190,12 +445,64 @@ mod tests {
         out
     }
 
+    /// A ZIP local file header of a stored entry named `name`, as a writer
+    /// makes it (with `flags`), then `body` and the start of the directory.
+    pub(crate) fn zip_entry_with(name: &[u8], flags: u16, body: &[u8]) -> Vec<u8> {
+        let mut z = b"PK\x03\x04".to_vec();
+        z.extend_from_slice(&20u16.to_le_bytes());
+        z.extend_from_slice(&flags.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        // 12:00:00 on 2024-06-15.
+        z.extend_from_slice(&0x6000u16.to_le_bytes());
+        z.extend_from_slice(&0x58CFu16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name);
+        z.extend_from_slice(body);
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&[0; 42]);
+        z
+    }
+
+    /// A ZIP of one stored entry that holds `body`.
+    pub(crate) fn zip_entry(body: &[u8]) -> Vec<u8> {
+        zip_entry_with(b"a.txt", 0, body)
+    }
+
+    /// A RAR 4 main header as a writer makes it: the marker, then the header
+    /// with the low half of its CRC-32 in front.
+    pub(crate) fn rar4_header() -> Vec<u8> {
+        let mut body = vec![0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&body) & 0xFFFF) as u16;
+        let mut h = b"Rar!\x1a\x07\x00".to_vec();
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.append(&mut body);
+        h
+    }
+
+    /// A RAR 5 main header as a writer makes it: the marker, the CRC-32 of the
+    /// size and the header, the size, then the header (of type `kind`, flags 0,
+    /// archive flags 0).
+    pub(crate) fn rar5_header_of(kind: u8) -> Vec<u8> {
+        let body = [3u8, kind, 0, 0];
+        let mut h = b"Rar!\x1a\x07\x01\x00".to_vec();
+        h.extend_from_slice(&crc32fast::hash(&body[..]).to_le_bytes());
+        h.extend_from_slice(&body);
+        h
+    }
+
+    pub(crate) fn rar5_header() -> Vec<u8> {
+        rar5_header_of(1)
+    }
+
     /// The payload is found as far into the file as detection looks, whatever
     /// the buffer limit: the search holds a window at a time.
     #[test]
     fn a_payload_past_the_buffer_limit_is_found() {
-        let mut zip = b"PK\x03\x04".to_vec();
-        zip.extend_from_slice(b"local-header::MALWARETEST::body");
+        let zip = zip_entry(b"local-header::MALWARETEST::body");
         let blob = mz_stub(&zip, 64 * 1024);
         assert!(looks_like_sfx(&blob));
         let limits = Limits {
@@ -209,8 +516,7 @@ mod tests {
 
     #[test]
     fn carves_appended_zip_payload() {
-        let mut zip = b"PK\x03\x04".to_vec();
-        zip.extend_from_slice(b"local-header::MALWARETEST::body");
+        let zip = zip_entry(b"local-header::MALWARETEST::body");
         let blob = mz_stub(&zip, 200);
         assert!(looks_like_sfx(&blob));
 
@@ -224,7 +530,7 @@ mod tests {
     }
 
     /// A 7z signature header with a start-header CRC that checks out.
-    fn sevenz_header() -> Vec<u8> {
+    pub(crate) fn sevenz_header() -> Vec<u8> {
         let mut h = b"7z\xBC\xAF\x27\x1C\x00\x04".to_vec();
         let next = [19u64.to_le_bytes(), 0u64.to_le_bytes()].concat();
         let start = [&next[..], &0u32.to_le_bytes()].concat();
@@ -252,16 +558,53 @@ mod tests {
     /// passed over every ARJ archive behind a stub whose flags were above 11.
     #[test]
     fn an_arj_header_is_judged_by_its_host_os_and_not_by_its_flags() {
-        let mut real = vec![
-            0x60, 0xEA, 0x29, 0x00, 0x22, 0x0B, 0x01, 0x02, 0x10, 0x00, 0x02,
-        ];
-        real.extend_from_slice(&[0; 40]);
+        let mut real = arj_header(&[0x22, 0x0B, 0x01, 0x02, 0x10, 0x00, 0x02]);
         assert!(plausible_arj_header(&real, 0));
         assert!(looks_like_sfx(&mz_stub(&real, 512)));
         // A host OS past the defined values still fails the check.
         real[7] = 12;
         assert!(!plausible_arj_header(&real, 0));
         assert!(!looks_like_sfx(&mz_stub(&real, 512)));
+    }
+
+    /// An ARJ main header as `arj` writes it: the magic, the size of the
+    /// header bytes, the bytes (`fixed` then zeros up to 41), and their CRC-32.
+    pub(crate) fn arj_header(fixed: &[u8]) -> Vec<u8> {
+        let mut bytes = fixed.to_vec();
+        bytes.resize(41, 0);
+        let mut h = vec![0x60, 0xEA];
+        h.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        h.extend_from_slice(&bytes);
+        h.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        h
+    }
+
+    /// The header fields pass for chance bytes in compressed data; the CRC-32
+    /// after the header does not, whichever byte of the header or the CRC is
+    /// off, and a header cut before its CRC is not one.
+    #[test]
+    fn an_arj_header_is_turned_down_without_its_crc() {
+        let real = arj_header(&[0x22, 0x0B, 0x01, 0x02, 0x10, 0x00, 0x02]);
+        assert!(plausible_arj_header(&real, 0));
+        for at in [4, 20, 44, 45, 48] {
+            let mut h = real.clone();
+            h[at] ^= 1;
+            assert!(!plausible_arj_header(&h, 0), "byte {at}");
+        }
+        assert!(!plausible_arj_header(&real[..real.len() - 1], 0));
+        assert!(!looks_like_sfx(&mz_stub(&real[..real.len() - 1], 512)));
+    }
+
+    /// The archives of the tests and fuzz corpus carry headers that check out.
+    #[test]
+    fn real_arj_archives_pass_the_header_check() {
+        for blob in [
+            &include_bytes!("../../tests/fixtures/sample.arj")[..],
+            &include_bytes!("../../tests/fixtures/sample_garbled.arj")[..],
+        ] {
+            assert!(plausible_arj_header(blob, 0));
+            assert!(looks_like_sfx(&mz_stub(blob, 512)));
+        }
     }
 
     /// From a live installer: a tool that handles 7z holds the six-byte magic
@@ -307,6 +650,110 @@ mod tests {
             find_embedded_archive(&blob),
             Some((512 + junk.len(), "cab"))
         );
+    }
+
+    /// A help file after an executable's stub is a payload; the `ITSF` of a
+    /// program that handles them, with no header after it, is not.
+    #[test]
+    fn a_chm_magic_without_its_header_is_passed_over() {
+        let chm = include_bytes!("../../tests/fixtures/chm/benign-lzx.chm");
+        assert!(plausible_chm_header(chm, 0));
+        assert!(looks_like_sfx(&mz_stub(chm, 512)));
+        let broken = |at: usize, to: u8| {
+            let mut c = chm.to_vec();
+            c[at] = to;
+            c
+        };
+        for (what, c) in [
+            ("version", broken(4, 4)),
+            ("header length", broken(8, 0x58)),
+            ("GUID", broken(0x18, 0)),
+            ("directory offset", broken(0x48, 0x79)),
+            ("directory magic", broken(0x78, b'X')),
+            ("directory version", broken(0x7c, 2)),
+        ] {
+            assert!(!plausible_chm_header(&c, 0), "{what}");
+            assert!(!looks_like_sfx(&mz_stub(&c, 512)), "{what}");
+        }
+        assert!(
+            !plausible_chm_header(&chm[..0x78], 0),
+            "cut before the directory"
+        );
+        let mut blob = mz_stub(b"ITSF and some code", 512);
+        let at = blob.len();
+        blob.extend_from_slice(chm);
+        assert_eq!(find_embedded_archive(&blob), Some((at, "chm")));
+    }
+
+    /// An ELF64 header and one program header: a segment of `image` bytes of
+    /// the file, which ends the image.
+    fn elf_of_image(image: usize) -> Vec<u8> {
+        let mut f = vec![0u8; image];
+        f[..4].copy_from_slice(b"\x7fELF");
+        // 64-bit, little-endian.
+        f[4] = 2;
+        f[5] = 1;
+        f[32..40].copy_from_slice(&64u64.to_le_bytes());
+        f[54..56].copy_from_slice(&56u16.to_le_bytes());
+        f[56..58].copy_from_slice(&1u16.to_le_bytes());
+        f[58..60].copy_from_slice(&64u16.to_le_bytes());
+        // The segment: type, offset, and size in the file.
+        f[64..68].copy_from_slice(&1u32.to_le_bytes());
+        f[72..80].copy_from_slice(&0u64.to_le_bytes());
+        f[96..104].copy_from_slice(&(image as u64).to_le_bytes());
+        f
+    }
+
+    /// An archive after the last segment of an ELF file is found as one after
+    /// a PE's image is, past the start that is searched too, and as far on as
+    /// the bytes after the image that are read.
+    #[test]
+    fn an_archive_after_the_image_of_an_elf_is_found() {
+        let zip = zip_entry(b"local-header::MALWARETEST::body");
+        let image = crate::DETECT_HEAD + 4096;
+        let with_gap = |gap: usize| {
+            let mut f = elf_of_image(image);
+            f.resize(image + gap, 0);
+            f.extend_from_slice(&zip);
+            f
+        };
+        let near = with_gap(300);
+        assert_eq!(crate::detect(&near), Some(Format::Sfx));
+        assert_eq!(stub_len(&near), Some(image + 300));
+        // Past the bytes read after the image.
+        assert_eq!(crate::detect(&with_gap(AFTER_IMAGE + 10)), None);
+        // A file that is not an ELF has no image to be after.
+        let mut not_elf = near.clone();
+        not_elf[0] = b'Y';
+        assert_eq!(crate::detect(&not_elf), None);
+    }
+
+    /// IExpress keeps its cabinet in a `CABINET` resource, wherever the
+    /// executable puts it: past the start that is searched too. The same bytes
+    /// in a resource of another name are not looked for there.
+    #[test]
+    fn the_cabinet_of_an_iexpress_resource_is_found_past_the_start() {
+        use crate::pe_resource::tests::pe_with_text_resource;
+        use std::io::Write;
+        let mut builder = ::cab::CabinetBuilder::new();
+        builder
+            .add_folder(::cab::CompressionType::None)
+            .add_file("a.txt");
+        let mut w = builder.build(std::io::Cursor::new(Vec::new())).unwrap();
+        while let Some(mut f) = w.next_file().unwrap() {
+            f.write_all(b"MALWARETEST").unwrap();
+        }
+        let cab = w.finish().unwrap().into_inner();
+        let raw = crate::DETECT_HEAD + 512;
+        let pe = pe_with_text_resource(raw, 10, "CABINET", &cab);
+        let at = raw + 88 + 2 + 14;
+        assert_eq!(crate::detect(&pe), Some(Format::Sfx));
+        assert_eq!(stub_len(&pe), Some(at));
+        // Not a cabinet in it, or another name.
+        let junk = pe_with_text_resource(raw, 10, "CABINET", &[0x5a; 64]);
+        assert_eq!(crate::detect(&junk), None);
+        let other = pe_with_text_resource(raw, 10, "CABINETS", &cab);
+        assert_eq!(crate::detect(&other), None);
     }
 
     /// Each condition of the cabinet header is checked on its own: the version
@@ -355,13 +802,116 @@ mod tests {
         assert!(plausible_cab_header(&odd, 0));
     }
 
+    /// The ZIP signature is in the data of programs that handle ZIP files (the
+    /// code of `zip`, `gpg`, `7z`, libmagic). A local header is taken only when
+    /// its fields are those of a writer's, and what follows its data is a record.
+    #[test]
+    fn a_zip_magic_without_a_local_header_is_passed_over() {
+        let real = zip_entry(b"local-header::MALWARETEST::body");
+        assert!(plausible_zip_header(&real, 0));
+        assert!(looks_like_sfx(&mz_stub(&real, 512)));
+        let broken = |at: usize, to: u8| {
+            let mut z = real.clone();
+            z[at] = to;
+            z
+        };
+        for (what, z) in [
+            ("version", broken(4, 200)),
+            ("reserved flag", broken(7, 0x10)),
+            ("method", broken(8, 7)),
+            ("hour", broken(11, 0xF8)),
+            ("month", broken(12, 0)),
+            ("empty name", {
+                let mut z = broken(26, 0);
+                z[27] = 0;
+                z
+            }),
+            ("control character in the name", broken(30, 0x01)),
+            ("stored sizes that differ", broken(18, 0xFF)),
+            ("no record after the data", broken(30 + 5 + 31, b'X')),
+        ] {
+            assert!(!plausible_zip_header(&z, 0), "{what}");
+            assert!(!looks_like_sfx(&mz_stub(&z, 512)), "{what}");
+        }
+        // A cut that leaves no room for the check of what follows is not held
+        // against it, and a header cut short is no header.
+        assert!(plausible_zip_header(&real[..30 + 5 + 31], 0));
+        assert!(!plausible_zip_header(&real[..33], 0));
+        // The magic of the program's data is passed over for the entry after it.
+        let mut blob = mz_stub(b"PK\x03\x04 and noise, no header", 512);
+        let at = blob.len();
+        blob.extend_from_slice(&real);
+        assert_eq!(find_embedded_archive(&blob), Some((at, "zip")));
+        // A data descriptor, and a ZIP64 entry, have no sizes to follow.
+        let mut z = real.clone();
+        z[6] = 8;
+        z[30 + 5 + 31] = b'X';
+        assert!(plausible_zip_header(&z, 0));
+        let mut z = real.clone();
+        z[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(plausible_zip_header(&z, 0));
+    }
+
+    /// Both RAR formats checksum their main header; the marker alone is in the
+    /// data of programs that handle RAR files.
+    #[test]
+    fn a_rar_marker_without_a_main_header_is_passed_over() {
+        for (what, real) in [("RAR 4", rar4_header()), ("RAR 5", rar5_header())] {
+            assert!(plausible_rar_header(&real, 0), "{what}");
+            assert!(looks_like_sfx(&mz_stub(&real, 512)), "{what}");
+            for at in 7..real.len() {
+                let mut h = real.clone();
+                h[at] ^= 1;
+                assert!(!plausible_rar_header(&h, 0), "{what}: byte {at}");
+            }
+            assert!(!plausible_rar_header(&real[..real.len() - 1], 0), "{what}");
+            assert!(!looks_like_sfx(&mz_stub(&real[..8], 512)), "{what}");
+        }
+        // Neither version byte.
+        let mut other = rar5_header();
+        other[6] = 2;
+        assert!(!plausible_rar_header(&other, 0));
+        // An archive with encrypted headers opens with its encryption header,
+        // and no other header type opens an archive.
+        assert!(plausible_rar_header(&rar5_header_of(4), 0));
+        assert!(!plausible_rar_header(&rar5_header_of(2), 0));
+    }
+
+    /// A RAR 5 main header is at most 2 MiB (its size is a vint of 3 bytes in
+    /// the format).
+    #[test]
+    fn a_rar5_header_over_2_mib_is_not_a_header() {
+        let with_size = |n: usize| {
+            let mut body = Vec::new();
+            let mut v = n as u64;
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    body.push(b);
+                    break;
+                }
+                body.push(b | 0x80);
+            }
+            let sized = body.len() + n;
+            body.extend_from_slice(&[1, 0, 0]);
+            body.resize(sized, 0);
+            let mut h = b"Rar!\x1a\x07\x01\x00".to_vec();
+            h.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+            h.extend_from_slice(&body);
+            h
+        };
+        assert!(plausible_rar_header(&with_size(2 << 20), 0));
+        assert!(!plausible_rar_header(&with_size((2 << 20) + 1), 0));
+    }
+
     /// The payload is found in the executable's start, or in the bytes after
     /// its image, and nowhere else: detection and the reader agree, held in
     /// memory or read through a cache.
     #[test]
     fn a_payload_is_found_in_the_start_or_after_the_image() {
         use crate::source::{BlockCache, ByteSource};
-        let zip = b"PK\x03\x04local-header::MALWARETEST::body";
+        let zip = &zip_entry(b"local-header::MALWARETEST::body")[..];
         let found = |blob: &[u8]| {
             let held = looks_like_sfx(blob);
             let cache =

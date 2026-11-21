@@ -30,13 +30,13 @@ impl<T: Read + Seek + ?Sized> Disk for T {}
 /// and converts it to a [`LimitHit`] (`LimitsExceeded`), so a bomb is never a
 /// silent truncation. Its text is what a user reads where it is shown.
 #[derive(Debug)]
-struct BudgetOverflow;
+struct BudgetOverflow(Option<&'static str>);
 
 const BUDGET_OVERFLOW: &str = "member over its budget: not read to its end";
 
 impl std::fmt::Display for BudgetOverflow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(BUDGET_OVERFLOW)
+        f.write_str(self.0.unwrap_or(BUDGET_OVERFLOW))
     }
 }
 
@@ -47,7 +47,13 @@ impl std::error::Error for BudgetOverflow {}
 /// reader that hands it over reports the limit.
 #[cfg_attr(not(feature = "rar"), allow(dead_code))]
 pub(crate) fn limit_stop() -> io::Error {
-    io::Error::other(BudgetOverflow)
+    io::Error::other(BudgetOverflow(None))
+}
+
+/// [`limit_stop`], with the reason the limit is shown by.
+#[allow(dead_code)]
+pub(crate) fn limit_stop_because(why: &'static str) -> io::Error {
+    io::Error::other(BudgetOverflow(Some(why)))
 }
 
 /// A `Read` that yields at most `cap` bytes from `inner`, counting what it
@@ -60,6 +66,9 @@ pub(crate) struct BudgetReader<'a> {
     cap: u64,
     count: u64,
     overflowed: bool,
+    /// The reason `inner` gave when a limit of its own stopped it
+    /// ([`limit_stop_because`]).
+    stopped: Option<&'static str>,
     done: bool,
     /// How many of the bytes `inner` gave were holes, which `cap` does not
     /// count, and the most of them there may be.
@@ -77,6 +86,7 @@ impl<'a> BudgetReader<'a> {
             cap,
             count: 0,
             overflowed: false,
+            stopped: None,
             done: false,
             holes: None,
             hole_cap: 0,
@@ -87,7 +97,18 @@ impl<'a> BudgetReader<'a> {
     fn overflow(&mut self) -> io::Error {
         self.overflowed = true;
         self.done = true;
-        io::Error::other(BudgetOverflow)
+        io::Error::other(BudgetOverflow(None))
+    }
+
+    /// A read of `inner`, noting the limit that stops it, if one does.
+    fn pull(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let got = self.inner.read(buf);
+        if let Err(e) = &got
+            && let Some(BudgetOverflow(Some(why))) = e.get_ref().and_then(|e| e.downcast_ref())
+        {
+            self.stopped.get_or_insert(why);
+        }
+        got
     }
 
     /// A read from an `inner` that gives holes. Those are not counted against
@@ -96,7 +117,7 @@ impl<'a> BudgetReader<'a> {
     /// out in reads as long as the caller's, whatever room is left.
     fn read_with_holes(&mut self, buf: &mut [u8], room: u64) -> io::Result<usize> {
         let before = self.holes();
-        let n = self.inner.read(buf)?;
+        let n = self.pull(buf)?;
         if n == 0 {
             self.done = true;
             return Ok(0);
@@ -145,7 +166,7 @@ impl Read for BudgetReader<'_> {
         } else if room == 0 {
             // At the cap. Probe one byte: if the member has more, it is a bomb.
             let mut probe = [0u8; 1];
-            match self.inner.read(&mut probe)? {
+            match self.pull(&mut probe)? {
                 0 => {
                     self.done = true;
                     Ok(0)
@@ -154,13 +175,102 @@ impl Read for BudgetReader<'_> {
             }
         } else {
             let want = (buf.len() as u64).min(room) as usize;
-            let n = self.inner.read(&mut buf[..want])?;
+            let n = self.pull(&mut buf[..want])?;
             self.count += n as u64;
             if n == 0 {
                 self.done = true;
             }
             Ok(n)
         }
+    }
+}
+
+/// What [`skip_decoded`] did: how many bytes it read, and the error that
+/// stopped it before the end it was asked for, if one did.
+// Dead in a build without a reader that skips by decoding.
+#[allow(dead_code)]
+pub(crate) struct Skipped {
+    pub(crate) n: u64,
+    pub(crate) failed: Option<io::Error>,
+}
+
+/// Read and drop up to `n` bytes of `r`, a decoder, charging each chunk to the
+/// scan as it is decoded: the work of a reader that decodes what it does not
+/// hand over (a gap before the next member, the rest of a member a visitor
+/// left unread), which a hostile offset or a visitor that declines members
+/// must not get for nothing. The scan limit ends it as soon as it is crossed.
+// Dead in a build without a reader that skips by decoding.
+#[allow(dead_code)]
+pub(crate) fn skip_decoded(
+    r: &mut dyn Read,
+    n: u64,
+    budget: &mut Budget,
+) -> Result<Skipped, LimitHit> {
+    let mut buf = [0u8; 16 * 1024];
+    let mut done = 0u64;
+    while done < n {
+        let want = (n - done).min(buf.len() as u64) as usize;
+        match r.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(k) => {
+                done += k as u64;
+                budget.charge_scan(k as u64)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Ok(Skipped {
+                    n: done,
+                    failed: Some(e),
+                });
+            }
+        }
+    }
+    Ok(Skipped {
+        n: done,
+        failed: None,
+    })
+}
+
+/// A reader that charges what is read through it to the scan as it is read:
+/// for what a reader decodes to learn the structure of a container (a
+/// directory, a table of contents) and does not hand over. The limit the
+/// charge crosses ends the read with an error; [`Self::take_hit`] says it was
+/// the limit, which the caller returns in place of the read's error.
+// Dead in a build without a reader that decodes its directory.
+#[allow(dead_code)]
+pub(crate) struct Charging<'b, R> {
+    inner: R,
+    budget: &'b mut Budget,
+    hit: Option<LimitHit>,
+}
+
+#[allow(dead_code)]
+impl<'b, R> Charging<'b, R> {
+    pub(crate) fn new(inner: R, budget: &'b mut Budget) -> Self {
+        Charging {
+            inner,
+            budget,
+            hit: None,
+        }
+    }
+
+    /// The scan limit the charge crossed, if it did.
+    pub(crate) fn take_hit(&mut self) -> Option<LimitHit> {
+        self.hit.take()
+    }
+}
+
+impl<R: Read> Read for Charging<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.hit.is_some() {
+            return Err(io::Error::other("the scan limit was reached"));
+        }
+        let n = self.inner.read(buf)?;
+        if let Err(hit) = self.budget.charge_scan(n as u64) {
+            self.hit = Some(hit);
+            return Err(io::Error::other("the scan limit was reached"));
+        }
+        Ok(n)
     }
 }
 
@@ -199,6 +309,9 @@ pub struct MemberMeta {
     /// For a symbolic link whose container records the target apart from the
     /// content (tar), that target. A ZIP link's target is its content.
     pub link: Option<String>,
+    /// For a hard link (tar), the name of the earlier member whose content it
+    /// shares, as the archive spells it: it has no content of its own.
+    pub hard_link: Option<String>,
     /// For a ZIP member, its compression method number (0 stored, 8
     /// deflate, ...).
     pub zip_method: Option<u16>,
@@ -222,6 +335,10 @@ pub struct MemberMeta {
     /// Whether the member is a PDF object stream, decoded: the text of the
     /// objects it holds, with their names as written.
     pub object_stream: bool,
+    /// Whether the member is the lines of a message that none of its parts
+    /// holds, which [`Budget::set_unheld_lines`] asks for: text, with the line
+    /// breaks of the message, that is never opened as a message itself.
+    pub unheld_lines: bool,
     /// The one member of a single-stream format (gzip, xz, zstd...). The
     /// format stores no name for it and `name` is the reader's (`gzip-content`):
     /// a caller shows the name of the file it came from instead. Not set for
@@ -265,29 +382,58 @@ impl Member<'_> {
         meta: &MemberMeta,
         budget: &mut Budget,
     ) -> Result<(Vec<u8>, bool), LimitHit> {
+        self.hold(meta, budget).map_err(|e| match e {
+            NotHeld::Large(hit) | NotHeld::Stop(hit) => hit,
+        })
+    }
+
+    /// [`Self::into_bytes`], telling a member that is over the object limit
+    /// from a limit of the whole walk.
+    pub(crate) fn hold(
+        self,
+        meta: &MemberMeta,
+        budget: &mut Budget,
+    ) -> Result<(Vec<u8>, bool), NotHeld> {
         let reader = match self {
             Member::Bytes(data) => return Ok((data, false)),
             Member::Stream(reader) => reader,
         };
         let name = crate::tree::quoted(&meta.name);
-        let cap = budget.reserve()?;
+        let cap = budget.reserve().map_err(NotHeld::Stop)?;
         let mut data = Vec::new();
         let partial = match crate::source::read_capped(reader, &mut data, cap.saturating_add(1)) {
             Ok(_) => false,
             Err(e) if is_budget_overflow(&e) => {
-                return Err(LimitHit::new(format!("member '{name}': {e}")));
+                return Err(NotHeld::Stop(LimitHit::new(format!(
+                    "member '{name}': {e}"
+                ))));
             }
             Err(e) if budget.should_verify_checksums() => {
-                return Err(LimitHit::corrupt(format!("member '{name}': {e}")));
+                return Err(NotHeld::Stop(LimitHit::corrupt(format!(
+                    "member '{name}': {e}"
+                ))));
             }
             Err(e) => crate::decode_error_hides_content(&e),
         };
         if data.len() as u64 > cap {
-            return Err(LimitHit::new(format!("member '{name}' exceeds budget")));
+            let hit = LimitHit::new(format!("member '{name}' exceeds budget"));
+            // Over the room the object limit gives, not the total that is left.
+            return Err(match cap >= budget.limits.max_buffer_bytes {
+                true => NotHeld::Large(hit),
+                false => NotHeld::Stop(hit),
+            });
         }
         budget.commit(data.len() as u64);
         Ok((data, partial))
     }
+}
+
+/// Why [`Member::hold`] gave no bytes.
+pub(crate) enum NotHeld {
+    /// The member is over the object limit: the walk can go on with the next.
+    Large(LimitHit),
+    /// A limit of the whole walk, or damage: it ends here.
+    Stop(LimitHit),
 }
 
 /// Visitor for [`walk`]: each member's metadata and its content, `None` when
@@ -350,15 +496,7 @@ fn walk_unit(
     // container is there, exav declined to open it, and the scan has to be
     // able to say so. Every walk, nested ones included, passes through here.
     if !budget.limits().allows(fmt) {
-        let meta = MemberMeta {
-            name: format!("{fmt:?}"),
-            comp_size: src.len() as u64,
-            size: None,
-            encrypted: false,
-            unsupported: Some("format excluded by the caller's allowed_formats"),
-            ..MemberMeta::default()
-        };
-        return Ok(visit(&meta, None, budget));
+        return Ok(visit_excluded(fmt, src.len() as u64, budget, visit));
     }
     // A member left out for a limit of its own is told by `budget.skipped`,
     // which belongs to the container walked: a walk inside one of its members
@@ -368,6 +506,14 @@ fn walk_unit(
         dispatch(fmt, src, budget, visit)
     }));
     let skipped = std::mem::replace(&mut budget.skipped, outer);
+    // A source that ran out of what a limit allows gave short reads, and what
+    // the reader made of them is not what the container holds: the walk ends
+    // with that limit. A visitor that stopped the walk first stands.
+    if let Some(hit) = src.limit_hit()
+        && !matches!(caught, Ok(Ok(Some(_))))
+    {
+        return Err(hit);
+    }
     match caught {
         // A decoder that met a failed read sees it as the end of its input, so
         // a walk that finished may still have missed the rest of the container.
@@ -390,14 +536,31 @@ fn walk_unit(
     }
 }
 
+/// The one member a container of a format the caller excluded has: the
+/// container itself, unsupported. Out of line, as [`walk_unit`] is on the stack
+/// once for each level of nesting.
+#[inline(never)]
+fn visit_excluded(fmt: Format, len: u64, budget: &mut Budget, visit: Visit<()>) -> Option<()> {
+    let meta = MemberMeta {
+        name: format!("{fmt:?}"),
+        comp_size: len,
+        size: None,
+        encrypted: false,
+        unsupported: Some("format excluded by the caller's allowed_formats"),
+        ..MemberMeta::default()
+    };
+    visit(&meta, None, budget)
+}
+
 /// How far into a container the testing-faults marker is looked for.
 #[cfg(feature = "testing-faults")]
 const PROVOKE_REACH: usize = 64 * 1024 * 1024;
 
 /// Format dispatch for [`walk`], inside its panic boundary. A format whose
 /// members can come out as they are read has its own `walk` (7z's reads the
-/// container whole, then streams its members); every other one is read whole
-/// ([`whole`]).
+/// container whole, then streams its members); so has one that decodes its
+/// members whole from the parts of the container it needs (NSIS, AutoIt, UPX,
+/// the PE packers: [`entries`]); every other one is read whole ([`whole`]).
 // In a build with no streamed format, every format takes the last arm.
 #[allow(unreachable_code, unused_variables)]
 fn dispatch(
@@ -455,6 +618,14 @@ fn dispatch(
         Format::IshieldMsi => f::ishield_msi::walk,
         #[cfg(feature = "inno")]
         Format::Inno => f::inno::walk,
+        #[cfg(feature = "nsis")]
+        Format::Nsis => f::nsis::walk,
+        #[cfg(feature = "autoit")]
+        Format::Autoit => f::autoit::walk,
+        #[cfg(feature = "upx")]
+        Format::Upx => f::upx::walk,
+        #[cfg(feature = "pepack")]
+        Format::PePacked => f::pepack::walk,
         #[cfg(feature = "cpio")]
         Format::Cpio => f::cpio::walk,
         #[cfg(feature = "machofat")]
@@ -499,6 +670,12 @@ fn dispatch(
         Format::Romfs => f::romfs::walk,
         #[cfg(feature = "erofs")]
         Format::Erofs => f::erofs::walk,
+        #[cfg(feature = "pictures")]
+        Format::Jpeg => f::pictures::walk_jpeg,
+        #[cfg(feature = "pictures")]
+        Format::Tiff => f::pictures::walk_tiff,
+        #[cfg(feature = "pictures")]
+        Format::Raw => f::pictures::walk_raw,
         #[cfg(feature = "szdd")]
         Format::Szdd => f::szdd::walk,
         #[cfg(feature = "wim")]
@@ -573,6 +750,95 @@ pub(crate) fn whole(
     stopped.transpose()
 }
 
+/// A reader that decodes its members whole from the parts of `src` it reads
+/// itself ([`hold`], [`hold_prefix`], [`read_image`]), where [`whole`] holds the
+/// container first: `read` hands its members to the visitor as they are made.
+#[cfg_attr(not(feature = "autoit"), allow(dead_code))]
+pub(crate) fn entries(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: Visit<()>,
+    read: fn(&dyn ByteSource, &mut Budget, crate::Sink) -> crate::Extracted,
+) -> Result<Option<()>, LimitHit> {
+    let stopped = read(src, budget, &mut |e, budget| {
+        emit_entry(e, budget, visit).transpose()
+    })?;
+    stopped.transpose()
+}
+
+/// `n` bytes of `src` from `off`, held in memory for a reader that decodes
+/// them whole: borrowed when `src` is in memory, else read when they are at
+/// most `--max-object-bytes`. `what` says what they are.
+#[cfg_attr(not(feature = "autoit"), allow(dead_code))]
+pub(crate) fn hold<'a>(
+    what: &str,
+    src: &'a dyn ByteSource,
+    off: usize,
+    n: usize,
+    budget: &Budget,
+) -> Result<std::borrow::Cow<'a, [u8]>, LimitHit> {
+    let max = budget.limits.max_buffer_bytes;
+    if src.as_slice().is_none() && n as u64 > max {
+        return Err(LimitHit::new(format!(
+            "{what} is {n} bytes, over the {max}-byte buffer limit (--max-object-bytes), \
+             and its reader holds it whole: its members were not scanned"
+        )));
+    }
+    Ok(src.window(off, n))
+}
+
+/// How many of `n` bytes of `src` a reader that takes what fits holds
+/// ([`hold_prefix`]): all of them when `src` is in memory, else at most
+/// `--max-object-bytes`.
+#[cfg_attr(not(feature = "upx"), allow(dead_code))]
+pub(crate) fn prefix_len(src: &dyn ByteSource, n: usize, budget: &Budget) -> usize {
+    let max = usize::try_from(budget.limits.max_buffer_bytes).unwrap_or(usize::MAX);
+    if src.as_slice().is_some() {
+        n
+    } else {
+        n.min(max)
+    }
+}
+
+/// [`hold`] for a reader that takes what fits: the first [`prefix_len`] of the
+/// `n` bytes from `off`.
+#[cfg_attr(not(feature = "upx"), allow(dead_code))]
+pub(crate) fn hold_prefix<'a>(
+    src: &'a dyn ByteSource,
+    off: usize,
+    n: usize,
+    budget: &Budget,
+) -> std::borrow::Cow<'a, [u8]> {
+    src.window(off, prefix_len(src, n, budget))
+}
+
+/// The PE `src` as the emulator maps it: all of it when it is in memory or
+/// fits `--max-object-bytes`, else the part up to the end of its last section
+/// ([`crate::pe_image`]). `None` when `src` is not a PE. `Err` when it is one
+/// whose image does not fit either.
+#[cfg_attr(
+    not(any(feature = "pepack", all(feature = "upx", feature = "pe-emu"))),
+    allow(dead_code)
+)]
+pub(crate) fn read_image<'a>(
+    src: &'a dyn ByteSource,
+    budget: &Budget,
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>, LimitHit> {
+    let max = usize::try_from(budget.limits.max_buffer_bytes).unwrap_or(usize::MAX);
+    if let Some(image) = src.materialize(max).or_else(|| crate::pe_image(src, max)) {
+        return Ok(Some(image));
+    }
+    if exav_pe_emu::pe::Pe::read(&|off, len| src.window(off, len)).is_none() {
+        return Ok(None);
+    }
+    Err(LimitHit::new(format!(
+        "the PE is {} bytes and its image, up to the end of its last section, is not \
+         held in memory within the {max}-byte buffer limit (--max-object-bytes): the \
+         emulator maps the image, so its stub was not run",
+        src.len()
+    )))
+}
+
 /// Hand the visitor a member an extractor decoded whole.
 pub(crate) fn emit_entry(
     e: crate::Entry,
@@ -590,25 +856,54 @@ pub(crate) fn emit_entry(
         mode: e.mode,
         raster: e.raster,
         object_stream: e.object_stream,
+        unheld_lines: e.unheld_lines,
         ..MemberMeta::default()
     };
     // An unsupported member may still carry what was decoded of it.
     let content = (e.unsupported.is_none() || !e.data.is_empty()).then_some(e.data);
-    emit_bytes(&meta, content, budget, visit)
+    emit_held(&meta, content, e.holes, budget, visit)
 }
 
 /// Hand the visitor a member decoded whole. Its bytes are charged to the scan
 /// budget, as a streamed member's are while it is read.
+#[cfg_attr(not(any(feature = "zip", feature = "rar")), allow(dead_code))]
 pub(crate) fn emit_bytes(
     meta: &MemberMeta,
     content: Option<Vec<u8>>,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
+    emit_held(meta, content, 0, budget, visit)
+}
+
+/// [`emit_bytes`], `holes` of the bytes being holes of a sparse file: those
+/// are charged to [`crate::Limits::max_hole_bytes`] instead of the scan budget.
+fn emit_held(
+    meta: &MemberMeta,
+    content: Option<Vec<u8>>,
+    holes: u64,
+    budget: &mut Budget,
+    visit: Visit<()>,
+) -> Result<Option<()>, LimitHit> {
     if let Some(data) = &content {
-        budget.charge_scan(data.len() as u64)?;
+        let len = data.len() as u64;
+        let holes = holes.min(len);
+        if holes > budget.remaining_holes() {
+            return Err(more_holes(meta, budget));
+        }
+        budget.charge_holes(holes)?;
+        budget.charge_scan(len - holes)?;
     }
     Ok(visit(meta, content.map(Member::Bytes), budget))
+}
+
+/// A member's holes past what is left of [`crate::Limits::max_hole_bytes`].
+fn more_holes(meta: &MemberMeta, budget: &Budget) -> LimitHit {
+    LimitHit::new(format!(
+        "member '{}' has more holes than the {} bytes of them a scan may hand over",
+        crate::tree::quoted(&meta.name),
+        budget.limits.max_hole_bytes
+    ))
 }
 
 /// Shared driver for a single-member sequential compressor: seek to the start,
@@ -706,11 +1001,7 @@ pub(crate) fn emit_stream_with_holes(
         return Ok(out);
     }
     if br.overflowed && hole_bytes > br.hole_cap {
-        return Err(LimitHit::new(format!(
-            "member '{}' has more holes than the {} bytes of them a scan may hand over",
-            crate::tree::quoted(&meta.name),
-            budget.limits.max_hole_bytes
-        )));
+        return Err(more_holes(meta, budget));
     }
     if br.overflowed {
         if ratio_cap.is_some_and(|r| r < scan_cap) {
@@ -729,6 +1020,14 @@ pub(crate) fn emit_stream_with_holes(
             crate::tree::quoted(&meta.name),
             budget.limits.max_scanned_bytes
         )));
+    }
+    // A limit of the member's own decoder stopped it: the member is left, and
+    // the walk reports the limit once its members are visited.
+    if let Some(why) = br.stopped {
+        budget.skip(format_args!(
+            "member '{}': {why}",
+            crate::tree::quoted(&meta.name)
+        ));
     }
     budget.charge_scan(br.counted())?;
     budget.charge_holes(hole_bytes)?;
@@ -975,9 +1274,9 @@ mod tests {
         use std::io::Write;
         let mut buf = Cursor::new(Vec::new());
         {
-            let mut zip = ::zip::ZipWriter::new(&mut buf);
-            let opts = ::zip::write::SimpleFileOptions::default()
-                .compression_method(::zip::CompressionMethod::Stored);
+            let mut zip = crate::zip_write::ZipWriter::new(&mut buf);
+            let opts =
+                crate::zip_write::FileOptions::default().method(crate::zip_write::Method::Stored);
             for name in ["a.txt", "b.txt"] {
                 zip.start_file(name, opts).unwrap();
                 zip.write_all(b"member").unwrap();
@@ -1014,9 +1313,9 @@ mod tests {
         let zip_of = |name: &str, data: &[u8]| {
             let mut buf = Cursor::new(Vec::new());
             {
-                let mut zip = ::zip::ZipWriter::new(&mut buf);
-                let opts = ::zip::write::SimpleFileOptions::default()
-                    .compression_method(::zip::CompressionMethod::Stored);
+                let mut zip = crate::zip_write::ZipWriter::new(&mut buf);
+                let opts = crate::zip_write::FileOptions::default()
+                    .method(crate::zip_write::Method::Stored);
                 zip.start_file(name, opts).unwrap();
                 zip.write_all(data).unwrap();
                 zip.finish().unwrap();
@@ -1103,14 +1402,81 @@ mod tests {
         // 50 bytes in the container allow 50 * 11 - 1 = 549 bytes out.
         let (got, out, budget) = stream_of_zeros(limits.clone(), 50, 10_000);
         assert_eq!(out.unwrap(), None);
-        assert_eq!((got, budget.scanned), (549, 549));
+        assert_eq!((got, budget.scanned.get()), (549, 549));
         let skipped = budget.skipped.expect("the member is noted");
         assert_eq!(skipped.reason, "member 'z': compression ratio > 10");
         // Exactly what the ratio allows is a member within it.
         let (got, out, budget) = stream_of_zeros(limits, 50, 549);
         assert_eq!(out.unwrap(), None);
-        assert_eq!((got, budget.scanned), (549, 549));
+        assert_eq!((got, budget.scanned.get()), (549, 549));
         assert!(budget.skipped.is_none());
+    }
+
+    /// A source that ran out of what a limit allows gives short reads: the walk
+    /// of it ends with that limit, whatever its reader made of them (a ZIP
+    /// whose directory cannot be read falls back to holding the container).
+    #[test]
+    fn a_walk_over_a_source_a_limit_stopped_ends_with_that_limit() {
+        struct Spent;
+        impl ByteSource for Spent {
+            fn len(&self) -> usize {
+                10_000
+            }
+            fn window(&self, _: usize, _: usize) -> std::borrow::Cow<'_, [u8]> {
+                std::borrow::Cow::Borrowed(&[])
+            }
+            fn read_error(&self) -> Option<String> {
+                Some("read at 0 failed".to_string())
+            }
+            fn limit_hit(&self) -> Option<LimitHit> {
+                Some(crate::scan_spent(7, "--the-flag"))
+            }
+            fn identity(&self) -> (usize, usize) {
+                (0, 10_000)
+            }
+        }
+        let mut budget = Budget::new(Limits {
+            max_buffer_bytes: 100,
+            ..Limits::default()
+        });
+        let got = walk(Format::Zip, &Spent, &mut budget, &mut |_, _, _| Some(()));
+        let hit = got.expect_err("the walk ends with a limit");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--the-flag"), "{}", hit.reason);
+    }
+
+    /// A member whose decoder stops at a limit of its own is left out, and the
+    /// walk reports it whatever the visitor does with the read error, unless
+    /// the visitor stopped on a find.
+    #[test]
+    fn a_member_stopped_by_its_decoder_is_reported_as_a_limit() {
+        struct Stops;
+        impl Read for Stops {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(limit_stop_because("no room (--max-object-bytes)"))
+            }
+        }
+        let run = |find: bool| {
+            let mut budget = Budget::new(Limits::default());
+            let meta = MemberMeta {
+                name: "m".to_string(),
+                ..MemberMeta::default()
+            };
+            let out = emit_stream(&meta, &mut Stops, &mut budget, &mut |_, content, _| {
+                if let Some(Member::Stream(r)) = content {
+                    let _ = r.read(&mut [0u8; 8]);
+                }
+                find.then_some(())
+            });
+            (out.unwrap(), budget.skipped)
+        };
+        let (out, skipped) = run(false);
+        assert_eq!(out, None);
+        let reason = skipped.expect("the member is noted").reason;
+        assert_eq!(reason, "member 'm': no room (--max-object-bytes)");
+        let (out, skipped) = run(true);
+        assert_eq!(out, Some(()));
+        assert!(skipped.is_none());
     }
 
     /// A member left out is the business of the container it is in: a
@@ -1119,19 +1485,19 @@ mod tests {
     #[cfg(feature = "zip")]
     #[test]
     fn a_member_left_out_is_reported_by_its_own_container() {
+        use crate::zip_write::Method;
         use std::io::Write;
-        let zip_of = |members: &[(&str, &[u8], ::zip::CompressionMethod)]| {
-            let mut w = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let zip_of = |members: &[(&str, &[u8], Method)]| {
+            let mut w = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
             for (name, body, method) in members {
-                let options =
-                    ::zip::write::SimpleFileOptions::default().compression_method(*method);
-                w.start_file(*name, options).unwrap();
+                let options = crate::zip_write::FileOptions::default().method(*method);
+                w.start_file(name, options).unwrap();
                 w.write_all(body).unwrap();
             }
             w.finish().unwrap().into_inner()
         };
-        let stored = ::zip::CompressionMethod::Stored;
-        let deflated = ::zip::CompressionMethod::Deflated;
+        let stored = Method::Stored;
+        let deflated = Method::Deflated;
         let inner = zip_of(&[("a.txt", b"nothing", stored)]);
         let outer = zip_of(&[
             ("zeros.bin", &vec![0u8; 1 << 20], deflated),
@@ -1211,15 +1577,14 @@ mod tests {
     fn a_member_range_is_the_member() {
         use std::io::Write;
         let zip = |prefix: &[u8]| {
-            let mut w = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
-            let stored = ::zip::write::SimpleFileOptions::default()
-                .compression_method(::zip::CompressionMethod::Stored);
+            let mut w = crate::zip_write::ZipWriter::new(Cursor::new(Vec::new()));
+            let stored =
+                crate::zip_write::FileOptions::default().method(crate::zip_write::Method::Stored);
             for (name, body) in [("a", &b"first member"[..]), ("b", &[7u8; 5000][..])] {
                 w.start_file(name, stored).unwrap();
                 w.write_all(body).unwrap();
             }
-            let deflated = ::zip::write::SimpleFileOptions::default()
-                .compression_method(::zip::CompressionMethod::Deflated);
+            let deflated = crate::zip_write::FileOptions::default();
             w.start_file("c", deflated).unwrap();
             w.write_all(&[1u8; 4000]).unwrap();
             [prefix, &w.finish().unwrap().into_inner()].concat()

@@ -10,14 +10,33 @@ export interface WritableStore<T> extends Store<T> {
   update(change: (value: T) => T): void;
 }
 
-/** A store holding `initial`. `set` notifies only when the value changes (`Object.is`). */
+/** An error that must not stop its caller, left uncaught: `reportError` where there is one, else thrown from a microtask. */
+function report(error: unknown): void {
+  if (typeof reportError === "function") reportError(error);
+  else
+    queueMicrotask(() => {
+      throw error;
+    });
+}
+
+/**
+ * A store holding `initial`. `set` notifies only when the value changes
+ * (`Object.is`). A listener that throws is reported (uncaught, not passed to
+ * `set`): the listeners after it are called and `set` returns as usual.
+ */
 export function writable<T>(initial: T): WritableStore<T> {
   let value = initial;
   const listeners = new Set<(value: T) => void>();
   const set = (next: T) => {
     if (Object.is(next, value)) return;
     value = next;
-    for (const listener of [...listeners]) listener(value);
+    for (const listener of [...listeners]) {
+      try {
+        listener(value);
+      } catch (error) {
+        report(error);
+      }
+    }
   };
   return {
     get: () => value,

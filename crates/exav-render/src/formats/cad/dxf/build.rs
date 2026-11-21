@@ -362,8 +362,9 @@ pub(crate) fn build(mut raw: Raw, ctx: Ctx<'_>) -> Drawing {
         mline_styles: raw.mline_styles,
         mleader_styles: raw.mleader_styles,
         preview: raw.preview,
-        hyperlinks: Vec::new(),
+        hyperlinks: raw.hyperlinks,
         warnings: ctx.warnings,
         warnings_dropped: ctx.warnings_dropped,
+        limit_reached: ctx.limit_reached,
     }
 }

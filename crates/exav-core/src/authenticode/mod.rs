@@ -4,11 +4,11 @@
 //! whose `SpcIndirectDataContent` embeds a digest of the file. We extract that
 //! digest and the signer certificate fields, and recompute the PE's Authenticode
 //! hash, using only:
-//!   * `goblin` (already a dependency) for the headers, from which the byte
-//!     ranges to hash follow (as [`goblin::pe::PE::authenticode_ranges`] has
-//!     them), the certificate table being read from the file where they say;
+//!   * exav's own PE reader (`exav_pe_emu::pe`) for the headers, from which the
+//!     byte ranges to hash follow (as the PE/COFF specification has them), the
+//!     certificate table being read from the file where they say;
 //!   * `sha1`/`sha2` (already dependencies) for the hash + thumbprint;
-//!   * a small **vendored** DER reader (the `der` module), so no `rsa`/`der`/`x509`/`nom`
+//!   * a small DER reader of its own (the `der` module), so no `rsa`/`der`/`x509`/`nom`
 //!     crate enters the tree and everything stays `#![forbid(unsafe_code)]`.
 //!
 //! What this gives, with no signature-verification crypto:
@@ -17,9 +17,11 @@
 //!   * signer identity (subject/issuer CN, serial, SHA-1 thumbprint) and whether
 //!     the leaf is **self-signed**, for reporting and `.crb` cert matching.
 //!
-//! What it does not do yet: verify that the digest was actually signed by the
-//! certificate's private key. That needs RSA/ECDSA (see `docs/DEPENDENCIES.md`),
-//! and is on the roadmap.
+//! What it does not do: verify that the digest was signed by the certificate's
+//! private key, or that the certificate chains to a root. exav never trusts a
+//! file because it is signed. Authenticode is used for block entries only: a
+//! signature or certificate that a `.crb` entry lists makes a detection, and
+//! nothing about a signature clears a file.
 
 mod der;
 
@@ -59,7 +61,7 @@ pub struct CertInfo {
 #[derive(Clone, Debug)]
 pub struct PeSignature {
     /// The recomputed Authenticode hash equals the digest embedded in the
-    /// signature, i.e. the signature covers the current file bytes. `false`
+    /// signature. The signature over that digest is not verified. `false`
     /// when the scan did not ask for the hash.
     pub digest_matches: bool,
     /// The signer (leaf) certificate.
@@ -82,9 +84,8 @@ struct CrbEntry {
 
 /// A ClamAV `.crb` certificate database. We honour **block** entries
 /// (`Trusted == 0`) only: a signed PE carrying a matching certificate is
-/// reported. Trust/whitelist entries (`Trusted == 1`) are ignored, since honoring
-/// them safely would require verifying the RSA signature chain (out of scope;
-/// see the module docs).
+/// reported. Trust entries (`Trusted == 1`) are ignored: exav does not verify
+/// signatures and never trusts a file because it is signed (see the module docs).
 #[derive(Default, Debug)]
 pub struct CrbDb {
     blocked: Vec<CrbEntry>,
@@ -354,7 +355,7 @@ fn parse_spc_digest(encap_content: &[u8]) -> Option<(DigestAlg, Vec<u8>)> {
     Some((alg, digest.content.to_vec()))
 }
 
-// ---- PE integration (reuses goblin) ----------------------------------------
+// ---- PE integration (reuses the PE reader) ---------------------------------
 
 /// Inspect a PE's Authenticode signature. Returns `None` if `data` is not a PE,
 /// carries no PKCS#7 signature, or the signature can't be parsed. On `Some`, the
@@ -387,17 +388,15 @@ pub(crate) fn inspect(
     let Some(pe) = crate::pe::headers(&head) else {
         return Ok(None);
     };
-    let Some(&table) = pe
-        .header
-        .optional_header
-        .as_ref()
-        .and_then(|o| o.data_directories.get_certificate_table())
+    let Some(table) = pe
+        .directory(exav_pe_emu::pe::field::DIRECTORY_CERTIFICATE)
+        .filter(|table| !table.is_empty())
     else {
         return Ok(None);
     };
     // The table's address is a file offset, not an RVA. One that does not fit
     // the file is not a signature.
-    let (at, size) = (table.virtual_address as usize, table.size as usize);
+    let (at, size) = (table.address as usize, table.size as usize);
     if at.checked_add(size).is_none_or(|end| end > src.len()) {
         return Ok(None);
     }
@@ -455,41 +454,36 @@ fn first_signed_data(table: &[u8]) -> Option<&[u8]> {
 }
 
 /// The byte ranges the Authenticode hash covers ("Calculating the PE Image
-/// Hash" in the PE/COFF specification) as file offsets `(start, end)`, in the
-/// order goblin's `authenticode_ranges` yields them, then the zero bytes that
-/// pad the whole to a multiple of 8. `None` for an image whose headers,
+/// Hash" in the PE/COFF specification) as file offsets `(start, end)`: the
+/// headers around the checksum and the certificate table entry, then the
+/// sections by the offset of their data, then the zero bytes that pad the
+/// whole to a multiple of 8. `None` for an image whose headers,
 /// sections or certificate table (of `cert_size` bytes) do not fit a file of
 /// `len` bytes, or whose ranges add up to more than that: each byte of an
 /// image that holds together is hashed once, and sections that name one region
 /// as many times over make the hash cost that much more.
 fn hashed_ranges(
-    pe: &crate::pe::Headers<'_>,
+    pe: &exav_pe_emu::pe::Pe,
     len: usize,
     cert_size: usize,
 ) -> Option<(Vec<(usize, usize)>, usize)> {
-    let opt = pe.header.optional_header.as_ref()?;
-    // Past the PE signature and the COFF header. The checksum field sits at
-    // the same offset in PE32 and PE32+; the certificate table entry does not.
-    let opt_off = (pe.header.dos_header.pe_pointer as usize).checked_add(4 + 20)?;
-    let checksum = opt_off.checked_add(64)?;
-    let wide = opt.standard_fields.magic == 0x20b;
-    let cert_entry = opt_off.checked_add(if wide { 144 } else { 128 })?;
-    let headers = opt.windows_fields.size_of_headers as usize;
+    let opt = pe.optional.as_ref()?;
+    // The checksum field sits at the same offset in PE32 and PE32+; the
+    // certificate table entry does not.
+    let checksum = pe.checksum_at()?;
+    let cert_entry = pe.certificate_entry_at()?;
+    let headers = opt.size_of_headers as usize;
     let mut out = vec![
         (0, checksum),
         (checksum.checked_add(4)?, cert_entry),
         (cert_entry.checked_add(8)?, headers),
     ];
-    let mut sections: Vec<_> = pe
-        .sections
-        .iter()
-        .filter(|s| s.size_of_raw_data != 0)
-        .collect();
-    sections.sort_by_key(|s| s.pointer_to_raw_data);
+    let mut sections: Vec<_> = pe.sections.iter().filter(|s| s.raw_size != 0).collect();
+    sections.sort_by_key(|s| s.raw_pointer);
     let mut hashed = headers;
     for s in sections {
-        let start = s.pointer_to_raw_data as usize;
-        let size = s.size_of_raw_data as usize;
+        let start = s.raw_pointer as usize;
+        let size = s.raw_size as usize;
         out.push((start, start.checked_add(size)?));
         hashed = hashed.checked_add(size)?;
     }
@@ -547,7 +541,7 @@ mod tests {
         crate::unpack::read_fixture(&p).unwrap_or_else(|e| panic!("read {p}: {e}"))
     }
 
-    /// The vendored X.509 parser extracts the exact fields of a real
+    /// The X.509 parser extracts the exact fields of a real
     /// openssl-generated self-signed certificate.
     #[test]
     fn parses_self_signed_cert_fields() {
@@ -664,7 +658,7 @@ mod tests {
     /// End-to-end: a PE whose embedded Authenticode digest is of *other* bytes
     /// (not this file) is detected as a signature that does NOT cover the file
     /// (the append-after-signing / tampering signal), while the signer identity is
-    /// still recovered. Exercises goblin cert discovery + the vendored parser +
+    /// still recovered. Exercises certificate discovery + the parser +
     /// the hash recompute + mismatch detection.
     #[test]
     fn analyze_pe_detects_digest_mismatch() {
@@ -678,46 +672,36 @@ mod tests {
         assert!(sig.signer.self_signed);
     }
 
-    /// The ranges hashed are goblin's for a well-formed image, and a signed
-    /// image whose section runs past the end of the file, on which goblin
-    /// panics, is a signature that does not cover it.
+    /// The SHA-256 of the ranges of the fixture that Authenticode hashes.
+    const FIXTURE_DIGEST: &str = "9b19307674f24d107d33e89ce4ec6f07c713415b5540c92eaba77d919477d413";
+
+    /// The ranges hashed are those of the PE/COFF specification (the headers
+    /// around the checksum and the certificate table entry, each section by the
+    /// offset of its data, the rest of the file up to the certificate table),
+    /// and a signed image whose section runs past the end of the file is a
+    /// signature that does not cover it.
     #[test]
-    #[cfg_attr(
-        target_family = "wasm",
-        ignore = "a panic aborts under WASI, so goblin's cannot be caught"
-    )]
-    fn hashed_ranges_follow_goblin_and_refuse_what_does_not_fit() {
+    fn hashed_ranges_are_those_of_the_specification_and_refuse_what_does_not_fit() {
         let pe = fixture("signed_mismatch.exe");
-        let parsed = goblin::pe::PE::parse(&pe).unwrap();
-        let want: Vec<u8> = parsed.authenticode_ranges().flatten().copied().collect();
         let head = crate::pe::headers(&pe).unwrap();
-        let cert_size = parsed
-            .header
-            .optional_header
-            .unwrap()
-            .data_directories
-            .get_certificate_table()
-            .unwrap()
-            .size;
-        let (ranges, padding) = hashed_ranges(&head, pe.len(), cert_size as usize).unwrap();
-        let mut got: Vec<u8> = ranges
-            .iter()
-            .flat_map(|&(a, b)| pe[a..b].iter().copied())
-            .collect();
-        got.resize(got.len() + padding, 0);
-        assert_eq!(got, want);
+        // The certificate table is the last 952 bytes of the file.
+        let (ranges, padding) = hashed_ranges(&head, pe.len(), 952).unwrap();
+        assert_eq!(
+            ranges,
+            [(0, 152), (156, 216), (224, 512), (512, 1024), (1024, 1024)]
+        );
+        assert_eq!(padding, 0);
+        let mut h = Sha256::new();
+        ranges.iter().for_each(|&(a, b)| h.update(&pe[a..b]));
+        assert_eq!(hex(&h.finalize()), FIXTURE_DIGEST);
 
         let mut bad = pe.clone();
         let at = u32::from_le_bytes(bad[0x3c..0x40].try_into().unwrap()) as usize;
         let opt_len = u16::from_le_bytes(bad[at + 20..at + 22].try_into().unwrap()) as usize;
         let first = at + 24 + opt_len;
         bad[first + 20..first + 24].copy_from_slice(&0xE727_0000u32.to_le_bytes());
-        let parsed = goblin::pe::PE::parse(&bad).expect("goblin still parses it");
-        let goblin_ranges = std::panic::AssertUnwindSafe(|| parsed.authenticode_ranges().count());
-        assert!(
-            std::panic::catch_unwind(goblin_ranges).is_err(),
-            "goblin no longer panics here, so this image tests nothing"
-        );
+        let head = crate::pe::headers(&bad).unwrap();
+        assert!(hashed_ranges(&head, bad.len(), 952).is_none());
         let sig = analyze_pe(&bad).expect("the signature is still there");
         assert!(!sig.digest_matches);
     }
@@ -725,10 +709,9 @@ mod tests {
     /// The fixture with the digest its signature carries replaced by the one
     /// of the file (the certificate table is not part of it).
     fn covering(pe: &[u8]) -> Vec<u8> {
-        let parsed = goblin::pe::PE::parse(pe).unwrap();
-        let mut h = Sha256::new();
-        parsed.authenticode_ranges().for_each(|r| h.update(r));
-        let digest = h.finalize();
+        let digest: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&FIXTURE_DIGEST[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
         let mut out = pe.to_vec();
         let was = Sha256::digest(b"hello authenticode");
         let at = out

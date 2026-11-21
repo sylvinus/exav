@@ -224,6 +224,33 @@ pub(crate) fn walk(
     read_from(src, start, kind, budget, visit)
 }
 
+/// The bytes of `src` that [`walk`] reads: the header and the records with
+/// their data, up to the last record the installer holds in full.
+pub(crate) fn extent(src: &dyn ByteSource) -> Option<(u64, u64)> {
+    let head = src.window(0, src.len().min(crate::DETECT_HEAD));
+    let (start, kind) = super::sniff::ishield_msi_at(&head)?;
+    drop(head);
+    let end = src.len() as u64;
+    let header = src.window(start, HEADER);
+    if header.len() < HEADER {
+        return None;
+    }
+    let version = le32(&header, 16).unwrap_or(u32::MAX);
+    let mut at = start as u64 + HEADER as u64;
+    if version <= TYPE_MAX {
+        for _ in 0..le16(&header, 14).unwrap_or(0) {
+            let Some((r, data_at)) = record(src, at, kind, version) else {
+                break;
+            };
+            at = data_at.saturating_add(u64::from(r.len)).min(end);
+            if end.saturating_sub(data_at) < u64::from(r.len) {
+                break;
+            }
+        }
+    }
+    Some((start as u64, at - start as u64))
+}
+
 /// The files of the installer whose header, of `kind`, is at `start` in `src`.
 fn read_from(
     src: &dyn ByteSource,
@@ -523,6 +550,28 @@ mod tests {
             .map(|f| (f.name.to_string(), f.data.to_vec(), None, true))
             .collect();
         assert_eq!(seen, want);
+    }
+
+    /// What the reader takes files from ends with the last record it reads in
+    /// full, in both layouts, and not at the end of the file.
+    #[test]
+    fn the_extent_ends_with_the_last_record() {
+        let big = payload(3000);
+        let files = [packed("b.msi", &big), file("a.ini", b"[Startup]")];
+        for exe in [build(&files), build_stream(3, &files)] {
+            let whole = (STUB as u64, (exe.len() - STUB) as u64);
+            assert_eq!(extent(&exe), Some(whole));
+            let more = [exe.clone(), vec![0x55; 3000]].concat();
+            assert_eq!(extent(&more), Some(whole));
+            // Cut inside the last file: what there is of it.
+            let cut = &exe[..exe.len() - 7];
+            assert_eq!(extent(&cut), Some((STUB as u64, (cut.len() - STUB) as u64)));
+        }
+        // A layout the reader does not read holds no record.
+        let mut odd = build(&files);
+        odd[STUB + 16..STUB + 20].copy_from_slice(&9u32.to_le_bytes());
+        odd.extend_from_slice(&[0x55; 3000]);
+        assert_eq!(extent(&odd), Some((STUB as u64, HEADER as u64)));
     }
 
     /// The key restarts at each block for the coding in blocks and runs on

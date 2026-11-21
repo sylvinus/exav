@@ -220,11 +220,8 @@ pub(crate) struct Parser<'a> {
 }
 
 pub(crate) fn read(input: &[u8], budget: &mut Budget) -> Result<Document> {
-    let head = input.iter().take(64).copied().collect::<Vec<u8>>();
-    let start = head
-        .windows(5)
-        .position(|w| w == b"{\\rtf")
-        .ok_or_else(|| Error::NotFormat("no {\\rtf header".into()))?;
+    let start =
+        exav_unpack::find_rtf(input, 64).ok_or_else(|| Error::NotFormat("no RTF header".into()))?;
     let data = &input[start..];
     let mut p = Parser {
         b: budget,
@@ -332,7 +329,7 @@ impl Parser<'_> {
                 }
                 Tok::Word(w, n) => {
                     if self.stack.is_empty() {
-                        // Before the first group: only {\rtf starts the document.
+                        // Before the first group: only the header's group starts the document.
                         continue;
                     }
                     // The text so far has the formatting the word will change.
@@ -762,7 +759,7 @@ impl Parser<'_> {
             self.close_para(true)?;
             self.stack[n - 1] = st;
         }
-        self.b.cell()?;
+        self.b.table_cell()?;
         let story = self.story();
         let t = story.table.get_or_insert_with(|| TblState {
             rows: vec![],
@@ -1004,7 +1001,7 @@ impl Parser<'_> {
         // The number the note starts with is the mark.
         let _ = &mut blocks;
         list.push(Note {
-            id,
+            id: Key::new(id),
             content: blocks,
         });
         let mut sup = self.top().chp.clone();
@@ -1155,7 +1152,8 @@ mod tests {
 
     #[test]
     fn list_definitions_are_counted_in_the_memory() {
-        use crate::formats::office::docs::limits::{LIST_BYTES, Limits};
+        use crate::formats::office::docs::cost::LIST_BYTES;
+        use crate::formats::office::docs::limits::Limits;
         // Lists of a few bytes each, given nine levels, and a list of many
         // levels.
         let mut rtf = b"{\\rtf1{\\*\\listtable".to_vec();

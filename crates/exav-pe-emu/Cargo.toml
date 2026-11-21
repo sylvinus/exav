@@ -1,13 +1,13 @@
 [package]
 name = "exav-pe-emu"
-description = "A sandboxed, bounded x86-32 emulator for unpacking PE runtime packers: runs a packer's stub and captures the image it rebuilds."
+description = "Reads PE executables (headers, address maps, import, export and resource tables) and runs a packer's stub in a sandboxed, bounded x86-32 emulator to unpack it."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords = ["emulator", "x86", "malware", "unpacking", "security"]
+keywords = ["pe", "emulator", "x86", "malware", "unpacking"]
 categories = ["emulators", "parser-implementations"]
 readme = "README.md"
 
@@ -18,6 +18,15 @@ readme = "README.md"
 [[bin]]
 name = "exav-pe-emu"
 path = "src/main.rs"
+required-features = ["emu"]
+
+[features]
+default = ["emu"]
+# The emulator (`unpack`, `run`) and what it needs. The PE reader, `pe`, is
+# always built: exav-core and exav-unpack depend on this crate for it alone
+# (`default-features = false`) and compile none of the emulator, nor
+# `exav-x86`, nor `rustc-hash`.
+emu = ["dep:exav-x86", "dep:rustc-hash"]
 
 [dependencies]
 # Decode-only: this crate turns bytes into instruction descriptions and supplies
@@ -27,12 +36,26 @@ path = "src/main.rs"
 # here more than anywhere else in exav: this is the one component where a
 # scanned file supplies control flow rather than data, so the bytes reach the
 # decoder directly and in volume.
-exav-x86 = { path = "../exav-x86", version = "0.0.3" }
+exav-x86 = { path = "../exav-x86", version = "0.0.4", optional = true }
 # The emulator looks pages and export traps up once per executed instruction,
 # tens of millions of times per packed file. `HashMap`'s DoS-resistant hasher
 # costs more than the lookup; `FxHashMap` hashes a `u32` key in a multiply and
 # an xor. No other use in this crate needs a cryptographic hasher either.
-rustc-hash = "2"
+rustc-hash = { version = "2", optional = true }
+
+# The tests and the example run the emulator, so they need `emu` (the
+# command-line suite reaches it through the binary).
+[[test]]
+name = "cli"
+required-features = ["emu"]
+
+[[test]]
+name = "end_to_end"
+required-features = ["emu"]
+
+[[example]]
+name = "corpus-outcomes"
+required-features = ["emu"]
 
 # docs.rs builds with every feature on, so the parts gated behind a feature
 # (in particular exav-core's `unstable-internals`) appear on the rendered page

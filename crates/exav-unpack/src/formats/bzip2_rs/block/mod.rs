@@ -39,6 +39,9 @@ pub(crate) struct Block {
     /// A block decoded in full and failed its CRC. The blocks after it are
     /// still decoded; the mismatch is reported at the end of the stream.
     crc_failed: bool,
+    /// Where the end of the stream was read, in bits from the start of what
+    /// the reader was given: after the end marker and the stream's CRC.
+    end_bit: Option<usize>,
 
     state: State,
 }
@@ -67,9 +70,16 @@ impl Block {
             hasher: Hasher::new(),
             expected_crc: 0,
             crc_failed: false,
+            end_bit: None,
 
             state: State::NotReady,
         }
+    }
+
+    /// Where the stream ended, in bits, once its end marker was read.
+    #[cfg_attr(not(feature = "bzip2"), allow(dead_code))]
+    pub fn end_bit(&self) -> Option<usize> {
+        self.end_bit
     }
 
     pub fn is_ready_for_read(&self) -> bool {
@@ -131,6 +141,7 @@ impl Block {
 
                         // TODO: check whole stream crc
 
+                        self.end_bit = Some(BitReader::position(reader));
                         self.state = State::NotReady;
                         // Reported once, so a read after it ends the stream.
                         if std::mem::take(&mut self.crc_failed) {
@@ -206,6 +217,8 @@ impl Block {
     }
 
     pub fn read_block(&mut self, reader: &mut BitReader<'_>) -> Result<(), BlockError> {
+        #[cfg(test)]
+        super::count_block();
         self.hasher = Hasher::new();
         self.tt.clear();
 

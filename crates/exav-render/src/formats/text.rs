@@ -88,17 +88,17 @@ pub fn visible_text(
         return Some(markdown::visible_text(
             &exav_unpack::text::decode(data),
             cap,
+            limits.max_page_links,
         ));
     }
+    #[cfg(feature = "text-office")]
+    if super::office::visible::flat_xml(head) {
+        return office(name, data, cap, limits);
+    }
     if let Some(kind) = exav_unpack::text::kind(name, &data) {
-        let e = exav_unpack::text::extract(kind, data, cap, limits);
-        return Some(Visible {
-            text: e.text,
-            truncated: e.truncated,
-            links: e.links,
-            sections: Vec::new(),
-            unreadable: None,
-        });
+        return Some(visible_of(exav_unpack::text::extract(
+            kind, data, cap, limits,
+        )));
     }
     if let Some(v) = drawing(data, head, cap, limits) {
         return Some(v);
@@ -112,6 +112,66 @@ pub fn visible_text(
     None
 }
 
+fn visible_of(e: exav_unpack::text::Extracted) -> Visible {
+    Visible {
+        text: e.text,
+        truncated: e.truncated,
+        links_cut: e.links_cut,
+        cut: e.cut,
+        links: e.links,
+        sections: Vec::new(),
+        unreadable: None,
+    }
+}
+
+/// Whether [`visible_text`] reads the object `src` called `name` as a PDF:
+/// the signature is within its first kilobyte, as `exav_unpack::text::kind`
+/// takes it (which is not asked, for it reads the directory of a ZIP).
+#[cfg(all(feature = "text-pdf", feature = "qr"))]
+pub(crate) fn is_pdf(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
+    let window = src.window(0, 1024);
+    !is_markdown(name, &window) && window.windows(5).any(|w| w == b"%PDF-")
+}
+
+/// A PDF's text and the codes in what its pages draw.
+#[cfg(feature = "qr")]
+pub struct Document {
+    /// What [`visible_text`] gives for the PDF.
+    pub visible: Visible,
+    pub codes: super::qr::Found,
+}
+
+/// The text of `data`, a file or archive member called `name`, and the codes
+/// in what its pages draw, when it is a PDF and this build reads the pages of
+/// one ([`super::qr::READS_DRAWN_PAGES`]): one interpretation of each page
+/// gives both. `None` for any other object, which [`visible_text`] and
+/// [`super::qr::search`] read each on their own.
+#[cfg(feature = "qr")]
+pub fn document(
+    name: &str,
+    data: &[u8],
+    cap: usize,
+    limits: &exav_unpack::Limits,
+    settings: &super::qr::Settings,
+) -> Option<Document> {
+    #[cfg(feature = "text-pdf")]
+    {
+        if !is_pdf(name, &data) {
+            return None;
+        }
+        let (text, codes) = super::qr::read_pdf(data, cap, settings, limits);
+        Some(Document {
+            visible: visible_of(text),
+            codes,
+        })
+    }
+    #[cfg(not(feature = "text-pdf"))]
+    {
+        let _ = (name, data, cap, limits, settings);
+        None
+    }
+}
+
 /// An office document the XML parts above do not reach: the legacy and flat
 /// formats and iWork's, read by exav-render's `sheets`, `slides` and `docs`.
 #[cfg(feature = "text-office")]
@@ -121,6 +181,8 @@ fn office(name: &str, data: &[u8], cap: usize, limits: &exav_unpack::Limits) -> 
         Read::Text(t) => Visible {
             text: t.text,
             truncated: t.truncated,
+            links_cut: t.links_cut,
+            cut: t.cut,
             links: t.links,
             sections: t.sections.into_iter().map(|s| (s.label, s.range)).collect(),
             unreadable: None,
@@ -128,6 +190,8 @@ fn office(name: &str, data: &[u8], cap: usize, limits: &exav_unpack::Limits) -> 
         Read::Unreadable(why) => Visible {
             text: String::new(),
             truncated: false,
+            links_cut: false,
+            cut: None,
             links: Vec::new(),
             sections: Vec::new(),
             unreadable: Some(why),
@@ -152,17 +216,25 @@ fn drawing(data: &[u8], head: &[u8], cap: usize, limits: &exav_unpack::Limits) -
             return Some(Visible {
                 text: String::new(),
                 truncated: false,
+                links_cut: false,
+                cut: None,
                 links: Vec::new(),
                 sections: Vec::new(),
-                unreadable: Some(format!("too-large: {why}")),
+                unreadable: Some(format!(
+                    "too-large: {why} (the size follows --max-object-bytes)"
+                )),
             });
         }
         Err(_) => return None,
     };
-    let cut = drawing
-        .warnings
-        .iter()
-        .any(|w| w.kind == cad::WarningKind::LimitReached);
+    // The first limit of the reader that was reached, which its warning says,
+    // kept by the reader whether or not its list of warnings had room.
+    let cut = drawing.limit_reached.as_ref().map(|message| {
+        format!(
+            "the drawing reader reached a limit and left data out ({message}); its limits follow \
+             --max-object-bytes"
+        )
+    });
     let mut lines = Lines {
         text: String::new(),
         cap,
@@ -173,7 +245,9 @@ fn drawing(data: &[u8], head: &[u8], cap: usize, limits: &exav_unpack::Limits) -
     drawing_lines(&drawing, &mut lines);
     Some(Visible {
         text: lines.text,
-        truncated: lines.truncated || cut,
+        truncated: lines.truncated || cut.is_some(),
+        links_cut: false,
+        cut,
         links,
         sections: Vec::new(),
         unreadable: None,
@@ -247,6 +321,8 @@ fn step(data: &[u8], cap: usize) -> Option<Visible> {
     Some(Visible {
         text: lines.text,
         truncated: lines.truncated,
+        links_cut: false,
+        cut: None,
         links: Vec::new(),
         sections: Vec::new(),
         unreadable: None,

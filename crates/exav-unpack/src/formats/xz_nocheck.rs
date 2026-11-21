@@ -16,8 +16,6 @@
 use std::io::{self, Read};
 
 const MAGIC: [u8; 6] = [0xFD, b'7', b'z', b'X', b'Z', 0];
-/// The largest index read: a record is a few bytes.
-const MAX_INDEX: usize = 64 << 20;
 
 /// Bytes of the check field for a check type (xz file format, 2.1.1.2).
 fn check_size(id: u8) -> usize {
@@ -89,12 +87,15 @@ pub(crate) struct NoCheck<'a> {
     strip: usize,
     out: Vec<u8>,
     at: usize,
+    /// The largest index read: a record is a few bytes.
+    max_index: u64,
 }
 
 impl<'a> NoCheck<'a> {
-    pub(crate) fn new(inner: impl Read + 'a) -> Self {
+    pub(crate) fn new(inner: impl Read + 'a, max_index: u64) -> Self {
         NoCheck {
             inner: Box::new(inner),
+            max_index,
             mode: Mode::Header,
             strip: 0,
             out: Vec::new(),
@@ -318,8 +319,10 @@ impl<'a> NoCheck<'a> {
                 .ok_or_else(|| bad("bad index record"))?;
             index.extend_from_slice(&vli_bytes(unpadded));
             index.extend_from_slice(&vli_bytes(uncompressed));
-            if taken > MAX_INDEX {
-                return Err(bad("index too large"));
+            if taken as u64 > self.max_index {
+                return Err(crate::stream::limit_stop_because(
+                    "xz index is over the buffer limit (--max-object-bytes)",
+                ));
             }
         }
         // The padding and the CRC-32 of the input's index: ours are made anew.
@@ -398,7 +401,7 @@ mod tests {
                 }
                 blob.truncate(1 + next() as usize % blob.len());
                 let mut out = Vec::new();
-                let _ = NoCheck::new(&blob[..]).read_to_end(&mut out);
+                let _ = NoCheck::new(&blob[..], 64 << 20).read_to_end(&mut out);
             }
         }
     }

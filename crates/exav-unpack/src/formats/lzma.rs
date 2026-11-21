@@ -1,23 +1,155 @@
-//! [`SansIo`], the reader exav puts around `lzma_rust2`'s sans-I/O LZMA and
-//! LZMA2 decoders, for every format that carries one of them.
+//! The LZMA readers of the formats that carry LZMA: [`deferred`] for a raw
+//! LZMA stream (and [`alone_reader`] for one with an `.lzma` header), and
+//! [`SansIo`], the reader exav puts around `lzma_rust2`'s sans-I/O decoders, for
+//! LZMA2 and the `.lzma` file.
 use std::io::{self, Read};
 
-use lzma_rust2::{Action, Lzma2Stream, LzmaStream, Status, StreamResult};
+use lzma_rust2::{Action, Lzma2Stream, LzmaReader, LzmaStream, Status, StreamResult};
 
-/// The raw LZMA stream of a member (ZIP method 14, a 7z LZMA coder) decoded as
-/// it is read, `size` its declared output (`u64::MAX`: to its end marker).
-/// Errors are deferred: a read hands over what it decoded before one, and for
-/// a stream the file ends inside, the symbols of its last bytes too, which the
-/// sans-I/O decoder keeps back (the rest is absent: `UnexpectedEof`).
+/// What the raw LZMA streams of the formats that carry one are read with.
+#[cfg_attr(not(feature = "lzip"), allow(dead_code))]
+pub(crate) type Deferred<'a> = LzmaReader<Box<dyn Read + 'a>>;
+
+/// The raw LZMA stream of a member (ZIP method 14, a 7z LZMA coder, the LZMA
+/// blocks of other formats) decoded as it is read, `size` its declared output
+/// (`u64::MAX`: to its end marker). Errors are deferred: a read hands over what
+/// it decoded before one, and for a stream the input ends inside, the symbols
+/// of its last bytes too, which the sans-I/O decoder keeps back (the rest is
+/// absent: `UnexpectedEof`). The input is boxed so that one decoder is compiled
+/// for all the formats.
+#[cfg_attr(
+    not(any(
+        feature = "lzip",
+        feature = "sevenz",
+        feature = "egg",
+        feature = "erofs",
+        feature = "upx",
+        feature = "inno",
+        feature = "nsis",
+        feature = "swf"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn deferred<'a>(
+    raw: Box<dyn Read + 'a>,
+    size: u64,
+    props: u8,
+    dict: u32,
+) -> Option<Deferred<'a>> {
+    let mut r = LzmaReader::new_with_props(raw, size, props, dict, None).ok()?;
+    r.set_defer_errors(true);
+    Some(r)
+}
+
+/// [`deferred`], as a reader.
+#[cfg_attr(
+    not(any(
+        all(feature = "zip", feature = "lzip"),
+        feature = "sevenz",
+        feature = "egg",
+        feature = "erofs",
+        feature = "upx",
+        feature = "inno",
+        feature = "nsis",
+        feature = "swf"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn member_reader<'a>(
     raw: impl Read + 'a,
     size: u64,
     props: u8,
     dict: u32,
 ) -> Option<Box<dyn Read + 'a>> {
-    let mut r = lzma_rust2::LzmaReader::new_with_props(raw, size, props, dict, None).ok()?;
-    r.set_defer_errors(true);
-    Some(Box::new(r))
+    Some(Box::new(deferred(Box::new(raw), size, props, dict)?))
+}
+
+/// The bytes of the header of an `.lzma` file: the properties, the dictionary
+/// size and the size of the output.
+#[cfg_attr(not(any(feature = "lzma", feature = "squashfs")), allow(dead_code))]
+pub(crate) const ALONE_HEADER: usize = 13;
+
+/// Why a stream with the header of an `.lzma` file whose LZMA dictionary is over
+/// 64 MiB and the buffer limit is read no further than the window it could be
+/// given.
+#[cfg_attr(not(any(feature = "lzma", feature = "squashfs")), allow(dead_code))]
+pub(crate) const ALONE_DICT_OVER_LIMIT: &str =
+    "LZMA stream's dictionary is over 64 MiB and the buffer limit (--max-object-bytes)";
+
+/// [`member_reader`] of a stream that opens with the 13-byte header of an
+/// `.lzma` file, which is read here: the dictionary is the window
+/// [`crate::lzma_window`] gives for what it declares, for the output size it
+/// says, and a stream that goes on past a window smaller than the declared
+/// dictionary is a limit.
+#[cfg_attr(not(feature = "squashfs"), allow(dead_code))]
+pub(crate) fn alone_reader<'a>(
+    mut raw: impl Read + 'a,
+    max_buffer: u64,
+) -> Option<Box<dyn Read + 'a>> {
+    let mut head = [0u8; ALONE_HEADER];
+    raw.read_exact(&mut head).ok()?;
+    let declared = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
+    let size = u64::from_le_bytes([
+        head[5], head[6], head[7], head[8], head[9], head[10], head[11], head[12],
+    ]);
+    let (dict, fits) = crate::lzma_window(declared, size, max_buffer);
+    let reader = member_reader(raw, size, head[0], dict)?;
+    Some(match fits {
+        true => reader,
+        false => Box::new(Windowed::new(reader, dict, ALONE_DICT_OVER_LIMIT)),
+    })
+}
+
+/// A reader of an LZMA stream that declares a dictionary larger than a scan
+/// may allocate ([`crate::lzma_window`]), which was given the window that fits.
+/// What the stream makes past the window may reach back to bytes the window does
+/// not hold, so the read ends there with a limit, `why`, unless the stream ends
+/// where the window does.
+#[cfg_attr(not(feature = "lzma"), allow(dead_code))]
+pub(crate) struct Windowed<'a> {
+    inner: Box<dyn Read + 'a>,
+    /// Bytes to give before the window is full.
+    left: u64,
+    why: &'static str,
+    stopped: bool,
+}
+
+#[cfg_attr(not(feature = "lzma"), allow(dead_code))]
+impl<'a> Windowed<'a> {
+    pub(crate) fn new(inner: Box<dyn Read + 'a>, window: u32, why: &'static str) -> Self {
+        Windowed {
+            inner,
+            left: u64::from(window),
+            why,
+            stopped: false,
+        }
+    }
+}
+
+impl Read for Windowed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.stopped {
+            return Err(crate::stream::limit_stop_because(self.why));
+        }
+        if self.left == 0 {
+            // One byte tells whether the stream ends where the window does.
+            let mut next = [0u8; 1];
+            if self.inner.read(&mut next)? == 0 {
+                return Ok(0);
+            }
+            self.stopped = true;
+            return Err(crate::stream::limit_stop_because(self.why));
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        self.left = self.left.saturating_sub(n as u64);
+        Ok(n)
+    }
 }
 
 /// A sans-I/O decoder of `lzma_rust2`: they share one shape.
@@ -32,10 +164,6 @@ pub(crate) trait Process {
     /// Bytes handed to the caller so far, those of a call that failed
     /// included.
     fn total_out(&self) -> u64;
-
-    /// Bytes of input the stream used, not counting what it took in ahead of
-    /// its end. Only an LZMA stream says; the other counts what it took in.
-    fn used_input(&self) -> u64;
 }
 
 impl Process for LzmaStream {
@@ -51,10 +179,6 @@ impl Process for LzmaStream {
     fn total_out(&self) -> u64 {
         LzmaStream::total_out(self)
     }
-
-    fn used_input(&self) -> u64 {
-        self.total_in() - self.unused_input().len() as u64
-    }
 }
 
 impl Process for Lzma2Stream {
@@ -69,10 +193,6 @@ impl Process for Lzma2Stream {
 
     fn total_out(&self) -> u64 {
         Lzma2Stream::total_out(self)
-    }
-
-    fn used_input(&self) -> u64 {
-        self.total_in()
     }
 }
 
@@ -107,6 +227,10 @@ pub(crate) struct SansIo<'a> {
 }
 
 impl<'a> SansIo<'a> {
+    #[cfg_attr(
+        not(any(feature = "lzma", feature = "sevenz", feature = "inno")),
+        allow(dead_code)
+    )]
     pub(crate) fn new(inner: impl Read + 'a, stream: impl Process + 'a) -> Self {
         SansIo {
             inner: Box::new(inner),
@@ -129,12 +253,6 @@ impl<'a> SansIo<'a> {
     pub(crate) fn cut_is_damage(mut self) -> Self {
         self.cut_is_damage = true;
         self
-    }
-
-    /// The decoder, for what it says once its stream has ended.
-    #[cfg_attr(not(feature = "lzip"), allow(dead_code))]
-    pub(crate) fn stream(&self) -> &dyn Process {
-        &*self.stream
     }
 }
 

@@ -51,6 +51,96 @@ export interface Asset {
   bytes?: Buffer;
 }
 
+/**
+ * The names by which pdf.js's Emscripten glue reads a decoder's exports
+ * (`memory`, `ctors`, then each C function) and hands it its imports.
+ * They are minified, and change with each pdf.js build.
+ */
+export interface PdfjsAbi {
+  exports: Record<string, string>;
+  imports: Record<string, string>;
+}
+
+/** The glue of each decoder fallback in pdf.js's worker, by the function that holds it. */
+const PDFJS_GLUE: Record<string, { fn: string; exports: string[]; imports: string[] }> = {
+  "openjpeg_nowasm_fallback.js": { fn: "OpenJPEG", exports: ["_malloc", "_free", "_jp2_decode"], imports: ["_emscripten_resize_heap", "_setImageData", "_storeErrorMessage"] },
+  "jbig2_nowasm_fallback.js": { fn: "JBig2", exports: ["_malloc", "_free", "_jbig2_decode", "_ccitt_decode"], imports: ["_emscripten_resize_heap", "_setImageData"] },
+};
+
+/** pdf.js's worker, in the builds the host may run, which have the glue in plain text. */
+const PDFJS_WORKERS = ["build/pdf.worker.mjs", "legacy/build/pdf.worker.mjs"];
+
+/** The line of a fallback (scripts/pdf-decoder.template.js) that `withPdfjsAbi` fills in. */
+const ABI_LINE = "const PDFJS_ABI = null;";
+
+/**
+ * How a pdf.js worker calls a decoder fallback: with no argument (up to 6.4),
+ * or with the imports of its Emscripten glue, what it returns standing for the
+ * wasm exports (from 6.5). Null when it is neither.
+ */
+function fallbackCall(worker: string): "none" | "imports" | null {
+  const at = worker.indexOf("${this._noWasmFilename}`");
+  if (at < 0) return null;
+  // `const { default: instantiate } = await import(<comments> `...${this._noWasmFilename}`)`.
+  const before = worker.slice(Math.max(0, at - 300), at).replace(/\/\*[\s\S]*?\*\//g, "");
+  const named = /default:\s*(\w+)\s*\}\s*=\s*await import\s*\(\s*`[^`]*$/.exec(before)?.[1];
+  const after = worker.slice(at, at + 250);
+  if (named && new RegExp(`\\b${named}\\(\\s*\\w+\\s*\\)`).test(after)) return "imports";
+  return /\.default\(\s*\)/.test(after) ? "none" : null;
+}
+
+/** What pdf.js's worker says of one decoder's glue, and the names it lacks. */
+function glueAbi(worker: string, glue: { fn: string; exports: string[]; imports: string[] }): { abi: PdfjsAbi; missing: string[] } {
+  const start = worker.indexOf(`async function ${glue.fn}(`);
+  const end = worker.indexOf("/* harmony default export */", start);
+  const body = start < 0 ? "" : worker.slice(start, end < 0 ? undefined : end);
+  const abi: PdfjsAbi = { exports: {}, imports: {} };
+  for (const [, name, key] of body.matchAll(/Module\["(_\w+)"\] = wasmExports\["(\w+)"\]/g)) abi.exports[name!] = key!;
+  const memory = /wasmMemory = wasmExports\["(\w+)"\]/.exec(body)?.[1];
+  const ctors = /function initRuntime\(\) \{[^}]*?wasmExports\["(\w+)"\]\(\)/.exec(body)?.[1];
+  if (memory) abi.exports.memory = memory;
+  if (ctors) abi.exports.ctors = ctors;
+  for (const [, key, name] of (/var wasmImports = \{([^}]*)\}/.exec(body)?.[1] ?? "").matchAll(/(\w+): (\w+)/g)) abi.imports[name!] = key!;
+  const missing = [...["memory", "ctors", ...glue.exports].filter((n) => !abi.exports[n]).map((n) => `export ${n}`), ...glue.imports.filter((n) => !abi.imports[n]).map((n) => `import ${n}`)];
+  return { abi, missing };
+}
+
+/**
+ * The names the decoder fallbacks must answer to under the host's pdf.js,
+ * read off its worker, by fallback file. Null when pdf.js calls them with no
+ * argument (up to 6.4), which needs none. Throws when pdf.js calls them in a
+ * way this package does not know, or when a name is not found: fallbacks that
+ * pdf.js could not use would drop every image they decode.
+ */
+function pdfjsAbis(pdfjs: string, version: string): Map<string, PdfjsAbi> | null {
+  const fail = (what: string) => new Error(`pdfjs-dist ${version}: ${what}. @exav/viewer cannot give pdf.js its JPEG 2000, JBIG2 and CCITT decoders, and pdf.js would drop those images`);
+  const workers = PDFJS_WORKERS.filter((f) => fs.existsSync(path.join(pdfjs, f))).map((file) => {
+    const text = fs.readFileSync(path.join(pdfjs, file), "utf8");
+    return { file, text, call: fallbackCall(text) };
+  });
+  if (!workers.length) throw fail(`${PDFJS_WORKERS[0]} is not there, so how pdf.js calls its decoder fallbacks is not known`);
+  const unknown = workers.find((w) => w.call === null);
+  if (unknown) throw fail(`${unknown.file} loads the decoder fallbacks in a way this package does not know`);
+  if (workers.every((w) => w.call === "none")) return null;
+  if (!workers.every((w) => w.call === "imports")) throw fail(`${workers.map((w) => w.file).join(" and ")} do not load the decoder fallbacks alike`);
+  const abis = new Map<string, PdfjsAbi>();
+  for (const [file, glue] of Object.entries(PDFJS_GLUE)) {
+    const found = workers.map((w) => ({ file: w.file, ...glueAbi(w.text, glue) }));
+    for (const f of found) if (f.missing.length) throw fail(`${f.file} has no ${f.missing.join(", ")} in the Emscripten glue of ${glue.fn}`);
+    const first = found[0]!;
+    for (const f of found) if (JSON.stringify(f.abi) !== JSON.stringify(first.abi)) throw fail(`${first.file} and ${f.file} name the exports and imports of ${glue.fn} differently`);
+    abis.set(file, first.abi);
+  }
+  return abis;
+}
+
+/** A fallback's source with the host's pdf.js's names written in. */
+function withPdfjsAbi(source: string, abi: PdfjsAbi): Buffer {
+  const text = fs.readFileSync(source, "utf8");
+  if (text.split(ABI_LINE).length !== 2) throw new Error(`${source}: expected one \`${ABI_LINE}\` line`);
+  return Buffer.from(text.replace(ABI_LINE, () => `const PDFJS_ABI = ${JSON.stringify(abi)};`));
+}
+
 /** The directory of an installed package, looked up from `root` as Node would. */
 export function packageDir(name: string, root: string): string | null {
   let dir = path.resolve(root);
@@ -140,7 +230,11 @@ export function collectAssets(root: string, { externalConverter }: { externalCon
         assets.push({ source: file, path: `${to}${path.relative(from, file).split(path.sep).join("/")}` });
       }
     }
-    for (const [name, source] of Object.entries(PDF_DECODER_FILES)) assets.push({ source, path: `${wasmDir}${name}` });
+    const abis = pdfjsAbis(pdfjs, version);
+    for (const [name, source] of Object.entries(PDF_DECODER_FILES)) {
+      const abi = abis?.get(name);
+      assets.push({ source, path: `${wasmDir}${name}`, ...(abi && { bytes: withPdfjsAbi(source, abi) }) });
+    }
   }
 
   if (externalConverter !== undefined) {
@@ -152,6 +246,21 @@ export function collectAssets(root: string, { externalConverter }: { externalCon
 
   manifest.all = assets.map((a) => a.path);
   return { assets, manifest };
+}
+
+/**
+ * Writes `assets` under `out/exav-viewer/`, as the frame app holds them: each
+ * with the bytes the copy step gave it, or the file it came from. `written`
+ * is told each file (relative to `out`) and its size.
+ */
+export function writeAssets(out: string, assets: readonly Asset[], written: (asset: Asset, file: string, size: number) => void = () => {}): void {
+  for (const a of assets) {
+    const file = `exav-viewer/${a.path}`;
+    fs.mkdirSync(path.dirname(path.join(out, file)), { recursive: true });
+    if (a.bytes) fs.writeFileSync(path.join(out, file), a.bytes);
+    else fs.copyFileSync(a.source, path.join(out, file));
+    written(a, file, a.bytes?.length ?? fs.statSync(a.source).size);
+  }
 }
 
 /**

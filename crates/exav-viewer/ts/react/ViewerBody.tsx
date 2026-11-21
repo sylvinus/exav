@@ -47,6 +47,7 @@ function Layer({ session, depth, rails, bars }: { session: Session; depth: numbe
   const c = useStore(session.controllers) ?? {};
   const archive = useStore(c.archive);
   const warnings = useStore(c.warnings);
+  const info = useStore(c.info);
   const opened = archive?.opened;
   // The rail's fold state is here, as its toggle is among the tools. Decided once: turning a tablet must not close it.
   const [panelOpen, setPanelOpen] = useState(() => typeof window === "undefined" || window.innerWidth >= RAIL_FITS);
@@ -67,7 +68,8 @@ function Layer({ session, depth, rails, bars }: { session: Session; depth: numbe
       </>
     );
   }
-  const drawing = c.layers || c.storeys || c.layouts || c.ground || c.selection;
+  // A model with nothing in it has no figures to show.
+  const drawing = c.layers || c.storeys || c.layouts || c.ground || c.selection || c.find || (info?.triangles ?? 0) + (info?.points ?? 0) > 0;
   return (
     <PanelContext.Provider value={panelContext}>
       {c.archive && <Piece name="ArchiveList" props={{ archive: c.archive }} />}
@@ -89,7 +91,7 @@ function Layer({ session, depth, rails, bars }: { session: Session; depth: numbe
         createPortal(
           <>
             {c.outline && <Piece name="OutlineRail" props={{ outline: c.outline }} />}
-            {drawing && <Piece name="DrawingRail" props={{ layers: c.layers, storeys: c.storeys, layouts: c.layouts, ground: c.ground, selection: c.selection }} />}
+            {drawing && <Piece name="DrawingRail" props={{ layers: c.layers, storeys: c.storeys, layouts: c.layouts, ground: c.ground, selection: c.selection, find: c.find, info: c.info, format: session.format }} />}
           </>,
           rails,
         )}

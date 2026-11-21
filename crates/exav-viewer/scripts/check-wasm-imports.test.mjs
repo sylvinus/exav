@@ -10,6 +10,7 @@ import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 
 import { checkModule, LISTS, MEMORY_CAPS, memoryLimits, moduleName } from "./check-wasm-imports.mjs";
+import { baseName, SHIPPED } from "./wasm-modules.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const wasmDir = path.join(root, "wasm");
@@ -73,14 +74,8 @@ describe("the check", () => {
 });
 
 describe("the modules built here", () => {
-  it("carry the caps build-wasm.sh sets", () => {
-    const script = fs.readFileSync(path.join(root, "scripts", "build-wasm.sh"), "utf8");
-    const caps = {};
-    for (const m of script.matchAll(/^\s*([\w| -]+)\) echo \$\(\((\d+) \* 1024 \* 1024\)\) ;;$/gm)) {
-      for (const f of m[1].split("|").map((s) => s.trim())) caps[`exav_viewer_${f.replace("-", "_")}_bg`] = (Number(m[2]) * 1024 * 1024) / 65536;
-    }
-    expect(caps).toEqual(MEMORY_CAPS);
-    for (const name of ["exav_viewer_image_bg", "exav_viewer_dwg_bg", "exav_viewer_model_bg", "exav_viewer_text_bg", "exav_viewer_sheets_bg", "exav_viewer_slides_bg", "exav_viewer_docs_bg", "exav_viewer_table_bg", "exav_viewer_sniff_bg"]) {
+  it("carry the caps of wasm-modules.mjs, which build-wasm.sh sets", () => {
+    for (const name of SHIPPED.map((m) => `${baseName(m)}_bg`)) {
       expect(memoryLimits(fs.readFileSync(path.join(wasmDir, `${name}.wasm`)))?.max, name).toBe(MEMORY_CAPS[name]);
     }
   });

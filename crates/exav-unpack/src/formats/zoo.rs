@@ -23,9 +23,6 @@
 use super::zoo_parse::{DIRENT_HEADER_SIZE, DirEntry, Header, Method, ZOO_HEADER_SIZE, crc16_arc};
 use crate::{Budget, Entry, Sink};
 
-/// Bound on the directory walk; hitting it is reported, never a quiet stop.
-const MAX_ENTRIES: usize = 20_000;
-
 pub(crate) fn is_zoo(data: &[u8]) -> bool {
     super::sniff::is(data, crate::Format::Zoo)
 }
@@ -189,7 +186,10 @@ pub(crate) fn extract_zoo(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
     };
 
     let mut at = header.start as usize;
-    let mut seen = 0usize;
+    let mut seen = 0u64;
+    // Bound on the directory walk (`--max-members`); hitting it is reported,
+    // never a quiet stop.
+    let max_entries = budget.limits().max_members;
     // The directory is a chain of offsets, and a crafted archive can point one
     // entry back at another. Visiting an offset twice is the cycle.
     let mut visited = std::collections::HashSet::new();
@@ -251,14 +251,14 @@ pub(crate) fn extract_zoo(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
             break;
         }
         seen += 1;
-        if seen > MAX_ENTRIES {
+        if seen > max_entries {
             budget.count_entry()?;
             return Ok(visit(
                 Entry::unsupported(
-                    format!("<zoo-entries-beyond-{MAX_ENTRIES}>"),
+                    format!("<zoo-entries-beyond-{max_entries}>"),
                     0,
                     false,
-                    "too many ZOO members to walk them all",
+                    "too many ZOO members to walk them all (--max-members)",
                 ),
                 budget,
             ));

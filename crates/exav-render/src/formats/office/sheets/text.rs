@@ -15,9 +15,9 @@ use std::collections::HashSet;
 /// the longest of them.
 const NOTE_CHARS: usize = 255;
 
-/// The text of `wb`, cut at `cap` bytes.
-pub(super) fn of(wb: &Workbook, cap: usize) -> Text {
-    let mut out = Out::new(cap);
+/// The text of `wb`, cut at `cap` bytes, with at most `max_links` links kept.
+pub(super) fn of(wb: &Workbook, cap: usize, max_links: u64) -> Text {
+    let mut out = Out::new(cap).with_max_links(max_links);
     for sh in &wb.sheets {
         if out.full() {
             break;
@@ -219,6 +219,11 @@ fn drawings(sh: &Sheet, hidden: &str, out: &mut Out) {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// [`super::of`] with the default bound on links.
+    fn of(wb: &Workbook, cap: usize) -> Text {
+        super::of(wb, cap, exav_unpack::DEFAULT_MAX_PAGE_LINKS)
+    }
 
     fn book(sheets: Vec<Sheet>) -> Workbook {
         let mut wb = Workbook::new(Style::default());

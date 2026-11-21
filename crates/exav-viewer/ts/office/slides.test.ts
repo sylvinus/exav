@@ -7,7 +7,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { RenderContext } from "../core/types.js";
 import { compoundFile } from "../test/compound.js";
-import { officeKindsNow, start } from "../test/sniff.js";
+import { officeFormatNow, start } from "../test/sniff.js";
 import { storedZip } from "../test/stored-zip.js";
 import type { ConversionOptions } from "./index.js";
 import { SlideConversionError, sniffSlides as sniff } from "./slides.js";
@@ -15,7 +15,7 @@ import { SlideConversionError, sniffSlides as sniff } from "./slides.js";
 // The containers are read by exav's readers, which the tests run in this process.
 vi.mock("./zip-engine.js", () => import("../test/sniff.js"));
 beforeAll(start);
-const sniffSlides = (b: Uint8Array) => sniff(b, officeKindsNow(b));
+const sniffSlides = (b: Uint8Array) => officeFormatNow("slides", b);
 
 const bytes = (...parts: (string | number[])[]) =>
   new Uint8Array(parts.flatMap((p) => (typeof p === "string" ? [...p].map((c) => c.charCodeAt(0)) : p)));
@@ -46,8 +46,6 @@ describe("what the bytes are", () => {
     expect(sniffSlides(PPT)).toBe("ppt");
     // PowerPoint 95 has no "Current User" stream of that kind; PowerPoint 4 has a "PP40" stream.
     expect(sniffSlides(compoundFile(["PowerPoint Document"]))).toBe("ppt");
-    // One the reader could not look into (`officeKinds` says `null`) is taken as its name says.
-    expect(sniff(compoundFile(["WordDocument"]), null)).toBe("ppt");
     expect(sniffSlides(compoundFile(["PP40"]))).toBe("ppt");
     // A workbook is not one, nor is a file that only mentions the name.
     expect(sniffSlides(compoundFile(["Workbook"]))).toBeNull();
@@ -56,6 +54,12 @@ describe("what the bytes are", () => {
     // Names compare without regard to ASCII case, as the converter's reader does.
     expect(sniffSlides(compoundFile(["PowerPoint DocUment"]))).toBe("ppt");
     expect(sniffSlides(compoundFile(["pp40"]))).toBe("ppt");
+  });
+
+  it("asks the reader, which answers from the sniff module", async () => {
+    expect(await sniff(PPT)).toBe("ppt");
+    expect(await sniff(bytes([0xed, 0xde, 0xad, 0x0b, 2, 0, 0, 0]))).toBe("ppt");
+    expect(await sniff(bytes("a,b\n1,2"))).toBeNull();
   });
 
   it("tells a compound file by its directory, not by a stream name written in its content", () => {
@@ -191,14 +195,16 @@ describe("a presentation opened", () => {
       ["unreachable", "crashed"],
     ]) {
       convertSlides.mockRejectedValue(new Error(reason));
-      // With an external converter set, as without: it never gets the file.
+      // With an external converter set, as without: an external converter set
+      // gets the file next, and failing too, leaves the first error the file's.
       for (const external of [true, false]) {
+        convertExternal.mockClear();
         const { ctx, nested } = context(PPT, {}, external);
         const error = await failure("ppt", ctx);
         expect(error, reason).toBeInstanceOf(SlideConversionError);
         expect((error as SlideConversionError).kind).toBe(kind);
         expect(nested).not.toHaveBeenCalled();
-        expect(convertExternal).not.toHaveBeenCalled();
+        expect(convertExternal).toHaveBeenCalledTimes(external ? 1 : 0);
       }
     }
   });
@@ -225,20 +231,25 @@ describe("a presentation opened", () => {
     expect(error).toBeInstanceOf(SlideConversionError);
     expect((error as SlideConversionError).kind).toBe("malformed");
     expect((error as SlideConversionError).format).toBe("odg");
-    expect(convertExternal).not.toHaveBeenCalled();
+    // Tried by the external converter after it, which failed too.
+    expect(convertExternal).toHaveBeenCalledTimes(1);
   });
 
-  it("fails the same way for a version of PowerPoint or of Keynote the converter does not read", async () => {
+  it("goes on to the external converter for a version of PowerPoint or of Keynote the converter does not read", async () => {
+    const { rendererFor } = await import("./convert.js");
     convertSlides.mockRejectedValue(new Error("unsupported"));
+    convertExternal.mockResolvedValue({ format: "pdf", bytes: new Uint8Array([5]) });
     for (const [kind, data, format] of [
       ["ppt", bytes([0xed, 0xde, 0xad, 0x0b, 2, 0, 0, 0]), "ppt"],
       ["keynote", zip("index.apxl.gz"), "key"],
     ] as const) {
-      const { ctx } = context(data, {}, true);
-      const error = await failure(kind, ctx);
-      expect(error).toBeInstanceOf(SlideConversionError);
+      const { ctx, nested } = context(data, {}, true);
+      await rendererFor(kind).mount(document.createElement("div"), ctx);
       expect(convertSlides).toHaveBeenLastCalledWith(data, format, expect.anything());
-      expect(convertExternal).not.toHaveBeenCalled();
+      expect((nested.mock.calls[0] as unknown as [unknown, { format: string }])[1].format).toBe("pdf");
+      // Without an external converter it fails with the converter's reason.
+      const alone = context(data, {}, false);
+      expect(await failure(kind, alone.ctx)).toBeInstanceOf(SlideConversionError);
     }
   });
 

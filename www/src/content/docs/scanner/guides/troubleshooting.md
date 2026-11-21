@@ -71,10 +71,25 @@ default) is scanned through a block cache, but the checks that parse a file whol
 (a PE's structure and YARA's `pe` module when its image is past the limit, a
 PDF or ARJ container) do not run on it.
 With `--spill-dir off`, a large text file also skips its HTML and script views,
-and an archive member that decodes past the limit has only its first bytes, up
-to the limit, scanned. Raise
-`--max-object-bytes` to have those checks run, at the cost of memory. See
-[Streaming & memory](/scanner/concepts/streaming-memory/).
+and an archive member that decodes past the limit is decoded again from its
+start for each read that goes back, which counts toward `--max-matcher-bytes`. On
+the command line, raise `--max-object-bytes` to have those checks run, at the cost
+of memory. See [Streaming & memory](/scanner/concepts/streaming-memory/).
+
+In the daemon's worker pool that flag may change nothing: the object limit is
+lowered to a quarter of the memory a scan gets. The daemon says so at startup,
+with a line like this one:
+
+```text
+exav: of the 818 MiB of memory a scan gets, it may hold 311 MiB at once and
+204 MiB in one object, so a size limit is reported rather than the scan being
+killed for hitting one
+```
+
+When it appears, give the container more memory or run fewer workers
+(`--workers`, `EXAV_WORKERS`): each worker's share is what is left of the
+memory after the database, divided by their number. [Sizing a
+server](/scanner/guides/sizing/) works it through.
 
 ## A file came back `PASSWORD-PROTECTED` or `UNSCANNABLE`
 
@@ -87,9 +102,12 @@ to the limit, scanned. Raise
   damaged part way). Inspect it manually.
   A PE whose import table does not parse, or has a descriptor that does not
   parse inside the size of its directory, is also `UNSCANNABLE` when an
-  import-hash (`.imp`) signature is loaded, a YARA rule imports `pe`, or
-  `--detect exav-heuristics` is on, and nothing else matched: those checks read
-  the table. The reason says which. Packed executables are the usual case.
+  import-hash (`.imp`) signature is loaded or `--detect exav-heuristics` is on,
+  and nothing else matched: those checks read the table. So is one that a YARA
+  rule importing `pe` cannot read where the Windows loader can; where the
+  loader cannot read it either, the module lists what yara-x does (an empty
+  table, or without the descriptor) and the scan goes on. The reason says
+  which. Packed executables are the usual case.
 
 ## exav uses a lot of memory when loading signatures
 

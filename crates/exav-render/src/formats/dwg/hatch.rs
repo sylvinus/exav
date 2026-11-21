@@ -131,6 +131,13 @@ fn bbox(loops: &[Loop]) -> Option<[f64; 4]> {
     if any { Some(b) } else { None }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The boundary edges the scan lines have visited on this thread, for the
+    /// tests that count them.
+    static EDGES_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Parameters along `u` where a line through `origin` crosses the loops,
 /// each tagged with the loop it belongs to so nesting depth can be tracked.
 fn crossings(origin: [f64; 2], u: [f64; 2], loops: &[Loop]) -> Vec<(f64, usize)> {
@@ -143,6 +150,8 @@ fn crossings(origin: [f64; 2], u: [f64; 2], loops: &[Loop]) -> Vec<(f64, usize)>
         if count < 3 {
             continue;
         }
+        #[cfg(test)]
+        EDGES_VISITED.with(|c| c.set(c.get() + count as u64));
         for i in 0..count {
             let a = l[i];
             let b = l[(i + 1) % count];
@@ -456,7 +465,6 @@ mod tests {
     /// 100,000 edges was two billion visits, for a hatch the segment cap
     /// alone does not stop.
     #[test]
-    #[cfg_attr(target_family = "wasm", ignore = "timing")]
     fn a_boundary_of_many_edges_is_cut_short_not_walked_for_every_scan_line() {
         let ring: Loop = (0..100_000)
             .map(|i| {
@@ -470,11 +478,17 @@ mod tests {
             offset: [0.0, 0.05],
             dashes: vec![],
         };
-        let t = std::time::Instant::now();
+        EDGES_VISITED.with(|c| c.set(0));
         let (segs, truncated) = pattern_segments(&[ring], &[line], IslandStyle::Normal);
         assert!(truncated);
         assert!(!segs.is_empty());
-        assert!(t.elapsed().as_secs() < 3, "took {:?}", t.elapsed());
+        // The visits of a scan line are charged before it is made.
+        let visited = EDGES_VISITED.with(|c| c.get());
+        assert!(visited > 0, "the count reaches the scan lines");
+        assert!(
+            visited <= MAX_PATTERN_EDGE_VISITS,
+            "{visited} edges visited"
+        );
     }
 
     /// A hatch has a few dozen pattern lines; each is compared with the ones

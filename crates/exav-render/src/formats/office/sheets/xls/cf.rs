@@ -5,11 +5,31 @@ use super::formula::{self, Ctx};
 use super::stream::Rec;
 use super::{BORDER_STYLES, Globals, PATTERNS, SplitReader};
 use crate::formats::office::common::bytes::Cur;
+use crate::formats::office::common::key::Key;
 use crate::formats::office::sheets::model::*;
+use std::collections::HashMap;
+
+/// The headers of a sheet read so far, and the last CFHEADER (not CONDFMT12)
+/// of each id: the one a CFEX extends.
+#[derive(Default)]
+pub(crate) struct Formats {
+    list: Vec<Pending>,
+    header_of: HashMap<Key<u16>, usize>,
+}
+
+impl Formats {
+    pub(crate) fn push(&mut self, p: Pending) {
+        if !p.twelve {
+            self.header_of.insert(p.id, self.list.len());
+        }
+        self.list.push(p);
+    }
+}
 
 /// A CFHEADER or CONDFMT12 and the rules read after it.
 pub(crate) struct Pending {
-    id: u16,
+    /// A key, so that tests count what a lookup compares.
+    id: Key<u16>,
     ranges: Vec<Range>,
     /// CF12 rules expected, or CF.
     twelve: bool,
@@ -46,7 +66,7 @@ pub(crate) fn header(d: &[u8], twelve: bool) -> Option<Pending> {
     c.skip(8);
     let ranges = ranges(&mut c);
     (!ranges.is_empty()).then_some(Pending {
-        id,
+        id: Key::new(id),
         ranges,
         twelve,
         rules: vec![],
@@ -353,12 +373,12 @@ const ICON_SETS: [&str; 17] = [
 ];
 
 /// A CF, CF12 or CFEX record, added to the last pending header.
-pub(crate) fn rule(g: &Globals, ctx: &Ctx, r: &Rec, cfs: &mut [Pending]) {
+pub(crate) fn rule(g: &Globals, ctx: &Ctx, r: &Rec, cfs: &mut Formats) {
     if r.id == 0x087B {
         extend(g, &r.data, cfs);
         return;
     }
-    let Some(p) = cfs.last_mut() else { return };
+    let Some(p) = cfs.list.last_mut() else { return };
     let anchor = p
         .ranges
         .iter()
@@ -575,7 +595,7 @@ fn template_kind(template: u16, params: &[u8; 16], f: String, anchor: (u32, u32)
 }
 
 /// CFEX: priority, stop flag and full colours of a CF rule.
-fn extend(g: &Globals, d: &[u8], cfs: &mut [Pending]) {
+fn extend(g: &Globals, d: &[u8], cfs: &mut Formats) {
     let mut c = Cur::new(d);
     c.skip(12);
     let is12 = c.u32() != 0;
@@ -595,7 +615,11 @@ fn extend(g: &Globals, d: &[u8], cfs: &mut [Pending]) {
     } else {
         None
     };
-    let Some(p) = cfs.iter_mut().rev().find(|p| p.id == id && !p.twelve) else {
+    let Some(p) = cfs
+        .header_of
+        .get(&Key::new(id))
+        .and_then(|&i| cfs.list.get_mut(i))
+    else {
         return;
     };
     if let Some((rule, prio)) = p.rules.get_mut(icf) {
@@ -614,8 +638,9 @@ fn extend(g: &Globals, d: &[u8], cfs: &mut [Pending]) {
     }
 }
 
-pub(crate) fn finish(cfs: Vec<Pending>) -> Vec<CondFormat> {
-    cfs.into_iter()
+pub(crate) fn finish(cfs: Formats) -> Vec<CondFormat> {
+    cfs.list
+        .into_iter()
         .filter(|p| !p.rules.is_empty())
         .map(|p| CondFormat {
             ranges: p.ranges,
@@ -715,7 +740,7 @@ mod tests {
         let mut d = (1u32 << 29).to_le_bytes().to_vec();
         d.extend(0u16.to_le_bytes());
         d.extend(((1u32 << 10) | (60 << 16) | (10 << 23)).to_le_bytes());
-        let g = Globals::new(8);
+        let g = Globals::new(8, 0);
         let dxf = read_dxfn(&g, &mut Cur::new(&d));
         assert_eq!(dxf.fill, Some(Fill::solid(0xFF0000)));
     }

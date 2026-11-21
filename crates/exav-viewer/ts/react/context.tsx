@@ -8,6 +8,8 @@ import type { ViewerComponents } from "./parts.js";
 export interface ViewerContextValue {
   viewer: Viewer;
   t: Translate;
+  /** The provider's `locale`, which numbers are written in; the browser's where none is given. */
+  locale?: string;
   components: Partial<ViewerComponents>;
 }
 
@@ -101,7 +103,7 @@ export function ViewerProvider({
     [given, assetBase, sniffBytes, sniffTimeoutMs, maxExtractedBytes, maxMembers, maxCompressionRatio, list],
   );
   const viewer = given ?? own!;
-  const value = useMemo(() => ({ viewer, t, components: components ?? {} }), [viewer, t, components]);
+  const value = useMemo(() => ({ viewer, t, ...(locale !== undefined && { locale }), components: components ?? {} }), [viewer, t, locale, components]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 

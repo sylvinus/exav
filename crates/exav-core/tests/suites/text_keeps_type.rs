@@ -230,6 +230,32 @@ fn the_format_a_string_names_is_read_as_well() {
     }
 }
 
+/// An XDP written in UTF-16 is an XDP: its chunk is read, as one in UTF-8.
+#[test]
+fn an_xdp_in_utf16_is_read() {
+    use base64::Engine;
+    let payload = b"MEMBERPAYLOAD of the UTF-16 suite";
+    let member = format!("0:0:{}", hex(payload));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+         <xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><pdf><chunk>{b64}</chunk></pdf></xdp:xdp>\n"
+    );
+    let le: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<u8> = xml.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for (what, file) in [
+        ("little endian", [&[0xFF, 0xFE][..], &le].concat()),
+        ("big endian", [&[0xFE, 0xFF][..], &be].concat()),
+        ("no mark", le),
+    ] {
+        assert_eq!(
+            found(&member, &file).as_deref(),
+            Some("Exav.Test"),
+            "{what}"
+        );
+    }
+}
+
 /// A text that names XDP's tags, whose chunk is not base64, is a clean text;
 /// an XDP whose chunk does not decode is not.
 #[test]

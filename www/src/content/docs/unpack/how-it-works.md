@@ -128,6 +128,8 @@ sets each; the crate's, the command's and the WebAssembly package's are under
 | recursion depth | archives inside archives | `--max-unpack-depth` 16 |
 | matcher bytes | bytes fed to the matcher across the tree, a CPU bound | `--max-matcher-bytes` 10G |
 | emulation steps | instructions the PE unpacking emulator runs across the tree | `--max-pe-emulation-steps` 1,000,000,000 |
+| emulation steps per stub | instructions one packed executable's stub may run | `--max-pe-stub-steps` 1,000,000,000 |
+| idle steps | instructions a stub may run without writing a new page | `--max-pe-idle-steps` 64,000,000 |
 
 Reserving first keeps the peak bounded: a "1 GB from 4 KB" member never
 allocates 1 GB and then gets rejected.
@@ -151,14 +153,20 @@ method, a size or a name that is not the local header's, so that the two kinds o
 reader read two different members. Plenty of extractors still write both out.
 
 exav does dual indexing: after the central-directory pass it scans the raw bytes
-for local headers the directory did not cover, and extracts those too. A member
+for local headers the directory did not cover, wherever they lie (around the
+directory, and in the names, comments and unread fields of its entries), and
+extracts those too. A member
 whose local header says another method, another compressed size (when the header
 carries one) or another name than its directory record is read as its local
 header says as well, and claims none of the space of the members around it. The
 same path is the salvage route when the central directory is corrupt, forged or
-truncated. On a ZIP read from its source rather than held in memory, the search
-covers at most 16 MiB of unclaimed bytes, and a search cut short there is
-reported, not taken as complete.
+truncated. A field of a central header that cannot be read (a time or a Unicode
+name of the wrong size, a length that runs past the header) does not make the
+directory unusable: the field is passed over, as `unzip` does, and the member
+stays. A ZIP64 field short of a size or an offset the header needs does, and the
+archive is then read by its local headers. On a ZIP read from its source rather
+than held in memory, the search covers at most `--max-object-bytes` of unclaimed bytes outside
+the directory, and a search cut short there is reported, not taken as complete.
 
 `PK\x03\x04` is four bytes and occurs by chance in ordinary binaries, so a
 credibility check decides what counts as a member: version at most 6.3, no
@@ -241,11 +249,11 @@ is caught by name even when its content is unreadable.
 
 ## Encryption
 
-exav decrypts ZIP, 7z, DMG, PDF, Office and garbled ARJ members; the schemes
-are listed in [Supported formats](/unpack/formats/#encryption-support).
+exav decrypts ZIP, 7z, RAR, DMG, PDF, Office and garbled ARJ members; the
+schemes are listed in [Supported formats](/unpack/formats/#encryption-support).
 Office documents are tried with `VelvetSweatshop`, Excel's built-in default
-password, and ZIPs with a short list of passwords malware distribution uses
-(`infected`, `virus`, …), so neither needs configuration.
+password, and ZIP and RAR archives with a short list of passwords malware
+distribution uses (`infected`, `virus`, …), so neither needs configuration.
 `--passwords` and ClamAV `.pwdb` databases add your own.
 
 An archive that stays encrypted is still a signal: "this member is encrypted" can

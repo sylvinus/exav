@@ -142,7 +142,16 @@ archive onto a carrier). A carve that fails to decode is usually a chance byte
 run and is dropped rather than making the carrier `UNSCANNABLE`. An ARJ is
 taken only where a main header (file type 2) has a CRC-32 that holds, when it
 is carved out of another file, so the headers of its files are not archives of
-their own. A file that the magic at its start types as an archive (a PDF, a tar, a gzip, a bzip2) is
+their own. In an executable, the archive of a self-extractor (ZIP, 7z, RAR,
+CAB, ARJ or CHM) is taken the same way: a 7z and a RAR by the checksum of
+their first header, a ZIP by the fields of its first entry and the record that
+follows its data, and a CAB and a CHM by the fields of theirs, since those
+magics are in the code of every program that handles the format. It is looked
+for in the first 4 MiB, in the bytes after the image (a PE's last section, an
+ELF's last segment or section), and in the resources a payload is kept in: the
+`CABINET` of IExpress and the `SCRIPT` of AutoIt, wherever they lie. A carved
+archive that says where it ends is taken to there: what follows is no member of
+it, and ZIPs stapled one after another are each their own members. A file that the magic at its start types as an archive (a PDF, a tar, a gzip, a bzip2) is
 not carved for magics, but a ZIP behind it is found by the record at the end of
 the file, which is how `unzip` finds it, and is scanned as the ZIP it is. An
 ISO 9660 or ext image whose first bytes are an archive's magic, in the space
@@ -334,7 +343,12 @@ Other content that must be decoded before any signature can see it:
 - **Microsoft's Script Encoder** (`#@~^` … `^#~@`, in `.vbe`/`.jse` files or
   `<script language="VBScript.Encode">`) has no key: it is a fixed, published
   substitution driven by a 64-entry index sequence. "Encoded" means obfuscated,
-  not encrypted.
+  not encrypted. A blob in the first 4 MiB of a file types the file; in a
+  text (a page, a `.vbs` or `.js` file) that has none there, those that lie
+  further are found as the text is read and decoded as members of it, as the
+  typed ones are, whatever `--decode` says. At most `--max-page-assets` of
+  them are decoded from one text, and the scan is `LIMITS-EXCEEDED` unless
+  something is found when there are more.
 - **MSI stream names are compressed.** Windows Installer packs table names into
   OLE2's 31-character name limit with an undocumented codec (two characters per
   UTF-16 code point in `0x3800..0x4800`, one per code point in `0x4800..=0x4840`,
@@ -354,8 +368,18 @@ entities, inserted comments and whitespace. The scanner has to reproduce that
 rendering byte for byte: HTML entity decoding, lowercasing and whitespace
 collapsing; quote-aware comment stripping; and, for scripts, a JavaScript
 normaliser that decodes string escapes, folds `"ab"+"cd"`, evaluates
-`String.fromCharCode(<literals>)` and `unescape("…%XX…")`, and re-parses the
-argument of `eval("…")`, up to 32 nested layers. Nothing is executed. A single
+`unescape("…%XX…")` of a literal, and re-parses the argument of `eval("…")`,
+up to 32 nested layers. It renames the names a script declares (`var` names,
+function names and parameters) `n000`, `n001`... in each `script` element, as
+clamscan does, and leaves every other name as written. It writes a number and
+the letters after it apart (`50em` is `50 em`), an integer wrapped to 32 bits
+and a number with a `.` as C's `%g` does. This is the rendering of the
+`script` elements of a page, which clamscan matches. exav also runs the whole
+page (not under `--clamav-compat`) and a script file through the same
+normaliser in a decoding mode, which also evaluates
+`String.fromCharCode(<literals>)`, `decodeURI`, `decodeURIComponent` and an
+`unescape` nested in another (clamscan leaves the first three as written and
+folds `unescape` one level). Nothing is executed. A single
 textual buffer can be scanned up to five times: raw, HTML- or text-normalised,
 through the light and heavy JavaScript normalisation and, for a page, its
 `script` elements alone, normalised as script.

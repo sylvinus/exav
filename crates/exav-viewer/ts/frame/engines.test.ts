@@ -20,6 +20,8 @@ describe("the frame's engines", () => {
     // The detection the host asks the frame for comes with any format.
     expect([...engineClosure(["pdf"])]).toEqual(["pdf", "sniff"]);
     expect([...engineClosure(["stl"])].sort()).toEqual(["meshes", "model", "sniff", "three"]);
+    // A 3MF has its worker and wasm module of its own, which the other models do not bring.
+    expect([...engineClosure(["3mf"])].sort()).toEqual(["meshes3mf", "model3mf", "sniff", "three"]);
     // CSV and XLSX are one engine, and the Office viewers' shared page comes with it.
     expect([...engineClosure(["csv"])].sort()).toEqual(["office", "sniff", "xlsx"]);
     expect([...engineClosure(["ppt"])].sort()).toEqual(["convert", "office", "pptx", "slides", "sniff"]);
@@ -57,6 +59,7 @@ describe("the frame's engines", () => {
 
   it("open the other formats of an engine that is shipped", () => {
     expect(shippedFormats(["gltf"]).sort()).toEqual(["gltf", "obj", "ply", "stl"]);
+    expect(shippedFormats(["3mf"])).toEqual(["3mf"]);
     expect(shippedFormats(["dxf"]).sort()).toEqual(["dwg", "dxf"]);
     expect(shippedFormats(["video"]).sort()).toEqual(["audio", "video"]);
   });

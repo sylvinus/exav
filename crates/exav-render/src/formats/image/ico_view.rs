@@ -6,13 +6,49 @@
 
 use super::{Error, Format, Pixels, decode};
 
-pub(super) fn decode_largest(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
+/// Whether `data` starts with the directory of an icon file (`kind` 1) or of a
+/// cursor file (`kind` 2): the type, at least one image, a first entry with no
+/// reserved byte, a size above 0 and an offset past the whole directory. An
+/// icon has at most one plane and 32 bits to a pixel, where a cursor has its
+/// hotspot. 22 bytes are enough. Other files start with a zero and a small
+/// number too (the chunks of iWork's IWA members), so this is what takes a
+/// file for one.
+pub(super) fn is_directory(data: &[u8], kind: u8) -> bool {
+    let le16 = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+    let le32 = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    // The entry starts at 6: reserved at 9, planes at 10, bits at 12, size at
+    // 14, offset at 18.
+    let Some(count) = le16(4).filter(|&count| count > 0) else {
+        return false;
+    };
+    data.starts_with(&[0, 0, kind, 0])
+        && data.get(9) == Some(&0)
+        && (kind != 1 || (le16(10).is_some_and(|p| p <= 1) && le16(12).is_some_and(|b| b <= 32)))
+        && le32(14).is_some_and(|size| size > 0)
+        && le32(18).is_some_and(|at| u64::from(at) >= 6 + 16 * u64::from(count))
+}
+
+/// Entries of an icon file read to show it: the others are not looked at.
+const VIEWED_ENTRIES: usize = 256;
+
+/// One image of an icon file, by its directory entry.
+pub(super) struct Entry {
+    /// Its size in pixels and its bits to a pixel.
+    colors: (usize, u16),
+    /// The 16 bytes of the directory entry.
+    raw: Vec<u8>,
+    size: usize,
+    at: usize,
+}
+
+/// The first `max` entries of the directory, in file order.
+pub(super) fn entries(data: &[u8], max: usize) -> Result<Vec<Entry>, Error> {
     let count = usize::from(u16::from_le_bytes([
         *data.get(4).ok_or(Error::Undecodable)?,
         *data.get(5).ok_or(Error::Undecodable)?,
     ]));
     let mut entries = Vec::new();
-    for i in 0..count.min(256) {
+    for i in 0..count.min(max) {
         let e = data
             .get(6 + 16 * i..22 + 16 * i)
             .ok_or(Error::Undecodable)?;
@@ -28,24 +64,46 @@ pub(super) fn decode_largest(data: &[u8], max_alloc: u64) -> Result<Pixels, Erro
                 .map_or(32, |b| u16::from_le_bytes([b[0], b[1]])),
             n => n,
         };
-        entries.push(((side(e[0]) * side(e[1]), bits), e.to_vec(), size, at));
+        entries.push(Entry {
+            colors: (side(e[0]) * side(e[1]), bits),
+            raw: e.to_vec(),
+            size,
+            at,
+        });
     }
+    Ok(entries)
+}
+
+/// The image of one entry, tried as the length the entry gives, then as all
+/// that follows it: a length that is too short is a common fault.
+pub(super) fn decode_entry(data: &[u8], entry: &Entry, max_alloc: u64) -> Result<Pixels, Error> {
+    let rest = data.get(entry.at..);
+    let stated = entry
+        .at
+        .checked_add(entry.size)
+        .and_then(|end| data.get(entry.at..end))
+        .filter(|s| Some(s.len()) != rest.map(<[u8]>::len));
+    for image in [stated, rest].into_iter().flatten() {
+        let decoded = if image.starts_with(b"\x89PNG") {
+            decode(image, Format::Png, max_alloc)
+        } else {
+            decode(&single_icon(&entry.raw, image), Format::Ico, max_alloc)
+        };
+        if let Ok(pixels) = decoded {
+            return Ok(pixels);
+        }
+    }
+    Err(Error::Undecodable)
+}
+
+pub(super) fn decode_largest(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
+    let mut entries = entries(data, VIEWED_ENTRIES)?;
     // The largest, and of those the one with most colour: a file that holds
     // an image at several depths has the same size more than once.
-    entries.sort_by_key(|e| std::cmp::Reverse(e.0));
-    for (_, entry, size, at) in entries {
-        // The length the entry gives, then all that follows it: a length
-        // that is too short is a common fault.
-        let stated = at.checked_add(size).and_then(|end| data.get(at..end));
-        for image in [stated, data.get(at..)].into_iter().flatten() {
-            let decoded = if image.starts_with(b"\x89PNG") {
-                decode(image, Format::Png, max_alloc)
-            } else {
-                decode(&single_icon(&entry, image), Format::Ico, max_alloc)
-            };
-            if let Ok(pixels) = decoded {
-                return Ok(pixels);
-            }
+    entries.sort_by_key(|e| std::cmp::Reverse(e.colors));
+    for entry in &entries {
+        if let Ok(pixels) = decode_entry(data, entry, max_alloc) {
+            return Ok(pixels);
         }
     }
     Err(Error::Undecodable)
@@ -54,17 +112,19 @@ pub(super) fn decode_largest(data: &[u8], max_alloc: u64) -> Result<Pixels, Erro
 /// An icon file of the one image: its entry corrected to what the image
 /// holds (size, length, offset), and an AND mask cut short filled with
 /// zeros, which keep the pixels.
-fn single_icon(entry: &[u8], image: &[u8]) -> Vec<u8> {
+fn single_icon(entry: &[u8], src: &[u8]) -> Vec<u8> {
     let mut e = entry.to_vec();
-    let mut image = image.to_vec();
+    let mut image = Vec::new();
     let le = |at: usize, n: usize| {
-        image.get(at..at + n).map_or(0, |b| {
+        src.get(at..at + n).map_or(0, |b| {
             b.iter().rev().fold(0u64, |v, &x| v << 8 | u64::from(x))
         })
     };
     // The header is BITMAPINFOHEADER, or the V4 or V5 one that extends it.
     let header = le(0, 4);
-    if matches!(header, 40 | 108 | 124) {
+    if !matches!(header, 40 | 108 | 124) {
+        image = src.to_vec();
+    } else {
         let (width, rows) = (le(4, 4), le(8, 4) as u32 as i32);
         let (rows, bpp, used) = (u64::from(rows.unsigned_abs()) / 2, le(14, 2), le(32, 4));
         let compression = le(16, 4);
@@ -93,7 +153,12 @@ fn single_icon(entry: &[u8], image: &[u8]) -> Vec<u8> {
         let xor_end = start.saturating_add(stride(bpp).saturating_mul(rows));
         let mask = stride(1).saturating_mul(rows);
         let with_mask = xor_end.saturating_add(mask);
-        image.truncate(profile_at.max(start as usize));
+        // The pixels and their mask, and not the rest of the file, for each
+        // entry tried.
+        let keep = profile_at
+            .min(usize::try_from(with_mask).unwrap_or(usize::MAX))
+            .max(start as usize);
+        image.extend_from_slice(&src[..src.len().min(keep)]);
         // The mask is never longer than the pixels in front of it, and a header
         // that says otherwise (no bits to a pixel) does not get a buffer made
         // as large as the width and height say.
@@ -123,7 +188,16 @@ fn single_icon(entry: &[u8], image: &[u8]) -> Vec<u8> {
     let mut one = vec![0, 0, 1, 0, 1, 0];
     one.extend_from_slice(&e);
     one.extend_from_slice(&image);
+    #[cfg(test)]
+    BYTES_MADE.with(|c| c.set(c.get() + one.len() as u64));
     one
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes of the one-image icons made on this thread, for the tests
+    /// that count them.
+    pub(super) static BYTES_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A 32-bit image is drawn by its alpha channel when it has one, and its AND

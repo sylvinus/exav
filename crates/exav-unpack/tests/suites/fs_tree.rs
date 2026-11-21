@@ -126,7 +126,10 @@ pub(super) struct Came {
     pub(super) streamed: bool,
     pub(super) data: Vec<u8>,
     pub(super) read_error: Option<String>,
+    /// The read ended on a limit, not on damage.
+    pub(super) limited: bool,
     pub(super) unsupported: Option<&'static str>,
+    pub(super) reason_kind: Option<exav_unpack::tree::ReasonKind>,
 }
 
 /// A walk of `img` under a buffer limit of `cap` bytes, which a file past it is
@@ -138,12 +141,15 @@ pub(super) fn came(fmt: Format, img: &[u8], cap: u64) -> (Vec<Came>, Result<Opti
     let mut budget = Budget::new(limits);
     let end = walk(fmt, &img, &mut budget, &mut |meta, content, _| {
         let mut read_error = None;
+        let mut limited = false;
         let (streamed, data) = match content {
             None => (false, Vec::new()),
             Some(Member::Bytes(bytes)) => (false, bytes),
             Some(Member::Stream(reader)) => {
                 let mut bytes = Vec::new();
-                read_error = reader.read_to_end(&mut bytes).err().map(|e| e.to_string());
+                let failed = reader.read_to_end(&mut bytes).err();
+                limited = failed.as_ref().is_some_and(exav_unpack::is_budget_overflow);
+                read_error = failed.map(|e| e.to_string());
                 (true, bytes)
             }
         };
@@ -152,7 +158,9 @@ pub(super) fn came(fmt: Format, img: &[u8], cap: u64) -> (Vec<Came>, Result<Opti
             streamed,
             data,
             read_error,
+            limited,
             unsupported: meta.unsupported,
+            reason_kind: meta.reason_kind,
         });
         None::<()>
     });

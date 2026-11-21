@@ -12,7 +12,8 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 // The binary's own temp-directory type, so the test suite needs no temp-file
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 #[path = "../src/tmpfile.rs"]
 mod tmpfile;
 use tmpfile::TempDir;
+
+mod server_support;
 
 fn eicar() -> &'static [u8] {
     exav_core::unpack::eicar()
@@ -39,70 +42,234 @@ fn exav_bin() -> &'static str {
     env!("CARGO_BIN_EXE_exav")
 }
 
-/// A free localhost port, taken by binding and releasing one. The window between
-/// releasing and the daemon binding is a race in principle; in practice the
-/// kernel does not hand the same ephemeral port straight back, and the
-/// alternative (a fixed port) collides with whatever else is on the machine.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a localhost port")
-        .local_addr()
-        .expect("its address")
-        .port()
+/// The Unix socket path a `--listen` value names, if it names one.
+fn unix_path_of(address: &str) -> Option<&str> {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    rest.starts_with('/')
+        .then(|| rest.split('?').next().unwrap_or(rest))
+}
+
+/// The process of a [`Server`], shared with the waits that report on it.
+#[derive(Clone)]
+struct Proc(Arc<Mutex<Child>>);
+
+impl Proc {
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn id(&self) -> u32 {
+        self.child().id()
+    }
+
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.child().try_wait()
+    }
+}
+
+/// What a wait needs to say why it gave up: the process and what it wrote.
+#[derive(Clone)]
+struct Watch {
+    proc: Proc,
+    log: PathBuf,
+}
+
+impl Watch {
+    /// Panic with `what` and the state of the process once the process has
+    /// exited or `deadline` has passed. Waiting on gets neither better.
+    fn check(&self, deadline: Instant, what: &str) {
+        if matches!(self.proc.try_wait(), Ok(Some(_))) || Instant::now() >= deadline {
+            panic!("{what}: {}", self.report());
+        }
+    }
+
+    /// Whether the process runs, how it ended if it did not, and its stderr.
+    fn report(&self) -> String {
+        let stderr = std::fs::read_to_string(&self.log).unwrap_or_default();
+        server_support::standing(self.proc.try_wait(), &stderr)
+    }
+}
+
+/// Where a server listens.
+#[derive(Clone, PartialEq, Debug)]
+enum At {
+    Port(u16),
+    Path(PathBuf),
+}
+
+impl From<u16> for At {
+    fn from(port: u16) -> At {
+        At::Port(port)
+    }
+}
+
+impl From<&Path> for At {
+    fn from(path: &Path) -> At {
+        At::Path(path.to_path_buf())
+    }
+}
+
+/// The servers of this test binary by an address each listens on, so that a
+/// wait which has only an address can still say what became of the server.
+static LISTENING: Mutex<Vec<(At, Watch)>> = Mutex::new(Vec::new());
+
+fn listening() -> MutexGuard<'static, Vec<(At, Watch)>> {
+    LISTENING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn watch_on(at: &At) -> Option<Watch> {
+    listening()
+        .iter()
+        .find(|(a, _)| a == at)
+        .map(|(_, w)| w.clone())
+}
+
+/// A wait on `at` that is not over: panic with `what` and the state of the
+/// server listening there once it has exited or `deadline` has passed.
+fn still_waiting(at: impl Into<At>, deadline: Instant, what: &str) {
+    let at = at.into();
+    match watch_on(&at) {
+        Some(w) => w.check(deadline, what),
+        None => assert!(
+            Instant::now() < deadline,
+            "{what}: no server is known at {at:?}"
+        ),
+    }
 }
 
 /// A running exav, stopped when the test drops it.
 struct Server {
-    child: Child,
+    child: Proc,
     log: PathBuf,
     _dir: TempDir,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        listening().retain(|(_, w)| !Arc::ptr_eq(&w.proc.0, &self.child.0));
+        let mut child = self.child.child();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
 impl Server {
     /// Start exav with `args`, its stderr captured to a file the test can read.
     fn start(dir: TempDir, args: &[&str]) -> Server {
-        let log = dir.path().join("stderr.log");
-        let child = Command::new(exav_bin())
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                std::fs::File::create(&log).expect("create the log"),
-            ))
-            .spawn()
-            .expect("start exav");
-        Server {
-            child,
-            log,
-            _dir: dir,
-        }
+        let mut cmd = Command::new(exav_bin());
+        cmd.args(args);
+        Server::spawn(cmd, dir)
     }
 
     /// The same, run under a limit of `nofile` open descriptors, which is how a
     /// test makes the process run out of them.
     fn start_with_descriptor_limit(dir: TempDir, nofile: u32, args: &[&str]) -> Server {
-        let log = dir.path().join("stderr.log");
-        let child = Command::new("sh")
-            .args(["-c", "ulimit -n \"$0\" && exec \"$@\"", &nofile.to_string()])
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ulimit -n \"$0\" && exec \"$@\"", &nofile.to_string()])
             .arg(exav_bin())
-            .args(args)
+            .args(args);
+        Server::spawn(cmd, dir)
+    }
+
+    /// Run `cmd` with its stderr captured to a file the test can read.
+    fn spawn(mut cmd: Command, dir: TempDir) -> Server {
+        let log = dir.path().join("stderr.log");
+        let child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::from(
                 std::fs::File::create(&log).expect("create the log"),
             ))
             .spawn()
             .expect("start exav");
-        Server {
-            child,
+        let server = Server {
+            child: Proc(Arc::new(Mutex::new(child))),
             log,
             _dir: dir,
+        };
+        // A Unix socket is a path the test chose, so it is known from the start.
+        let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+        for pair in args.windows(2) {
+            if matches!(pair[0], "--listen" | "--listen-health")
+                && let Some(path) = unix_path_of(pair[1])
+            {
+                listening().push((At::Path(path.into()), server.watch()));
+            }
         }
+        server
+    }
+
+    fn watch(&self) -> Watch {
+        Watch {
+            proc: self.child.clone(),
+            log: self.log.clone(),
+        }
+    }
+
+    /// The rest of each line the server has written after `marker`, once there
+    /// are `n` of them. Fails at once if the server exited first.
+    fn announced(&self, marker: &str, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let found = server_support::announced(&self.stderr(), marker);
+            if found.len() >= n {
+                return found;
+            }
+            self.still_waiting(
+                deadline,
+                &format!(
+                    "the server announced {} of {n} addresses after {marker:?}",
+                    found.len()
+                ),
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The port of the TCP listener the server announces after `marker`, which
+    /// the waits on that port can then report on.
+    fn port_after(&self, marker: &str) -> u16 {
+        let port = server_support::port_of(&self.announced(marker, 1)[0]);
+        self.known(port)
+    }
+
+    /// Remember that this server listens on `port`.
+    fn known(&self, port: u16) -> u16 {
+        let mut known = listening();
+        if !known.iter().any(|(at, _)| *at == At::Port(port)) {
+            known.push((At::Port(port), self.watch()));
+        }
+        port
+    }
+
+    /// The port of the clamd TCP listener, which the test asked for as port 0.
+    fn clamd(&self) -> u16 {
+        self.port_after("daemon listening on tcp:")
+    }
+
+    /// The port of the ICAP listener, which the test asked for as port 0.
+    fn icap(&self) -> u16 {
+        self.port_after("serving ICAP on tcp:")
+    }
+
+    /// The ports of the `n` ICAP listeners, in the order their lines came.
+    fn icaps(&self, n: usize) -> Vec<u16> {
+        self.announced("serving ICAP on tcp:", n)
+            .iter()
+            .take(n)
+            .map(|line| self.known(server_support::port_of(line)))
+            .collect()
+    }
+
+    /// The port of the health listener of `scheme` (`http` or `icap`), which the
+    /// test asked for as port 0.
+    fn health(&self, scheme: &str) -> u16 {
+        self.port_after(&format!("health listener on {scheme}://"))
+    }
+
+    /// Panic with `what` and the state of the process once it has exited or
+    /// `deadline` has passed.
+    fn still_waiting(&self, deadline: Instant, what: &str) {
+        self.watch().check(deadline, what);
     }
 
     fn stderr(&self) -> String {
@@ -131,7 +298,10 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("the server never stopped on SIGTERM:\n{}", self.stderr());
+        panic!(
+            "the server never stopped on SIGTERM: {}",
+            self.watch().report()
+        );
     }
 }
 
@@ -145,20 +315,26 @@ fn wait_until_closed(port: u16, what: &str) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("the {what} listener on {port} outlived the process that owned it");
+    let report = watch_on(&At::Port(port)).map_or_else(String::new, |w| w.report());
+    panic!("the {what} listener on {port} outlived the process that owned it: {report}");
 }
 
-/// Connect to `port`, retrying until it answers or the deadline passes.
+/// Connect to `port`, retrying until it answers. Gives up at once when the
+/// server that was to listen has exited, and after a deadline otherwise.
 fn dial(port: u16, what: &str) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline {
+    loop {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
             s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
             return s;
         }
+        still_waiting(
+            port,
+            deadline,
+            &format!("nothing answered on the {what} port {port}"),
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("nothing ever answered on the {what} port {port}");
 }
 
 /// Retry `f` until it answers or the deadline passes.
@@ -172,27 +348,39 @@ fn dial(port: u16, what: &str) -> TcpStream {
 ///
 /// This excuses a dropped connection, never a wrong answer: whatever finally
 /// comes back is still asserted on.
-fn until_answered<T>(what: &str, mut f: impl FnMut() -> io::Result<T>) -> T {
+///
+/// `at` is where the server being asked listens: it names the process whose
+/// exit or stderr the failure reports.
+fn until_answered<T>(at: impl Into<At>, what: &str, mut f: impl FnMut() -> io::Result<T>) -> T {
+    let at = at.into();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match f() {
             Ok(v) => return v,
-            Err(e) if Instant::now() >= deadline => {
-                panic!("the daemon never answered a {what}: {e}")
+            Err(e) => {
+                still_waiting(
+                    at.clone(),
+                    deadline,
+                    &format!("the daemon never answered a {what} ({e})"),
+                );
+                std::thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
 }
 
 /// Send one clamd `INSTREAM` and return the verdict line.
 fn clamd_instream(port: u16, body: &[u8]) -> String {
-    until_answered("scan", || try_clamd_instream(port, body))
+    until_answered(port, "scan", || try_clamd_instream(port, body))
 }
 
 /// The same, reporting a dropped connection instead of panicking on it.
 fn try_clamd_instream(port: u16, body: &[u8]) -> io::Result<String> {
-    let mut s = dial(port, "clamd");
+    instream(dial(port, "clamd"), body)
+}
+
+/// One `INSTREAM` of `body` over a connection, and the reply.
+fn instream(mut s: impl Read + Write, body: &[u8]) -> io::Result<String> {
     s.write_all(b"zINSTREAM\0")?;
     s.write_all(&(body.len() as u32).to_be_bytes())?;
     s.write_all(body)?;
@@ -202,10 +390,19 @@ fn try_clamd_instream(port: u16, body: &[u8]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out).trim_end_matches('\0').into())
 }
 
+/// A clamd `INSTREAM` over a Unix socket, retried like [`clamd_instream`].
+fn unix_instream(path: &Path, body: &[u8]) -> String {
+    until_answered(path, "scan", || {
+        let s = std::os::unix::net::UnixStream::connect(path)?;
+        s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        instream(s, body)
+    })
+}
+
 /// Send one clamd `PING` and return the reply. Retries a dropped connection for
 /// the same reason [`clamd_instream`] does.
 fn clamd_ping(port: u16) -> String {
-    until_answered("ping", || {
+    until_answered(port, "ping", || {
         let mut s = dial(port, "clamd");
         s.write_all(b"zPING\0")?;
         let mut out = Vec::new();
@@ -246,20 +443,17 @@ fn sig_dir() -> TempDir {
     d
 }
 
-/// Wait for `haystack` to contain `needle`, so a test can key on a line the
-/// server writes when it reaches a particular state rather than on a sleep.
+/// Wait for the server's stderr to contain `needle`, so a test can key on a line
+/// the server writes when it reaches a particular state rather than on a sleep.
 fn wait_for_log(server: &Server, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline {
+    loop {
         if server.stderr().contains(needle) {
             return;
         }
+        server.still_waiting(deadline, &format!("never saw {needle:?}"));
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!(
-        "never saw {needle:?} in the server's output:\n{}",
-        server.stderr()
-    );
 }
 
 /// One process, two protocols, one loaded database.
@@ -275,20 +469,20 @@ fn one_process_serves_both_protocols() {
     for workers in ["4", "threads"] {
         let dir = TempDir::new().unwrap();
         let sigs = sig_dir();
-        let (clamd, icap) = (free_port(), free_port());
         let mut server = Server::start(
             dir,
             &[
                 "--workers",
                 workers,
                 "--listen",
-                &format!("clamd://127.0.0.1:{clamd}"),
+                "clamd://127.0.0.1:0",
                 "--listen",
-                &format!("icap://127.0.0.1:{icap}"),
+                "icap://127.0.0.1:0",
                 "-d",
                 sigs.path().to_str().unwrap(),
             ],
         );
+        let (clamd, icap) = (server.clamd(), server.icap());
 
         assert_eq!(
             clamd_ping(clamd),
@@ -316,6 +510,212 @@ fn one_process_serves_both_protocols() {
     }
 }
 
+/// A listener asked for on port 0 says which port it got: the line written once
+/// it is bound names the bound address, not the one asked for. Every other test
+/// of this suite finds its server through that line.
+#[test]
+fn a_listener_bound_to_port_0_names_the_port_it_got() {
+    for workers in ["1", "threads"] {
+        let sigs = sig_dir();
+        let server = Server::start(
+            TempDir::new().unwrap(),
+            &[
+                "--workers",
+                workers,
+                "--listen",
+                "clamd://127.0.0.1:0",
+                "--listen-health",
+                "clamd://127.0.0.1:0",
+                "-d",
+                sigs.path().to_str().unwrap(),
+            ],
+        );
+        let (clamd, health) = (server.clamd(), server.health("clamd"));
+        assert_ne!(clamd, 0, "workers={workers}: the scan listener");
+        assert_ne!(health, 0, "workers={workers}: the health listener");
+        assert_ne!(clamd, health, "workers={workers}");
+        assert_eq!(clamd_ping(clamd), "PONG", "workers={workers}");
+        assert_eq!(clamd_ping(health), "PONG", "workers={workers}");
+    }
+}
+
+/// A server that exits before it listens ends the wait for its port at once,
+/// and the failure says how it ended and what it wrote.
+#[test]
+fn a_wait_on_a_server_that_exited_fails_at_once() {
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &["--listen", "clamd://127.0.0.1:0", "--no-such-flag"],
+    );
+    let started = Instant::now();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.clamd()))
+        .expect_err("a server that exited has no port to give");
+    let message = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.contains("the server exited with exit status: 2")
+            && message.contains("--no-such-flag"),
+        "{message}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20), "{message}");
+}
+
+/// A Unix socket and a TCP port on one clamd listener, as clamd's `LocalSocket`
+/// with `TCPSocket`: both answer, in the thread model and in the pool.
+///
+/// The pool runs one worker, so the same process has to wake for a connection
+/// on either socket, one after the other and in turn.
+#[test]
+fn several_clamd_addresses_all_answer() {
+    for workers in ["1", "threads"] {
+        let dir = TempDir::new().unwrap();
+        let sigs = sig_dir();
+        let sock = dir.path().join("clamd.sock");
+        let server = Server::start(
+            dir,
+            &[
+                "--workers",
+                workers,
+                "--listen",
+                &format!("clamd://{}", sock.display()),
+                "--listen",
+                "clamd://127.0.0.1:0",
+                "-d",
+                sigs.path().to_str().unwrap(),
+            ],
+        );
+        let port = server.clamd();
+        let ping_unix = || {
+            until_answered(sock.as_path(), "ping", || {
+                let mut s = std::os::unix::net::UnixStream::connect(&sock)?;
+                s.set_read_timeout(Some(Duration::from_secs(30)))?;
+                s.write_all(b"zPING\0")?;
+                let mut out = Vec::new();
+                s.read_to_end(&mut out)?;
+                Ok(String::from_utf8_lossy(&out)
+                    .trim_end_matches('\0')
+                    .to_string())
+            })
+        };
+        for _ in 0..2 {
+            assert_eq!(ping_unix(), "PONG", "workers={workers}: the Unix socket");
+            assert_eq!(clamd_ping(port), "PONG", "workers={workers}: the TCP port");
+        }
+    }
+}
+
+/// Two ICAP addresses, each with the options on its own: the services it
+/// answers on, and the connection limit it advertises. Alone in the thread
+/// model, and beside a clamd address in the pool, where each gets a child.
+#[test]
+fn several_icap_addresses_each_answer_with_their_own_options() {
+    /// The whole answer to an `OPTIONS` for `service` at `port`.
+    fn options(port: u16, service: &str) -> String {
+        until_answered(port, "OPTIONS", || {
+            let mut s = dial(port, "icap");
+            s.write_all(
+                format!(
+                    "OPTIONS icap://127.0.0.1:{port}/{service} ICAP/1.0\r\n\
+                     Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )?;
+            let mut out = Vec::new();
+            s.read_to_end(&mut out)?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        })
+    }
+    for with_clamd in [false, true] {
+        let sigs = sig_dir();
+        let mut args = vec![
+            "--listen",
+            "icap://127.0.0.1:0?service=one&max-connections=5",
+            "--listen",
+            "icap://127.0.0.1:0?service=two&max-connections=9",
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ];
+        if with_clamd {
+            args.extend(["--workers", "1", "--listen", "clamd://127.0.0.1:0"]);
+        }
+        let server = Server::start(TempDir::new().unwrap(), &args);
+        // The pool's ICAP children write their lines in either order, so each
+        // port is told by the service its line names.
+        let lines = server.announced("serving ICAP on tcp:", 2);
+        let port_of = |service: &str| {
+            let line = lines
+                .iter()
+                .find(|l| l.contains(&format!("services: {service};")))
+                .unwrap_or_else(|| panic!("no address announced for {service}: {lines:?}"));
+            server.known(server_support::port_of(line))
+        };
+        let (a, b) = (port_of("one"), port_of("two"));
+
+        let first = options(a, "one");
+        assert!(
+            first.starts_with("ICAP/1.0 200 OK"),
+            "{with_clamd}: {first}"
+        );
+        assert!(
+            first.contains("Max-Connections: 5"),
+            "{with_clamd}: {first}"
+        );
+        let second = options(b, "two");
+        assert!(
+            second.starts_with("ICAP/1.0 200 OK"),
+            "{with_clamd}: {second}"
+        );
+        assert!(
+            second.contains("Max-Connections: 9"),
+            "{with_clamd}: {second}"
+        );
+        // Each address answers on its own services only.
+        for (port, other) in [(a, "two"), (b, "one")] {
+            let answer = options(port, other);
+            assert!(
+                answer.starts_with("ICAP/1.0 404 "),
+                "{with_clamd}: {port} must not serve /{other}: {answer}"
+            );
+        }
+    }
+}
+
+/// One socket given twice is refused at start, whatever the options on each
+/// copy and however the path is spelled: for a Unix path the second bind would
+/// replace the first socket and the first address's options would never serve.
+#[test]
+fn the_same_address_twice_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("clamd.sock");
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--allow-no-db",
+            "--listen",
+            &format!("clamd://{}", sock.display()),
+            "--listen",
+            &format!("{}//?mode=660", sock.display()),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server started with one socket given twice: {}",
+            server.watch().report()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let err = server.stderr();
+    assert_eq!(status.code(), Some(2), "{err}");
+    assert!(err.contains("same socket"), "{err}");
+}
+
 /// One `icap://` address is a whole deployment on its own, and it serves ICAP
 /// and nothing else.
 ///
@@ -325,12 +725,11 @@ fn one_process_serves_both_protocols() {
 #[test]
 fn icap_alone_serves_only_icap() {
     let sigs = sig_dir();
-    let icap = free_port();
-    let _server = Server::start(
+    let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--listen",
-            &format!("icap://127.0.0.1:{icap}"),
+            "icap://127.0.0.1:0",
             "-d",
             sigs.path().to_str().unwrap(),
         ],
@@ -339,7 +738,7 @@ fn icap_alone_serves_only_icap() {
     // what keeps this about the listener rather than about a race: a scan sent
     // to a bound-but-still-loading server comes back clean and looks like a
     // detection failure.
-    wait_for_log(&_server, "serving ICAP on tcp:");
+    let icap = server.icap();
     let answer = icap_respmod(icap, ALPHA);
     assert!(answer.contains("Exav.Test.Alpha"), "got {answer:?}");
 
@@ -358,6 +757,133 @@ fn icap_alone_serves_only_icap() {
     );
 }
 
+/// The `(label, scans)` of each scan-totals line in the server's log, in order.
+fn totals_lines(server: &Server) -> Vec<(String, u64)> {
+    server
+        .stderr()
+        .lines()
+        .filter_map(|line| {
+            let (head, rest) = line.split_once(": SCANSTATS: scans ")?;
+            let label = head.strip_prefix("exav: ")?.to_string();
+            Some((label, rest.split_whitespace().next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The totals lines once `scans` scans have been counted and three more
+/// intervals (of one second) have passed, so a second writer would have shown.
+/// The count must show within 8 seconds, under the pool supervisor's 10 second
+/// poll: its loop wakes for the interval.
+fn totals_after(server: &Server, scans: u64) -> Vec<(String, u64)> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !totals_lines(server).iter().any(|(_, n)| *n >= scans) {
+        server.still_waiting(deadline, &format!("no totals line reached {scans} scans"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    totals_lines(server)
+}
+
+/// The totals are written once per interval and labelled `daemon`, whichever
+/// listeners the pool serves: one clamd address and two ICAP addresses, whose
+/// children share the counters, must not write the same totals twice.
+#[test]
+fn a_pool_writes_one_totals_line_per_interval_for_all_its_listeners() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--workers",
+            "2",
+            "--metrics-secs",
+            "1",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--listen",
+            "icap://127.0.0.1:0",
+            "--listen",
+            "icap://127.0.0.1:0",
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let clamd = server.clamd();
+    assert!(clamd_instream(clamd, ALPHA).contains("FOUND"));
+    for port in server.icaps(2) {
+        assert!(icap_respmod(port, ALPHA).contains("Exav.Test.Alpha"));
+    }
+
+    let lines = totals_after(&server, 3);
+    assert!(
+        lines.iter().all(|(label, _)| label == "daemon"),
+        "{lines:?}"
+    );
+    // A line is written only when the count moved, so one writer never repeats
+    // a total.
+    let mut counts: Vec<u64> = lines.iter().map(|(_, n)| *n).collect();
+    counts.dedup();
+    assert_eq!(
+        counts.len(),
+        lines.len(),
+        "a total was written twice: {lines:?}"
+    );
+    assert_eq!(counts.last(), Some(&3), "{lines:?}");
+}
+
+/// A pool that serves clamd alone writes the totals as well: before, only the
+/// ICAP children did.
+#[test]
+fn a_pool_serving_clamd_alone_writes_the_totals() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--workers",
+            "2",
+            "--metrics-secs",
+            "1",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    assert!(clamd_instream(server.clamd(), ALPHA).contains("FOUND"));
+
+    assert_eq!(
+        totals_after(&server, 1),
+        [("daemon".to_string(), 1)],
+        "{}",
+        server.stderr()
+    );
+}
+
+/// The thread model with ICAP alone labels its totals `daemon` like every other
+/// deployment, not `icap`.
+#[test]
+fn icap_alone_writes_its_totals_as_the_daemon() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--metrics-secs",
+            "1",
+            "--listen",
+            "icap://127.0.0.1:0",
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    assert!(icap_respmod(server.icap(), ALPHA).contains("Exav.Test.Alpha"));
+
+    assert_eq!(
+        totals_after(&server, 1),
+        [("daemon".to_string(), 1)],
+        "{}",
+        server.stderr()
+    );
+}
+
 /// `--auto-update` with no source of its own waits for a sidecar to write the
 /// signature directory, and serves what turns up.
 ///
@@ -369,7 +895,10 @@ fn icap_alone_serves_only_icap() {
 fn auto_update_waits_for_a_sidecar_to_write_the_signatures() {
     let dir = TempDir::new().unwrap();
     let sigs = TempDir::new().unwrap();
-    let clamd = free_port();
+    // A socket file is the one address the test can name before the server runs.
+    // The server binds it elsewhere and renames it into place, so the path only
+    // exists once the socket is bound and listening.
+    let sock = dir.path().join("clamd.sock");
     let server = Server::start(
         dir,
         &[
@@ -377,7 +906,7 @@ fn auto_update_waits_for_a_sidecar_to_write_the_signatures() {
             "--startup-wait-secs",
             "60",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            &format!("clamd://{}", sock.display()),
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
@@ -385,14 +914,14 @@ fn auto_update_waits_for_a_sidecar_to_write_the_signatures() {
 
     wait_for_log(&server, "waiting up to 60s for signatures");
     assert!(
-        TcpStream::connect(("127.0.0.1", clamd)).is_err(),
+        !sock.exists(),
         "nothing may be served while there are no signatures to serve it from"
     );
 
     // The sidecar writes the volume.
     std::fs::write(sigs.path().join("test.ndb"), SIGNATURES).unwrap();
 
-    let verdict = clamd_instream(clamd, ALPHA);
+    let verdict = unix_instream(&sock, ALPHA);
     assert!(
         verdict.contains("Exav.Test.Alpha") && verdict.contains("FOUND"),
         "the daemon came up on the signatures that arrived, got {verdict:?}"
@@ -436,7 +965,6 @@ fn a_pool_rechecks_its_signatures_in_a_child_and_reloads_on_an_update() {
         }
     });
     let sigs = TempDir::new().unwrap();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
@@ -450,12 +978,13 @@ fn a_pool_rechecks_its_signatures_in_a_child_and_reloads_on_an_update() {
             "--workers",
             "2",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
     wait_for_log(&server, "prefork daemon");
+    let clamd = server.clamd();
     assert!(clamd_instream(clamd, ALPHA).contains("Exav.Test.Alpha"));
     let status = std::fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
     let threads = status.lines().find(|l| l.starts_with("Threads:")).unwrap();
@@ -472,10 +1001,9 @@ fn a_pool_rechecks_its_signatures_in_a_child_and_reloads_on_an_update() {
         if verdict.contains("Exav.Test.Delta") {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the update never reached the pool: {verdict:?}\n{}",
-            server.stderr()
+        server.still_waiting(
+            deadline,
+            &format!("the update never reached the pool: {verdict:?}"),
         );
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -498,14 +1026,13 @@ fn a_pool_rechecks_its_signatures_in_a_child_and_reloads_on_an_update() {
 #[test]
 fn serving_no_signatures_is_refused() {
     let sigs = TempDir::new().unwrap();
-    let clamd = free_port();
     let out = Command::new(exav_bin())
         .args([
             "--auto-update",
             "--startup-wait-secs",
             "1",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ])
@@ -524,7 +1051,7 @@ fn serving_no_signatures_is_refused() {
         &[
             "--allow-no-db",
             "--listen",
-            &format!("clamd://127.0.0.1:{}", free_port()),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
@@ -540,14 +1067,13 @@ fn serving_no_signatures_is_refused() {
 fn a_rewritten_signature_directory_is_reloaded() {
     for model in ["pool", "threads", "icap"] {
         let sigs = sig_dir();
-        let port = free_port();
         let listen = match model {
-            "icap" => format!("icap://127.0.0.1:{port}"),
-            _ => format!("clamd://127.0.0.1:{port}"),
+            "icap" => "icap://127.0.0.1:0",
+            _ => "clamd://127.0.0.1:0",
         };
         let mut args = vec![
             "--listen",
-            &listen,
+            listen,
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ];
@@ -555,15 +1081,16 @@ fn a_rewritten_signature_directory_is_reloaded() {
             args.extend(["--workers", "threads"]);
         }
         let server = Server::start(TempDir::new().unwrap(), &args);
+        let port = match model {
+            "icap" => server.icap(),
+            _ => server.clamd(),
+        };
         // A worker of the old generation may still take a connection, so an
         // answer without the new signature means "not yet".
         let scan = || match model {
             "icap" => icap_respmod(port, b"malwareD"),
             _ => try_clamd_instream(port, b"malwareD").unwrap_or_default(),
         };
-        if model == "icap" {
-            wait_for_log(&server, "serving ICAP on tcp:");
-        }
         let before = match model {
             "icap" => icap_respmod(port, b"malwareD"),
             _ => clamd_instream(port, b"malwareD"),
@@ -613,21 +1140,20 @@ fn a_file_written_during_the_first_load_is_reloaded() {
         .unwrap();
     }
     std::fs::write(sigs.path().join("big.ndb"), &big).unwrap();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "threads",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     while bytes_read(server.child.id()) < big.len() as u64 {
-        assert!(Instant::now() < deadline, "the signatures were never read");
+        server.still_waiting(deadline, "the signatures were never read");
         std::thread::sleep(Duration::from_millis(1));
     }
     std::fs::write(
@@ -641,6 +1167,7 @@ fn a_file_written_during_the_first_load_is_reloaded() {
         "the load had already finished:\n{}",
         server.stderr()
     );
+    let clamd = server.clamd();
     let first = clamd_instream(clamd, b"malwareD");
     assert!(first.contains(": OK"), "loaded before the write: {first}");
     until_delta(|| clamd_instream(clamd, b"malwareD"), &server);
@@ -671,18 +1198,18 @@ fn a_request_while_the_supervisor_is_busy_is_not_left_for_the_next_poll() {
         .unwrap();
     }
     std::fs::write(sigs.path().join("big.ndb"), &big).unwrap();
-    let clamd = free_port();
-    let mut server = Server::start(
+    let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "1",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
     let pid = server.child.id();
     let reloads = |s: &Server| s.stderr().matches("reloading signatures").count();
@@ -692,22 +1219,15 @@ fn a_request_while_the_supervisor_is_busy_is_not_left_for_the_next_poll() {
         signal(s, libc::SIGUSR2);
         let deadline = Instant::now() + Duration::from_secs(60);
         while bytes_read(pid) < before + big.len() as u64 {
-            assert!(
-                Instant::now() < deadline,
-                "no reload started:\n{}",
-                s.stderr()
-            );
+            s.still_waiting(deadline, "no reload started");
             std::thread::sleep(Duration::from_millis(1));
         }
     };
     // When `done` first holds.
     let when = |what: &str, done: &mut dyn FnMut() -> bool| {
-        let since = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !done() {
-            assert!(
-                since.elapsed() < Duration::from_secs(60),
-                "{what} never happened"
-            );
+            server.still_waiting(deadline, &format!("{what} never happened"));
             std::thread::sleep(Duration::from_millis(20));
         }
         Instant::now()
@@ -797,11 +1317,7 @@ fn until_delta(scan: impl Fn() -> String, server: &Server) {
         if got.contains("Exav.Test.Delta") {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the reload never took effect: {got:?}\n{}",
-            server.stderr()
-        );
+        server.still_waiting(deadline, &format!("the reload never took effect: {got:?}"));
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -818,7 +1334,6 @@ fn signals_reload_and_reopen_the_log_like_clamd() {
         let sigs = sig_dir();
         let dir = TempDir::new().unwrap();
         let log = dir.path().join("scans.log");
-        let clamd = free_port();
         let server = Server::start(
             dir,
             &[
@@ -827,12 +1342,13 @@ fn signals_reload_and_reopen_the_log_like_clamd() {
                 "--log",
                 log.to_str().unwrap(),
                 "--listen",
-                &format!("clamd://127.0.0.1:{clamd}"),
+                "clamd://127.0.0.1:0",
                 "--sig-dir",
                 sigs.path().to_str().unwrap(),
             ],
         );
-        let scan = || until_answered("scan", || try_clamd_instream(clamd, b"malwareD"));
+        let clamd = server.clamd();
+        let scan = || until_answered(clamd, "scan", || try_clamd_instream(clamd, b"malwareD"));
         assert!(scan().contains(": OK"), "workers={workers}");
 
         // Rotation: the log moves away, SIGHUP, and the next line lands in a
@@ -841,10 +1357,9 @@ fn signals_reload_and_reopen_the_log_like_clamd() {
         signal(&server, libc::SIGHUP);
         let deadline = Instant::now() + Duration::from_secs(60);
         while !std::fs::read_to_string(&log).is_ok_and(|s| s.contains(": OK")) {
-            assert!(
-                Instant::now() < deadline,
-                "workers={workers}: the log was never reopened:\n{}",
-                server.stderr()
+            server.still_waiting(
+                deadline,
+                &format!("workers={workers}: the log was never reopened"),
             );
             scan();
             std::thread::sleep(Duration::from_millis(100));
@@ -867,19 +1382,19 @@ fn signals_reload_and_reopen_the_log_like_clamd() {
 #[test]
 fn reload_works_in_the_thread_model() {
     let sigs = sig_dir();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "threads",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
-    let scan = || until_answered("scan", || try_clamd_instream(clamd, b"malwareD"));
+    let clamd = server.clamd();
+    let scan = || until_answered(clamd, "scan", || try_clamd_instream(clamd, b"malwareD"));
     assert!(scan().contains(": OK"));
     rewrite_unseen(sigs.path(), "test.ndb", WITH_DELTA);
     let mut s = dial(clamd, "clamd");
@@ -898,17 +1413,16 @@ fn reload_works_in_the_thread_model() {
 #[test]
 fn icap_alone_reloads_on_sigusr2() {
     let sigs = sig_dir();
-    let icap = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--listen",
-            &format!("icap://127.0.0.1:{icap}"),
+            "icap://127.0.0.1:0",
             "-d",
             sigs.path().to_str().unwrap(),
         ],
     );
-    wait_for_log(&server, "serving ICAP on tcp:");
+    let icap = server.icap();
     assert!(!icap_respmod(icap, b"malwareD").contains("Exav.Test.Delta"));
     signal(&server, libc::SIGHUP);
     rewrite_unseen(sigs.path(), "test.ndb", WITH_DELTA);
@@ -917,23 +1431,96 @@ fn icap_alone_reloads_on_sigusr2() {
     until_delta(|| icap_respmod(icap, b"malwareD"), &server);
 }
 
+/// `SIGHUP` (a log rotation) and `SIGUSR2` sent the moment the daemon says it
+/// is listening do not end it. The signals are sent as soon as the line is
+/// written, which is where the handlers used to be missing.
+fn survives_signals_at_start(name: &str, marker: &str, args: &[&str]) {
+    for round in 0..20 {
+        let server = Server::start(TempDir::new().unwrap(), args);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while server_support::announced(&server.stderr(), marker).is_empty() {
+            server.still_waiting(deadline, &format!("{name}: it never listened"));
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        signal(&server, libc::SIGHUP);
+        signal(&server, libc::SIGUSR2);
+        let until = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < until {
+            server.still_waiting(
+                Instant::now() + Duration::from_secs(60),
+                &format!("{name}, round {round}: the signals ended it"),
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn signals_at_start_do_not_end_the_thread_model() {
+    let sigs = sig_dir();
+    survives_signals_at_start(
+        "threads",
+        "daemon listening on ",
+        &[
+            "--workers",
+            "threads",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+}
+
+#[test]
+fn signals_at_start_do_not_end_the_pool() {
+    let sigs = sig_dir();
+    survives_signals_at_start(
+        "pool",
+        "daemon listening on ",
+        &[
+            "--workers",
+            "2",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+}
+
+#[test]
+fn signals_at_start_do_not_end_icap_alone() {
+    let sigs = sig_dir();
+    survives_signals_at_start(
+        "icap alone",
+        "serving ICAP on ",
+        &[
+            "--listen",
+            "icap://127.0.0.1:0",
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+}
+
 /// A reload does not cut short a scan already in progress: the worker holding
 /// it finishes the job on the database it started with, then retires.
 #[test]
 fn a_reload_lets_a_scan_in_progress_finish() {
     let sigs = sig_dir();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "2",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
 
     let mut s = dial(clamd, "clamd");
@@ -965,21 +1552,20 @@ fn a_reload_lets_a_scan_in_progress_finish() {
 #[test]
 fn a_reload_lets_an_icap_request_in_progress_finish() {
     let sigs = sig_dir();
-    let (clamd, icap) = (free_port(), free_port());
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "2",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--listen",
-            &format!("icap://127.0.0.1:{icap}"),
+            "icap://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
-    wait_for_log(&server, "serving ICAP on tcp:");
+    let icap = server.icap();
 
     let mut s = dial(icap, "icap");
     let http = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", ALPHA.len());
@@ -1047,22 +1633,21 @@ fn child_pids(pid: u32) -> Vec<u32> {
 #[test]
 fn a_reload_keeps_the_pool_its_size() {
     let sigs = sig_dir();
-    let (clamd, icap) = (free_port(), free_port());
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "2",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--listen",
-            &format!("icap://127.0.0.1:{icap}"),
+            "icap://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let (clamd, icap) = (server.clamd(), server.icap());
     assert_eq!(clamd_ping(clamd), "PONG");
-    wait_for_log(&server, "serving ICAP on tcp:");
     let pid = server.child.id();
     assert_eq!(children_of(pid), 3, "two workers and the ICAP child");
     // An idle keep-alive connection does not keep a retired ICAP child alive.
@@ -1075,7 +1660,7 @@ fn a_reload_keeps_the_pool_its_size() {
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while server.stderr().matches("reloading signatures").count() <= i {
-            assert!(Instant::now() < deadline, "no reload:\n{}", server.stderr());
+            server.still_waiting(deadline, "no reload");
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -1096,7 +1681,6 @@ fn a_reload_keeps_the_pool_its_size() {
 #[test]
 fn a_retired_worker_is_stopped_after_its_grace() {
     let sigs = sig_dir();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
@@ -1105,11 +1689,12 @@ fn a_retired_worker_is_stopped_after_its_grace() {
             "--max-scan-secs",
             "1",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
     let pid = server.child.id();
 
@@ -1129,10 +1714,9 @@ fn a_retired_worker_is_stopped_after_its_grace() {
     // The grace is one job's time limit and a margin: well under the minute an
     // idle session is otherwise allowed.
     while children_of(pid) > 2 {
-        assert!(
-            reloaded.elapsed() < Duration::from_secs(30),
-            "the retired worker is still up:\n{}",
-            server.stderr()
+        server.still_waiting(
+            reloaded + Duration::from_secs(30),
+            "the retired worker is still up",
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1147,18 +1731,18 @@ fn a_retired_worker_is_stopped_after_its_grace() {
 #[test]
 fn a_worker_stopped_mid_job_answers() {
     let sigs = sig_dir();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "1",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
     let mut s = dial(clamd, "clamd");
     s.write_all(b"zINSTREAM\0").unwrap();
@@ -1181,18 +1765,18 @@ fn a_worker_stopped_mid_job_answers() {
 #[test]
 fn a_worker_whose_supervisor_dies_mid_job_answers() {
     let sigs = sig_dir();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "1",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
     let workers = child_pids(server.child.id());
     assert_eq!(workers.len(), 1, "{workers:?}");
@@ -1274,18 +1858,18 @@ fn configured_sources_without_auto_update_are_reported() {
 fn a_clamd_client_that_sends_nothing_is_let_go_after_the_address_idle_wait() {
     for workers in ["1", "threads"] {
         let sigs = sig_dir();
-        let port = free_port();
-        let _server = Server::start(
+        let server = Server::start(
             TempDir::new().unwrap(),
             &[
                 "--workers",
                 workers,
                 "--listen",
-                &format!("clamd://127.0.0.1:{port}?idle-secs=1"),
+                "clamd://127.0.0.1:0?idle-secs=1",
                 "-d",
                 sigs.path().to_str().unwrap(),
             ],
         );
+        let port = server.clamd();
         assert_eq!(clamd_ping(port), "PONG", "workers={workers}");
         let mut quiet = dial(port, "clamd");
         let start = Instant::now();
@@ -1306,20 +1890,20 @@ fn a_clamd_client_that_sends_nothing_is_let_go_after_the_address_idle_wait() {
 fn a_health_client_that_sends_nothing_is_let_go_after_the_address_idle_wait() {
     for workers in ["1", "threads"] {
         let sigs = sig_dir();
-        let (port, health) = (free_port(), free_port());
-        let _server = Server::start(
+        let server = Server::start(
             TempDir::new().unwrap(),
             &[
                 "--workers",
                 workers,
                 "--listen",
-                &format!("clamd://127.0.0.1:{port}"),
+                "clamd://127.0.0.1:0",
                 "--listen-health",
-                &format!("clamd://127.0.0.1:{health}?idle-secs=1"),
+                "clamd://127.0.0.1:0?idle-secs=1",
                 "-d",
                 sigs.path().to_str().unwrap(),
             ],
         );
+        let health = server.health("clamd");
         assert_eq!(clamd_ping(health), "PONG", "workers={workers}");
         let mut quiet = dial(health, "health");
         let start = Instant::now();
@@ -1363,37 +1947,32 @@ fn a_database_is_built_into_a_directory_that_does_not_exist_yet() {
 #[test]
 fn a_flag_overrides_the_environments_listener() {
     let sigs = sig_dir();
-    let (from_env, from_flag) = (free_port(), free_port());
-    let dir = TempDir::new().unwrap();
-    let log = dir.path().join("stderr.log");
-    let child = Command::new(exav_bin())
-        .args([
-            "--listen",
-            &format!("clamd://127.0.0.1:{from_flag}"),
-            "-d",
-            sigs.path().to_str().unwrap(),
-        ])
-        .env("EXAV_LISTEN", format!("clamd://127.0.0.1:{from_env}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(std::fs::File::create(&log).unwrap()))
-        .spawn()
-        .expect("start exav");
-    let server = Server {
-        child,
-        log,
-        _dir: dir,
-    };
+    // The environment's address is a socket file, which tells the two apart
+    // without a second port to pick.
+    let env_dir = TempDir::new().unwrap();
+    let from_env = env_dir.path().join("env.sock");
+    let mut cmd = Command::new(exav_bin());
+    cmd.args([
+        "--listen",
+        "clamd://127.0.0.1:0",
+        "-d",
+        sigs.path().to_str().unwrap(),
+    ])
+    .env("EXAV_LISTEN", format!("clamd://{}", from_env.display()));
+    let server = Server::spawn(cmd, TempDir::new().unwrap());
 
     assert_eq!(
-        clamd_ping(from_flag),
+        clamd_ping(server.clamd()),
         "PONG",
         "the flag's port is the one served"
     );
-    assert!(
-        TcpStream::connect(("127.0.0.1", from_env)).is_err(),
-        "and the environment's port is not"
+    assert!(!from_env.exists(), "and the environment's socket is not");
+    assert_eq!(
+        server_support::announced(&server.stderr(), "daemon listening on ").len(),
+        1,
+        "{}",
+        server.stderr()
     );
-    let _ = &server;
 }
 
 /// The signature directory is where `--auto-update` writes, and it comes from
@@ -1402,28 +1981,17 @@ fn a_flag_overrides_the_environments_listener() {
 fn a_flag_overrides_the_environments_signature_dir() {
     let real = sig_dir();
     let empty = TempDir::new().unwrap();
-    let clamd = free_port();
-    let dir = TempDir::new().unwrap();
-    let log = dir.path().join("stderr.log");
-    let child = Command::new(exav_bin())
-        .args([
-            "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
-            "--sig-dir",
-            real.path().to_str().unwrap(),
-        ])
-        .env("EXAV_SIG_DIR", empty.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(std::fs::File::create(&log).unwrap()))
-        .spawn()
-        .expect("start exav");
-    let server = Server {
-        child,
-        log,
-        _dir: dir,
-    };
+    let mut cmd = Command::new(exav_bin());
+    cmd.args([
+        "--listen",
+        "clamd://127.0.0.1:0",
+        "--sig-dir",
+        real.path().to_str().unwrap(),
+    ])
+    .env("EXAV_SIG_DIR", empty.path());
+    let server = Server::spawn(cmd, TempDir::new().unwrap());
 
-    let verdict = clamd_instream(clamd, ALPHA);
+    let verdict = clamd_instream(server.clamd(), ALPHA);
     assert!(
         verdict.contains("Exav.Test.Alpha"),
         "the flag's directory is the one loaded, got {verdict:?}"
@@ -1435,24 +2003,23 @@ fn a_flag_overrides_the_environments_signature_dir() {
 /// is what an image smoke test does before any signatures exist.
 #[test]
 fn the_baseline_still_answers_on_an_opted_in_run() {
-    let (clamd, icap) = (free_port(), free_port());
     let sigs = TempDir::new().unwrap();
-    let _server = Server::start(
+    let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--allow-no-db",
             "--startup-wait-secs",
             "0",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--listen",
-            &format!("icap://127.0.0.1:{icap}"),
+            "icap://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
-    assert!(clamd_instream(clamd, eicar()).contains("FOUND"));
-    assert!(icap_respmod(icap, eicar()).contains("Exav.Test.EICAR"));
+    assert!(clamd_instream(server.clamd(), eicar()).contains("FOUND"));
+    assert!(icap_respmod(server.icap(), eicar()).contains("Exav.Test.EICAR"));
 }
 
 /// One clamd command answered in `limit`, or `None` when nothing came back.
@@ -1483,20 +2050,20 @@ fn clamd_command_within(port: u16, command: &[u8], limit: Duration) -> Option<St
 #[test]
 fn a_health_listener_answers_while_every_worker_is_busy() {
     let sigs = sig_dir();
-    let (clamd, health) = (free_port(), free_port());
-    let listen = format!("clamd://127.0.0.1:{clamd}");
-    let listen_health = format!("clamd://127.0.0.1:{health}");
     let args = [
         "--workers",
         "1",
         "--listen",
-        &listen,
+        "clamd://127.0.0.1:0",
         "--listen-health",
-        &listen_health,
+        "clamd://127.0.0.1:0",
         "--sig-dir",
         sigs.path().to_str().unwrap(),
     ];
-    let _server = Server::start(TempDir::new().unwrap(), &args);
+    let server = Server::start(TempDir::new().unwrap(), &args);
+    let (clamd, health) = (server.clamd(), server.health("clamd"));
+    let listen = format!("clamd://127.0.0.1:{clamd}");
+    let listen_health = format!("clamd://127.0.0.1:{health}");
     assert_eq!(clamd_ping(clamd), "PONG");
     // The worker, held in an INSTREAM that never ends.
     let mut busy = dial(clamd, "clamd");
@@ -1511,7 +2078,7 @@ fn a_health_listener_answers_while_every_worker_is_busy() {
         "the scan listener has no worker to answer with"
     );
     let started = Instant::now();
-    let reply = until_answered("health ping", || {
+    let reply = until_answered(health, "health ping", || {
         clamd_command_within(health, b"zPING\0", Duration::from_secs(5))
             .ok_or_else(|| io::Error::other("no reply"))
     });
@@ -1555,20 +2122,20 @@ fn a_health_listener_answers_while_every_worker_is_busy() {
 #[test]
 fn stats_are_the_pools_from_any_process() {
     let sigs = sig_dir();
-    let (clamd, health) = (free_port(), free_port());
-    let _server = Server::start(
+    let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "3",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--listen-health",
-            &format!("clamd://127.0.0.1:{health}"),
+            "clamd://127.0.0.1:0",
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let (clamd, health) = (server.clamd(), server.health("clamd"));
     for _ in 0..6 {
         assert!(clamd_instream(clamd, eicar()).contains("FOUND"));
     }
@@ -1580,7 +2147,7 @@ fn stats_are_the_pools_from_any_process() {
             .unwrap_or_else(|| panic!("no {name} in {stats}"))
     };
     let stats = |port: u16| {
-        until_answered("stats", || {
+        until_answered(port, "stats", || {
             clamd_command_within(port, b"zSTATS\0", Duration::from_secs(5))
                 .map(|s| s.replace('\0', ""))
                 .ok_or_else(|| io::Error::other("no reply"))
@@ -1594,26 +2161,91 @@ fn stats_are_the_pools_from_any_process() {
     assert!(field(&stats(clamd), "scans") >= 6);
 }
 
+/// `GET /metrics` on an http health listener gives the pool's counters, as
+/// `STATS` does, and `GET /healthz` answers, for `exav --ping` too.
+#[test]
+fn an_http_health_listener_serves_the_pools_metrics() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--workers",
+            "3",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--listen-health",
+            "http://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let (clamd, health) = (server.clamd(), server.health("http"));
+    let listen = format!("clamd://127.0.0.1:{clamd}");
+    let listen_health = format!("http://127.0.0.1:{health}");
+    for _ in 0..6 {
+        assert!(clamd_instream(clamd, eicar()).contains("FOUND"));
+    }
+    let get = |path: &str| {
+        until_answered(health, "health request", || {
+            let mut s = dial(health, "http health");
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: h\r\n\r\n").as_bytes())?;
+            let mut out = Vec::new();
+            s.read_to_end(&mut out)?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        })
+    };
+    let healthz = get("/healthz");
+    assert!(healthz.starts_with("HTTP/1.1 200 OK\r\n"), "{healthz}");
+    assert!(healthz.ends_with("\r\n\r\nok\n"), "{healthz}");
+    let metrics = get("/metrics");
+    assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
+    let sample = |name: &str| -> u64 {
+        metrics
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {metrics}"))
+    };
+    assert!(sample("exav_scans_total") >= 6, "{metrics}");
+    assert!(sample("exav_scans_infected_total") >= 6, "{metrics}");
+    assert!(get("/scan").starts_with("HTTP/1.1 404 "));
+
+    let ping = Command::new(exav_bin())
+        .args([
+            "--ping",
+            "--listen",
+            &listen,
+            "--listen-health",
+            &listen_health,
+        ])
+        .output()
+        .expect("run exav --ping");
+    assert!(
+        ping.status.success(),
+        "exav --ping: {}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+}
+
 #[test]
 fn an_icap_health_listener_answers_options_and_refuses_the_rest() {
     for workers in ["1", "threads"] {
         let sigs = sig_dir();
-        let (clamd, health) = (free_port(), free_port());
-        let _server = Server::start(
+        let server = Server::start(
             TempDir::new().unwrap(),
             &[
                 "--workers",
                 workers,
                 "--listen",
-                &format!("clamd://127.0.0.1:{clamd}"),
+                "clamd://127.0.0.1:0",
                 "--listen-health",
-                &format!("icap://127.0.0.1:{health}"),
+                "icap://127.0.0.1:0",
                 "--sig-dir",
                 sigs.path().to_str().unwrap(),
             ],
         );
+        let health = server.health("icap");
         let ask = |method: &str| {
-            until_answered("health request", || {
+            until_answered(health, "health request", || {
                 let mut s = dial(health, "icap health");
                 s.write_all(
                     format!(
@@ -1643,6 +2275,47 @@ fn a_health_listener_without_a_scan_listener_is_refused() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// With `--workers`, an address that does not parse is reported as that, not as
+/// a missing clamd listener: the check that `--workers` has one reads the
+/// listeners with the parse error dropped, so the error has to come first.
+#[test]
+fn an_address_that_does_not_parse_is_reported_before_workers() {
+    for (args, says) in [
+        (
+            vec![
+                "--listen",
+                "clamd://127.0.0.1:5000",
+                "--listen",
+                "icap://127.0.0.1:5000",
+            ],
+            "--listen: --listen clamd://127.0.0.1:5000 and --listen icap://127.0.0.1:5000 are the same socket",
+        ),
+        (
+            vec!["--listen", "clamd://127.0.0.1:5000?bogus=1"],
+            "--listen: `clamd://127.0.0.1:5000?bogus=1`: unknown address option `bogus`",
+        ),
+        (
+            vec![
+                "--listen",
+                "clamd://127.0.0.1:0",
+                "--listen-health",
+                "clamd://127.0.0.1:5000?bogus=1",
+            ],
+            "--listen-health: `clamd://127.0.0.1:5000?bogus=1`: unknown address option `bogus`",
+        ),
+    ] {
+        let out = Command::new(exav_bin())
+            .args(["--allow-no-db", "--workers", "2"])
+            .args(&args)
+            .output()
+            .expect("run exav");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains(says), "{args:?}: {err}");
+        assert!(!err.contains("worker model"), "{args:?}: {err}");
+    }
 }
 
 /// What a client that sends a command a byte at a time is answered, per
@@ -1707,22 +2380,21 @@ fn slow_clients(clamd: u16, icap: u16, bytes: usize, gap: Duration) -> (String, 
 fn a_client_that_sends_a_byte_at_a_time_is_cut_off_at_the_command_read_limit() {
     for workers in ["2", "threads"] {
         let sigs = sig_dir();
-        let (clamd, icap) = (free_port(), free_port());
         let server = Server::start(
             TempDir::new().unwrap(),
             &[
                 "--workers",
                 workers,
                 "--listen",
-                &format!("clamd://127.0.0.1:{clamd}?request-secs=1"),
+                "clamd://127.0.0.1:0?request-secs=1",
                 "--listen",
-                &format!("icap://127.0.0.1:{icap}?request-secs=1"),
+                "icap://127.0.0.1:0?request-secs=1",
                 "-d",
                 sigs.path().to_str().unwrap(),
             ],
         );
+        let (clamd, icap) = (server.clamd(), server.icap());
         assert_eq!(clamd_ping(clamd), "PONG", "workers={workers}");
-        wait_for_log(&server, "serving ICAP on tcp:");
 
         // 100 bytes at 100 ms would take ten seconds.
         let (on_clamd, on_icap) = slow_clients(clamd, icap, 100, Duration::from_millis(100));
@@ -1745,22 +2417,21 @@ fn a_client_that_sends_a_byte_at_a_time_is_cut_off_at_the_command_read_limit() {
 #[test]
 fn a_slow_client_is_served_when_the_command_read_limit_is_off() {
     let sigs = sig_dir();
-    let (clamd, icap) = (free_port(), free_port());
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "threads",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}?request-secs=off"),
+            "clamd://127.0.0.1:0?request-secs=off",
             "--listen",
-            &format!("icap://127.0.0.1:{icap}?request-secs=off"),
+            "icap://127.0.0.1:0?request-secs=off",
             "-d",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let (clamd, icap) = (server.clamd(), server.icap());
     assert_eq!(clamd_ping(clamd), "PONG");
-    wait_for_log(&server, "serving ICAP on tcp:");
     // 10 bytes at 150 ms is more than the 1 second the other test allows.
     let (on_clamd, on_icap) = slow_clients(clamd, icap, 10, Duration::from_millis(150));
     assert_eq!(on_clamd, "stream: OK");
@@ -1806,17 +2477,56 @@ fn a_listener_setting_in_the_environment_does_not_stop_a_one_shot_scan() {
             String::from_utf8_lossy(&out.stdout).contains(&format!("{file}: ")),
             "the scan ran"
         );
-        for var in [
-            "EXAV_MAX_JOBS_PER_WORKER",
-            "EXAV_LISTEN_HEALTH",
-            "EXAV_WORKERS",
-        ] {
+        for var in ["EXAV_MAX_JOBS_PER_WORKER", "EXAV_WORKERS"] {
             assert!(
                 stderr.contains(&format!("ignoring {var}:")),
                 "listen {with_listen}, {var}: {stderr}"
             );
         }
+        // The health address of an image yields without a word, as its
+        // `EXAV_LISTEN` does.
+        assert!(!stderr.contains("EXAV_LISTEN_HEALTH"), "{stderr}");
     }
+}
+
+/// The health address an image sets beside its `EXAV_LISTEN` is no warning in
+/// a run that serves nothing: a scan, `--build-db`, a `--connect` client.
+#[test]
+fn a_health_address_in_the_environment_yields_silently_without_a_listener() {
+    let env = [
+        ("EXAV_LISTEN", "clamd://127.0.0.1:1"),
+        ("EXAV_LISTEN_HEALTH", "clamd://127.0.0.1:2"),
+    ];
+    let (out, file) = scan_eicar_with(&env, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!("{file}: ")),
+        "the scan ran"
+    );
+    assert!(!stderr.contains("ignoring"), "{stderr}");
+
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(exav_bin())
+        .args(["--allow-no-db", "--build-db"])
+        .arg(dir.path().join("out.exavdb"))
+        .envs(env)
+        .output()
+        .expect("run exav");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("ignoring"), "{stderr}");
+
+    // A client: nothing listens at the address, so it fails at the connection,
+    // and not on the health address.
+    let out = Command::new(exav_bin())
+        .args(["--connect", "clamd://127.0.0.1:1", "/etc/hosts"])
+        .envs(env)
+        .output()
+        .expect("run exav");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ignoring"), "{stderr}");
+    assert!(!stderr.contains("--listen-health"), "{stderr}");
 }
 
 /// The same settings typed on the command line are a contradiction and stay
@@ -1848,7 +2558,7 @@ fn client_that_never_reads(port: u16) -> TcpStream {
 
 /// The same over a Unix socket.
 fn unix_client_that_never_reads(path: &Path) -> std::os::unix::net::UnixStream {
-    let s = until_answered("connection", || {
+    let s = until_answered(path, "connection", || {
         std::os::unix::net::UnixStream::connect(path)
     });
     flood_without_reading(s.try_clone().unwrap());
@@ -1873,7 +2583,7 @@ fn flood_without_reading(mut w: impl Write + Send + 'static) {
 
 /// A clamd `PING` over a Unix socket.
 fn unix_ping(path: &Path) -> String {
-    until_answered("ping", || {
+    until_answered(path, "ping", || {
         let mut s = std::os::unix::net::UnixStream::connect(path)?;
         s.set_read_timeout(Some(Duration::from_secs(30)))?;
         s.write_all(b"zPING\0")?;
@@ -1895,11 +2605,10 @@ fn a_client_that_never_reads_is_cut_by_the_idle_wait() {
             let sigs = sig_dir();
             let dir = TempDir::new().unwrap();
             let sock = dir.path().join("clamd.sock");
-            let clamd = free_port();
             let address = if unix {
                 format!("{}?idle-secs=1", sock.display())
             } else {
-                format!("clamd://127.0.0.1:{clamd}?idle-secs=1")
+                "clamd://127.0.0.1:0?idle-secs=1".to_string()
             };
             let server = Server::start(
                 TempDir::new().unwrap(),
@@ -1912,21 +2621,18 @@ fn a_client_that_never_reads_is_cut_by_the_idle_wait() {
                     sigs.path().to_str().unwrap(),
                 ],
             );
+            let clamd = (!unix).then(|| server.clamd());
             let what = format!("workers={workers}, unix={unix}");
-            let ping = || {
-                if unix {
-                    unix_ping(&sock)
-                } else {
-                    clamd_ping(clamd)
-                }
+            let ping = || match clamd {
+                None => unix_ping(&sock),
+                Some(port) => clamd_ping(port),
             };
             assert_eq!(ping(), "PONG", "{what}");
             let _tcp;
             let _unix;
-            if unix {
-                _unix = Some(unix_client_that_never_reads(&sock));
-            } else {
-                _tcp = Some(client_that_never_reads(clamd));
+            match clamd {
+                None => _unix = Some(unix_client_that_never_reads(&sock)),
+                Some(port) => _tcp = Some(client_that_never_reads(port)),
             }
             wait_for_log(&server, NOT_READING);
             assert_eq!(ping(), "PONG", "{what}");
@@ -1939,18 +2645,18 @@ fn a_client_that_never_reads_is_cut_by_the_idle_wait() {
 #[test]
 fn a_client_that_never_reads_keeps_its_connection_within_the_idle_wait() {
     let sigs = sig_dir();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "threads",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "-d",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
     let _stuck = client_that_never_reads(clamd);
     // Longer than the 1 second the other test allows.
@@ -1973,11 +2679,10 @@ fn a_client_that_never_reads_is_cut_by_the_address_reply_budget() {
             let sigs = sig_dir();
             let dir = TempDir::new().unwrap();
             let sock = dir.path().join("clamd.sock");
-            let clamd = free_port();
             let address = if unix {
                 format!("{}?reply-secs=1", sock.display())
             } else {
-                format!("clamd://127.0.0.1:{clamd}?reply-secs=1")
+                "clamd://127.0.0.1:0?reply-secs=1".to_string()
             };
             let server = Server::start(
                 TempDir::new().unwrap(),
@@ -1990,21 +2695,18 @@ fn a_client_that_never_reads_is_cut_by_the_address_reply_budget() {
                     sigs.path().to_str().unwrap(),
                 ],
             );
+            let clamd = (!unix).then(|| server.clamd());
             let what = format!("workers={workers}, unix={unix}");
-            let ping = || {
-                if unix {
-                    unix_ping(&sock)
-                } else {
-                    clamd_ping(clamd)
-                }
+            let ping = || match clamd {
+                None => unix_ping(&sock),
+                Some(port) => clamd_ping(port),
             };
             assert_eq!(ping(), "PONG", "{what}");
             let _tcp;
             let _unix;
-            if unix {
-                _unix = Some(unix_client_that_never_reads(&sock));
-            } else {
-                _tcp = Some(client_that_never_reads(clamd));
+            match clamd {
+                None => _unix = Some(unix_client_that_never_reads(&sock)),
+                Some(port) => _tcp = Some(client_that_never_reads(port)),
             }
             wait_for_log(&server, NOT_READING);
             assert_eq!(ping(), "PONG", "{what}");
@@ -2018,18 +2720,18 @@ fn a_client_that_never_reads_is_cut_by_the_address_reply_budget() {
 fn a_clamd_connection_is_closed_at_the_address_lifetime() {
     for workers in ["1", "threads"] {
         let sigs = sig_dir();
-        let port = free_port();
-        let _server = Server::start(
+        let server = Server::start(
             TempDir::new().unwrap(),
             &[
                 "--workers",
                 workers,
                 "--listen",
-                &format!("clamd://127.0.0.1:{port}?session-secs=1"),
+                "clamd://127.0.0.1:0?session-secs=1",
                 "-d",
                 sigs.path().to_str().unwrap(),
             ],
         );
+        let port = server.clamd();
         assert_eq!(clamd_ping(port), "PONG", "workers={workers}");
         let mut session = dial(port, "clamd");
         let start = Instant::now();
@@ -2066,19 +2768,19 @@ fn a_clamd_connection_is_closed_at_the_address_lifetime() {
 #[test]
 fn a_clamd_listener_out_of_descriptors_keeps_accepting() {
     let sigs = sig_dir();
-    let clamd = free_port();
-    let mut server = Server::start_with_descriptor_limit(
+    let server = Server::start_with_descriptor_limit(
         TempDir::new().unwrap(),
         24,
         &[
             "--workers",
             "threads",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "-d",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
     // More idle connections than the server has descriptors for.
     let mut idle: Vec<TcpStream> = (0..40).map(|_| dial(clamd, "clamd")).collect();
@@ -2166,24 +2868,23 @@ fn icap_options(port: u16) -> String {
 #[test]
 fn the_icap_and_health_listeners_wait_between_accepts_that_fail() {
     let sigs = sig_dir();
-    let (clamd, icap, health) = (free_port(), free_port(), free_port());
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
             "--workers",
             "threads",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--listen",
-            &format!("icap://127.0.0.1:{icap}"),
+            "icap://127.0.0.1:0",
             "--listen-health",
-            &format!("clamd://127.0.0.1:{health}"),
+            "clamd://127.0.0.1:0",
             "-d",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let (icap, health) = (server.icap(), server.health("clamd"));
     assert_eq!(clamd_ping(health), "PONG");
-    wait_for_log(&server, "serving ICAP on tcp:");
     let pid = server.child.id();
     let nofile = libc::RLIMIT_NOFILE as i32;
     let usual = soft_limit(pid, nofile, None);
@@ -2217,7 +2918,7 @@ fn the_icap_and_health_listeners_wait_between_accepts_that_fail() {
             if answered {
                 break;
             }
-            assert!(Instant::now() < deadline, "{name} never answered again");
+            server.still_waiting(deadline, &format!("{name} never answered again"));
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -2232,7 +2933,6 @@ fn the_icap_and_health_listeners_wait_between_accepts_that_fail() {
 #[test]
 fn a_clamd_listener_that_cannot_start_a_thread_keeps_accepting() {
     let sigs = sig_dir();
-    let clamd = free_port();
     let server = Server::start(
         TempDir::new().unwrap(),
         &[
@@ -2241,11 +2941,12 @@ fn a_clamd_listener_that_cannot_start_a_thread_keeps_accepting() {
             "--listen",
             // Two connections at most: a connection that failed to start must
             // give its place back, or the third would find none.
-            &format!("clamd://127.0.0.1:{clamd}?max-connections=2"),
+            "clamd://127.0.0.1:0?max-connections=2",
             "-d",
             sigs.path().to_str().unwrap(),
         ],
     );
+    let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
     let pid = server.child.id();
     let nproc = libc::RLIMIT_NPROC as i32;

@@ -7,12 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::byte_source::ByteSource;
 use crate::engine::WholeLimits;
+use crate::yara::PeBytes;
 use crate::yara::atoms::PatternGate;
 use crate::yara::compiler::ExternalValue;
 use crate::yara::error::{Error, Result};
 use crate::yara::feed::{FeedPlan, YaraFeed, YaraPass};
 use crate::yara::ir::{Cond, EvalCtx, Value, anchors};
-use crate::yara::matcher::{Match, PatternDef, PatternMatcher, StreamRegexes, find_all_windowed};
+use crate::yara::matcher::{
+    Match, PatternDef, PatternMatcher, RegexCut, StreamRegexes, find_all_held, find_all_windowed,
+};
+use crate::yara::modules::ranges::WholeUse;
 use crate::yara::modules::{ModuleCtx, ModuleKind};
 
 /// A compiled rule (internal representation).
@@ -49,6 +53,9 @@ pub struct Rules {
     /// How the patterns are searched as an object is read, worked out on first
     /// use (see [`crate::yara::feed`]).
     pub(crate) feed_plan: OnceLock<FeedPlan>,
+    /// What the conditions ask of all of an object, worked out on first use
+    /// from `rules`, not stored.
+    pub(crate) whole_use: OnceLock<WholeUse>,
     /// Per pattern, the offset it is anchored at, if it is
     /// ([`crate::yara::ir::anchors`]): worked out from `rules`, not stored.
     pub(crate) anchored: Vec<Option<usize>>,
@@ -127,13 +134,22 @@ impl Rules {
             uses_entrypoint: blob.uses_entrypoint,
             gate: blob.gate,
             feed_plan: OnceLock::new(),
+            whole_use: OnceLock::new(),
             anchored,
         })
     }
 
+    /// What the conditions ask of all of an object, which a read of it can
+    /// work out.
+    pub(crate) fn whole_use(&self) -> WholeUse {
+        *self
+            .whole_use
+            .get_or_init(|| WholeUse::of(self.rules.iter().map(|r| &r.cond)))
+    }
+
     /// The search of the patterns in `src`, to be fed it as it is read, and
     /// the answer handed back to [`Scanner::scan_source`]. `None` when there
-    /// is no pattern to search for.
+    /// is no pattern to search for and nothing else to work out in the read.
     pub(crate) fn feed<'a>(
         &'a self,
         src: &'a dyn ByteSource,
@@ -203,7 +219,7 @@ impl<'r> Scanner<'r> {
     }
 
     fn scan_inner<'d>(&self, data: &'d [u8]) -> ScanResults<'r, 'd> {
-        let e = self.evaluate(&data, &WholeLimits::NONE, None);
+        let e = self.evaluate(&data, &WholeLimits::NONE, None, None);
         ScanResults {
             rules: self.rules,
             data,
@@ -211,21 +227,24 @@ impl<'r> Scanner<'r> {
             matching: e.matching,
             steps_exhausted: e.steps_exhausted,
             complete: e.complete,
+            capped: e.capped.map(|id| self.owner(id)),
         }
     }
 
     /// Scans an object that need not be held in memory. `whole.materialize`
     /// is the largest such object read whole where a search or a module needs
-    /// it so, and `whole.regex_steps` the steps the searches of a regexp
-    /// pattern may make. `pass` is what a read of the object has found of the
-    /// patterns already (see [`Rules::feed`]).
+    /// it so, and `whole.regex_steps` the steps per MiB of the object that
+    /// the searches of a regexp pattern may make. `pass` is what a read of the object has found of the
+    /// patterns already (see [`Rules::feed`]). `pe_bytes` is where the PE
+    /// modules take the object's bytes from, when the caller holds them.
     pub(crate) fn scan_source(
         &self,
         src: &dyn ByteSource,
         whole: &WholeLimits,
         pass: Option<YaraPass>,
+        pe_bytes: Option<PeBytes>,
     ) -> SourceResults<'r> {
-        let e = self.evaluate(src, whole, pass);
+        let e = self.evaluate(src, whole, pass, pe_bytes);
         SourceResults {
             matching: e
                 .matching
@@ -233,7 +252,12 @@ impl<'r> Scanner<'r> {
                 .map(|&i| self.rules.rules[i].name.as_str())
                 .collect(),
             steps_exhausted: e.steps_exhausted,
+            spent_by: e.spent_by.map(|i| self.rules.rules[i].name.as_str()),
             complete: e.complete,
+            unread: e.unread,
+            module_cut: e.module_cut,
+            capped: e.capped.map(|id| self.owner(id)),
+            regex_cut: e.regex_cut.map(|(id, why)| (self.owner(id), why)),
         }
     }
 
@@ -242,6 +266,7 @@ impl<'r> Scanner<'r> {
         data: &dyn ByteSource,
         whole: &WholeLimits,
         pass: Option<YaraPass>,
+        pe_bytes: Option<PeBytes>,
     ) -> Evaluated {
         let rules = self.rules;
         let materialize = whole.materialize;
@@ -252,12 +277,38 @@ impl<'r> Scanner<'r> {
         //    O(n) scan and hand them an empty match list, an identical result.
         //    A read of the object may have made the prefilter's search and
         //    found some of the matches already.
-        let (run, mut fed) = match pass {
-            Some(p) => (p.run, p.found),
-            None => (rules.gate.select(data), Vec::new()),
+        let (run, mut fed, whole_facts, hits) = match pass {
+            Some(p) => (p.run, p.found, p.whole, Vec::new()),
+            None => {
+                let (run, hits) = rules.gate.select_at(data);
+                (run, Vec::new(), None, hits)
+            }
         };
         fed.resize_with(rules.patterns.len(), || None);
+        // An object held in memory has the patterns whose searches skip to
+        // their literals found as the read of one not held finds them.
+        if let Some(held) = data.as_slice() {
+            for pid in (0..fed.len()).filter(|&pid| run[pid] && rules.anchored[pid].is_none()) {
+                let Some(fullword) = rules.patterns[pid].regex_fullword() else {
+                    continue;
+                };
+                let regexes = rules.stream_regexes[pid]
+                    .get_or_init(|| rules.defs[pid].stream_regexes(whole.search_bytes))
+                    .as_ref();
+                let hit = hits.get(pid).copied().flatten();
+                fed[pid] = regexes.and_then(|regexes| {
+                    find_all_held(regexes, fullword, whole.regex_budget(held.len()), held, hit)
+                });
+            }
+        }
         let mut complete = true;
+        // A search did not finish and none of the reasons below says why: part
+        // of the object came back unread.
+        let mut unread = false;
+        // The first pattern with more matches than a search keeps.
+        let mut capped: Option<usize> = None;
+        // The first regexp or hex pattern whose search stopped short, and why.
+        let mut regex_cut: Option<(usize, RegexCut)> = None;
         // Over an object not held in memory, the literal and base64 patterns
         // the read did not search are searched in one read of it together,
         // but for those anchored at an offset, looked for there alone.
@@ -276,6 +327,10 @@ impl<'r> Scanner<'r> {
         let pats: Vec<&PatternMatcher> = together.iter().map(|&i| &rules.patterns[i]).collect();
         for (&i, found) in together.iter().zip(find_all_windowed(&pats, data)) {
             complete &= found.complete;
+            unread |= !found.complete && !found.capped;
+            if found.capped {
+                capped = Some(capped.map_or(i, |c| c.min(i)));
+            }
             windowed[i] = found.matches;
         }
         let matches: Vec<Vec<Match>> = rules
@@ -295,39 +350,60 @@ impl<'r> Scanner<'r> {
                 }
                 let stream = || {
                     rules.stream_regexes[i]
-                        .get_or_init(|| rules.defs[i].stream_regexes())
+                        .get_or_init(|| rules.defs[i].stream_regexes(whole.search_bytes))
                         .as_ref()
                 };
                 let only = rules.anchored[i];
-                let found = p.find_all(data, &stream, materialize, whole.regex_steps, only);
+                let found = p.find_all(
+                    data,
+                    &stream,
+                    materialize,
+                    whole.regex_budget(data.len()),
+                    only,
+                );
                 complete &= found.complete;
+                unread |= !found.complete && !found.capped && found.regex_cut.is_none();
+                if found.capped {
+                    capped = Some(capped.map_or(i, |c| c.min(i)));
+                }
+                if let Some(why) = found.regex_cut
+                    && regex_cut.is_none_or(|(c, _)| i < c)
+                {
+                    regex_cut = Some((i, why));
+                }
                 found.matches
             })
             .collect();
 
         // 2. Build the per-scan module state (parse PE, etc.) once.
+        let mut module_cut = None;
         let modules = if rules.imported.is_empty() && !rules.uses_entrypoint {
             ModuleCtx::empty()
         } else {
-            let (modules, built) = ModuleCtx::build(
+            let (modules, cut) = ModuleCtx::build(
                 data,
                 &rules.imported,
                 rules.uses_entrypoint,
                 materialize,
                 self.carved,
+                pe_bytes,
             );
-            complete &= built;
+            complete &= cut.is_none();
+            module_cut = cut.and_then(|c| c.reason());
             modules
-        };
+        }
+        .with_whole(whole_facts);
 
         // 3. Evaluate rule conditions in order. Rule references only ever point
         //    at earlier rules, so passing the results filled so far is enough.
         //    The step budget is shared by every rule in the scan, so the total
         //    condition work one buffer can cost is bounded no matter how the
         //    ruleset is shaped.
-        let steps = std::cell::Cell::new(crate::yara::ir::EVAL_STEP_BUDGET);
+        let steps = std::cell::Cell::new(whole.yara_steps.unwrap_or(u64::MAX));
         let mut results: Vec<bool> = Vec::with_capacity(rules.rules.len());
-        for rule in &rules.rules {
+        // The rule whose evaluation took the budget to zero.
+        let mut spent_by: Option<usize> = None;
+        for (i, rule) in rules.rules.iter().enumerate() {
             let ctx = EvalCtx {
                 data,
                 matches: &matches,
@@ -339,6 +415,9 @@ impl<'r> Scanner<'r> {
             };
             let r = rule.cond.eval_bool(&ctx);
             results.push(r);
+            if spent_by.is_none() && steps.get() == 0 {
+                spent_by = Some(i);
+            }
         }
         let steps_exhausted = steps.get() == 0;
 
@@ -368,8 +447,23 @@ impl<'r> Scanner<'r> {
             matches,
             matching,
             steps_exhausted,
+            spent_by,
             complete,
+            unread,
+            module_cut,
+            capped,
+            regex_cut,
         }
+    }
+
+    /// The rule and the pattern of the pattern with the given id.
+    fn owner(&self, id: usize) -> (&'r str, &'r str) {
+        let rules = self.rules;
+        let rule = rules.rules.iter().find(|r| r.pattern_ids.contains(&id));
+        (
+            rule.map_or("", |r| r.name.as_str()),
+            rules.pattern_names[id].as_str(),
+        )
     }
 }
 
@@ -378,7 +472,19 @@ struct Evaluated {
     matches: Vec<Vec<Match>>,
     matching: Vec<usize>,
     steps_exhausted: bool,
+    /// The first rule (by index) after which no steps were left.
+    spent_by: Option<usize>,
     complete: bool,
+    /// A search did not finish for want of bytes the object did not give, and
+    /// no other field says why.
+    unread: bool,
+    /// Why the modules' values are not all of the object's, when they are
+    /// not and the scan has no other reason for it.
+    module_cut: Option<String>,
+    /// The first pattern (by id) with more matches than a search keeps.
+    capped: Option<usize>,
+    /// The first regexp or hex pattern (by id) whose search stopped short.
+    regex_cut: Option<(usize, RegexCut)>,
 }
 
 /// The outcome of [`Scanner::scan_source`].
@@ -387,8 +493,21 @@ pub(crate) struct SourceResults<'r> {
     pub matching: Vec<&'r str>,
     /// As [`ScanResults::budget_exhausted`].
     pub steps_exhausted: bool,
+    /// The first rule after whose evaluation no steps were left.
+    pub spent_by: Option<&'r str>,
     /// As [`ScanResults::complete`], and the modules could parse the object.
     pub complete: bool,
+    /// A search did not finish for want of bytes the object did not give, and
+    /// no other field says why.
+    pub unread: bool,
+    /// Why the modules' values are not all of the object's, when they are
+    /// not and the scan has no other reason for it.
+    pub module_cut: Option<String>,
+    /// As [`ScanResults::capped_pattern`].
+    pub capped: Option<(&'r str, &'r str)>,
+    /// The rule and pattern of the first regexp or hex pattern whose search
+    /// stopped short, and why.
+    pub regex_cut: Option<((&'r str, &'r str), RegexCut)>,
 }
 
 /// The outcome of a scan.
@@ -399,6 +518,7 @@ pub struct ScanResults<'r, 'd> {
     matching: Vec<usize>,
     steps_exhausted: bool,
     complete: bool,
+    capped: Option<(&'r str, &'r str)>,
 }
 
 impl<'r, 'd> ScanResults<'r, 'd> {
@@ -428,6 +548,13 @@ impl<'r, 'd> ScanResults<'r, 'd> {
     /// partial list and the results are not to be trusted either way.
     pub fn complete(&self) -> bool {
         self.complete
+    }
+
+    /// The rule and the pattern (with its `$`) of the first pattern, in rule
+    /// order, that has more matches than a search keeps. `None` when no
+    /// pattern does.
+    pub fn capped_pattern(&self) -> Option<(&'r str, &'r str)> {
+        self.capped
     }
 }
 
@@ -583,12 +710,11 @@ mod budget_tests {
     /// it is offered and the scan simply stops responding.
     #[test]
     fn a_runaway_range_loop_stops_at_the_budget() {
-        let start = std::time::Instant::now();
+        crate::yara::ir::LOOP_ITERATIONS.with(|c| c.set(0));
         let (ids, exhausted) = scan(
             r#"rule runaway { condition: for any i in (0..200000000) : ( i == 199999999 ) }"#,
             b"anything",
         );
-        let elapsed = start.elapsed();
         assert!(
             exhausted,
             "the loop asks for 200M iterations against a 20M budget, so the scan \
@@ -598,9 +724,12 @@ mod budget_tests {
             ids.is_empty(),
             "a cut-short condition is undefined, not true"
         );
+        // Each iteration spends a step at least, and the loop stops with them.
+        let iterations = crate::yara::ir::LOOP_ITERATIONS.with(|c| c.get());
+        assert!(iterations > 0, "the count reaches the loop");
         assert!(
-            elapsed.as_secs() < 10,
-            "the budget did not bound the work: the scan took {elapsed:?}"
+            iterations <= crate::engine::DEFAULT_YARA_STEPS,
+            "{iterations} iterations of the loop"
         );
     }
 
@@ -646,13 +775,14 @@ mod budget_tests {
     /// A loop over a pattern's matches asks about those of another pattern
     /// once per iteration. A pass over them for each question is quadratic in
     /// their number, and the step budget, which counts a question as one step,
-    /// does not stop it. Searched, the work takes milliseconds; passed over,
-    /// tens of seconds. The time allowed is far above the first.
+    /// does not stop it. Searched, a question looks at about the base 2
+    /// logarithm of the matches; passed over, at all of them.
     #[test]
     fn a_loop_over_many_matches_does_not_scan_them_per_iteration() {
-        let mut data = vec![b'a'; 100_000];
-        data.extend(vec![b'b'; 100_000]);
-        let start = std::time::Instant::now();
+        let n = 10_000u64;
+        let mut data = vec![b'a'; n as usize];
+        data.extend(vec![b'b'; n as usize]);
+        crate::yara::ir::MATCHES_LOOKED_AT.with(|c| c.set(0));
         let (ids, exhausted) = scan(
             r#"rule r {
                  strings: $a = "a" $b = "b"
@@ -664,7 +794,16 @@ mod budget_tests {
         );
         assert!(!exhausted);
         assert!(ids.is_empty());
-        assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
+        // Each iteration asks four searches (`at`, `in`, and the two ends of
+        // the count), each looking at about log2(n) matches: twice that is
+        // the room allowed.
+        let looked_at = crate::yara::ir::MATCHES_LOOKED_AT.with(|c| c.get());
+        let bound = n * 4 * 2 * (2 + u64::from(n.ilog2()));
+        assert!(looked_at > n, "the count reaches the searches: {looked_at}");
+        assert!(
+            looked_at <= bound,
+            "{looked_at} matches looked at, over {bound}"
+        );
     }
 
     /// The counterweight: the budget must be invisible to rules that do a normal
@@ -691,6 +830,7 @@ mod source_tests {
     use crate::engine::WholeLimits;
     use crate::yara::compiler::Compiler;
     use crate::yara::feed::YaraPass;
+    use crate::yara::matcher::RegexTap;
     use crate::yara::scanner::{Evaluated, Rules, Scanner};
 
     const RULES: &str = r#"
@@ -775,7 +915,7 @@ mod source_tests {
             materialize,
             ..WholeLimits::NONE
         };
-        Scanner::new(rules).evaluate(src, &whole, None)
+        Scanner::new(rules).evaluate(src, &whole, None, None)
     }
 
     /// Pattern text, one of each kind the rules look for, and near misses
@@ -979,7 +1119,7 @@ mod source_tests {
     /// The object read once: `h`, in pieces of `piece` bytes, and the answer.
     fn fed(
         rules: &Rules,
-        cache: &BlockCache<Cursor<Vec<u8>>>,
+        cache: &dyn crate::byte_source::ByteSource,
         h: &[u8],
         piece: usize,
         whole: &WholeLimits,
@@ -1017,7 +1157,7 @@ mod source_tests {
                 assert!(found.complete, "{ctx}");
             }
         }
-        let got = Scanner::new(rules).evaluate(&cache, &whole, Some(pass));
+        let got = Scanner::new(rules).evaluate(&cache, &whole, Some(pass), None);
         assert!(
             want.complete && got.complete,
             "{what}: a search was cut short"
@@ -1180,12 +1320,14 @@ mod source_tests {
                 );
             }
         }
-        let got = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass));
+        let got = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass), None);
         assert_eq!(want.matches, got.matches);
     }
 
     /// The matches of `rules` over `cache`, as the search after a read gives them,
     /// with `steps` for the regexp patterns and the read's answer if there is one.
+    /// The floor of the budget is 1 MiB and the objects here are under it, so
+    /// `steps` is the budget of a search.
     fn evaluate_steps(
         rules: &Rules,
         cache: &BlockCache<Cursor<Vec<u8>>>,
@@ -1194,10 +1336,11 @@ mod source_tests {
     ) -> Evaluated {
         let whole = WholeLimits {
             materialize: 0,
-            regex_steps: steps,
+            regex_steps: Some(steps as u64),
+            regex_floor: 1 << 20,
             ..WholeLimits::NONE
         };
-        Scanner::new(rules).evaluate(cache, &whole, pass)
+        Scanner::new(rules).evaluate(cache, &whole, pass, None)
     }
 
     /// The object read once and handed to the feed, as the pass hands it.
@@ -1219,6 +1362,351 @@ mod source_tests {
         let mut tap = Fead(rules.feed(cache, whole)?);
         Fed::new(&mut tap, cache).drain();
         tap.0.finish()
+    }
+
+    /// Rules of regexp patterns with no longest match, and hex patterns with
+    /// an open jump if `hex`, one token each, and an object that holds them at
+    /// places spread over it: the atom of each comes late, some twice, and in
+    /// wide and other cases. Those that begin with their token are followed
+    /// from where it is found; the fullword ones, and the other regexps that
+    /// are not hex patterns, end with it, and have no start to follow from
+    /// but the start of the object: they are brought up to what passed
+    /// together.
+    fn late_atoms(count: usize, len: usize, hex: bool) -> (String, Vec<u8>) {
+        let (mut text, mut state) = (String::new(), 0x9e37_79b9_u64);
+        let mut h: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                0x80 | (state % 128) as u8
+            })
+            .collect();
+        let step = (len - 10_000) / (count + 1);
+        for i in 0..count {
+            let token = format!("tok{i:04}");
+            text += &match i % 4 {
+                0 => format!("rule r{i} {{ strings: $a = /{token}[a-f]+/ condition: $a }}\n"),
+                1 => format!(
+                    "rule r{i} {{ strings: $a = /{token}[a-f]+/ nocase wide ascii condition: $a }}\n"
+                ),
+                2 if hex => {
+                    let bytes: Vec<String> = token.bytes().map(|b| format!("{b:02x}")).collect();
+                    format!(
+                        "rule r{i} {{ strings: $a = {{ {} [0-] 61 62 }} condition: $a }}\n",
+                        bytes.join(" ")
+                    )
+                }
+                2 => format!("rule r{i} {{ strings: $a = /[a-f]+{token}(q|z)/ condition: $a }}\n"),
+                _ => format!(
+                    "rule r{i} {{ strings: $a = /[a-f]+{token}q/ fullword condition: $a }}\n"
+                ),
+            };
+            let plant = match i % 4 {
+                1 => {
+                    let mut plant = format!("{}ABCD", token.to_uppercase()).into_bytes();
+                    plant.extend(format!("{token}abcd").bytes().flat_map(|b| [b, 0]));
+                    plant
+                }
+                3 if i % 2 == 0 => format!(" abcd{token}q ").into_bytes(),
+                3 => format!("zabcd{token}qz").into_bytes(),
+                2 if !hex => format!("abcd{token}q").into_bytes(),
+                _ => format!("{token}abcdq").into_bytes(),
+            };
+            // Spread over the object, in an order that is not that of the rules.
+            let mut spots = vec![5_000 + ((i * 17) % count) * step];
+            if i % 3 == 0 {
+                spots.push(5_000 + ((i * 17 + 7) % count) * step + 100);
+            }
+            for at in spots {
+                h[at..at + plant.len()].copy_from_slice(&plant);
+            }
+        }
+        (text, h)
+    }
+
+    /// The bytes the source of a cache gives out.
+    struct Counted(Cursor<Vec<u8>>, std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl std::io::Read for Counted {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(b)?;
+            self.1.set(self.1.get() + n);
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Counted {
+        fn seek(&mut self, p: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(p)
+        }
+    }
+
+    /// A regexp or hex pattern whose atom lies well inside its matches (past
+    /// the few bytes by which the sweep reports atoms out of order) is
+    /// followed from before the atom by as far as it lies: a match that
+    /// starts before the first atom found is not lost, in the read of the
+    /// object or after it.
+    #[test]
+    fn a_pattern_whose_atom_lies_inside_its_matches_is_followed_from_before_the_atom() {
+        // The atom is a window of 16 bytes of this, which begins where the
+        // bytes first vary: 26 bytes in.
+        let long = "a".repeat(40) + "bcdefghijklmnopq";
+        let other = "0".repeat(30) + "123456789abcdef";
+        let bytes: String = long.bytes().map(|b| format!("{b:02x} ")).collect();
+        let rules = rules(&format!(
+            "rule re {{ strings: $a = /{long}[0-9]+/ condition: $a }}
+             rule hx {{ strings: $a = {{ {bytes}[0-] 31 32 }} condition: $a }}
+             rule alt {{ strings: $a = /({long}|{other})[0-9]*z/ condition: $a }}
+             rule wd {{ strings: $a = /{long}[0-9]+/ wide ascii condition: $a }}
+             rule ci {{ strings: $a = /{long}[0-9]+/ nocase condition: $a }}"
+        ));
+        let wide = |s: &str| -> Vec<u8> { s.bytes().flat_map(|b| [b, 0]).collect() };
+        let mut h: Vec<u8> = vec![0; 300_000];
+        let mut state = 0x1234_5678_u64;
+        for b in &mut h {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = 0x80 | (state % 128) as u8;
+        }
+        // Each pattern's first plant is the one a lead too short loses, and
+        // there is a later one after it.
+        let plants: [Vec<u8>; 6] = [
+            format!("{long}123").into_bytes(),
+            format!("{long}..12").into_bytes(),
+            format!("{other}9z").into_bytes(),
+            format!("{long}45z").into_bytes(),
+            wide(&format!("{long}67")),
+            format!("{}123", long.to_uppercase()).into_bytes(),
+        ];
+        for (k, plant) in plants.iter().enumerate() {
+            for at in [4_000 + k * 9_000, 150_000 + k * 7_001, 299_000 - k * 200] {
+                h[at..at + plant.len()].copy_from_slice(plant);
+            }
+        }
+        let want = evaluate(&rules, &h, usize::MAX);
+        assert!(
+            want.matches.iter().all(|m| !m.is_empty()),
+            "{:?}",
+            want.matches
+        );
+        for piece in [100_000, 8192, 1000, 77] {
+            assert_same_fed(&rules, &h, 4096, piece, "atoms inside the matches");
+        }
+        // The first three are followed from where their atom lies in them, or
+        // the check above shows nothing.
+        let leads: Vec<Option<usize>> = (0..3)
+            .map(|i| {
+                let regexes = rules.defs[i].stream_regexes(16 << 20).expect("a regexp");
+                regexes.iter().map(|(sr, _)| sr.reach()).max().flatten()
+            })
+            .collect();
+        assert!(
+            leads.iter().all(|l| l.is_some_and(|l| l >= 26)),
+            "{leads:?}"
+        );
+    }
+
+    /// Patterns with no longest match whose atoms come late are brought up to
+    /// the bytes that passed in a few reads of them, not one each, and find
+    /// what a search of the object in memory finds, with hex patterns among
+    /// them or not.
+    #[test]
+    fn regexp_patterns_with_no_longest_match_share_the_read_of_what_passed() {
+        for hex in [false, true] {
+            late_atoms_share_the_read(hex);
+        }
+    }
+
+    fn late_atoms_share_the_read(hex: bool) {
+        let (text, h) = late_atoms(40, 4_000_000, hex);
+        let rules = rules(&text);
+        let want = evaluate(&rules, &h, usize::MAX);
+        // Most have matches, and the fullword ones set off by letters have none.
+        let found = want.matches.iter().filter(|m| !m.is_empty()).count();
+        assert!(found >= 30 && found < want.matches.len());
+        let whole = WholeLimits {
+            materialize: 0,
+            ..WholeLimits::NONE
+        };
+        // A cache of 192 KiB holds a seventh of the object, and a run back
+        // over a match reads up to 64 KiB.
+        for (block, piece) in [(4096, 100_000), (509, 8192), (4096, 1000)] {
+            let read = std::rc::Rc::new(std::cell::Cell::new(0));
+            let cache = BlockCache::with_sizes(
+                Counted(Cursor::new(h.clone()), read.clone()),
+                block,
+                192 * 1024,
+            )
+            .unwrap();
+            let pass = fed(&rules, &cache, &h, piece, &whole);
+            for (i, found) in pass.found.iter().enumerate() {
+                let ctx = format!("block {block}, piece {piece}: pattern {i}");
+                let found = found
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{ctx} was not found"));
+                assert_eq!(found.matches, want.matches[i], "{ctx}");
+            }
+            // The read of the object, and some of it again: one read each of
+            // what passed takes 18 times the object, and a run back over a
+            // match that reached the start of the object takes as many.
+            let times = read.get() as f64 / h.len() as f64;
+            assert!(
+                times < 6.0,
+                "hex {hex}, block {block}, piece {piece}: {times:.1} reads"
+            );
+            let got = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass), None);
+            assert_eq!(want.matches, got.matches, "block {block}, piece {piece}");
+        }
+    }
+
+    /// Patterns whose first atom comes late in the object are brought up to
+    /// what passed in passes over it, as one read of a range for each, not a
+    /// window at a time.
+    #[test]
+    fn patterns_with_late_atoms_are_brought_up_in_passes_over_the_object() {
+        struct Passes<'a>(
+            &'a dyn crate::byte_source::ByteSource,
+            std::cell::Cell<usize>,
+        );
+        impl crate::byte_source::ByteSource for Passes<'_> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+                self.0.window(off, len)
+            }
+            fn chunks(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, &[u8]) -> bool) {
+                self.1.set(self.1.get() + 1);
+                self.0.chunks(from, to, f)
+            }
+            fn identity(&self) -> (usize, usize) {
+                self.0.identity()
+            }
+        }
+        let (text, h) = late_atoms(8, 200_000, false);
+        let rules = rules(&text);
+        let want = evaluate(&rules, &h, usize::MAX);
+        let whole = WholeLimits {
+            materialize: 0,
+            ..WholeLimits::NONE
+        };
+        let cache = BlockCache::with_sizes(Cursor::new(h.clone()), 4096, 192 * 1024).unwrap();
+        let spy = Passes(&cache, Default::default());
+        let pass = fed(&rules, &spy, &h, 50_000, &whole);
+        for (i, found) in pass.found.iter().enumerate() {
+            let found = found
+                .as_ref()
+                .unwrap_or_else(|| panic!("pattern {i} was left"));
+            assert_eq!(found.matches, want.matches[i], "pattern {i}");
+        }
+        assert!(spy.1.get() >= 1, "no pass over a range was made");
+    }
+
+    /// Regexp patterns whose state tables do not fit together in the memory
+    /// given are followed in further reads of the object, as many as fit in
+    /// each: none is left to the search after the read, and they find what a
+    /// search of the object in memory finds.
+    #[test]
+    fn regexp_patterns_that_do_not_fit_together_are_followed_in_batches() {
+        for hex in [false, true] {
+            let (text, h) = late_atoms(40, 1_000_000, hex);
+            let rules = rules(&text);
+            let want = evaluate(&rules, &h, usize::MAX);
+            let new_cache = || {
+                let read = std::rc::Rc::new(std::cell::Cell::new(0));
+                let src = Counted(Cursor::new(h.clone()), read.clone());
+                (BlockCache::with_sizes(src, 4096, 192 * 1024).unwrap(), read)
+            };
+            // Room for a few of them at once.
+            let one = {
+                let regexes = rules.defs[0].stream_regexes(16 << 20).expect("a regexp");
+                let (cache, _) = new_cache();
+                let begins = RegexTap::begins(&regexes, &cache, None);
+                RegexTap::new(&regexes, false, usize::MAX, h.len(), &begins)
+                    .expect("a tap")
+                    .memory()
+            };
+            let mut reads = Vec::new();
+            for search_bytes in [usize::MAX, 30 * one] {
+                let whole = WholeLimits {
+                    materialize: 0,
+                    search_bytes,
+                    ..WholeLimits::NONE
+                };
+                let (cache, read) = new_cache();
+                let pass = fed(&rules, &cache, &h, 100_000, &whole);
+                for (i, found) in pass.found.iter().enumerate() {
+                    let ctx = format!("hex {hex}, {search_bytes} bytes: pattern {i}");
+                    let found = found
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{ctx} was left to the search"));
+                    assert_eq!(found.matches, want.matches[i], "{ctx}");
+                }
+                reads.push(read.get() / h.len());
+                let got = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass), None);
+                assert_eq!(want.matches, got.matches, "hex {hex}, {search_bytes} bytes");
+            }
+            // The patterns that did not fit were followed in reads of their own.
+            assert!(reads[1] >= reads[0] + 3, "hex {hex}: {reads:?}");
+        }
+    }
+
+    /// Over an object held in memory, a pattern that begins with a literal is
+    /// found as the read of one not held finds it: from where its atom was
+    /// found, skipping to its literal, with what it is charged counted by the
+    /// search itself. The search of the whole object it replaces runs the
+    /// forward DFA again over each match to count it. The matches, and the
+    /// answer under a limit, are those of the object read through a cache.
+    #[test]
+    fn a_pattern_that_begins_with_a_literal_is_found_in_memory_as_the_read_finds_it() {
+        use crate::stream_regex::READ_FORWARD_RUNS;
+        for hex in [false, true] {
+            let (text, h) = late_atoms(40, 1_000_000, hex);
+            let rules = rules(&text);
+            let cache = BlockCache::with_sizes(Cursor::new(h.clone()), 4096, 192 * 1024).unwrap();
+            for steps in [100_000_000, 5_000_000, 2_000_000, 1_000_000, 300_000] {
+                READ_FORWARD_RUNS.with(|n| n.set(0));
+                let whole = WholeLimits {
+                    materialize: usize::MAX,
+                    regex_steps: Some(steps as u64),
+                    regex_floor: 1 << 20,
+                    ..WholeLimits::NONE
+                };
+                let held = Scanner::new(&rules).evaluate(&h, &whole, None, None);
+                let held_runs = READ_FORWARD_RUNS.with(|n| n.get());
+                let streamed = evaluate_steps(&rules, &cache, steps, None);
+                assert_eq!(held.matches, streamed.matches, "hex {hex}, {steps} steps");
+                assert_eq!(held.complete, streamed.complete, "hex {hex}, {steps} steps");
+                // The patterns that begin with a literal count nothing a
+                // second time, unless they reach the limit and are searched
+                // as always: the others (those that end with their token)
+                // still do, and are all that does.
+                if steps == 100_000_000 {
+                    let (mut by_literal, mut others) = (0, 0);
+                    for (pid, pattern) in rules.patterns.iter().enumerate() {
+                        let stream = || {
+                            rules.stream_regexes[pid]
+                                .get_or_init(|| rules.defs[pid].stream_regexes(16 << 20))
+                                .as_ref()
+                        };
+                        READ_FORWARD_RUNS.with(|n| n.set(0));
+                        pattern.find_all(&h, &stream, usize::MAX, steps, None);
+                        let runs = READ_FORWARD_RUNS.with(|n| n.get());
+                        match stream().is_some_and(RegexTap::skips) {
+                            true => by_literal += runs,
+                            false => others += runs,
+                        }
+                    }
+                    assert!(by_literal > 0 && others > 0, "hex {hex}");
+                    assert_eq!(
+                        held_runs, others,
+                        "hex {hex}, {by_literal} counted by the search of the whole"
+                    );
+                }
+            }
+        }
     }
 
     /// A pattern whose searches reach their limit is searched again after the
@@ -1260,7 +1748,8 @@ mod source_tests {
                 let want = evaluate_steps(&rules, &cache, steps, None);
                 let whole = WholeLimits {
                     materialize: 0,
-                    regex_steps: steps,
+                    regex_steps: Some(steps as u64),
+                    regex_floor: 1 << 20,
                     ..WholeLimits::NONE
                 };
                 let pass = read_once(&rules, &cache, &whole).expect("the object was read");
@@ -1284,9 +1773,119 @@ mod source_tests {
         );
     }
 
+    /// A regexp or hex pattern reaches its limit at the same step, with the
+    /// same matches kept, in memory and through the cache, whether the read
+    /// found the pattern or the search after it did, and the patterns that
+    /// begin with a literal, which are searched without stepping the bytes
+    /// before the next one, are charged for them. Goldens: the fewest steps
+    /// that finish each search, and the matches kept at a third, a half and
+    /// all but one of them.
+    #[test]
+    fn a_pattern_reaches_its_limit_at_the_same_step_in_memory_and_through_the_cache() {
+        let (mut h, mut state) = (vec![0u8; 60_000], 0x2545_f491_u64);
+        for b in &mut h {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = 0x80 | (state % 128) as u8;
+        }
+        let wide = |s: &[u8]| -> Vec<u8> { s.iter().flat_map(|&b| [b, 0]).collect() };
+        // Plants that end just before and begin just after the ends of the
+        // windows of the read, and others.
+        let mut at = 0;
+        for (k, plant) in [
+            &b"tok123abcdef"[..],
+            b"NeEdLe42",
+            b"foobarx",
+            b"tok7ab",
+            b"tok12x",
+            b"needle7",
+        ]
+        .iter()
+        .cycle()
+        .take(14)
+        .enumerate()
+        {
+            let end = (k / 2 + 1) * CHUNK;
+            at = if k % 2 == 0 {
+                end - plant.len() / 2
+            } else {
+                at + 700
+            };
+            h[at..at + plant.len()].copy_from_slice(plant);
+        }
+        h[9_000..9_014].copy_from_slice(&wide(b"needle7"));
+        let cache = BlockCache::with_sizes(Cursor::new(h.clone()), 61, 61 * 8).unwrap();
+        let in_memory = |rules: &Rules, steps| {
+            let whole = WholeLimits {
+                materialize: usize::MAX,
+                regex_steps: Some(steps as u64),
+                regex_floor: 1 << 20,
+                ..WholeLimits::NONE
+            };
+            Scanner::new(rules).evaluate(&h, &whole, None, None)
+        };
+        let mut limited = 0;
+        // Each with the fewest steps that finish its search, and the matches
+        // kept at a third, a half and all but one of them.
+        for (pattern, fewest_steps, kept_at) in [
+            ("/tok[0-9]{1,3}[a-f]+/", 899, [3, 3, 5]),
+            ("/needle[0-9]+/ nocase wide ascii", 1203, [2, 4, 6]),
+            ("/(foo|bar)[a-z]{2,}x/", 641, [1, 2, 2]),
+            ("{ 74 6F 6B [0-] 61 62 }", 1411, [3, 4, 7]),
+        ] {
+            let rules = rules(&format!(
+                "rule r {{ strings: $a = {pattern} condition: $a }}"
+            ));
+            assert!(rules.patterns.len() == 1);
+            // The fewest steps that finish the search, in memory and not.
+            let fewest = |complete: &dyn Fn(usize) -> bool| {
+                let (mut lo, mut hi) = (0, 10_000_000);
+                assert!(!complete(lo) && complete(hi), "{pattern}");
+                while hi - lo > 1 {
+                    let mid = (lo + hi) / 2;
+                    match complete(mid) {
+                        true => hi = mid,
+                        false => lo = mid,
+                    }
+                }
+                hi
+            };
+            let hi = fewest(&|steps| evaluate_steps(&rules, &cache, steps, None).complete);
+            let held = fewest(&|steps| in_memory(&rules, steps).complete);
+            let kept = |steps| evaluate_steps(&rules, &cache, steps, None).matches[0].len();
+            assert_eq!(hi, fewest_steps, "{pattern}");
+            assert_eq!(held, hi, "{pattern} in memory");
+            assert_eq!([hi / 3, hi / 2, hi - 1].map(kept), kept_at, "{pattern}");
+            for steps in [0, 1, hi / 3, hi / 2, hi - 1, hi, hi + 1, 2 * hi, usize::MAX] {
+                limited += (steps < hi) as usize;
+                let whole = WholeLimits {
+                    materialize: 0,
+                    regex_steps: Some(steps as u64),
+                    regex_floor: 1 << 20,
+                    ..WholeLimits::NONE
+                };
+                let pass = read_once(&rules, &cache, &whole).expect("the object was read");
+                let ctx = format!("{pattern}, {steps} steps (the limit is at {hi})");
+                let after = evaluate_steps(&rules, &cache, steps, None);
+                let got = evaluate_steps(&rules, &cache, steps, Some(pass));
+                assert_eq!(after.matches, got.matches, "{ctx}");
+                assert_eq!(after.matching, got.matching, "{ctx}");
+                assert_eq!(after.complete, steps >= hi, "{ctx}");
+                assert_eq!(got.complete, steps >= hi, "{ctx}");
+                let want = in_memory(&rules, steps);
+                assert_eq!(want.matches, got.matches, "{ctx}");
+                assert_eq!(want.complete, got.complete, "{ctx}");
+                assert_eq!(want.matching, got.matching, "{ctx}");
+            }
+        }
+        assert!(limited >= 16, "{limited}");
+    }
+
     /// The state tables of the regexp searches that follow the read take no
     /// more memory than they are given: a pattern whose search does not fit
-    /// is searched after the read, with the same matches.
+    /// even alone is searched after the read, with the same matches, and what
+    /// is held with some memory is held with more.
     #[test]
     fn regexp_patterns_that_do_not_fit_in_the_memory_given_are_searched_after_the_read() {
         let rules = rules(&format!("{RULES}{MORE_RULES}"));
@@ -1297,6 +1896,7 @@ mod source_tests {
         let want = evaluate(&rules, &h, usize::MAX);
         let regex = |i: usize| rules.patterns[i].regex_fullword().is_some();
         let mut seen = [0; 2];
+        let mut before: Vec<usize> = Vec::new();
         for search_bytes in [0, 2000, 20_000, usize::MAX] {
             let whole = WholeLimits {
                 materialize: 0,
@@ -1311,9 +1911,14 @@ mod source_tests {
             seen[1] += (0..rules.patterns.len())
                 .filter(|&i| pass.run[i] && regex(i) && !held(i))
                 .count();
-            if search_bytes == 0 {
-                assert!((0..rules.patterns.len()).all(|i| !(regex(i) && held(i))));
-            }
+            let now: Vec<usize> = (0..rules.patterns.len())
+                .filter(|&i| regex(i) && held(i))
+                .collect();
+            assert!(
+                before.iter().all(|i| now.contains(i)),
+                "{search_bytes} bytes"
+            );
+            before = now;
             if search_bytes == usize::MAX {
                 assert!((0..rules.patterns.len()).all(|i| !pass.run[i] || held(i)));
             }
@@ -1369,11 +1974,16 @@ mod source_tests {
             };
             let pass = read_once(&rules, &cache, &whole).expect("the object was read");
             assert!(pass.found[0].is_none() && pass.found[1].is_some());
-            let got = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass));
-            let without = Scanner::new(&rules).evaluate(&cache, &whole, None);
+            let got = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass), None);
+            let without = Scanner::new(&rules).evaluate(&cache, &whole, None, None);
             assert_eq!(got.matches, without.matches);
             assert_eq!(got.complete, without.complete);
             assert_eq!(got.complete, materialize == usize::MAX);
+            // Not read whole, the regexp's search says it needed to be.
+            assert_eq!(
+                got.regex_cut,
+                (materialize == 0).then_some((0, super::RegexCut::Whole))
+            );
             if materialize == usize::MAX {
                 assert_eq!(got.matches, want.matches);
             }
@@ -1426,6 +2036,80 @@ mod source_tests {
         assert!(!e.complete);
     }
 
+    /// The scan names the first rule, in rule order, with a pattern past the
+    /// cap, and that pattern: held in memory and read from a source. A pattern
+    /// with exactly the cap's matches is not named.
+    #[test]
+    fn the_rule_and_pattern_past_the_match_cap_are_named() {
+        use crate::yara::matcher::MAX_MATCHES;
+        let rules = rules(
+            r#"rule a { strings: $x = "ab" condition: $x }
+               rule b { strings: $s = "q" $v1 = "\x00\x00" $v2 = { 00 00 00 } condition: #v1 > 5 }
+               rule c { strings: $w = { 00 00 } condition: #w > 5 }"#,
+        );
+        let h = vec![0u8; MAX_MATCHES + 10];
+        let held = rules.scan(&h);
+        assert_eq!(held.capped_pattern(), Some(("b", "$v1")));
+        let cache = BlockCache::with_sizes(Cursor::new(h), 1 << 16, 1 << 20).unwrap();
+        let whole = WholeLimits {
+            materialize: 0,
+            ..WholeLimits::NONE
+        };
+        let read = Scanner::new(&rules).scan_source(&cache, &whole, None, None);
+        assert_eq!(read.capped, Some(("b", "$v1")));
+        // Exactly the cap: all of them kept, nothing to name.
+        let h = vec![0u8; MAX_MATCHES + 1];
+        let held = rules.scan(&h);
+        assert!(held.complete());
+        assert_eq!(held.capped_pattern(), None);
+    }
+
+    /// The scan names the rule whose evaluation took the shared step budget to
+    /// zero, not an earlier rule nor one that came after.
+    #[test]
+    fn the_rule_that_spends_the_step_budget_is_named() {
+        let data: &[u8] = b"anything";
+        let spent = rules(
+            r#"rule a { condition: true }
+               rule runaway { condition: for any i in (0..200000000) : ( i == 199999999 ) }
+               rule c { condition: true }"#,
+        );
+        let r = Scanner::new(&spent).scan_source(&data, &WholeLimits::NONE, None, None);
+        assert!(r.steps_exhausted);
+        assert_eq!(r.spent_by, Some("runaway"));
+        assert_eq!(r.matching, ["a"]);
+        let cheap = rules(r#"rule a { condition: for any i in (0..10) : ( i == 9 ) }"#);
+        let r = Scanner::new(&cheap).scan_source(&data, &WholeLimits::NONE, None, None);
+        assert!(!r.steps_exhausted);
+        assert_eq!(r.spent_by, None);
+    }
+
+    /// A `hash` or `math` call is charged to the step budget for the bytes it
+    /// reads, and the same call over the same range, in any number of rules, is
+    /// read and charged once.
+    #[test]
+    fn the_bytes_a_call_reads_are_charged_to_the_step_budget_once() {
+        let buf = vec![7u8; 1 << 20];
+        let data: &[u8] = &buf;
+        let spent = |rules: &Rules, steps: u64| {
+            let whole = WholeLimits {
+                yara_steps: Some(steps),
+                ..WholeLimits::NONE
+            };
+            Scanner::new(rules)
+                .scan_source(&data, &whole, None, None)
+                .steps_exhausted
+        };
+        let one = rules(r#"import "hash" rule a { condition: hash.md5(1, filesize - 1) == "x" }"#);
+        assert!(spent(&one, 500));
+        assert!(!spent(&one, 1500));
+        let many: String = (0..50)
+            .map(|i| format!(r#"rule r{i} {{ condition: hash.md5(1, filesize - 1) == "x" }} "#))
+            .collect();
+        let many = rules(&format!("import \"hash\" {many}"));
+        assert!(!spent(&many, 2500));
+    }
+
     /// A pattern anchored at an offset, every use of it naming that one, is
     /// looked for there alone, as yara-x does: its matches elsewhere, past
     /// the match cap or not, leave the scan complete. Held, streamed, and
@@ -1455,7 +2139,7 @@ mod source_tests {
                 for e in [
                     evaluate(&rules, data, usize::MAX),
                     evaluate(&rules, &cache, 0),
-                    Scanner::new(&rules).evaluate(&cache, &whole, Some(pass)),
+                    Scanner::new(&rules).evaluate(&cache, &whole, Some(pass), None),
                 ] {
                     assert!(e.complete, "{src}");
                     assert_eq!(e.matching == [0], matching, "{src}");
@@ -1466,10 +2150,11 @@ mod source_tests {
             // One search, which no limit on the steps of a search for every
             // match cuts.
             let few = WholeLimits {
-                regex_steps: 1000,
+                regex_steps: Some(1000),
+                regex_floor: 1 << 20,
                 ..WholeLimits::NONE
             };
-            let e = Scanner::new(&rules).evaluate(&&zeros[..], &few, None);
+            let e = Scanner::new(&rules).evaluate(&&zeros[..], &few, None, None);
             assert!(e.complete && e.matching.is_empty(), "{src}");
         }
         // Streamed, an anchored pattern the read left is looked for in the
@@ -1501,7 +2186,7 @@ mod source_tests {
             let mut pass = read_once(&rules, &cache, &whole).expect("the object was read");
             pass.found[0] = None;
             read.set(0);
-            let e = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass));
+            let e = Scanner::new(&rules).evaluate(&cache, &whole, Some(pass), None);
             assert!(e.complete && e.matching.is_empty(), "{v}");
             assert!(read.get() <= 1 << 17, "{v}: {} bytes read", read.get());
         }
@@ -1568,7 +2253,7 @@ mod source_tests {
                     ("streamed", evaluate(&rules, &cache, 0)),
                     (
                         "read",
-                        Scanner::new(&rules).evaluate(&cache, &whole, Some(pass)),
+                        Scanner::new(&rules).evaluate(&cache, &whole, Some(pass), None),
                     ),
                 ] {
                     assert!(e.complete, "{decl} at {at}, {how}");

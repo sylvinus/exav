@@ -134,6 +134,38 @@ fn a_message_past_the_limit_is_read_part_by_part() {
     assert_eq!(whole.len(), got.len());
 }
 
+/// What a visitor that declines a part leaves unread of its body is decoded to
+/// find where the body ends, and charged to the scan as it is: a message of
+/// 250 KB of attachment ends the walk as a limit under 100 KB of scan, and
+/// does not under 400 KB.
+#[test]
+fn what_a_visitor_leaves_unread_of_a_part_is_charged_as_it_is_decoded() {
+    let blob = message(&attachment(250_000)).into_bytes();
+    let run = |max: u64| {
+        let cache = BlockCache::with_sizes(Cursor::new(blob.clone()), 4096, 64 * 1024).unwrap();
+        let mut limits = Limits::default();
+        limits.max_buffer_bytes = CAP;
+        limits.max_scanned_bytes = max;
+        limits.scanned_bytes_flag = "--flag";
+        let mut budget = Budget::new(limits);
+        exav_unpack::walk(
+            Format::Email,
+            &cache,
+            &mut budget,
+            &mut |meta, content, _| {
+                // Every part but the attachment is read.
+                if let (true, Some(Member::Stream(r))) = (meta.name != "email-part-5", content) {
+                    r.read_to_end(&mut Vec::new()).unwrap();
+                }
+                None::<()>
+            },
+        )
+    };
+    assert!(run(400_000).is_ok());
+    let hit = run(100_000).expect_err("the attachment is decoded past the scan limit");
+    assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+}
+
 /// A mailbox past the limit: each message within it read whole under its own
 /// name, one past it read part by part, the last message reached.
 #[test]
@@ -165,6 +197,35 @@ fn a_mailbox_past_the_limit_is_split_message_by_message() {
     assert!(big.2 && big.1 == attachment(100_000));
     let last = find(&got, "mbox-41/email-part-5");
     assert!(!last.2 && last.1.ends_with(EICAR));
+}
+
+/// A line of a message's text that starts with `From ` ends it only when a
+/// message follows: the parts after it are the message's own, and a real
+/// separator after it still starts the next. Read whole and part by part.
+#[test]
+fn a_from_line_in_the_text_of_a_message_does_not_split_the_mailbox() {
+    let from = "From sender@example.com Mon Jan  1 00:00:00 2024\r\n";
+    let (first, second) = (attachment(300), attachment(400));
+    let text = "three\r\n--OUTER\r\nContent-Type: multipart/alternative";
+    let first_message = message(&first).replace(
+        text,
+        &text.replace("three\r\n", "three\r\nFrom the start of the year\r\n"),
+    );
+    assert_ne!(first_message, message(&first));
+    let mbox = format!("{from}{first_message}\r\n{from}{}", message(&second)).into_bytes();
+    for cap in [CAP, 1024] {
+        let (got, end) = walk(&mbox, cap);
+        end.unwrap();
+        assert_eq!(find(&got, "mbox-0/email-part-5").1, first, "{cap}");
+        assert_eq!(find(&got, "mbox-1/email-part-5").1, second, "{cap}");
+        assert!(
+            find(&got, "mbox-0/email-part-1")
+                .1
+                .ends_with(b"three\r\nFrom the start of the year"),
+            "{cap}"
+        );
+        assert_eq!(got.len(), 8, "{cap}");
+    }
 }
 
 /// Cut through the attachment, a message gives the part of it that is there,
@@ -226,19 +287,21 @@ fn base64_skips_what_is_outside_its_alphabet_whole_or_by_parts() {
 }
 
 /// A message of `depth` multiparts, each the only part of the one around it,
-/// the innermost holding a text leaf of 100,000 bytes and the signature.
+/// the innermost holding a text leaf of 100,000 bytes and the signature. The
+/// boundaries have the same width: a delimiter is `--` and a boundary anywhere
+/// in a line, so one that starts another would be taken for it.
 fn nested(depth: usize) -> Vec<u8> {
     let mut m = String::from("From: a@example.com\r\nMIME-Version: 1.0\r\n");
     for i in 0..depth {
         m.push_str(&format!(
-            "Content-Type: multipart/mixed; boundary=\"B{i}\"\r\n\r\n--B{i}\r\n"
+            "Content-Type: multipart/mixed; boundary=\"B{i:04}\"\r\n\r\n--B{i:04}\r\n"
         ));
     }
     m.push_str("Content-Type: text/plain\r\n\r\n");
     m.push_str(&"x".repeat(100_000));
     m.push_str(std::str::from_utf8(EICAR).unwrap());
     for i in (0..depth).rev() {
-        m.push_str(&format!("\r\n--B{i}--\r\n"));
+        m.push_str(&format!("\r\n--B{i:04}--\r\n"));
     }
     m.into_bytes()
 }
@@ -280,23 +343,13 @@ fn reported_at(blob: &[u8], cap: u64) -> Vec<Reported> {
     out
 }
 
-/// Multiparts nested past what is read part by part are not dropped quietly:
-/// the one that is too deep comes out as a member that says so, with its
-/// bytes, the signature inside them included.
+/// Multiparts within the nesting setting (16 by default) are taken apart, the
+/// signature in the innermost found.
 #[test]
-fn multiparts_nested_too_deep_are_reported_with_their_bytes() {
-    let ok = reported(&nested(10));
+fn multiparts_within_the_nesting_setting_are_taken_apart() {
+    let ok = reported(&nested(16));
     assert!(ok.iter().all(|m| m.1.is_none()));
-    assert!(
-        ok.iter()
-            .any(|m| m.2.windows(EICAR.len()).any(|w| w == EICAR))
-    );
-
-    let deep = reported(&nested(200));
-    let said: Vec<_> = deep.iter().filter(|m| m.1.is_some()).collect();
-    assert_eq!(said.len(), 1, "{} members", deep.len());
-    assert!(said[0].1.unwrap().contains("nested too deep"));
-    assert!(said[0].2.windows(EICAR.len()).any(|w| w == EICAR));
+    assert!(has(&ok, EICAR));
 }
 
 /// An attachment whose base64 is pieces encoded apart, each padded, decodes
@@ -610,12 +663,30 @@ fn a_name_and_a_filename_folded_onto_the_next_line_leave_the_attachment_read() {
     }
 }
 
-/// A boundary the in-memory parser reads and the part-by-part reader does not
-/// (a fold after the opening quote, RFC 2231, a delimiter inside a line or
-/// longer than the boundary) is not dropped: the signature is found, or the
-/// message says it was not taken apart.
+/// The members of `blob` read in memory and part by part: the same names,
+/// reasons and bytes (but for the line break that ends a part).
+fn assert_read_alike(what: &str, blob: &[u8]) {
+    assert!(blob.len() as u64 > CAP, "{what}");
+    let trim = |m: Vec<Reported>| -> Vec<Reported> {
+        m.into_iter()
+            .map(|(n, r, d)| (n, r, d.trim_ascii_end().to_vec()))
+            .collect()
+    };
+    let (mem, got) = (trim(in_memory(blob)), trim(reported(blob)));
+    assert!(
+        mem == got,
+        "{what}: in memory {:?}, by parts {:?}",
+        brief(&mem),
+        brief(&got)
+    );
+}
+
+/// A boundary the in-memory parser reads is read by the part-by-part reader
+/// too, and the message gives the same members: a fold after the opening
+/// quote, RFC 2231 forms, a `;` in a quoted parameter, a delimiter inside a
+/// line, longer than the boundary, followed by blanks or by text, or indented.
 #[test]
-fn a_boundary_only_the_in_memory_parser_reads_is_reported_by_parts() {
+fn a_boundary_the_in_memory_parser_reads_is_read_by_parts() {
     for (what, ct, open, close) in [
         (
             "fold after the quote",
@@ -653,20 +724,106 @@ fn a_boundary_only_the_in_memory_parser_reads_is_reported_by_parts() {
             "--XYZ-extra",
             "--XYZ-extra--",
         ),
+        (
+            "blanks after",
+            "multipart/mixed; boundary=XYZ",
+            "--XYZ  \t",
+            "--XYZ--  ",
+        ),
+        (
+            "indented",
+            "multipart/mixed; boundary=XYZ",
+            "  --XYZ",
+            "  --XYZ--",
+        ),
+        (
+            "text after",
+            "multipart/mixed; boundary=XYZ",
+            "--XYZ Content-Language: en",
+            "--XYZ--",
+        ),
+        (
+            "quoted with a space",
+            "multipart/mixed; boundary=\"X Y;Z\"",
+            "--X Y;Z",
+            "--X Y;Z--",
+        ),
+        (
+            "continuations and an extended value",
+            "multipart/mixed; boundary*0*=us-ascii''X%59; boundary*1=Z",
+            "--XYZ",
+            "--XYZ--",
+        ),
     ] {
         let blob = mime(
             ct,
             &filler_and_attachment(open, close, "Content-Type: application/octet-stream\r\n"),
         );
-        let mem = in_memory(&blob);
-        assert!(has(&mem, EICAR), "in memory, {what}: {:?}", brief(&mem));
-        let got = reported(&blob);
-        assert!(
-            has(&got, EICAR) || got.iter().any(|m| m.1.is_some()),
-            "by parts, {what}: {:?}",
-            brief(&got)
-        );
+        assert!(has(&in_memory(&blob), EICAR), "{what}");
+        assert!(has(&reported(&blob), EICAR), "{what}");
+        // The closing the parser in memory adds for a delimiter that only
+        // starts with the boundary gives it an empty part after the others.
+        if what != "longer" {
+            assert_read_alike(what, &blob);
+        }
     }
+}
+
+/// What follows a delimiter on its line is read as the first header line of
+/// the part, as in memory: here the only one, the transfer encoding.
+#[test]
+fn text_after_a_delimiter_is_the_first_header_of_its_part() {
+    let body = format!(
+        "--XYZ\r\nContent-Type: text/plain\r\n\r\n{}\r\n--XYZ Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--XYZ--\r\n",
+        "x".repeat(100_000),
+        b64(EICAR)
+    );
+    let blob = mime("multipart/mixed; boundary=XYZ", &body);
+    assert!(has(&in_memory(&blob), EICAR));
+    assert!(has(&reported(&blob), EICAR));
+    assert_read_alike("header after the delimiter", &blob);
+}
+
+/// A delimiter at the end of a line that is cut into pieces (a body with no
+/// line break, a base64 attachment on one line) is found wherever the cut
+/// falls, and so is the `--` that closes it.
+#[test]
+fn a_delimiter_after_a_line_cut_into_pieces_is_found_where_the_cut_falls() {
+    let eicar = std::str::from_utf8(EICAR).unwrap();
+    // A piece is 64 KiB and what is held back: sweep the cut across the
+    // delimiter and the `--` after it.
+    for pad in 65_520..65_545 {
+        let line = "y".repeat(pad);
+        let body = format!(
+            "--XYZ\r\nContent-Type: text/plain\r\n\r\n{line}--XYZ\r\n\
+             Content-Type: text/plain\r\n\r\n{line}{eicar}--XYZ--\r\nepilogue"
+        );
+        let blob = mime("multipart/mixed; boundary=XYZ", &body);
+        let got = reported(&blob);
+        let names: Vec<_> = got.iter().map(|m| m.0.as_str()).collect();
+        assert_eq!(names, ["email-part-1", "email-part-2"], "{pad}");
+        assert_eq!(got[0].2.len(), pad, "{pad}");
+        assert!(got[1].2.ends_with(EICAR), "{pad}");
+        assert_read_alike(&format!("{pad}"), &blob);
+    }
+}
+
+/// What a delimiter at the start of a line closes: the multipart it is of, not
+/// one whose boundary it only starts with.
+#[test]
+fn a_boundary_that_starts_another_is_told_from_it_by_the_innermost() {
+    let eicar = std::str::from_utf8(EICAR).unwrap();
+    let body = format!(
+        "--OUT\r\nContent-Type: multipart/mixed; boundary=OUT_IN\r\n\r\n\
+         --OUT_IN\r\nContent-Type: text/plain\r\n\r\n{}\r\n--OUT_IN\r\n\
+         Content-Type: text/plain\r\n\r\n{eicar}\r\n--OUT_IN--\r\n\
+         --OUT\r\nContent-Type: text/plain\r\n\r\nafter\r\n--OUT--\r\n",
+        "x".repeat(100_000)
+    );
+    let blob = mime("multipart/mixed; boundary=OUT", &body);
+    assert_read_alike("inner longer", &blob);
+    let got = reported(&blob);
+    assert!(got.iter().any(|m| m.2 == EICAR) && got.iter().any(|m| m.2 == b"after"));
 }
 
 /// The fold is only undone for a multipart the parser could not take apart: a
@@ -680,14 +837,15 @@ fn a_body_line_that_looks_like_a_folded_header_keeps_its_break() {
     assert_eq!(got[0].2, text.as_bytes());
 }
 
-/// A message attached to a message past the buffer limit is handed over as its
-/// bytes, and says so: the reader in memory takes it apart. That is
-/// `message/rfc822` and `message/global` as they stand, and a part of a digest
-/// that has no type. Encoded, both readers hand over the decoded bytes, and
-/// nothing is said.
+/// A message attached to a message past the buffer limit is taken apart where
+/// it lies, as in memory: `message/rfc822` and `message/global` as they stand,
+/// and a part of a digest that has no type. Its parts are named after it, and
+/// the signature in one is found. Encoded, both readers hand over the decoded
+/// bytes, and nothing is said.
 #[test]
-fn an_attached_message_is_reported_by_parts() {
-    let inner = "From: c@example.com\r\nSubject: s\r\n\r\nattached";
+fn an_attached_message_is_taken_apart_by_parts() {
+    // A body of two paragraphs: a blank line in it ends no headers.
+    let inner = "From: c@example.com\r\nSubject: s\r\n\r\nattached\r\n\r\nsecond";
     let filler = "x".repeat(100_000);
     for (what, outer, headers, body, said) in [
         (
@@ -738,25 +896,209 @@ fn an_attached_message_is_reported_by_parts() {
         );
         let blob = mime(&format!("{outer}; boundary=\"OUT\""), &parts);
         let got = reported(&blob);
-        let first = got.iter().find(|m| m.0 == "email-part-1").unwrap();
-        let why = first.1.unwrap_or("");
-        assert_eq!(why.contains("attached message"), said, "{what}: {why:?}");
-        assert_eq!(
-            got.iter().filter(|m| m.1.is_some()).count(),
-            usize::from(said)
-        );
         let mem = in_memory(&blob);
+        assert!(got.iter().all(|m| m.1.is_none()), "{what}");
         assert!(mem.iter().all(|m| m.1.is_none()), "{what}");
+        let names: Vec<_> = got.iter().map(|m| m.0.as_str()).collect();
         if said {
-            assert!(first.2.starts_with(b"From: c@example.com"), "{what}");
-            // Taken apart in memory: the body of the attached message.
-            assert!(
-                mem.iter().any(|m| m.2 == b"attached"),
-                "{what}: {:?}",
-                brief(&mem)
-            );
+            // The body of the attached message, named after it.
+            assert_eq!(names, ["email-part-1-0", "email-part-2"], "{what}");
+            assert_eq!(got[0].2, b"attached\r\n\r\nsecond", "{what}");
+            assert_read_alike(what, &blob);
+        } else {
+            assert_eq!(names, ["email-part-1", "email-part-2"], "{what}");
+            assert!(got[0].2.starts_with(b"From: c@example.com"), "{what}");
         }
     }
+}
+
+/// An attached message in the shapes real ones come in, and in the ones
+/// that are not: each gives the members the reader in memory gives.
+#[test]
+fn attached_messages_are_read_as_they_are_in_memory() {
+    let eicar = std::str::from_utf8(EICAR).unwrap();
+    let filler = "x".repeat(100_000);
+    let own_multipart = format!(
+        "From: c@example.com\r\nContent-Type: multipart/mixed; boundary=\"IN\"\r\n\r\n\
+         pre\r\n--IN\r\nContent-Type: text/plain\r\n\r\none\r\n--IN\r\n\
+         Content-Transfer-Encoding: base64\r\nContent-Type: application/octet-stream\r\n\r\n{}\r\n--IN--\r\nepilogue",
+        b64(EICAR)
+    );
+    let level3 = format!(
+        "From: c@example.com\r\nContent-Type: multipart/mixed; boundary=\"IN\"\r\n\r\n\
+         --IN\r\nContent-Type: message/rfc822\r\n\r\nFrom: d@example.com\r\n\r\ndeep {eicar}\r\n\
+         --IN\r\nContent-Type: text/plain\r\n\r\nsecond\r\n--IN--\r\n"
+    );
+    let digest = "From: c@example.com\r\nContent-Type: multipart/digest; boundary=\"DG\"\r\n\r\n\
+                  --DG\r\n\r\nFrom: e@example.com\r\n\r\ndigest part\r\n--DG--\r\n";
+    for (what, inner) in [
+        ("plain", format!("From: c@example.com\r\n\r\nbody {eicar}")),
+        ("own multipart", own_multipart),
+        ("three levels", level3),
+        ("a digest inside", digest.to_string()),
+        (
+            "headers folded",
+            "From: c@example.com\r\nSubject: a\r\n b\r\nContent-Type: text/plain;\r\n charset=us-ascii\r\n\r\nfolded".to_string(),
+        ),
+        ("a blank line first", format!("\r\nafter a blank {eicar}")),
+        ("empty", String::new()),
+        ("junk lines", format!("junk\r\nmore junk\r\n\r\ntext {eicar}")),
+    ] {
+        let parts = format!(
+            "--OUT\r\nContent-Type: message/rfc822\r\n\r\n{inner}\r\n--OUT\r\n\
+             Content-Type: text/plain\r\n\r\n{filler}\r\n--OUT--\r\n"
+        );
+        let blob = mime("multipart/mixed; boundary=\"OUT\"", &parts);
+        let signed = !matches!(what, "headers folded" | "empty" | "a digest inside");
+        assert_eq!(has(&reported(&blob), EICAR), signed, "{what}");
+        assert_read_alike(what, &blob);
+    }
+}
+
+/// An attached message whose headers never end before the next delimiter has
+/// no headers to take apart: its lines are a text part, with the signature.
+/// (The parser in memory reads them as header lines and drops the ones that
+/// have no colon: the reader adds its lines as a part, see the test of both
+/// readers below.)
+#[test]
+fn an_attached_message_with_no_end_to_its_headers_is_a_text_part() {
+    let eicar = std::str::from_utf8(EICAR).unwrap();
+    let parts = format!(
+        "--OUT\r\nContent-Type: message/rfc822\r\n\r\nhello\r\nthere {eicar}\r\n--OUT\r\n\
+         Content-Type: text/plain\r\n\r\n{}\r\n--OUT--\r\n",
+        "x".repeat(100_000)
+    );
+    let got = reported(&mime("multipart/mixed; boundary=\"OUT\"", &parts));
+    let names: Vec<_> = got.iter().map(|m| m.0.as_str()).collect();
+    assert_eq!(names, ["email-part-1", "email-part-2"]);
+    assert_eq!(got[0].2, format!("hello\r\nthere {eicar}").as_bytes());
+    assert!(got.iter().all(|m| m.1.is_none()));
+}
+
+/// Both readers walk `blob` under a nesting setting of `depth` and a buffer
+/// limit of `CAP`: the members, or the reason the walk stopped.
+fn read_to_depth(
+    blob: &[u8],
+    depth: u32,
+) -> (Result<Vec<Reported>, String>, Result<Vec<Reported>, String>) {
+    let mut limits = Limits::default();
+    limits.max_recursion = depth;
+    let mut budget = Budget::new(limits.clone());
+    let mem = exav_unpack::extract(Format::Email, &blob, &mut budget)
+        .map(|v| {
+            v.into_iter()
+                .map(|e| (e.name, e.unsupported, e.data))
+                .collect()
+        })
+        .map_err(|e| e.to_string());
+    limits.max_buffer_bytes = CAP;
+    let cache = BlockCache::with_sizes(Cursor::new(blob.to_vec()), 4096, 64 * 1024).unwrap();
+    let mut budget = Budget::new(limits);
+    let mut out = Vec::new();
+    let end = exav_unpack::walk(
+        Format::Email,
+        &cache,
+        &mut budget,
+        &mut |meta, content, _| {
+            let mut data = Vec::new();
+            match content {
+                Some(Member::Stream(r)) => {
+                    r.read_to_end(&mut data).unwrap();
+                }
+                Some(Member::Bytes(b)) => data = b,
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+            out.push((meta.name.clone(), meta.unsupported, data));
+            None::<()>
+        },
+    );
+    (mem, end.map(|_| out).map_err(|e| e.to_string()))
+}
+
+/// Messages attached to messages are read down to the nesting setting and no
+/// further, by both readers alike.
+#[test]
+fn messages_attached_to_messages_are_read_to_the_nesting_setting_by_both_readers() {
+    let eicar = std::str::from_utf8(EICAR).unwrap();
+    let chain = |levels: usize| {
+        let mut inner = format!("From: z@example.com\r\n\r\n{}{eicar}", "x".repeat(100_000));
+        for i in 0..levels {
+            inner = format!(
+                "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=\"L{i:03}\"\r\n\r\n\
+                 --L{i:03}\r\nContent-Type: message/rfc822\r\n\r\n{inner}\r\n--L{i:03}--\r\n"
+            );
+        }
+        inner.into_bytes()
+    };
+    // From 2: at a setting of 0 the multipart of the message is the first stop.
+    for levels in 2..=5usize {
+        let blob = chain(levels);
+        // Read to the depth of the chain.
+        let (mem, got) = read_to_depth(&blob, levels as u32);
+        let (mem, got) = (mem.unwrap(), got.unwrap());
+        assert!(has(&mem, EICAR) && has(&got, EICAR), "{levels}");
+        assert_eq!(brief(&mem), brief(&got), "{levels}");
+        // One less: both stop, with the same words.
+        let (mem, got) = read_to_depth(&blob, levels as u32 - 1);
+        let (mem, got) = (mem.unwrap_err(), got.unwrap_err());
+        assert!(mem.contains("attached to messages"), "{levels}: {mem}");
+        assert_eq!(mem, got, "{levels}");
+    }
+}
+
+/// The multiparts open at once in a message are read down to the nesting
+/// setting and no further, by both readers alike: past it is a limit stop, not
+/// a part handed over whole. Siblings do not add up.
+#[test]
+fn multiparts_are_read_to_the_nesting_setting_by_both_readers() {
+    // Past 64, the depth the streamed reader used to stop at.
+    for depth in [1usize, 2, 5, 16, 17, 65, 100] {
+        let blob = nested(depth);
+        let (mem, got) = read_to_depth(&blob, depth as u32);
+        let (mem, got) = (mem.unwrap(), got.unwrap());
+        assert!(has(&mem, EICAR) && has(&got, EICAR), "{depth}");
+        assert!(got.iter().all(|m| m.1.is_none()), "{depth}");
+        assert_eq!(brief(&mem), brief(&got), "{depth}");
+        let (mem, got) = read_to_depth(&blob, depth as u32 - 1);
+        let (mem, got) = (mem.unwrap_err(), got.unwrap_err());
+        assert!(
+            mem.contains("multiparts nested in multiparts"),
+            "{depth}: {mem}"
+        );
+        assert_eq!(mem, got, "{depth}");
+    }
+
+    // In an attached message: counted for the message, not added to the ones
+    // around it.
+    let inner = String::from_utf8(nested(3)).unwrap();
+    let blob = mime(
+        "multipart/mixed; boundary=\"OUT\"",
+        &format!("--OUT\r\nContent-Type: message/rfc822\r\n\r\n{inner}\r\n--OUT--\r\n"),
+    );
+    let (mem, got) = read_to_depth(&blob, 3);
+    let (mem, got) = (mem.unwrap(), got.unwrap());
+    assert!(has(&mem, EICAR) && has(&got, EICAR));
+    assert_eq!(brief(&mem), brief(&got));
+    let (mem, got) = read_to_depth(&blob, 2);
+    assert!(mem.unwrap_err().contains("multiparts nested in multiparts"));
+    assert!(got.unwrap_err().contains("multiparts nested in multiparts"));
+
+    let alt = |i: usize| {
+        format!(
+            "--OUT\r\nContent-Type: multipart/alternative; boundary=\"A{i}\"\r\n\r\n\
+             --A{i}\r\nContent-Type: text/plain\r\n\r\n{}\r\n--A{i}\r\n\
+             Content-Type: text/plain\r\n\r\nsecond {i}\r\n--A{i}--\r\n",
+            "x".repeat(30_000)
+        )
+    };
+    let body = format!("{}{}{}--OUT--\r\n", alt(1), alt(2), alt(3));
+    let blob = mime("multipart/mixed; boundary=\"OUT\"", &body);
+    let (mem, got) = read_to_depth(&blob, 2);
+    assert_eq!(brief(&mem.unwrap()), brief(&got.unwrap()));
+    let (mem, got) = read_to_depth(&blob, 1);
+    assert!(mem.unwrap_err().contains("multiparts nested in multiparts"));
+    assert!(got.unwrap_err().contains("multiparts nested in multiparts"));
 }
 
 /// An attached message that holds a multipart with a folded boundary.
@@ -771,4 +1113,317 @@ fn a_boundary_folded_in_an_attached_message_is_read() {
     let got = in_memory(&mime("multipart/mixed; boundary=\"OUT\"", &body));
     assert!(has(&got, EICAR), "{:?}", brief(&got));
     assert!(got.iter().all(|m| m.1.is_none()), "{:?}", brief(&got));
+}
+
+/// An attached message with no empty line to end its headers before the next
+/// delimiter: the parser in memory reads its lines as header lines and drops
+/// those with no colon, and takes the headers of the part after it for its
+/// own. Both readers scan its lines, and what follows it, as they are: the
+/// members in memory are those by parts, the part after it named inside the
+/// attached message (the parser's own reading) and not after it.
+#[test]
+fn an_attached_message_with_no_end_to_its_headers_is_scanned_by_both_readers() {
+    let eicar = std::str::from_utf8(EICAR).unwrap();
+    let filler = "x".repeat(100_000);
+    let next = format!(
+        "\r\n--OUT\r\nContent-Type: application/octet-stream\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--OUT--\r\n",
+        b64(b"another attachment")
+    );
+    for (what, inner, ends) in [
+        (
+            "header, junk",
+            format!("Subject: x\r\njunk {eicar}\r\nmore"),
+            false,
+        ),
+        ("junk", format!("junk {eicar}\r\nmore"), false),
+        ("junk, header", format!("junk {eicar}\r\nSubject: x"), false),
+        ("LF only", format!("Subject: x\njunk {eicar}\nmore"), false),
+        ("header only", "Subject: x".to_string(), false),
+        // The empty line ends the headers: the junk is dropped by both.
+        (
+            "header, junk, blank",
+            format!("Subject: x\r\njunk\r\n\r\nbody {eicar}"),
+            true,
+        ),
+    ] {
+        for (tag, tail) in [("last", "\r\n--OUT--\r\n"), ("then a part", next.as_str())] {
+            let parts = format!(
+                "--OUT\r\nContent-Type: text/plain\r\n\r\n{filler}\r\n--OUT\r\n\
+                 Content-Type: message/rfc822\r\n\r\n{inner}{tail}"
+            );
+            let blob = mime("multipart/mixed; boundary=\"OUT\"", &parts);
+            let (mem, got) = (in_memory(&blob), reported(&blob));
+            let who = format!("{what}, {tag}");
+            assert_eq!(has(&mem, EICAR), inner.contains(eicar), "{who}");
+            assert_eq!(has(&got, EICAR), inner.contains(eicar), "{who}");
+            let trim = |d: &[u8]| d.trim_ascii_end().to_vec();
+            for m in &got {
+                assert!(
+                    mem.iter().any(|h| trim(&h.2) == trim(&m.2)),
+                    "{who}: by parts {:?} is not in memory {:?}",
+                    brief(&got),
+                    brief(&mem)
+                );
+            }
+            if tag == "last" || ends {
+                assert_read_alike(&who, &blob);
+            }
+        }
+    }
+
+    // In a message that is itself attached, a part after it taken in.
+    let level2 = format!(
+        "From: a@example.com\r\nContent-Type: multipart/mixed; boundary=\"IN\"\r\n\r\n\
+         --IN\r\nContent-Type: message/rfc822\r\n\r\nSubject: x\r\njunk {eicar}\r\n\
+         --IN\r\nContent-Type: text/plain\r\n\r\nafter\r\n--IN--\r\n"
+    );
+    let parts = format!(
+        "--OUT\r\nContent-Type: text/plain\r\n\r\n{filler}\r\n--OUT\r\n\
+         Content-Type: message/rfc822\r\n\r\n{level2}\r\n--OUT--\r\n"
+    );
+    let blob = mime("multipart/mixed; boundary=\"OUT\"", &parts);
+    let (mem, got) = (in_memory(&blob), reported(&blob));
+    assert!(has(&mem, EICAR) && has(&got, EICAR), "{:?}", brief(&mem));
+    for m in &got {
+        assert!(
+            mem.iter()
+                .any(|h| h.2.trim_ascii_end() == m.2.trim_ascii_end())
+        );
+    }
+}
+
+/// What a walk of `src` under a buffer limit of `cap` gives of each message of
+/// `blob` when the lines no part holds are asked for: the members that are
+/// those lines, as name and bytes, and the names of the others.
+fn lines_of(
+    src: &dyn exav_unpack::ByteSource,
+    cap: u64,
+    ask: bool,
+) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
+    let mut limits = Limits::default();
+    limits.max_buffer_bytes = cap;
+    let mut budget = Budget::new(limits);
+    budget.set_unheld_lines(ask);
+    let (mut lines, mut parts) = (Vec::new(), Vec::new());
+    exav_unpack::walk(Format::Email, src, &mut budget, &mut |meta, content, _| {
+        let mut data = Vec::new();
+        match content {
+            Some(Member::Stream(r)) => {
+                r.read_to_end(&mut data).unwrap();
+            }
+            Some(Member::Bytes(b)) => data = b,
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+        match meta.unheld_lines {
+            true => lines.push((meta.name.clone(), data)),
+            false => parts.push(meta.name.clone()),
+        }
+        None::<()>
+    })
+    .unwrap();
+    (lines, parts)
+}
+
+/// The members that are the lines of a message: name and bytes.
+type Lines = Vec<(String, Vec<u8>)>;
+
+/// [`lines_of`] for `blob` held in memory, and read part by part (`CAP`).
+fn lines_both(blob: &[u8]) -> (Lines, Lines) {
+    let cache = BlockCache::with_sizes(Cursor::new(blob.to_vec()), 4096, 64 * 1024).unwrap();
+    let by_parts = lines_of(&cache, CAP, true).0;
+    let in_memory = lines_of(&blob, u64::MAX, true).0;
+    (in_memory, by_parts)
+}
+
+/// The number of lines of `bytes`.
+fn breaks(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&c| c == b'\n').count()
+}
+
+/// A message of `body` in a multipart, followed by a filler that is longer than
+/// `CAP`, so that it is read part by part past it.
+fn big(headers: &str, body: &str, eol: &str) -> Vec<u8> {
+    let filler = "x".repeat(100_000);
+    format!(
+        "From: a@example.com{eol}{headers}{eol}{eol}{body}\
+         --OUT{eol}Content-Type: text/plain{eol}{eol}{filler}{eol}--OUT--{eol}epilogue{eol}"
+    )
+    .into_bytes()
+}
+
+/// The lines no part holds are the same read in memory and part by part, keep
+/// the line breaks of the message so that a line is numbered as in it, and
+/// together with the parts hold every line of the message once.
+#[test]
+fn the_lines_no_part_holds_are_the_same_in_both_readers_and_hold_each_line_once() {
+    let ct = "Content-Type: multipart/mixed; boundary=\"OUT\"";
+    let part = "--OUT\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\r\none\r\ntwo\r\n";
+    let nested = "--OUT\r\nContent-Type: multipart/alternative; boundary=\"IN\"\r\n\r\npre\r\n\
+                  --IN\r\nContent-Type: text/plain\r\n\r\nplain\r\n--IN\r\nContent-Type: text/html\r\n\r\n<b>html</b>\r\n--IN--\r\nmid\r\n";
+    let attached = "--OUT\r\nContent-Type: message/rfc822\r\n\r\nFrom: c@example.com\r\nSubject: inner\r\n\
+                    Content-Type: multipart/mixed; boundary=\"AT\"\r\n\r\nattached preamble\r\n--AT\r\n\
+                    Content-Type: text/plain\r\n\r\ninner body\r\n--AT--\r\nattached epilogue\r\n";
+    let mut shapes: Vec<(&str, Vec<u8>)> = vec![
+        ("crlf", big(ct, &format!("preamble\r\n{part}"), "\r\n")),
+        (
+            "lf",
+            big(ct, &format!("preamble\n{part}").replace("\r\n", "\n"), "\n"),
+        ),
+        ("nested", big(ct, nested, "\r\n")),
+        ("attached", big(ct, attached, "\r\n")),
+        ("no preamble", big(ct, part, "\r\n")),
+    ];
+    // The boundary is folded next to its `=`: the parser reads the message
+    // again with the fold removed, and what it gives is in the bytes of that.
+    shapes.push((
+        "folded boundary",
+        big(
+            "Content-Type: multipart/mixed; boundary=\r\n \"OUT\"",
+            part,
+            "\r\n",
+        ),
+    ));
+    shapes.push((
+        "folded boundary, twice",
+        big(
+            "Content-Type: multipart/mixed;\r\n boundary=\r\n \"OUT\"",
+            "preamble\r\n--OUT\r\nContent-Type: text/plain; name=\r\n \"x\"\r\n\r\none\r\n",
+            "\r\n",
+        ),
+    ));
+    // The last delimiter is not the closing one, and none is the boundary's.
+    let filler = "x".repeat(100_000);
+    shapes.push((
+        "not closed",
+        mime(
+            "multipart/mixed; boundary=\"OUT\"",
+            &format!(
+                "--OUT\r\nContent-Type: text/plain\r\n\r\n{filler}\r\n--OUT\r\n\
+                 Content-Type: text/plain\r\n\r\nlast\r\n"
+            ),
+        ),
+    ));
+    shapes.push((
+        "no delimiter",
+        mime(
+            "multipart/mixed; boundary=\"NONE\"",
+            &format!("no delimiter\r\nin the body\r\n{filler}\r\n"),
+        ),
+    ));
+    for (what, blob) in shapes {
+        assert!(blob.len() as u64 > CAP, "{what}");
+        let (mem, parts) = lines_both(&blob);
+        assert_eq!(mem, parts, "{what}: in memory and by parts");
+        assert_eq!(mem[0].0, "headers", "{what}");
+        // The first is the message as it lies: its line breaks all stay.
+        assert_eq!(breaks(&mem[0].1), breaks(&blob), "{what}");
+        // Every non-blank line is in the lines of a message or in a part.
+        let held = in_memory(&blob).into_iter().map(|m| m.2);
+        let found = mem.into_iter().map(|m| m.1).chain(held);
+        let mut have: Vec<Vec<u8>> = found
+            .flat_map(|bytes| {
+                bytes
+                    .split(|&c| c == b'\n')
+                    .map(|l| l.trim_ascii_end().to_vec())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut want: Vec<Vec<u8>> = blob
+            .split(|&c| c == b'\n')
+            .map(|l| l.trim_ascii_end().to_vec())
+            .filter(|l| !l.is_empty())
+            .collect();
+        have.sort();
+        want.sort();
+        assert!(
+            have == want,
+            "{what}: {} lines found, {} in the message",
+            have.len(),
+            want.len()
+        );
+    }
+}
+
+/// A mailbox: each message has its own lines, from the line that starts it.
+/// The one within the buffer limit and the one past it are given the same.
+#[test]
+fn a_message_of_a_mailbox_has_the_line_that_starts_it_in_its_lines() {
+    let small = "From a@x Mon Jan  1 00:00:00 2024\nFrom: a@x\nSubject: one\n\nbody\n\n";
+    let large = format!(
+        "From b@y Mon Jan  1 00:00:01 2024\nFrom: b@y\nSubject: two\n\n{}\n",
+        "x".repeat(100_000)
+    );
+    let blob = format!("{small}{large}").into_bytes();
+    let cache = BlockCache::with_sizes(Cursor::new(blob.clone()), 4096, 64 * 1024).unwrap();
+    let (lines, parts) = lines_of(&cache, CAP, true);
+    assert_eq!(parts, ["mbox-0/email-part-0", "mbox-1/email-part-0"]);
+    let names: Vec<_> = lines.iter().map(|l| l.0.as_str()).collect();
+    assert_eq!(names, ["mbox-0/headers", "mbox-1/headers"]);
+    // `body` is held, and the break after it stays: the empty line is line 6.
+    assert_eq!(
+        lines[0].1,
+        b"From a@x Mon Jan  1 00:00:00 2024\nFrom: a@x\nSubject: one\n\n\n\n"
+    );
+    assert_eq!(
+        lines[1].1,
+        b"From b@y Mon Jan  1 00:00:01 2024\nFrom: b@y\nSubject: two\n\n\n"
+    );
+    // Held in memory, the same.
+    assert_eq!(lines_of(&blob.as_slice(), u64::MAX, true).0, lines);
+}
+
+/// A message attached to a message has lines of its own, numbered from its
+/// first line, and the message it is attached to does not have them.
+#[test]
+fn a_message_attached_to_a_message_has_its_own_lines() {
+    let filler = "x".repeat(100_000);
+    let parts = format!(
+        "--OUT\r\nContent-Type: message/rfc822\r\n\r\nFrom: c@example.com\r\nSubject: inner\r\n\r\n\
+         attached\r\n--OUT\r\nContent-Type: text/plain\r\n\r\n{filler}\r\n--OUT--\r\n"
+    );
+    let blob = mime("multipart/mixed; boundary=\"OUT\"", &parts);
+    let (mem, by_parts) = lines_both(&blob);
+    assert_eq!(mem, by_parts);
+    let names: Vec<_> = mem.iter().map(|l| l.0.as_str()).collect();
+    assert_eq!(names, ["headers", "email-part-1/headers"]);
+    assert_eq!(mem[1].1, b"From: c@example.com\r\nSubject: inner\r\n\r\n");
+    let outer = String::from_utf8_lossy(&mem[0].1);
+    assert!(!outer.contains("Subject: inner"), "{outer}");
+    assert!(outer.contains("Content-Type: message/rfc822"), "{outer}");
+    // Encoded, it is the bytes it decodes to that the lines are of, in memory.
+    let inner = "From: c@example.com\r\nSubject: inner\r\n\r\nattached";
+    let parts = format!(
+        "--OUT\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--OUT--\r\n",
+        b64(inner.as_bytes())
+    );
+    let blob = mime("multipart/mixed; boundary=\"OUT\"", &parts);
+    let lines = lines_of(&blob.as_slice(), u64::MAX, true).0;
+    let names: Vec<_> = lines.iter().map(|l| l.0.as_str()).collect();
+    assert_eq!(names, ["headers", "email-part-1/headers"]);
+    assert_eq!(lines[1].1, b"From: c@example.com\r\nSubject: inner\r\n\r\n");
+}
+
+/// Nothing is given unless it is asked for, and what is given besides the
+/// lines is the same.
+#[test]
+fn the_lines_no_part_holds_are_given_only_when_asked_for() {
+    let blob = big(
+        "Content-Type: multipart/mixed; boundary=\"OUT\"",
+        "--OUT\r\nContent-Type: text/plain\r\n\r\none\r\n",
+        "\r\n",
+    );
+    let cache = BlockCache::with_sizes(Cursor::new(blob.clone()), 4096, 64 * 1024).unwrap();
+    for (what, src, cap) in [
+        ("by parts", &cache as &dyn exav_unpack::ByteSource, CAP),
+        ("in memory", &blob.as_slice(), u64::MAX),
+    ] {
+        let (asked, with) = lines_of(src, cap, true);
+        let (unasked, without) = lines_of(src, cap, false);
+        assert!(unasked.is_empty(), "{what}");
+        assert_eq!(asked.len(), 1, "{what}");
+        assert_eq!(with, without, "{what}");
+    }
 }

@@ -64,20 +64,41 @@ pub(super) fn parse_archive(data: &[u8], passwords: &[String]) -> Result<Archive
         &data,
         passwords,
         &crate::kdf::Kdf::default(),
-        crate::Limits::default().max_buffer_bytes,
+        &mut crate::Budget::new(crate::Limits::default()),
     )
 }
 
+/// Where the 7z archive that `src` starts with ends, counted from its start:
+/// after its header, which its signature header places. `None` when it is not
+/// within `src`.
+pub(crate) fn archive_len(src: &dyn crate::source::ByteSource) -> Option<u64> {
+    let head = src.window(0, 32);
+    let data: &[u8] = &head;
+    if data.len() < 32 || data[0..6] != SIGNATURE {
+        return None;
+    }
+    let offset = u64::from_le_bytes(data[12..20].try_into().ok()?);
+    let size = u64::from_le_bytes(data[20..28].try_into().ok()?);
+    let end = SIGNATURE_HEADER_SIZE
+        .checked_add(offset)?
+        .checked_add(size)?;
+    (end <= src.len() as u64).then_some(end)
+}
+
 /// The archive's structure, its encrypted header opened with the first of
-/// `passwords` that does it; the derivations count against `kdf`, the scan's.
+/// `passwords` that does it (one whose header has the folder's CRC before one
+/// that only parses); the derivations count against `kdf`, the scan's.
 /// Only the signature header, the header and the packed header are read from
-/// `src`, and the header is held up to `max_buffer` bytes.
+/// `src`, and the header is held up to `max_buffer_bytes` of `budget`'s
+/// limits. What an encoded header decodes to is charged to the scan as it is
+/// decoded, whichever password it is decoded with.
 pub(super) fn parse_archive_with(
     src: &dyn crate::source::ByteSource,
     passwords: &[String],
     kdf: &crate::kdf::Kdf,
-    max_buffer: u64,
+    budget: &mut crate::Budget,
 ) -> Result<Archive, LimitHit> {
+    let max_buffer = budget.limits.max_buffer_bytes;
     let head = src.window(0, 32);
     let data: &[u8] = &head;
     if data.len() < 32 {
@@ -143,7 +164,7 @@ pub(super) fn parse_archive_with(
 
     let streams_data = match first_nid {
         NID_ENCODED_HEADER => {
-            let mut streams_info = parse_streams_info(&mut nr)?;
+            let streams_info = parse_streams_info(&mut nr)?;
             let uses_aes = streams_info
                 .blocks
                 .first()
@@ -154,25 +175,15 @@ pub(super) fn parse_archive_with(
                 })
                 .unwrap_or(false);
             if uses_aes && !passwords.is_empty() {
-                // Encrypted header (`-mhe=on`): try each candidate password; the
-                // correct one yields bytes that parse as a valid 7z header.
-                let mut decoded = None;
-                for pw in passwords {
-                    let pass = crate::kdf::Pass { word: pw, kdf };
-                    if let Ok(bytes) = decompress_encoded_header(src, &mut streams_info, Some(pass))
-                        && parse_header(&bytes).is_ok()
-                    {
-                        decoded = Some(bytes);
-                        break;
-                    }
-                }
-                decoded.ok_or_else(|| {
-                    LimitHit::corrupt("7z: encrypted header (no password matched)".into())
+                // Encrypted header (`-mhe=on`).
+                open_header(passwords, streams_info.blocks.first(), |word| {
+                    let pass = crate::kdf::Pass { word, kdf };
+                    decompress_encoded_header(src, &streams_info, Some(pass), budget)
                 })?
             } else {
                 // No password (or no AES): a `-mhe` header without a password
                 // surfaces as unsupported via the AES coder, never a silent clean.
-                decompress_encoded_header(src, &mut streams_info, None)?
+                decompress_encoded_header(src, &streams_info, None, budget)?
             }
         }
         NID_HEADER => nh.to_vec(),
@@ -199,6 +210,18 @@ struct SubStreamsInfo {
     unpack_sizes: Vec<u64>,
     has_crc: Vec<bool>,
     crcs: Vec<u32>,
+}
+
+impl SubStreamsInfo {
+    /// One sub-stream for each of `blocks`, as an archive that has no
+    /// sub-streams info means: the size and the CRC of the folder.
+    fn of_folders(blocks: &[Block]) -> Self {
+        SubStreamsInfo {
+            unpack_sizes: blocks.iter().map(folder_out_size).collect(),
+            has_crc: blocks.iter().map(|b| b.has_crc).collect(),
+            crcs: blocks.iter().map(|b| b.crc).collect(),
+        }
+    }
 }
 
 fn parse_streams_info(r: &mut SevenZReader) -> Result<StreamsInfo, LimitHit> {
@@ -246,11 +269,15 @@ fn parse_streams_info(r: &mut SevenZReader) -> Result<StreamsInfo, LimitHit> {
         }
     }
 
+    // With no sub-streams info each folder is one sub-stream, of the folder's
+    // size and with its CRC.
+    let sub_streams_info = sub_streams_info.unwrap_or_else(|| SubStreamsInfo::of_folders(&blocks));
+
     Ok(StreamsInfo {
         pack_pos,
         pack_sizes,
         blocks,
-        sub_streams_info,
+        sub_streams_info: Some(sub_streams_info),
     })
 }
 
@@ -483,6 +510,8 @@ fn parse_sub_streams_info(
 
     // Read NID_SIZE: N-1 sizes per block (last is derived)
     let mut next_unpack_stream = 0usize;
+    // The first sub-stream of each folder of several that has no sizes.
+    let mut whole_folders: Vec<usize> = Vec::new();
     if nid == NID_SIZE {
         for block in blocks.iter() {
             if block.num_unpack_sub_streams == 0 {
@@ -508,12 +537,20 @@ fn parse_sub_streams_info(
         }
         nid = r.read_nid()?;
     } else {
-        // No NID_SIZE: each block has 1 sub-stream, size = folder output size.
+        // No NID_SIZE: a folder of one sub-stream gives it the folder's size, a
+        // folder of none has no size to give, and one of several cannot say
+        // where they end. 7-Zip refuses it; what the folder decodes to is
+        // scanned: the first of its files has it whole, with no checksum (the
+        // digests are of the sub-streams), and the others have nothing.
         for block in blocks.iter() {
-            if next_unpack_stream < unpack_sizes.len() {
+            let n = block.num_unpack_sub_streams;
+            if n > 0 && next_unpack_stream < unpack_sizes.len() {
                 unpack_sizes[next_unpack_stream] = folder_out_size(block);
             }
-            next_unpack_stream += 1;
+            if n > 1 {
+                whole_folders.push(next_unpack_stream);
+            }
+            next_unpack_stream += n;
         }
     }
 
@@ -568,6 +605,12 @@ fn parse_sub_streams_info(
         return Err(LimitHit::corrupt(format!(
             "7z: expected NID_END in sub-streams info, got {nid:#04x}"
         )));
+    }
+
+    for first in whole_folders {
+        if let Some(has) = has_crc.get_mut(first) {
+            *has = false;
+        }
     }
 
     Ok(SubStreamsInfo {
@@ -758,20 +801,23 @@ fn calculate_stream_map(blocks: &[Block], files: &[FileEntry], pack_sizes: &[u64
     let mut sub_stream_in_block = 0usize;
 
     for (file_idx, file) in files.iter().enumerate() {
-        if file.has_stream {
-            if current_block < num_blocks {
-                if sub_stream_in_block == 0 {
-                    block_first_file[current_block] = file_idx;
-                }
-                file_block[file_idx] = Some(current_block);
-                sub_stream_in_block += 1;
-                if sub_stream_in_block >= blocks[current_block].num_unpack_sub_streams {
-                    current_block += 1;
-                    sub_stream_in_block = 0;
-                }
+        if !file.has_stream {
+            continue;
+        }
+        // A folder with no sub-stream holds no file.
+        while current_block < num_blocks && blocks[current_block].num_unpack_sub_streams == 0 {
+            current_block += 1;
+        }
+        if current_block < num_blocks {
+            if sub_stream_in_block == 0 {
+                block_first_file[current_block] = file_idx;
             }
-        } else {
-            file_block[file_idx] = None;
+            file_block[file_idx] = Some(current_block);
+            sub_stream_in_block += 1;
+            if sub_stream_in_block >= blocks[current_block].num_unpack_sub_streams {
+                current_block += 1;
+                sub_stream_in_block = 0;
+            }
         }
     }
 
@@ -785,10 +831,51 @@ fn calculate_stream_map(blocks: &[Block], files: &[FileEntry], pack_sizes: &[u64
 
 // ─── Decompress encoded header ─────────────────────────────────────────────
 
+/// The header of an encrypted archive, as `decode` gives it for each of the
+/// candidate `passwords`: the correct one yields bytes that parse as a 7z
+/// header. A wrong one can parse too, so when `folder` (the folder of the
+/// encoded header) has a CRC, the first candidate whose header has it wins
+/// over the first that merely parses, which is the choice when none does. The
+/// CRC only chooses among passwords.
+fn open_header(
+    passwords: &[String],
+    folder: Option<&Block>,
+    mut decode: impl FnMut(&str) -> Result<Vec<u8>, LimitHit>,
+) -> Result<Vec<u8>, LimitHit> {
+    let mut first_parsed = None;
+    for pw in passwords {
+        match decode(pw) {
+            Ok(bytes) if parse_header(&bytes).is_ok() => {
+                if !folder.is_some_and(|b| refuses_folder_crc(b, &bytes)) {
+                    return Ok(bytes);
+                }
+                first_parsed.get_or_insert(bytes);
+            }
+            // The scan limit ends the search, as it ends any read.
+            Err(hit) if hit.kind == crate::LimitKind::MaxScanSize => return Err(hit),
+            _ => {}
+        }
+    }
+    first_parsed
+        .ok_or_else(|| LimitHit::corrupt("7z: encrypted header (no password matched)".into()))
+}
+
+/// Whether `block` (the folder of an encoded header) declares a CRC that
+/// `decoded`, what the folder decoded to, does not have. An AES coder alone
+/// leaves padding after the header, which the folder's size cuts off.
+fn refuses_folder_crc(block: &Block, decoded: &[u8]) -> bool {
+    block.has_crc
+        && !usize::try_from(folder_out_size(block))
+            .ok()
+            .and_then(|n| decoded.get(..n))
+            .is_some_and(|header| crc32fast::hash(header) == block.crc)
+}
+
 fn decompress_encoded_header(
     src: &dyn crate::source::ByteSource,
-    streams_info: &mut StreamsInfo,
+    streams_info: &StreamsInfo,
     password: Option<crate::kdf::Pass<'_>>,
+    budget: &mut crate::Budget,
 ) -> Result<Vec<u8>, LimitHit> {
     if streams_info.blocks.is_empty() {
         return Err(LimitHit::corrupt("7z: encoded header has no blocks".into()));
@@ -834,10 +921,9 @@ fn decompress_encoded_header(
         .copied()
         .fold(0u64, u64::saturating_add);
 
-    // The 7z parser threads no `Budget`, so the encoded header/TOC is bounded by
-    // the *default* global peak-buffer limit. A header is metadata (not the
-    // operator's tuning surface), and it must be buffered whole for random-access
-    // parsing, so a fixed default ceiling is the right bound here.
+    // The encoded header is held whole for random-access parsing and bounded by
+    // the *default* peak-buffer limit: a header is metadata, not the operator's
+    // tuning surface. What it decodes to is charged to the scan as it goes.
     let max_buffer = crate::Limits::default().max_buffer_bytes;
     // Its decoder may hold what it is given, so what it is given is bounded
     // too, not by the archive's size.
@@ -853,8 +939,13 @@ fn decompress_encoded_header(
     let mut current =
         super::entry::decode_block_reader(block, pack_data, total_unpack, password, max_buffer)?;
 
-    let (buf, truncated) = crate::bounded_read(&mut current, max_buffer)
-        .map_err(|e| LimitHit::corrupt(format!("7z: decompress header: {e}")))?;
+    let mut charged = crate::stream::Charging::new(&mut current, budget);
+    let read = crate::bounded_read(&mut charged, max_buffer);
+    if let Some(hit) = charged.take_hit() {
+        return Err(hit);
+    }
+    let (buf, truncated) =
+        read.map_err(|e| LimitHit::corrupt(format!("7z: decompress header: {e}")))?;
     if truncated {
         return Err(LimitHit::new("7z encoded header exceeds max-buffer".into()));
     }
@@ -1002,6 +1093,38 @@ pub(super) fn ordered_coder_iter(block: &Block) -> Vec<usize> {
 mod tests {
     use super::*;
 
+    /// What an encoded header decodes to is charged to the scan as it is
+    /// decoded: a header of some 13 KB packed that decodes to over a MB is that
+    /// much of the scan, and ends it as the limit where the scan has less.
+    #[test]
+    fn an_encoded_header_is_charged_as_it_is_decoded() {
+        let blob = super::super::archive_of_empty_files(30_000);
+        assert!(blob.len() < 20_000, "{} bytes of archive", blob.len());
+        let open = |max: u64| {
+            let mut budget = crate::Budget::new(crate::Limits {
+                max_scanned_bytes: max,
+                scanned_bytes_flag: "--flag",
+                ..crate::Limits::default()
+            });
+            let end = parse_archive_with(
+                &blob.as_slice(),
+                &[],
+                &crate::kdf::Kdf::default(),
+                &mut budget,
+            );
+            (end, budget.scanned.get())
+        };
+        let (end, charged) = open(u64::MAX);
+        assert_eq!(end.expect("the archive opens").files.len(), 30_000);
+        assert!(charged > 30_000 * 20, "{charged}");
+        let (end, charged_under) = open(charged / 4);
+        let hit = end.err().expect("the header is more than the scan has");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+        // Stopped as it crossed the limit, not after the header was decoded.
+        assert!(charged_under < charged / 2, "{charged_under} of {charged}");
+    }
+
     /// The signature header and the header it points to.
     fn archive_of(header: &[u8]) -> Vec<u8> {
         let mut d = vec![b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4, 0, 0, 0, 0];
@@ -1046,6 +1169,116 @@ mod tests {
         let a = parse_archive(&archive_of(&header), &[]).unwrap();
         assert_eq!(a.files.len(), 1);
         assert_eq!(a.files[0].name, "a");
+    }
+
+    /// A header of one empty file, `name`.
+    fn header_of_file(name: u8) -> Vec<u8> {
+        vec![
+            0x01, 0x05, 0x01, 0x0E, 0x01, 0x80, 0x0F, 0x01, 0x80, 0x11, 0x05, 0x00, name, 0, 0, 0,
+            0x00, 0x00,
+        ]
+    }
+
+    /// The folder of an encoded header that decodes to `header`.
+    fn folder_of(header: &[u8]) -> Block {
+        Block {
+            coders: Vec::new(),
+            bind_pairs: Vec::new(),
+            packed_streams: Vec::new(),
+            unpack_sizes: vec![header.len() as u64],
+            num_unpack_sub_streams: 1,
+            has_crc: true,
+            crc: crc32fast::hash(header),
+        }
+    }
+
+    /// Two passwords open headers that parse, the first the wrong one (here
+    /// the file is named `a`, not `b`): the folder's CRC picks the second, the
+    /// padding after the header (an AES coder alone leaves it) cut off, and the
+    /// passwords after it are not tried.
+    #[test]
+    fn a_header_with_the_folders_crc_is_preferred_to_the_first_that_parses() {
+        let right = header_of_file(b'b');
+        let folder = folder_of(&right);
+        let mut padded = right.clone();
+        padded.extend([0u8; 6]);
+        let words = ["one", "two", "three"].map(String::from);
+        let mut tried = Vec::new();
+        let opened = open_header(&words, Some(&folder), |word| {
+            tried.push(word.to_string());
+            Ok(if word == "one" {
+                header_of_file(b'a')
+            } else {
+                padded.clone()
+            })
+        })
+        .expect("a password opens it");
+        assert_eq!(opened, padded);
+        assert_eq!(tried, ["one", "two"]);
+    }
+
+    /// With no header that has the CRC, the first that parses is kept, with
+    /// nothing said, and every password was tried; so it is when the folder
+    /// has no CRC, and then the others are not tried.
+    #[test]
+    fn with_no_crc_match_the_first_header_that_parses_is_kept() {
+        let words = ["one", "two", "three"].map(String::from);
+        let decode = |word: &str| match word {
+            "one" => Ok(header_of_file(b'a')),
+            "two" => Ok(vec![0xFF; 20]),
+            _ => Ok(header_of_file(b'b')),
+        };
+        let folder = folder_of(&header_of_file(b'c'));
+        let mut tried = 0;
+        let opened = open_header(&words, Some(&folder), |w| {
+            tried += 1;
+            decode(w)
+        })
+        .expect("one parses");
+        assert_eq!(opened, header_of_file(b'a'));
+        assert_eq!(tried, 3);
+
+        let without = Block {
+            has_crc: false,
+            ..folder
+        };
+        let mut tried = 0;
+        let opened = open_header(&words, Some(&without), |w| {
+            tried += 1;
+            decode(w)
+        })
+        .expect("one parses");
+        assert_eq!(opened, header_of_file(b'a'));
+        assert_eq!(tried, 1);
+    }
+
+    /// The CRC of a real 7-Zip archive's encrypted header is the one compared:
+    /// the header its password opens has it, and a changed byte does not.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn the_folder_of_a_real_encrypted_header_has_the_crc_of_what_it_decodes_to() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/7z/eicar_mhe.7z");
+        let data = std::fs::read(&path).expect("the fixture");
+        let offset = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
+        let size = u64::from_le_bytes(data[20..28].try_into().unwrap()) as usize;
+        let mut r = SevenZReader::new(&data[32 + offset..32 + offset + size]);
+        assert_eq!(r.read_nid().unwrap(), NID_ENCODED_HEADER);
+        let streams = parse_streams_info(&mut r).unwrap();
+        let folder = &streams.blocks[0];
+        assert!(folder.has_crc);
+        let kdf = crate::kdf::Kdf::default();
+        let mut budget = crate::Budget::new(crate::Limits::default());
+        let pass = crate::kdf::Pass {
+            word: "secret",
+            kdf: &kdf,
+        };
+        let mut header =
+            decompress_encoded_header(&data.as_slice(), &streams, Some(pass), &mut budget)
+                .expect("the password opens it");
+        assert!(!refuses_folder_crc(folder, &header));
+        header[0] ^= 1;
+        assert!(refuses_folder_crc(folder, &header));
     }
 
     #[test]
@@ -1157,16 +1390,18 @@ mod tests {
         data.extend_from_slice(&packed);
         data.extend_from_slice(&body);
 
-        let mut budget = crate::Budget::new(crate::Limits::default());
-        let start = std::time::Instant::now();
+        // What is decoded or skipped to reach a member counts against the scan
+        // limit, set to four times the folder: a pass per member would be
+        // 50,000 times it.
+        let mut budget = crate::Budget::new(crate::Limits {
+            max_scanned_bytes: 4 * packed.len() as u64,
+            ..crate::Limits::default()
+        });
         let got = crate::extract(crate::Format::SevenZip, &data.as_slice(), &mut budget).unwrap();
-        let took = start.elapsed();
         assert_eq!(got.len(), n as usize);
         assert!(got.iter().all(|e| e.unsupported.is_none()));
         assert_eq!(got[12_345].data, 12_345u32.to_le_bytes());
         assert_eq!(got[98_999].data, 98_999u32.to_le_bytes());
-        // About 70 ms; the pass per member took several seconds.
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     /// A folder of a hundred thousand Copy coders chained end to end is refused
@@ -1312,6 +1547,221 @@ mod tests {
             0x00, // NID_END (streams info)
         ]);
         extract_no_panic(&wrap_archive(&body));
+    }
+
+    /// A 7z archive of `folders`, each stored (the Copy coder), and `files` that
+    /// each have a stream, named. `substreams` is the sizes of the sub-streams of
+    /// each folder, and whether the archive writes the sizes (7-Zip writes them
+    /// only for a folder of more than one); `None` is an archive with no
+    /// sub-streams info.
+    fn stored(folders: &[&[u8]], substreams: Option<(&[&[u64]], bool)>, files: &[&str]) -> Vec<u8> {
+        stored_with_digests(folders, substreams, files, &[])
+    }
+
+    /// [`stored`], the sub-streams info followed by these CRC-32s, one for each
+    /// sub-stream, when there are any.
+    fn stored_with_digests(
+        folders: &[&[u8]],
+        substreams: Option<(&[&[u64]], bool)>,
+        files: &[&str],
+        digests: &[u32],
+    ) -> Vec<u8> {
+        let packed: Vec<u8> = folders.concat();
+        let sizes_of = |f: &[u8]| num(f.len() as u64);
+        let mut body = vec![0x01, 0x04, 0x06, 0x00];
+        body.extend(num(folders.len() as u64));
+        body.push(0x09);
+        body.extend(folders.iter().flat_map(|f| sizes_of(f)));
+        body.extend_from_slice(&[0x00, 0x07, 0x0B]);
+        body.extend(num(folders.len() as u64));
+        body.push(0x00);
+        for _ in folders {
+            body.extend_from_slice(&[0x01, 0x01, 0x00]);
+        }
+        body.push(0x0C);
+        body.extend(folders.iter().flat_map(|f| sizes_of(f)));
+        body.push(0x00);
+        if let Some((counts, sizes)) = substreams {
+            body.extend_from_slice(&[0x08, 0x0D]);
+            body.extend(counts.iter().flat_map(|c| num(c.len() as u64)));
+            let all_but_last: Vec<u8> = counts
+                .iter()
+                .flat_map(|c| c.iter().take(c.len().saturating_sub(1)))
+                .flat_map(|&n| num(n))
+                .collect();
+            if sizes && !all_but_last.is_empty() {
+                body.push(0x09);
+                body.extend(all_but_last);
+            }
+            if !digests.is_empty() {
+                // NID_CRC, every digest defined.
+                body.extend_from_slice(&[0x0A, 0x01]);
+                body.extend(digests.iter().flat_map(|d| d.to_le_bytes()));
+            }
+            body.push(0x00);
+        }
+        body.extend_from_slice(&[0x00, 0x05]);
+        body.extend(num(files.len() as u64));
+        let names: Vec<u8> = files
+            .iter()
+            .flat_map(|n| n.encode_utf16().chain([0]).flat_map(u16::to_le_bytes))
+            .collect();
+        body.push(0x11);
+        body.extend(num(1 + names.len() as u64));
+        body.push(0x00);
+        body.extend(names);
+        body.extend_from_slice(&[0x00, 0x00]);
+        let mut data = wrap_archive(&body);
+        data[12..20].copy_from_slice(&(packed.len() as u64).to_le_bytes());
+        data.splice(32..32, packed);
+        data
+    }
+
+    /// The files of `data`: name, bytes and what is said of them.
+    fn files_of(data: &[u8]) -> Vec<(String, Vec<u8>, Option<&'static str>)> {
+        let mut budget = crate::Budget::new(crate::Limits::default());
+        crate::extract(crate::Format::SevenZip, &data, &mut budget)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.data, e.unsupported))
+            .collect()
+    }
+
+    const A: &[u8] = b"AAAA-file-a";
+    const B: &[u8] = b"BBBB-file-b";
+    const C: &[u8] = b"CCCC-file-c";
+    const HIDDEN: &[u8] = b"HIDDEN-FOLDER";
+
+    /// With no sub-streams info each folder is one file, of its size: 7-Zip
+    /// lists and extracts them so.
+    #[test]
+    fn an_archive_with_no_sub_streams_info_has_a_file_for_each_folder() {
+        let data = stored(&[A, B], None, &["a.txt", "b.txt"]);
+        let got = files_of(&data);
+        let got: Vec<_> = got
+            .iter()
+            .map(|g| (g.0.as_str(), g.1.as_slice(), g.2))
+            .collect();
+        assert_eq!(got, [("a.txt", A, None), ("b.txt", B, None)]);
+    }
+
+    /// A folder with no sub-stream holds no file: the file after it is the
+    /// next folder's, with or without sizes in the archive.
+    #[test]
+    fn a_folder_with_no_sub_stream_holds_no_file() {
+        let data = stored(
+            &[A, HIDDEN, C],
+            Some((&[&[11], &[], &[11]], false)),
+            &["a.txt", "c.txt"],
+        );
+        let got = files_of(&data);
+        let got: Vec<_> = got
+            .iter()
+            .map(|g| (g.0.as_str(), g.1.as_slice(), g.2))
+            .collect();
+        assert_eq!(got, [("a.txt", A, None), ("c.txt", C, None)]);
+        let ab = [A, B].concat();
+        let data = stored(
+            &[&ab, HIDDEN, C],
+            Some((&[&[11, 11], &[], &[11]], true)),
+            &["a.txt", "b.txt", "c.txt"],
+        );
+        let got = files_of(&data);
+        let got: Vec<_> = got
+            .iter()
+            .map(|g| (g.0.as_str(), g.1.as_slice(), g.2))
+            .collect();
+        assert_eq!(
+            got,
+            [("a.txt", A, None), ("b.txt", B, None), ("c.txt", C, None)]
+        );
+    }
+
+    /// A file that has a stream and no folder has no bytes to scan: 7-Zip opens
+    /// no such archive at all, and writes nothing of it. The file is left out,
+    /// the one before it read, and nothing is reported.
+    #[test]
+    fn a_file_with_a_stream_and_no_folder_has_nothing_to_scan() {
+        let data = stored(&[A], Some((&[&[11]], false)), &["a.txt", "b.txt"]);
+        let got = files_of(&data);
+        assert_eq!(got, [("a.txt".to_string(), A.to_vec(), None)]);
+    }
+
+    /// Several sub-streams in a folder and no sizes to tell where they end:
+    /// 7-Zip refuses the archive, and exav scans what the folder decodes to.
+    /// The first of its files has all of it, the others nothing, and the
+    /// folder after it keeps its own file.
+    #[test]
+    fn a_folder_of_several_sub_streams_with_no_sizes_is_read_whole_as_its_first_file() {
+        let ab = [A, B].concat();
+        let data = stored(
+            &[&ab, C],
+            Some((&[&[11, 11], &[11]], false)),
+            &["a.txt", "b.txt", "c.txt"],
+        );
+        assert!(parse_archive(&data, &[]).is_ok());
+        let got = files_of(&data);
+        assert_eq!(
+            got,
+            [
+                ("a.txt".to_string(), ab, None),
+                ("c.txt".to_string(), C.to_vec(), None)
+            ]
+        );
+    }
+
+    /// The CRC-32s of a folder of several sub-streams with no sizes are of the
+    /// sub-streams, which the first file does not hold: it has none, where the
+    /// file of the folder after it has its own.
+    #[test]
+    fn the_first_file_of_a_folder_read_whole_has_no_crc() {
+        let ab = [A, B].concat();
+        let data = stored_with_digests(
+            &[&ab, C],
+            Some((&[&[11, 11], &[11]], false)),
+            &["a.txt", "b.txt", "c.txt"],
+            &[0x1111_1111, 0x2222_2222, 0x3333_3333],
+        );
+        let archive = parse_archive(&data, &[]).unwrap();
+        assert!(!archive.files[0].has_crc);
+        assert!(archive.files[2].has_crc);
+        assert_eq!(archive.files[2].crc, 0x3333_3333);
+    }
+
+    /// A folder of one LZMA coder with a dictionary of 128 MiB for 200 MiB of
+    /// output is a limit reached under an object limit of 64 KiB: it is over
+    /// that and over 64 MiB. Nothing is allocated for it.
+    #[test]
+    fn a_dictionary_over_64_mib_and_the_object_limit_is_a_limit() {
+        let packed = [0u8; 16];
+        let mut body = vec![0x01, 0x04, 0x06, 0x00, 0x01, 0x09];
+        body.extend(num(packed.len() as u64));
+        body.extend_from_slice(&[0x00, 0x07, 0x0B, 0x01, 0x00, 0x01]);
+        // One coder: LZMA (030101), with its 5 bytes of properties.
+        body.extend_from_slice(&[0x23, 0x03, 0x01, 0x01, 0x05, 0x5D]);
+        body.extend_from_slice(&(128u32 << 20).to_le_bytes());
+        body.push(0x0C);
+        body.extend(num(200 << 20));
+        body.extend_from_slice(&[0x00, 0x00, 0x05, 0x01, 0x11]);
+        body.extend(num(1 + 2 * 2));
+        body.extend_from_slice(&[0x00, b'a', 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let mut data = wrap_archive(&body);
+        data[12..20].copy_from_slice(&(packed.len() as u64).to_le_bytes());
+        data.splice(32..32, packed);
+
+        let limits = crate::Limits {
+            max_buffer_bytes: 64 * 1024,
+            ..crate::Limits::default()
+        };
+        let hit = crate::walk(
+            crate::Format::SevenZip,
+            &data.as_slice(),
+            &mut crate::Budget::new(limits),
+            &mut |_, _, _| None::<()>,
+        )
+        .expect_err("a limit");
+        assert!(!hit.is_corrupt(), "{}", hit.reason);
+        assert!(hit.reason.contains("64 MiB"), "{}", hit.reason);
     }
 
     /// Encoded header with an LZMA coder whose (short) properties byte is >= 32:

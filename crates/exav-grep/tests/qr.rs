@@ -121,6 +121,63 @@ fn the_codes_read_in_an_image_are_a_setting() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
+/// An icon file of two images, both the PNG of the fixture.
+fn icon_of_two() -> Vec<u8> {
+    let side = |at: usize| {
+        let n = u32::from_be_bytes(PNG[at..at + 4].try_into().unwrap());
+        if n >= 256 { 0 } else { n as u8 }
+    };
+    let mut out = vec![0, 0, 1, 0, 2, 0];
+    for k in 0..2 {
+        out.extend([side(16), side(20), 0, 0, 1, 0, 32, 0]);
+        out.extend((PNG.len() as u32).to_le_bytes());
+        out.extend(((6 + 32 + k * PNG.len()) as u32).to_le_bytes());
+    }
+    out.extend(PNG);
+    out.extend(PNG);
+    out
+}
+
+/// The pictures read from a file that holds several have a flag and a
+/// variable: past it is said, not a quiet "no match", and the code is read
+/// from the first.
+#[test]
+fn the_pictures_read_from_a_file_that_holds_several_are_a_setting() {
+    let file = scratch("frames", "icons.ico", &icon_of_two());
+    let env_run = |args: &[&str], value: &str| {
+        Command::new(BIN)
+            .args(args)
+            .arg(&file)
+            .env("EXAV_MAX_QR_FRAMES", value)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["--qr", "evil.example"], &file);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let o = run(&["--qr", "--max-qr-frames", "1", "no such payload"], &file);
+    assert_ne!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("more than 1 frames"),
+        "{o:?}"
+    );
+    let o = run(&["--qr", "--max-qr-frames", "1", "evil.example"], &file);
+    assert!(stdout(&o).contains("evil.example"), "{o:?}");
+    for within in ["2", "off", "0", "OFF"] {
+        let o = run(&["--qr", "--max-qr-frames", within, "evil.example"], &file);
+        assert_eq!(o.status.code(), Some(0), "{within}: {o:?}");
+    }
+    let o = run(&["--qr", "--max-qr-frames", "many", "evil.example"], &file);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    let o = env_run(&["--qr", "no such payload"], "1");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("more than 1 frames"),
+        "{o:?}"
+    );
+    let o = env_run(&["--qr", "--max-qr-frames", "2", "evil.example"], "1");
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
 /// Each limit of a QR search has a flag and a variable. The sheet of two
 /// codes has 6 finder patterns and 2 candidate grids. A time limit cannot be
 /// provoked on an image this small: its variable is seen through a value that
@@ -233,6 +290,83 @@ fn zip_member(name: &str, method: u16, crc: u32, packed: &[u8], size: usize) -> 
 /// A ZIP of one stored member.
 fn zip_of(name: &str, body: &[u8]) -> Vec<u8> {
     zip_member(name, 0, 0, body, body.len())
+}
+
+/// A ZIP of one stored member, ZipCrypto-encrypted with `password`.
+fn zip_locked(name: &str, body: &[u8], password: &str) -> Vec<u8> {
+    use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
+    use std::io::Write;
+    let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = FileOptions::default()
+        .method(Method::Stored)
+        .zipcrypto(password.as_bytes());
+    w.start_file(name, opts).unwrap();
+    w.write_all(body).unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn exav_qr_tries_the_passwords_it_is_given_on_an_encrypted_member() {
+    let file = scratch("locked", "a.zip", &zip_locked("scan.png", PNG, "hunter2"));
+    let o = Command::new(QR).arg(&file).output().unwrap();
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(!stdout(&o).contains("evil.example"), "{o:?}");
+    let o = Command::new(QR)
+        .args(["--passwords", "wrong", "--passwords", "hunter2"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        stdout(&o).contains("https://www.paypal.com@evil.example/login"),
+        "{o:?}"
+    );
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+/// `--passwords-from` and `EXAV_PASSWORDS` are the scanner's: a file of one
+/// password a line, and a comma-separated variable.
+#[test]
+fn exav_qr_reads_passwords_from_a_file_and_the_environment() {
+    let file = scratch(
+        "locked-from",
+        "a.zip",
+        &zip_locked("scan.png", PNG, "hunter2"),
+    );
+    let list = scratch("locked-list", "pw.txt", b"wrong\nhunter2\n");
+    let found = |o: &Output| {
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(stdout(o).contains("evil.example/login"), "{o:?}");
+    };
+    let o = Command::new(QR)
+        .arg("--passwords-from")
+        .arg(&list)
+        .arg(&file)
+        .output()
+        .unwrap();
+    found(&o);
+    let o = Command::new(QR)
+        .env("EXAV_PASSWORDS", "wrong,hunter2")
+        .arg(&file)
+        .output()
+        .unwrap();
+    found(&o);
+    // A list that cannot be read stops the run, rather than searching under
+    // fewer passwords than were given.
+    let o = Command::new(QR)
+        .arg("--passwords-from")
+        .arg(list.with_file_name("nothing.txt"))
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--passwords-from"),
+        "{o:?}"
+    );
+    for p in [&file, &list] {
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
 }
 
 #[test]
@@ -354,6 +488,48 @@ fn exav_qr_prints_the_code_of_a_raw_image_of_a_pdf() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
+/// The name of an image that is not UTF-8 is written as its bytes, in front of
+/// its code and in what is said of an image that does not decode. Only Linux
+/// makes such a file: macOS refuses the name.
+#[cfg(target_os = "linux")]
+#[test]
+fn exav_qr_writes_a_file_name_that_is_not_utf8_as_its_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = std::env::temp_dir().join(format!("exav-grep-qr-{}-bytes", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let good = dir.join(OsStr::from_bytes(b"caf\xe9.png"));
+    std::fs::write(&good, PNG).unwrap();
+    let o = exav_qr(&[], &good);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let want = [
+        good.as_os_str().as_bytes(),
+        format!(":1:{PAYLOAD}\n").as_bytes(),
+    ]
+    .concat();
+    assert_eq!(o.stdout, want);
+
+    let cut = dir.join(OsStr::from_bytes(b"cut\xe9.png"));
+    std::fs::write(&cut, &PNG[..60]).unwrap();
+    let o = exav_qr(&[], &cut);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    let said = [
+        b"exav-qr: ".as_slice(),
+        cut.as_os_str().as_bytes(),
+        b": could not read",
+    ]
+    .concat();
+    assert!(
+        o.stderr.windows(said.len()).any(|w| w == said),
+        "{}",
+        stderr(&o)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn exav_qr_reads_a_directory_only_with_r() {
     let dir = std::env::temp_dir().join(format!("exav-grep-qr-{}-tree", std::process::id()));
@@ -461,11 +637,16 @@ fn exav_qr_limits_are_flags_with_variables_and_a_limit_reached_is_said() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
-/// A PGM of `side` by `side` white pixels as a deflate stream a few kilobytes
-/// long (one block with fixed Huffman codes: the header as literals, a white
-/// pixel, then matches of 258 bytes at distance 1), the size of the file and
-/// its CRC-32.
+/// A PGM of `side` by `side` white pixels, as [`deflated_white`].
 fn deflated_white_pgm(side: usize) -> (Vec<u8>, usize, u32) {
+    deflated_white(format!("P5\n{side} {side}\n255\n").into_bytes(), side)
+}
+
+/// `head` (bytes below 144, written as literals) and then `side` squared white
+/// bytes, as a deflate stream a few kilobytes long (one block with fixed
+/// Huffman codes: a white byte, then matches of 258 bytes at distance 1), the
+/// size of the file and its CRC-32.
+fn deflated_white(head: Vec<u8>, side: usize) -> (Vec<u8>, usize, u32) {
     struct Bits {
         out: Vec<u8>,
         acc: u64,
@@ -486,7 +667,6 @@ fn deflated_white_pgm(side: usize) -> (Vec<u8>, usize, u32) {
             self.put(code.reverse_bits() >> (32 - len), len);
         }
     }
-    let head = format!("P5\n{side} {side}\n255\n").into_bytes();
     let mut bits = Bits {
         out: Vec::new(),
         acc: 0,
@@ -542,6 +722,113 @@ fn exav_qr_says_an_image_too_long_to_hold_and_prints_nothing_of_it() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            match i <= chunk.len() {
+                true => out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize])),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
+/// A message whose second part is the PNG of a code, as a base64 attachment.
+fn mail_with_code() -> String {
+    let png = base64(PNG);
+    let wrapped: Vec<&str> = (0..png.len())
+        .step_by(76)
+        .map(|at| &png[at..png.len().min(at + 76)])
+        .collect();
+    format!(
+        "From: billing@example.invalid\r\nTo: victim@example.invalid\r\nSubject: Invoice\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nSee the attached code.\r\n\
+         --b\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"code.png\"\r\n\r\n{}\r\n--b--\r\n",
+        wrapped.join("\r\n")
+    )
+}
+
+/// The scanner reads what a page or a flat XML Office document carries in its
+/// text, and what a message holds in its parts, and so does `exav-qr`: the
+/// images exav's own `--qr` reads in the same files are read here.
+#[test]
+fn exav_qr_reads_the_images_in_the_text_of_a_page_and_the_parts_of_a_message() {
+    let png = base64(PNG);
+    let page = format!(r#"<html><body><img src="data:image/png;base64,{png}"></body></html>"#);
+    let word = format!(
+        r#"<?xml version="1.0"?><?mso-application progid="Word.Document"?><w:wordDocument xmlns:w="urn:w"><w:binData w:name="wordml://1.png">{png}</w:binData></w:wordDocument>"#
+    );
+    let mail = mail_with_code();
+    for (name, body) in [
+        ("page.html", page.as_bytes()),
+        ("doc.xml", word.as_bytes()),
+        ("mail.eml", mail.as_bytes()),
+    ] {
+        let file = scratch("qr-text", name, body);
+        let o = exav_qr(&[], &file);
+        assert_eq!(o.status.code(), Some(0), "{name}: {o:?}");
+        let out = stdout(&o);
+        assert!(
+            out.starts_with(&format!("{}!", file.display()))
+                && out.ends_with(&format!(":1:{PAYLOAD}\n")),
+            "{name}: {out}"
+        );
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+}
+
+/// `--qr` reads the pictures of a message by its parts, as `exav-qr` does.
+#[test]
+fn exav_grep_qr_reads_the_pictures_of_a_message() {
+    let file = scratch("qr-mail", "mail.eml", mail_with_code().as_bytes());
+    let o = run(&["--qr", "evil.example"], &file);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!("mail.eml!email-part-2!qr:1:{PAYLOAD}\n")),
+        "{out}"
+    );
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+/// A message is opened by its parts, which do not hold its headers: a search
+/// by line finds them as a part of their own, once.
+#[test]
+fn a_search_by_line_still_reads_the_headers_of_a_message() {
+    let file = scratch("qr-headers", "mail.eml", mail_with_code().as_bytes());
+    let o = run(&["Invoice"], &file);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(
+        stdout(&o),
+        format!("{}!headers:3:Subject: Invoice\n", file.display())
+    );
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+/// A Targa file has no signature: only its header says it is an image.
+#[test]
+fn exav_qr_says_a_targa_image_too_long_to_hold() {
+    // Grey, 8 bits, 2048 by 2048, rows from the top.
+    let head = vec![0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 8, 0x20];
+    let (packed, size, crc) = deflated_white(head, 2048);
+    let zip = zip_member("white.tga", 8, crc, &packed, size);
+    let file = scratch("qr-long-tga", "a.zip", &zip);
+    let o = exav_qr(&["--max-object-bytes", "1M"], &file);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    let err = stderr(&o);
+    assert!(
+        err.contains("white.tga") && err.contains("over the 1048576-byte limit"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn exav_qr_shows_the_control_characters_of_a_payload_as_escapes() {
     let file = scratch("qr-escape", "sheet.pgm", &pgm(&["a\nb\u{1b}[2Jc\u{202e}d"]));
@@ -550,6 +837,195 @@ fn exav_qr_shows_the_control_characters_of_a_payload_as_escapes() {
     let want = format!("{}:1:a\\nb\\u{{1b}}[2Jc\\u{{202e}}d\n", file.display());
     assert_eq!(stdout(&o), want);
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
+/// What the pages of a PDF draw, read in a build that has the PDF text reader.
+#[cfg(feature = "text-pdf")]
+mod drawn {
+    use super::*;
+
+    /// A PDF whose object `n` is `objects[n - 1]`, the first being the catalog.
+    fn pdf(objects: &[String]) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut at = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            at.push(out.len());
+            out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in at {
+            out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    /// A PDF of pages of 300 by 300 points, each drawing its own content, and
+    /// `catalog` (more entries of the catalog).
+    fn pages_pdf(contents: &[String], catalog: &str) -> Vec<u8> {
+        let kids: String = (0..contents.len())
+            .map(|i| format!("{} 0 R ", 3 + 2 * i))
+            .collect();
+        let mut objects = vec![
+            format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>"),
+            format!(
+                "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+                contents.len()
+            ),
+        ];
+        for (i, content) in contents.iter().enumerate() {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents {} 0 R >>",
+                4 + 2 * i
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ));
+        }
+        pdf(&objects)
+    }
+
+    /// The code for `PAYLOAD` as one `re f` square of four points to a dark
+    /// module, 60 points from the page's edges.
+    fn squares() -> String {
+        let code = qrcode::QrCode::new(PAYLOAD.as_bytes()).unwrap();
+        let n = code.width();
+        let mut out = String::from("0 g\n");
+        for (i, c) in code.to_colors().into_iter().enumerate() {
+            if c == qrcode::Color::Dark {
+                let (column, row) = (i % n, i / n);
+                out += &format!("{} {} 4 4 re f\n", 60 + 4 * column, 60 + 4 * (n - 1 - row));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_code_a_page_draws_is_searched_and_printed() {
+        let file = scratch("drawn", "page.pdf", &pages_pdf(&[squares()], ""));
+        let o = run(&["--qr", "evil.example/login"], &file);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        let want = format!("{}!qr:1:{PAYLOAD}\n", file.display());
+        assert_eq!(stdout(&o), want);
+        // Not without --qr: the bytes of the file do not hold it.
+        let o = run(&["evil.example/login"], &file);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        let o = exav_qr(&[], &file);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert_eq!(stdout(&o), format!("{}:1:{PAYLOAD}\n", file.display()));
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    /// A picture drawn inline in the content of a page is read, so the file
+    /// is not said to hold one that was not: no code, and nothing unread.
+    #[test]
+    fn exav_qr_does_not_say_an_inline_picture_of_a_page_is_unread() {
+        let content = format!(
+            "q 10 0 0 10 0 0 cm\nBI /W 4 /H 4 /BPC 8 /CS /G /F /AHx ID {}> EI Q\n",
+            "ff".repeat(16)
+        );
+        let file = scratch("drawn-inline", "inline.pdf", &pages_pdf(&[content], ""));
+        let o = exav_qr(&[], &file);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert_eq!(stderr(&o), "", "{o:?}");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    /// A file whose pages were not all read, or not read, has no code found
+    /// and says why (exit 3), not a quiet "none".
+    #[test]
+    fn exav_qr_says_what_it_did_not_examine_of_a_pdf() {
+        let encrypted = std::fs::read(format!(
+            "{}/../exav-unpack/tests/fixtures/pdf/page_user_password_aes_256.pdf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let file = scratch("drawn-locked", "locked.pdf", &encrypted);
+        let o = exav_qr(&[], &file);
+        assert_eq!(o.status.code(), Some(3), "{o:?}");
+        assert!(stderr(&o).contains("an encrypted PDF"), "{o:?}");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    /// Each limit of the drawing has a flag and a variable, in `exav-grep`
+    /// and in `exav-qr`.
+    #[test]
+    fn each_limit_of_the_drawing_has_a_flag_and_a_variable() {
+        let blank = "0 g\n".to_string();
+        let three = scratch(
+            "drawn-pages",
+            "three.pdf",
+            &pages_pdf(&[blank.clone(), blank, squares()], ""),
+        );
+        let one = scratch("drawn-one", "one.pdf", &pages_pdf(&[squares()], ""));
+        // (flag, variable, the file, a value that cuts the search, a value
+        // that does not, what the cut says)
+        for (flag, var, file, short, enough, said) in [
+            (
+                "--max-qr-pages",
+                "EXAV_MAX_QR_PAGES",
+                &three,
+                "2",
+                "3",
+                "--max-qr-pages",
+            ),
+            (
+                "--max-qr-draw-ops",
+                "EXAV_MAX_QR_DRAW_OPS",
+                &one,
+                "100",
+                "100000",
+                "--max-qr-draw-ops",
+            ),
+            (
+                "--max-qr-grid-cells",
+                "EXAV_MAX_QR_GRID_CELLS",
+                &one,
+                "1000",
+                "4000",
+                "--max-qr-grid-cells",
+            ),
+        ] {
+            let o = exav_qr(&[flag, short], file);
+            assert_eq!(o.status.code(), Some(3), "{flag}: {o:?}");
+            assert!(stderr(&o).contains(said), "{flag}: {o:?}");
+            for within in [enough, "off", "0"] {
+                let o = exav_qr(&[flag, within], file);
+                assert_eq!(o.status.code(), Some(0), "{flag} {within}: {o:?}");
+            }
+            let o = exav_qr(&[flag, "many"], file);
+            assert_eq!(o.status.code(), Some(2), "{flag}: {o:?}");
+            let env = |args: &[&str], value: &str| {
+                Command::new(QR)
+                    .args(args)
+                    .arg(file)
+                    .env(var, value)
+                    .output()
+                    .unwrap()
+            };
+            assert_eq!(env(&[], short).status.code(), Some(3), "{var}");
+            assert_eq!(
+                env(&[flag, enough], short).status.code(),
+                Some(0),
+                "{var} and {flag}"
+            );
+            // exav-grep takes the same flags.
+            let o = run(&["--qr", flag, short, "no such payload"], file);
+            assert_ne!(o.status.code(), Some(0), "{flag}: {o:?}");
+            assert!(stderr(&o).contains(said), "{flag}: {o:?}");
+        }
+        for file in [three, one] {
+            std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        }
+    }
 }
 
 /// A backslash is written doubled, so that `\n` in the output is always an

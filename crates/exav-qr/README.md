@@ -20,6 +20,8 @@ Changes from rqrr 0.11.0, each file saying its own in its header:
   and its siblings);
 - the helpers that write images to a path (`write_grid_to`, `write_state_to`)
   are removed, and the usage example of the crate docs does not read a file;
+- the last alignment pattern centre of version 21 is 94, not 92 (rqrr PR 63,
+  not in a release yet);
 - clippy and rustfmt fixes.
 
 The API is rqrr's, with the crate named `exav_qr`.

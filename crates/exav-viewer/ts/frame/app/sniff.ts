@@ -17,7 +17,7 @@ import { frameMatcher, type SniffMessage } from "../protocol.js";
 export async function sniffed(m: SniffMessage, sniffer: Sniffer, shipped: ReadonlySet<string> | null, officer?: Officer): Promise<BuiltinFormat | null> {
   const formats = shipped ? m.formats.filter((f) => shipped.has(f)) : m.formats;
   const detector = createDetector(
-    formats.map((id) => ({ id, match: frameMatcher(id) })),
+    formats.map((id) => ({ id, match: frameMatcher(id, m.text) })),
     sniffer,
     undefined,
     checkSniffBytes(m.sniff.bytes),

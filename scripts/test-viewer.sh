@@ -15,17 +15,31 @@
 #      (check-bundle-sinks.mjs) and no wasm import off its module's list
 #      (check-wasm-imports.mjs).
 #   4. playwright: the demo built for production, as a host's bundler builds
-#      the package, driven in headless Chromium under the demo's
-#      Content-Security-Policy, each file in the sandboxed frame and again in
-#      the page, against samples whose content is known; and the frame's
+#      the package, driven under the demo's Content-Security-Policy in
+#      headless Chromium, headless WebKit and Firefox (headed on a virtual
+#      display where xvfb-run exists, for its WebGL), each file in the
+#      sandboxed frame and again in the page, against samples whose content
+#      is known, and every file the demo lists opened from its sidebar
+#      (e2e/examples.spec.ts, in both modes, in each browser); and the frame's
 #      guarantees (e2e/frame.spec.ts) and text selection and copy in PDF,
-#      Word, PowerPoint and Excel files (e2e/selection.spec.ts) in
-#      Chromium, Firefox and WebKit. Then the demo again with its frame
-#      published for some formats only (e2e/frame-formats.spec.ts).
+#      Word, PowerPoint and Excel files (e2e/selection.spec.ts); and the PDF
+#      image decoders under the oldest and the newest pdf.js of the peer
+#      range, each in a project of its own (e2e/pdfjs-versions.spec.ts). Then the
+#      demo again with its frame published for some formats only
+#      (e2e/frame-formats.spec.ts).
 #
 # USAGE:
-#   scripts/test-viewer.sh            # all three
+#   scripts/test-viewer.sh            # all four passes, the three browsers one after the other
 #   scripts/test-viewer.sh --unit     # vitest only, on the wasm/ built last
+#
+# ENVIRONMENT:
+#   EXAV_BROWSER   chromium, firefox or webkit: the playwright passes run in
+#                  that browser only, and only its binaries are installed. CI
+#                  sets it, so that the three browsers run in parallel jobs.
+#                  Unset: all three. The other passes run whatever it is.
+#   EXAV_EXAMPLES_MODES   sandbox or page (or both, comma separated): the modes
+#                  e2e/examples.spec.ts opens each file of the demo in.
+#                  Unset: both.
 #
 # REQUIREMENTS:
 #   - node + npm
@@ -40,6 +54,23 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO/crates/exav-viewer"
+
+case "${EXAV_BROWSER:-}" in
+  "" | chromium | firefox | webkit) ;;
+  *)
+    echo "error: EXAV_BROWSER is chromium, firefox or webkit, not '$EXAV_BROWSER'" >&2
+    exit 1
+    ;;
+esac
+BROWSERS=(chromium firefox webkit)
+if [ -n "${EXAV_BROWSER:-}" ]; then
+  BROWSERS=("$EXAV_BROWSER")
+fi
+# The playwright projects of the browsers.
+PROJECTS=()
+for browser in "${BROWSERS[@]}"; do
+  PROJECTS+=("--project=$browser")
+done
 
 if [ ! -d node_modules ]; then
   npm ci || npm install
@@ -90,13 +121,31 @@ npm run demo:build
 node scripts/check-bundle-sinks.mjs dist/frame/app demo/dist
 node scripts/check-wasm-imports.mjs --all dist/frame/app demo/dist
 
-echo "== playwright (the demo in chromium; the frame and text selection in chromium, firefox and webkit) =="
+echo "== playwright (the demo in ${BROWSERS[*]}) =="
 if [ -n "${CI:-}" ]; then
-  npx playwright install --with-deps chromium firefox webkit
+  npx playwright install --with-deps "${BROWSERS[@]}"
 else
-  npx playwright install chromium firefox webkit
+  npx playwright install "${BROWSERS[@]}"
 fi
-npx playwright test
+# Firefox's headless mode on Linux has no WebGL, so what is drawn with it would
+# be skipped there: it runs headed on a virtual display, where Mesa's software
+# GL gives it WebGL2.
+if [ "$(uname)" = Linux ] && [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
+  HEADLESS=()
+  for browser in "${BROWSERS[@]}"; do
+    [ "$browser" = firefox ] || HEADLESS+=("--project=$browser")
+  done
+  if [ "${#HEADLESS[@]}" -gt 0 ]; then
+    npx playwright test "${HEADLESS[@]}"
+  fi
+  case " ${BROWSERS[*]} " in
+    *" firefox "*)
+      EXAV_FIREFOX_HEADED=1 xvfb-run -a -s "-screen 0 1920x1080x24" npx playwright test --project=firefox
+      ;;
+  esac
+else
+  npx playwright test "${PROJECTS[@]}"
+fi
 
 echo "== playwright (a frame published for some formats only) =="
 # The same demo with the frame's files for PDF, RTF and XLS alone (`formats` of the plugin):
@@ -105,4 +154,4 @@ echo "== playwright (a frame published for some formats only) =="
 FRAME_FORMATS=pdf,rtf,xls
 rm -rf demo/dist
 EXAV_FRAME_FORMATS=$FRAME_FORMATS npm run demo:build
-EXAV_FRAME_FORMATS=$FRAME_FORMATS npx playwright test e2e/frame-formats.spec.ts --project=chromium
+EXAV_FRAME_FORMATS=$FRAME_FORMATS npx playwright test "${PROJECTS[@]}" e2e/frame-formats.spec.ts

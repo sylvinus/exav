@@ -91,12 +91,14 @@ fn bounded(
 /// one, and a panic is not taken for it.
 #[test]
 fn a_walk_that_does_not_end_is_a_hang_and_a_panic_is_a_panic() {
-    let short = std::time::Duration::from_millis(100);
+    // A walk that ends at once is waited for a second; one that takes five
+    // is a hang.
+    let short = std::time::Duration::from_secs(1);
     assert_eq!(bounded(short, || false), None);
     assert_eq!(bounded(short, || true), Some("panic"));
     assert_eq!(
         bounded(short, || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(std::time::Duration::from_secs(5));
             false
         }),
         Some("hang")

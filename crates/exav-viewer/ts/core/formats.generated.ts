@@ -300,6 +300,11 @@ export const REGISTERED: Readonly<Record<string, Registered>> = {
     extensions: [".numbers"],
     types: ["application/vnd.apple.numbers", "application/x-iwork-numbers-sffnumbers"],
   },
+  "pages": {
+    plugin: "pages",
+    extensions: [".pages"],
+    types: ["application/vnd.apple.pages", "application/x-iwork-pages-sffpages"],
+  },
   "csv": {
     plugin: "csv",
     extensions: [".csv", ".tsv"],
@@ -450,6 +455,11 @@ export const REGISTERED: Readonly<Record<string, Registered>> = {
     plugin: "gltf",
     extensions: [".gltf", ".glb"],
     types: ["model/gltf-binary", "model/gltf+json"],
+  },
+  "3mf": {
+    plugin: "3mf",
+    extensions: [".3mf"],
+    types: ["model/3mf"],
   },
   "video": {
     plugin: "video",

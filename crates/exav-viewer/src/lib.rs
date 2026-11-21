@@ -1,6 +1,7 @@
-//! The WebAssembly half of `@exav/viewer`. Built ten times (see
+//! The WebAssembly half of `@exav/viewer`. Built twelve times (see
 //! `Cargo.toml`): with `image`, exav-render's raster decoders; with `dwg`,
-//! its DWG and DXF engine; with `model`, its IFC, STL, OBJ, PLY and glTF meshes;
+//! its DWG and DXF engine; with `model`, its IFC, STL, OBJ, PLY and glTF
+//! meshes; with `threemf`, its 3MF meshes;
 //! with `text`, its Markdown reader and JSON, XML and diff lines, and
 //! exav-unpack's rule for how a file is read as text; with `sheets`, its
 //! XLS, ODS and Numbers to XLSX converter; with `slides`,
@@ -273,6 +274,29 @@ mod dwg {
         exav_render::cad::pre_r13_version(bytes).map(str::to_string)
     }
 
+    /// How far each character of `text` advances in a face, in cap heights,
+    /// as the tessellator measures (no kerning): the search's boxes. `face` is
+    /// a text record's face byte, or 255 for the stroke font; any other
+    /// answers nothing.
+    #[wasm_bindgen(js_name = faceAdvances)]
+    pub fn face_advances(face: u8, text: &str) -> Vec<f32> {
+        let face = match face {
+            255 => dwg::Face::Stroke,
+            b if b < dwg::FACE_COUNT => dwg::Face::TrueType(dwg::TrueTypeFace {
+                family: match b / 4 {
+                    0 => dwg::Family::Sans,
+                    1 => dwg::Family::Serif,
+                    _ => dwg::Family::Mono,
+                },
+                bold: b & 2 != 0,
+                italic: b & 1 != 0,
+            }),
+            _ => return Vec::new(),
+        };
+        let metrics = dwg::Metrics::for_face(face);
+        text.chars().map(|c| metrics.advance(c) as f32).collect()
+    }
+
     /// Parse a DWG or a DXF, told apart by its first bytes. A DWG whose
     /// compressed sections expand past `max_decompressed_bytes` is refused,
     /// and so is a drawing of more than `max_entities` entities.
@@ -298,7 +322,10 @@ mod dwg {
     }
 }
 
-#[cfg(feature = "model")]
+// The `model` module's meshes and the `threemf` module's are the same buffers:
+// what only the first has (IFC's properties, and the readers) is under
+// `feature = "model"`.
+#[cfg(any(feature = "model", feature = "threemf"))]
 mod model {
     use exav_render::mesh::Scene;
     use wasm_bindgen::prelude::*;
@@ -313,11 +340,136 @@ mod model {
         indices: Vec<u32>,
         edges: Vec<f32>,
         colors: Vec<u8>,
+        /// Texture coordinates of each set, the batches that have the set one after the other.
+        uvs: [Vec<f32>; exav_render::mesh::UV_SETS],
+        /// The images the materials' maps are made of, as the file holds them.
+        images: Vec<Vec<u8>>,
+        points: Vec<f32>,
+        point_colors: Vec<u8>,
         meta: String,
+        /// The points and triangles of an STL, OBJ, PLY, glTF or 3MF, until `statsJson`.
+        kept: Option<Scene>,
+        /// An IFC file, indexed, for `propertiesJson`, until the model is freed.
+        #[cfg(feature = "model")]
+        props: Option<exav_render::ifc::Props>,
+    }
+
+    #[cfg(feature = "model")]
+    #[wasm_bindgen]
+    impl Model {
+        /// What an IFC file says of its element `#id` (the `id` of the
+        /// elements `metaJson` lists): `{globalId, class, name, type:
+        /// {class, name} or null, materials: [name], sets: [{name,
+        /// quantities, fromType, items: [{name, value, unit}]}], truncated}`,
+        /// with every text the file's. Its names and values come to at most
+        /// `max_bytes` (0: no limit; a negative number or NaN: none); past
+        /// that `truncated` is true. `null` for a model that was not made by
+        /// `openIfc` and for an instance that is not there. The file stays in
+        /// the model for the next question, until it is freed.
+        #[wasm_bindgen(js_name = propertiesJson)]
+        pub fn properties_json(&mut self, id: u32, max_bytes: f64) -> String {
+            let limits = exav_render::ifc::PropertyLimits {
+                max_bytes: if max_bytes == 0.0 {
+                    usize::MAX
+                } else if max_bytes >= 1.0 {
+                    max_bytes as usize
+                } else {
+                    0
+                },
+            };
+            let Some(d) = self.props.as_mut().and_then(|p| p.element(id, &limits)) else {
+                return "null".to_string();
+            };
+            let mut o = String::from("{\"globalId\":");
+            string(&mut o, &d.global_id);
+            o.push_str(",\"class\":");
+            string(&mut o, &d.class);
+            o.push_str(",\"name\":");
+            string(&mut o, &d.name);
+            o.push_str(",\"type\":");
+            match &d.type_info {
+                Some(t) => {
+                    o.push_str("{\"class\":");
+                    string(&mut o, &t.class);
+                    o.push_str(",\"name\":");
+                    string(&mut o, &t.name);
+                    o.push('}');
+                }
+                None => o.push_str("null"),
+            }
+            o.push_str(",\"materials\":[");
+            for (i, m) in d.materials.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                string(&mut o, m);
+            }
+            o.push_str("],\"sets\":[");
+            for (i, s) in d.sets.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                o.push_str("{\"name\":");
+                string(&mut o, &s.name);
+                o.push_str(&format!(
+                    ",\"quantities\":{},\"fromType\":{},\"items\":[",
+                    s.kind == exav_render::ifc::SetKind::Quantities,
+                    s.from_type
+                ));
+                for (k, item) in s.items.iter().enumerate() {
+                    if k > 0 {
+                        o.push(',');
+                    }
+                    o.push_str("{\"name\":");
+                    string(&mut o, &item.name);
+                    o.push_str(",\"value\":");
+                    string(&mut o, &item.value);
+                    o.push_str(",\"unit\":");
+                    string(&mut o, &item.unit);
+                    o.push('}');
+                }
+                o.push_str("]}");
+            }
+            o.push_str(&format!("],\"truncated\":{}}}", d.truncated));
+            o
+        }
     }
 
     #[wasm_bindgen]
     impl Model {
+        /// The figures of the triangles read (`{triangles, noArea, vertices,
+        /// area, volume, shells, openEdges, nonManifoldEdges, flippedEdges,
+        /// partial}`, `volume` null unless the surface is closed), or `null`
+        /// for a model that has none (IFC, no triangle, already asked).
+        /// `triangles` counts the file's, `noArea` of them having none and
+        /// not being drawn. Frees what it measured. The work is a sort of
+        /// the corners, which the page waits for after the model is shown.
+        #[wasm_bindgen(js_name = statsJson)]
+        pub fn stats_json(&mut self) -> String {
+            let Some(scene) = self.kept.take() else {
+                return "null".to_string();
+            };
+            let Some(s) = exav_render::mesh::measure(&scene) else {
+                return "null".to_string();
+            };
+            let mut o = String::new();
+            o.push_str(&format!(
+                "{{\"triangles\":{},\"noArea\":{},\"vertices\":{},\"area\":",
+                s.triangles, s.no_area, s.vertices
+            ));
+            number(&mut o, s.area);
+            o.push_str(",\"volume\":");
+            match s.volume {
+                Some(v) => number(&mut o, v),
+                None => o.push_str("null"),
+            }
+            o.push_str(&format!(
+                ",\"shells\":{},\"openEdges\":{},\"nonManifoldEdges\":{},\"flippedEdges\":{},\"partial\":{}}}",
+                s.shells, s.open_edges, s.non_manifold_edges, s.flipped_edges, s.partial
+            ));
+            o
+        }
+
         /// xyz per vertex, relative to the origin `metaJson` gives.
         #[wasm_bindgen(js_name = takePositions)]
         pub fn take_positions(&mut self) -> Vec<f32> {
@@ -347,16 +499,61 @@ mod model {
             std::mem::take(&mut self.colors)
         }
 
-        /// `{origin, bounds, framing, batches: [{class, color, storey, vertex, vertices,
-        /// index, indices, edge, edges, color0}], elements: [{id,
-        /// globalId, class, name, node, storey, ranges: [[batch, first,
-        /// count]]}], nodes: [{id, class, name, parent, elevation}],
-        /// warnings}` (`storey` and `parent` index `nodes`; `elevation`
+        /// uv per vertex of the set of texture coordinates `set` (0 or 1), for
+        /// the batches that `metaJson` says have it; empty for another set.
+        #[wasm_bindgen(js_name = takeUvs)]
+        pub fn take_uvs(&mut self, set: u32) -> Vec<f32> {
+            self.uvs
+                .get_mut(set as usize)
+                .map(std::mem::take)
+                .unwrap_or_default()
+        }
+
+        /// The bytes of the image `index` of the `images` `metaJson` lists, as
+        /// the file holds them (PNG, JPEG or WebP); empty for another number.
+        #[wasm_bindgen(js_name = takeImage)]
+        pub fn take_image(&mut self, index: u32) -> Vec<u8> {
+            self.images
+                .get_mut(index as usize)
+                .map(std::mem::take)
+                .unwrap_or_default()
+        }
+
+        /// xyz per point of a point cloud (a PLY file without faces),
+        /// relative to the origin `metaJson` gives; empty for any other model.
+        #[wasm_bindgen(js_name = takePoints)]
+        pub fn take_points(&mut self) -> Vec<f32> {
+            std::mem::take(&mut self.points)
+        }
+
+        /// RGB per point, when the file colours them; else empty.
+        #[wasm_bindgen(js_name = takePointColors)]
+        pub fn take_point_colors(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.point_colors)
+        }
+
+        /// `{origin, bounds, framing, unit, batches: [{class, color, storey,
+        /// vertex, vertices, index, indices, edge, edges, color0, material,
+        /// uv}], elements:
+        /// [{id, globalId, class, name, node, storey, ranges: [[batch, first,
+        /// count]]}], materials: [{alpha, cutoff, opacity, unlit,
+        /// doubleSided, emissive,
+        /// metallic, roughness, base, emissiveMap, normal, normalScale,
+        /// occlusion, occlusionStrength, metalRough}], images: [{mime, width,
+        /// height, decode}], nodes: [{id, class, name, parent, elevation}],
+        /// warnings}` (`material` indexes `materials`, null for a batch
+        /// whose vertices' colours say all; `uv` is where each set's
+        /// coordinates start in `takeUvs`, in vertices, -1 for none; a map is
+        /// `{image, coord, wrapS, wrapT, nearest, transform}`, `image`
+        /// indexing `images`, whose bytes are `takeImage`'s; `storey` and `parent` index `nodes`; `elevation`
         /// is a storey's, in metres, or null; `bounds` and `framing` are
         /// min xyz, max xyz relative to `origin`, `framing` being the
         /// IFC reader's box to frame the view by, null for the other
-        /// formats); offsets in
-        /// elements of their arrays (`color0` in bytes, -1 for none).
+        /// formats; `unit` is `{name, metres}`, the 3MF name of the unit the
+        /// file's coordinates are in and its size in metres, null for the
+        /// formats that do not say);
+        /// offsets in elements of their arrays (`color0` in bytes, -1 for
+        /// none).
         #[wasm_bindgen(js_name = metaJson)]
         pub fn meta_json(&self) -> String {
             self.meta.clone()
@@ -384,6 +581,87 @@ mod model {
         }
     }
 
+    /// A map as `{image, coord, wrapS, wrapT, nearest, transform}`, or null.
+    fn map(out: &mut String, m: &Option<exav_render::mesh::Map>) {
+        use exav_render::mesh::Wrap;
+        let Some(m) = m else {
+            out.push_str("null");
+            return;
+        };
+        let wrap = |w: Wrap| match w {
+            Wrap::Repeat => "repeat",
+            Wrap::Mirror => "mirror",
+            Wrap::Clamp => "clamp",
+        };
+        out.push_str(&format!(
+            "{{\"image\":{},\"coord\":{},\"wrapS\":\"{}\",\"wrapT\":\"{}\",\"nearest\":{},\"transform\":",
+            m.image,
+            m.coord,
+            wrap(m.wrap_s),
+            wrap(m.wrap_t),
+            m.nearest
+        ));
+        match m.transform {
+            Some(t) => {
+                out.push('[');
+                for (k, v) in t.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    number(out, f64::from(*v));
+                }
+                out.push(']');
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+
+    /// A material as `{alpha, cutoff, opacity, unlit, doubleSided, emissive,
+    /// metallic, roughness, base, emissiveMap, normal, normalScale,
+    /// occlusion, occlusionStrength, metalRough}`: the colours linear.
+    fn material(out: &mut String, m: &exav_render::mesh::Material) {
+        use exav_render::mesh::AlphaMode;
+        let (alpha, cutoff) = match m.alpha {
+            AlphaMode::Opaque => ("opaque", 0.0),
+            AlphaMode::Mask(c) => ("mask", c),
+            AlphaMode::Blend => ("blend", 0.0),
+        };
+        out.push_str(&format!("{{\"alpha\":\"{alpha}\",\"cutoff\":"));
+        number(out, f64::from(cutoff));
+        out.push_str(",\"opacity\":");
+        number(out, f64::from(m.opacity));
+        out.push_str(&format!(
+            ",\"unlit\":{},\"doubleSided\":{},\"emissive\":[",
+            m.unlit, m.double_sided
+        ));
+        for (k, v) in m.emissive.iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            number(out, f64::from(*v));
+        }
+        out.push_str("],\"metallic\":");
+        number(out, f64::from(m.metallic));
+        out.push_str(",\"roughness\":");
+        number(out, f64::from(m.roughness));
+        out.push_str(",\"base\":");
+        map(out, &m.base);
+        out.push_str(",\"emissiveMap\":");
+        map(out, &m.emissive_map);
+        out.push_str(",\"normal\":");
+        map(out, &m.normal);
+        out.push_str(",\"normalScale\":");
+        number(out, f64::from(m.normal_scale));
+        out.push_str(",\"occlusion\":");
+        map(out, &m.occlusion);
+        out.push_str(",\"occlusionStrength\":");
+        number(out, f64::from(m.occlusion_strength));
+        out.push_str(",\"metalRough\":");
+        map(out, &m.metal_rough);
+        out.push('}');
+    }
+
     /// A box as `[min x, y, z, max x, y, z]`, or null.
     fn corners(out: &mut String, b: Option<[[f32; 3]; 2]>) {
         let Some(b) = b else {
@@ -400,7 +678,9 @@ mod model {
         out.push(']');
     }
 
-    fn pack(scene: Scene) -> Model {
+    /// The model's buffers and meta; with `keep`, the points and triangles
+    /// stay in the model for `statsJson` (the rest of the scene goes).
+    fn pack(mut scene: Scene, keep: bool) -> Model {
         let vertices: usize = scene.batches.iter().map(|b| b.positions.len()).sum();
         let mut m = Model {
             positions: Vec::with_capacity(vertices),
@@ -408,7 +688,18 @@ mod model {
             indices: Vec::with_capacity(scene.batches.iter().map(|b| b.indices.len()).sum()),
             edges: Vec::with_capacity(scene.batches.iter().map(|b| b.edges.len()).sum()),
             colors: Vec::new(),
+            uvs: Default::default(),
+            images: scene
+                .images
+                .iter_mut()
+                .map(|i| std::mem::take(&mut i.data))
+                .collect(),
+            points: std::mem::take(&mut scene.points),
+            point_colors: scene.point_colors.take().unwrap_or_default(),
             meta: String::new(),
+            kept: None,
+            #[cfg(feature = "model")]
+            props: None,
         };
         let o = &mut m.meta;
         o.push_str("{\"origin\":[");
@@ -422,6 +713,17 @@ mod model {
         corners(o, scene.bounds);
         o.push_str(",\"framing\":");
         corners(o, scene.framing);
+        o.push_str(",\"unit\":");
+        match scene.unit {
+            Some(u) => {
+                o.push_str("{\"name\":");
+                string(o, u.name());
+                o.push_str(",\"metres\":");
+                number(o, u.metres());
+                o.push('}');
+            }
+            None => o.push_str("null"),
+        }
         o.push_str(",\"batches\":[");
         for (i, b) in scene.batches.iter().enumerate() {
             if i > 0 {
@@ -455,15 +757,27 @@ mod model {
                 Some(s) => o.push_str(&format!(",\"storey\":{s}")),
                 None => o.push_str(",\"storey\":null"),
             }
+            // Where each set's coordinates start, in vertices, -1 for none.
+            let mut uv = [-1i64; exav_render::mesh::UV_SETS];
+            for (set, coords) in b.uvs.iter().enumerate() {
+                if !coords.is_empty() {
+                    uv[set] = (m.uvs[set].len() / 2) as i64;
+                    m.uvs[set].extend_from_slice(coords);
+                }
+            }
+            let uv = uv.map(|v| v.to_string()).join(",");
+            let material = b.material.map_or("null".to_string(), |i| i.to_string());
             o.push_str(&format!(
-                ",\"vertex\":{},\"vertices\":{},\"index\":{},\"indices\":{},\"edge\":{},\"edges\":{},\"color0\":{}}}",
+                ",\"vertex\":{},\"vertices\":{},\"index\":{},\"indices\":{},\"edge\":{},\"edges\":{},\"color0\":{},\"material\":{},\"uv\":[{}]}}",
                 m.positions.len() / 3,
                 b.positions.len() / 3,
                 m.indices.len(),
                 b.indices.len(),
                 m.edges.len() / 3,
                 b.edges.len() / 3,
-                color0
+                color0,
+                material,
+                uv
             ));
             m.positions.extend_from_slice(&b.positions);
             m.normals.extend_from_slice(&b.normals);
@@ -498,6 +812,25 @@ mod model {
             }
             o.push_str("]}");
         }
+        o.push_str("],\"materials\":[");
+        for (i, mat) in scene.materials.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            material(o, mat);
+        }
+        o.push_str("],\"images\":[");
+        for (i, image) in scene.images.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("{\"mime\":");
+            string(o, image.mime);
+            o.push_str(&format!(
+                ",\"width\":{},\"height\":{},\"decode\":[{},{}]}}",
+                image.width, image.height, image.target.0, image.target.1
+            ));
+        }
         o.push_str("],\"nodes\":[");
         for (i, n) in scene.nodes.iter().enumerate() {
             if i > 0 {
@@ -526,9 +859,31 @@ mod model {
             o.push_str(&format!(":{v}"));
         }
         o.push_str(&format!(
-            "}},\"invalid\":{},\"booleansSkipped\":{},\"truncated\":{},\"damaged\":{}}}}}",
-            w.invalid, w.booleans_skipped, w.truncated, w.damaged
+            "}},\"invalid\":{},\"booleansSkipped\":{},\"truncated\":{},\"damaged\":{},\"libraries\":{},\"textures\":{{\"unreadable\":{},\"scaled\":{},\"overBytes\":{},\"overCount\":{}}}}}}}",
+            w.invalid,
+            w.booleans_skipped,
+            w.truncated,
+            w.damaged,
+            w.libraries_missing,
+            w.textures_unreadable,
+            w.textures_scaled,
+            w.textures_over_bytes,
+            w.textures_over_count
         ));
+        if keep {
+            // What the figures need: the points, the triangles, the box and
+            // whether the file was read whole.
+            for b in &mut scene.batches {
+                b.normals = Vec::new();
+                b.edges = Vec::new();
+                b.colors = None;
+                b.uvs = Default::default();
+            }
+            scene.elements = Vec::new();
+            scene.materials = Vec::new();
+            scene.images = Vec::new();
+            m.kept = Some(scene);
+        }
         m
     }
 
@@ -538,55 +893,85 @@ mod model {
         max_triangles as usize
     }
 
+    /// A limit that 0 lifts: a positive number is the limit (saturating), and
+    /// anything else that is not a count (a negative number, NaN) allows none.
+    fn bound(limit: f64) -> u64 {
+        if limit == 0.0 {
+            u64::MAX
+        } else if limit >= 1.0 {
+            limit as u64
+        } else {
+            0
+        }
+    }
+
+    /// What a model's images may take; each limit as `bound` says.
+    #[cfg(any(feature = "model", feature = "threemf"))]
+    fn texture_limits(bytes: f64, size: f64, count: f64) -> exav_render::mesh::TextureLimits {
+        exav_render::mesh::TextureLimits {
+            max_bytes: bound(bytes),
+            max_size: bound(size).min(u64::from(u32::MAX)) as u32,
+            max_count: bound(count).min(usize::MAX as u64) as usize,
+        }
+    }
+
     /// Reads an IFC model within `max_triangles`.
+    #[cfg(feature = "model")]
     #[wasm_bindgen(js_name = parseIfc)]
     pub fn parse_ifc(bytes: &[u8], max_triangles: f64) -> Result<Model, JsError> {
         let limits = exav_render::ifc::Limits {
             max_triangles: budget(max_triangles),
         };
         exav_render::ifc::read(bytes, &limits)
-            .map(pack)
+            .map(|scene| pack(scene, false))
             .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Keeps an IFC file, indexed, in a model with no geometry, for
+    /// `propertiesJson`. The page opens it in a worker of its own, after the
+    /// worker that read the file (and holds far more memory) has stopped.
+    #[cfg(feature = "model")]
+    #[wasm_bindgen(js_name = openIfc)]
+    pub fn open_ifc(bytes: Vec<u8>) -> Result<Model, JsError> {
+        let props = exav_render::ifc::open(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+        let mut m = pack(Scene::default(), false);
+        m.props = Some(props);
+        Ok(m)
     }
 
     /// Reads a binary or ASCII STL within `max_triangles`.
+    #[cfg(feature = "model")]
     #[wasm_bindgen(js_name = parseStl)]
     pub fn parse_stl(bytes: &[u8], max_triangles: f64) -> Result<Model, JsError> {
         exav_render::stl::read(bytes, budget(max_triangles))
-            .map(pack)
+            .map(|s| pack(s, true))
             .map_err(|e| JsError::new(&e.to_string()))
     }
 
-    /// Reads a Wavefront OBJ within `max_triangles`.
-    #[wasm_bindgen(js_name = parseObj)]
-    pub fn parse_obj(bytes: &[u8], max_triangles: f64) -> Result<Model, JsError> {
-        exav_render::obj::read(bytes, budget(max_triangles))
-            .map(pack)
-            .map_err(|e| JsError::new(&e.to_string()))
+    /// The files of `names`, as `(name, bytes)`: `names[i]` is the file whose
+    /// bytes are the `lengths[i]` bytes of `files` after those before.
+    #[cfg(feature = "model")]
+    fn given<'a>(
+        names: &'a [String],
+        files: &'a [u8],
+        lengths: &[u32],
+    ) -> Result<Vec<(&'a str, &'a [u8])>, JsError> {
+        let mut at = 0usize;
+        let mut out: Vec<(&str, &[u8])> = Vec::new();
+        for (name, len) in names.iter().zip(lengths) {
+            let end = at
+                .checked_add(*len as usize)
+                .filter(|e| *e <= files.len())
+                .ok_or_else(|| JsError::new("a file is longer than the bytes given"))?;
+            out.push((name.as_str(), files.get(at..end).unwrap_or(&[])));
+            at = end;
+        }
+        Ok(out)
     }
 
-    /// Reads a Stanford PLY, ASCII or binary, within `max_triangles`.
-    #[wasm_bindgen(js_name = parsePly)]
-    pub fn parse_ply(bytes: &[u8], max_triangles: f64) -> Result<Model, JsError> {
-        exav_render::ply::read(bytes, budget(max_triangles))
-            .map(pack)
-            .map_err(|e| JsError::new(&e.to_string()))
-    }
-
-    /// Reads a glTF 2.0 document or GLB file within `max_triangles`.
-    #[wasm_bindgen(js_name = parseGltf)]
-    pub fn parse_gltf(bytes: &[u8], max_triangles: f64) -> Result<Model, JsError> {
-        exav_render::gltf::read(bytes, budget(max_triangles))
-            .map(pack)
-            .map_err(|e| JsError::new(&e.to_string()))
-    }
-
-    /// The files a glTF document's buffers are in, as the URIs it writes
-    /// them: a JSON array of strings, empty when it needs none.
-    #[wasm_bindgen(js_name = gltfBuffers)]
-    pub fn gltf_buffers(bytes: &[u8]) -> Result<String, JsError> {
-        let names =
-            exav_render::gltf::external_buffers(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+    /// A JSON array of strings.
+    #[cfg(feature = "model")]
+    fn names_json(names: &[String]) -> String {
         let quoted: Vec<String> = names
             .iter()
             .map(|n| {
@@ -595,31 +980,154 @@ mod model {
                 o
             })
             .collect();
-        Ok(format!("[{}]", quoted.join(",")))
+        format!("[{}]", quoted.join(","))
     }
 
-    /// [`parse_gltf`], given the buffer files: `names[i]` is the URI whose
-    /// bytes are the `lengths[i]` bytes of `files` after those before.
-    #[wasm_bindgen(js_name = parseGltfWith)]
-    pub fn parse_gltf_with(
+    /// Reads a Wavefront OBJ within `max_triangles`, dressed with the
+    /// material libraries and images among the files given (see
+    /// [`parse_gltf_with`] for how they are given; none is allowed); its
+    /// images are held as a glTF's are (see [`parse_gltf`]).
+    #[cfg(feature = "model")]
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = parseObj)]
+    pub fn parse_obj(
         bytes: &[u8],
         max_triangles: f64,
+        max_texture_bytes: f64,
+        max_texture_size: f64,
+        max_textures: f64,
         names: Vec<String>,
         files: &[u8],
         lengths: Vec<u32>,
     ) -> Result<Model, JsError> {
-        let mut at = 0usize;
-        let mut given: Vec<(&str, &[u8])> = Vec::new();
-        for (name, len) in names.iter().zip(&lengths) {
-            let end = at
-                .checked_add(*len as usize)
-                .filter(|e| *e <= files.len())
-                .ok_or_else(|| JsError::new("a buffer file is longer than the bytes given"))?;
-            given.push((name.as_str(), files.get(at..end).unwrap_or(&[])));
-            at = end;
+        let given = given(&names, files, &lengths)?;
+        let textures = texture_limits(max_texture_bytes, max_texture_size, max_textures);
+        exav_render::obj::read_with(bytes, budget(max_triangles), &given, &textures)
+            .map(|s| pack(s, true))
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// The files an OBJ's material libraries are in, as it writes their
+    /// names: a JSON array of strings, empty when it names none.
+    #[cfg(feature = "model")]
+    #[wasm_bindgen(js_name = objFiles)]
+    pub fn obj_files(bytes: &[u8]) -> String {
+        names_json(&exav_render::obj::libraries(bytes))
+    }
+
+    /// The files the images of the material libraries given are in, as the
+    /// libraries write their names: a JSON array of strings. The libraries
+    /// are given as for [`parse_obj`].
+    #[cfg(feature = "model")]
+    #[wasm_bindgen(js_name = mtlFiles)]
+    pub fn mtl_files(
+        names: Vec<String>,
+        files: &[u8],
+        lengths: Vec<u32>,
+    ) -> Result<String, JsError> {
+        let given = given(&names, files, &lengths)?;
+        Ok(names_json(&exav_render::obj::images(&given)))
+    }
+
+    /// Reads a Stanford PLY, ASCII or binary, within `max_triangles`; a file
+    /// without faces is a cloud of at most `max_points` points (0: no limit).
+    #[cfg(feature = "model")]
+    #[wasm_bindgen(js_name = parsePly)]
+    pub fn parse_ply(bytes: &[u8], max_triangles: f64, max_points: f64) -> Result<Model, JsError> {
+        let limits = exav_render::ply::Limits {
+            max_triangles: budget(max_triangles),
+            max_points: bound(max_points).min(usize::MAX as u64) as usize,
+        };
+        exav_render::ply::read_with(bytes, &limits)
+            .map(|s| pack(s, true))
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Reads a glTF 2.0 document or GLB file within `max_triangles`; its
+    /// images are held to `max_texture_bytes` of decoded RGBA, a longest side
+    /// of `max_texture_size` pixels (a larger one is scaled down) and
+    /// `max_textures` of them, each 0 for no limit.
+    #[cfg(feature = "model")]
+    #[wasm_bindgen(js_name = parseGltf)]
+    pub fn parse_gltf(
+        bytes: &[u8],
+        max_triangles: f64,
+        max_texture_bytes: f64,
+        max_texture_size: f64,
+        max_textures: f64,
+    ) -> Result<Model, JsError> {
+        let textures = texture_limits(max_texture_bytes, max_texture_size, max_textures);
+        exav_render::gltf::read_with_limits(bytes, budget(max_triangles), &[], &textures)
+            .map(|s| pack(s, true))
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Reads a 3MF package within `max_triangles`; its model parts, the root
+    /// and the others it names, may hold `max_part_bytes` together once
+    /// inflated, 0 for no limit. Anything else that is not a count of bytes (a
+    /// negative number, NaN) allows none. Its texture parts may hold
+    /// `max_image_bytes` together, and its images are held to
+    /// `max_texture_bytes` of decoded RGBA, a longest side of
+    /// `max_texture_size` pixels and `max_textures` of them, each as the
+    /// others.
+    #[cfg(feature = "threemf")]
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = parseThreemf)]
+    pub fn parse_threemf(
+        bytes: &[u8],
+        max_triangles: f64,
+        max_part_bytes: f64,
+        max_image_bytes: f64,
+        max_texture_bytes: f64,
+        max_texture_size: f64,
+        max_textures: f64,
+    ) -> Result<Model, JsError> {
+        let limits = exav_render::threemf::Limits {
+            max_triangles: budget(max_triangles),
+            max_part_bytes: bound(max_part_bytes),
+            max_image_bytes: bound(max_image_bytes),
+            textures: texture_limits(max_texture_bytes, max_texture_size, max_textures),
+        };
+        exav_render::threemf::read(bytes, &limits)
+            .map(|s| pack(s, true))
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// The files a glTF document's buffers, then its images, are in, as the
+    /// URIs it writes them: a JSON array of strings, empty when it needs none.
+    #[cfg(feature = "model")]
+    #[wasm_bindgen(js_name = gltfFiles)]
+    pub fn gltf_files(bytes: &[u8]) -> Result<String, JsError> {
+        let fail = |e: exav_render::gltf::Error| JsError::new(&e.to_string());
+        let mut names = exav_render::gltf::external_buffers(bytes).map_err(fail)?;
+        for image in exav_render::gltf::external_images(bytes).map_err(fail)? {
+            if !names.contains(&image) {
+                names.push(image);
+            }
         }
-        exav_render::gltf::read_with(bytes, budget(max_triangles), &given)
-            .map(pack)
+        Ok(names_json(&names))
+    }
+
+    /// [`parse_gltf`], given the files of the buffers and the images:
+    /// `names[i]` is the URI whose bytes are the `lengths[i]` bytes of `files`
+    /// after those before.
+    #[cfg(feature = "model")]
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = parseGltfWith)]
+    pub fn parse_gltf_with(
+        bytes: &[u8],
+        max_triangles: f64,
+        max_texture_bytes: f64,
+        max_texture_size: f64,
+        max_textures: f64,
+        names: Vec<String>,
+        files: &[u8],
+        lengths: Vec<u32>,
+    ) -> Result<Model, JsError> {
+        let given = given(&names, files, &lengths)?;
+        let textures = texture_limits(max_texture_bytes, max_texture_size, max_textures);
+        exav_render::gltf::read_with_limits(bytes, budget(max_triangles), &given, &textures)
+            .map(|s| pack(s, true))
             .map_err(|e| JsError::new(&e.to_string()))
     }
 }
@@ -749,7 +1257,8 @@ mod pdf_jpx {
     use wasm_bindgen::prelude::*;
 
     /// The pixels pdf.js reads, or `undefined` where its decoder gives none.
-    /// Throws the message pdf.js reports.
+    /// Throws the message pdf.js reports. `pad_components` is the argument
+    /// pdf.js 6.5 adds: false from 6.4.
     #[wasm_bindgen(js_name = decodeJpx)]
     pub fn decode(
         bytes: &[u8],
@@ -757,12 +1266,14 @@ mod pdf_jpx {
         indexed: bool,
         smask_in_data: bool,
         reduce_power: u32,
+        pad_components: bool,
     ) -> Result<Option<Vec<u8>>, JsError> {
         let params = JpxParams {
             num_components,
             indexed,
             smask_in_data,
             reduce_power,
+            pad_components,
         };
         decode_jpx(bytes, params, super::PDF_IMAGE_MAX)
             .map(|image| image.map(|i| i.data))

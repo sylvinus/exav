@@ -14,6 +14,8 @@
 //! ```
 
 use super::extract_each;
+#[cfg(feature = "decrypt")]
+use exav_unpack::tree::ReasonKind;
 use exav_unpack::{Budget, Entry, Format, Limits};
 
 const A_TEXT: &str = "626d0b9812f0357bbf21fa9bf5b44f2bcf5d384bc8f8f7d244cebb00871f6a50";
@@ -25,12 +27,13 @@ const F_CODE: &str = "82ef44488a09b8bb96d10558615d7a94090539943963154218bfb09be7
 const G_FAR: &str = "592e2e0c2a52d101b1ac8bd5935cab37422715989f93d0254e157735789d7890";
 
 fn members(name: &str, passwords: &[&str]) -> Vec<Entry> {
+    members_under(name, passwords, Limits::default())
+}
+
+fn members_under(name: &str, passwords: &[&str], limits: Limits) -> Vec<Entry> {
     let p = format!("{}/tests/fixtures/rar4/{name}", env!("CARGO_MANIFEST_DIR"));
     let blob = std::fs::read(&p).unwrap_or_else(|e| panic!("read {p}: {e}"));
-    let mut b = Budget::with_passwords(
-        Limits::default(),
-        passwords.iter().map(|s| s.to_string()).collect(),
-    );
+    let mut b = Budget::with_passwords(limits, passwords.iter().map(|s| s.to_string()).collect());
     let mut out = Vec::new();
     let _ = extract_each(
         Format::Rar,
@@ -158,6 +161,35 @@ fn encrypted_members_open_with_a_default_password() {
     assert_eq!(
         read("enc_data.rar", &[]),
         want(&[("a_text.txt", A_TEXT), ("e_text.txt", E_TEXT)])
+    );
+}
+
+/// Members and headers whose passwords were not all tried because the scan
+/// spent its bound on key derivations say so, and name the flag.
+#[cfg(feature = "decrypt")]
+#[test]
+fn passwords_not_all_tried_for_the_bound_on_derivations_are_said() {
+    let mut limits = Limits::default();
+    limits.max_kdf_rounds = 1;
+    for name in ["enc_data.rar", "enc_headers.rar"] {
+        let e = members_under(name, &[], limits.clone());
+        assert!(!e.is_empty(), "{name}");
+        for m in &e {
+            assert!(m.encrypted && m.data.is_empty(), "{name}: {m:?}");
+            assert!(
+                m.unsupported
+                    .is_some_and(|w| w.contains("--max-kdf-rounds")),
+                "{name}: {:?}",
+                m.unsupported
+            );
+            assert_eq!(m.reason_kind, Some(ReasonKind::KDF_BOUND), "{name}");
+        }
+    }
+    // No password opens it, and none was kept from being tried.
+    let e = members("enc_headers_unknown.rar", &[]);
+    assert!(
+        e[0].unsupported
+            .is_some_and(|w| !w.contains("--max-kdf-rounds"))
     );
 }
 

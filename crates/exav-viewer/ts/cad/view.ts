@@ -16,11 +16,14 @@
  */
 import { RasterError, throwIfAborted } from "../core/pictures.js";
 import { createPictures } from "../core/raster.js";
+import { MAX_FIND_QUERY } from "../core/highlights.js";
+import { leavesToPage } from "../core/keys.js";
 import { createSourceReader } from "../core/source.js";
 import { writable } from "../core/store.js";
 import { isColor } from "../core/theme.js";
 import { resolveInTree } from "../core/tree.js";
-import type { FileTree, GroundController, LayersController, LayoutsController, Raster, RasterOptions, Renderer as PluginRenderer, Viewport, Warning, ZoomController } from "../core/types.js";
+import { wheelDoes, wheelPixels } from "../core/wheel.js";
+import type { FileTree, FindController, FindState, GroundController, LayersController, LayoutsController, Raster, RasterOptions, Renderer as PluginRenderer, Viewport, Warning, ZoomController } from "../core/types.js";
 import { createWorkerHost } from "../core/worker-host.js";
 import { drawPicture, parseColor } from "./export.js";
 import type { CadOptions } from "./plugin.js";
@@ -41,6 +44,7 @@ import {
 import { familiesFor, loadFamilies, setFontsUrl } from "./renderer/fonts.js";
 import { Renderer } from "./renderer/renderer.js";
 import { facesUsed } from "./renderer/text-layout.js";
+import { advanceKey, aimAt, facesAndChars, findText, folded, type Hit } from "./search.js";
 import type { DrawingPreview, ParsedDrawing } from "./types.js";
 import { cadWarnings } from "./warnings.js";
 import { createZoomGesture, viewTransform } from "./zoom-gesture.js";
@@ -50,6 +54,13 @@ export const GROUNDS = { light: "#ffffff", dark: "#212830" } as const;
 
 /** The external references bound from the files around a drawing: those it names, and those they name. */
 const MAX_BOUND_REFERENCES = 64;
+
+/** An arrow key moves the view by this much (CSS pixels); `+` and `-` zoom by `KEY_ZOOM`. */
+const KEY_PAN = 64;
+const KEY_ZOOM = 1.25;
+
+/** Hits the text search keeps. */
+const DEFAULT_MAX_FIND_HITS = 10_000;
 
 /** exav-render's `SCENE_BUDGET`. */
 const DEFAULT_MAX_PRIMITIVES = 8_000_000;
@@ -105,6 +116,10 @@ export const renderer: PluginRenderer<CadOptions> = {
     root.className = "exav-viewer-cad";
     const canvas = document.createElement("canvas");
     canvas.className = "exav-viewer-cad-canvas";
+    // A canvas that takes no key is no tab stop.
+    if (ctx.options.keyboard !== false) canvas.tabIndex = 0;
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", `${ctx.file.name} (CAD)`);
     root.append(canvas);
     host.append(root);
 
@@ -129,6 +144,8 @@ export const renderer: PluginRenderer<CadOptions> = {
     const maxDecompressedBytes = ctx.options.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
     const maxEntities = ctx.options.maxEntities ?? DEFAULT_MAX_ENTITIES;
     let drawing: ParsedDrawing | null = null;
+    // Puts the box of the text search's hit over the canvas (`text search`, below).
+    let placeHit: () => void = () => {};
     let visible: boolean[] = [];
     let destroyed = false;
     let request = 0;
@@ -176,6 +193,7 @@ export const renderer: PluginRenderer<CadOptions> = {
     };
     /** The viewport follows the camera; a store is set only when the region moved. */
     const publishView = () => {
+      placeHit();
       const d = drawing;
       if (!d) return;
       const region = viewportRegion(gl.camera, d.origin);
@@ -256,6 +274,9 @@ export const renderer: PluginRenderer<CadOptions> = {
       if (pictures.state.get().count !== d.layouts.length) pictures.state.set({ count: d.layouts.length, space: "drawing" });
       warnings.set(cadWarnings(d.warnings, previewShown));
       publishZoom();
+      // The text is another layout's, or the same drawn again: searched again, the view left where it is.
+      hits = [];
+      if (wanted) void runFind(wanted, { reveal: false, keep: reframe ? 0 : findStore.get().current });
       ctx.status({ phase: "ready" });
     };
 
@@ -315,7 +336,20 @@ export const renderer: PluginRenderer<CadOptions> = {
     };
     const onWheel = (e: WheelEvent) => {
       if (!drawing) return;
+      const does = wheelDoes(ctx.options.wheel, e);
+      // The page scrolls.
+      if (does === "page") return;
       e.preventDefault();
+      if (does === "pan") {
+        // The view moves as the page would scroll: the drawing the other way, in framebuffer pixels (y up).
+        const { dx, dy } = wheelPixels(e, root.clientHeight);
+        gl.camera.panPixels(-dx * dpr(), dy * dpr());
+        fitted = false;
+        settled();
+        gl.requestDraw();
+        publishView();
+        return;
+      }
       // Safari reports the same pinch as a ctrl+wheel too: the gesture is the one that counts.
       if (gestureScale && e.ctrlKey) return;
       const [sx, sy] = toFb(e);
@@ -372,6 +406,28 @@ export const renderer: PluginRenderer<CadOptions> = {
       gl.requestDraw();
       publishZoom();
     };
+    // Arrows move the view that way, + and - zoom about the middle, 0 fits.
+    const onKey = (e: KeyboardEvent) => {
+      if (!drawing || e.ctrlKey || e.altKey || e.metaKey || leavesToPage(ctx.options.arrowKeys, e)) return;
+      const step = KEY_PAN * dpr();
+      const move = (dx: number, dy: number) => {
+        gl.camera.panPixels(dx, dy);
+        fitted = false;
+        settled();
+        gl.requestDraw();
+        publishView();
+      };
+      if (e.key === "ArrowLeft") move(step, 0);
+      else if (e.key === "ArrowRight") move(-step, 0);
+      else if (e.key === "ArrowUp") move(0, -step);
+      else if (e.key === "ArrowDown") move(0, step);
+      else if (e.key === "+" || e.key === "=") zoom.setScale(zoomStore.get().scale * KEY_ZOOM);
+      else if (e.key === "-" || e.key === "_") zoom.setScale(zoomStore.get().scale / KEY_ZOOM);
+      else if (e.key === "0") fit();
+      else return;
+      // The page, a dialog or a frame's host do not take the key as well.
+      e.preventDefault();
+    };
     const onResize = () => {
       if (!gl.resize()) return;
       zoomGesture.cancel();
@@ -385,6 +441,7 @@ export const renderer: PluginRenderer<CadOptions> = {
     canvas.addEventListener("pointerup", onUp);
     canvas.addEventListener("pointercancel", onUp);
     canvas.addEventListener("dblclick", fit);
+    if (ctx.options.keyboard !== false) canvas.addEventListener("keydown", onKey);
     canvas.addEventListener("gesturestart", onGestureStart);
     canvas.addEventListener("gesturechange", onGestureChange);
     canvas.addEventListener("gestureend", onGestureEnd);
@@ -394,6 +451,7 @@ export const renderer: PluginRenderer<CadOptions> = {
     const destroy = () => {
       if (destroyed) return;
       destroyed = true;
+      searching?.abort();
       zoomGesture.cancel();
       ro.disconnect();
       engine.destroy();
@@ -418,12 +476,14 @@ export const renderer: PluginRenderer<CadOptions> = {
         visible = visible.map((x, j) => (j === i ? v : x));
         gl.setLayerVisibility(visible);
         publishLayers();
+        refind();
       },
       setAll(v) {
         if (!drawing) return;
         visible = drawing.layers.map(() => v);
         gl.setLayerVisibility(visible);
         publishLayers();
+        refind();
       },
     };
     const layouts: LayoutsController = {
@@ -495,6 +555,119 @@ export const renderer: PluginRenderer<CadOptions> = {
         publishZoom();
       },
       fit,
+    };
+
+    // ── text search ──
+    // The drawing's text runs are in the page (`drawing.texts`); the search
+    // goes through them without the worker. The hit the view is on is boxed
+    // by an element over the canvas, which follows the camera.
+    const maxFindHits = ctx.options.maxFindHits ?? DEFAULT_MAX_FIND_HITS;
+    const findStore = writable<FindState>({ query: "", count: 0, current: -1, capped: false });
+    let hits: Hit[] = [];
+    let searching: AbortController | null = null;
+    // What was last asked for, which a search under way has not yet shown.
+    let wanted = "";
+    const hitBox = document.createElement("div");
+    hitBox.className = "exav-viewer-cad-hit";
+    hitBox.setAttribute("aria-hidden", "true");
+    hitBox.hidden = true;
+    root.append(hitBox);
+    placeHit = () => {
+      const hit = hits[findStore.get().current];
+      hitBox.hidden = !hit;
+      if (!hit) return;
+      const [x0, y0] = gl.camera.toScreen(hit.box[0], hit.box[1]);
+      const [x1, y1] = gl.camera.toScreen(hit.box[2], hit.box[3]);
+      // Device pixels, y up, to CSS pixels from the top left; never smaller than a few characters.
+      const pad = 3;
+      const width = Math.max(Math.abs(x1 - x0) / dpr() + 2 * pad, 14);
+      const height = Math.max(Math.abs(y1 - y0) / dpr() + 2 * pad, 14);
+      const centreX = (x0 + x1) / 2 / dpr();
+      const centreY = (gl.camera.height - (y0 + y1) / 2) / dpr();
+      Object.assign(hitBox.style, { left: `${centreX - width / 2}px`, top: `${centreY - height / 2}px`, width: `${width}px`, height: `${height}px` });
+    };
+    // The advance of each character the runs use, in its face, asked of the
+    // engine once; one it does not give is boxed with the average.
+    const advances = new Map<string, number>();
+    const loadAdvances = async (records: ArrayBuffer, strings: Uint8Array) => {
+      const wanted = facesAndChars(records, strings)
+        .map(({ face, text }) => ({ face, text: [...text].filter((c) => !advances.has(advanceKey(face, c))).join("") }))
+        .filter((f) => f.text !== "");
+      if (wanted.length === 0) return;
+      try {
+        const answer = (await engine.call({ kind: "advances", faces: wanted }, [], timeoutMs)) as { advances: number[][] };
+        wanted.forEach(({ face, text }, i) =>
+          [...text].forEach((c, k) => {
+            const a = answer.advances[i]?.[k];
+            if (typeof a === "number" && Number.isFinite(a)) advances.set(advanceKey(face, c), a);
+          }),
+        );
+      } catch {
+        // The boxes are less exact; the search is not given up.
+      }
+    };
+    /** A layer was shown or hidden: what the search finds changes with it. */
+    const refind = () => {
+      if (!wanted) return;
+      const now = hits[findStore.get().current];
+      void runFind(wanted, { reveal: false, ...(now && { same: now.box }) });
+    };
+    /** Brings the view to hit `index`, and shows where it is. */
+    const goToHit = (index: number) => {
+      const hit = hits[index];
+      findStore.update((s) => ({ ...s, current: hit ? index : -1 }));
+      if (!hit) return placeHit();
+      zoomGesture.cancel();
+      const { scale, width, height, minScale } = gl.camera;
+      const at = aimAt(hit.box, { scale, width, height, minScale });
+      Object.assign(gl.camera, at);
+      fitted = false;
+      gl.requestDraw();
+      publishZoom();
+    };
+    /**
+     * Looks for `query` in the layout shown. Its first hit becomes the
+     * current one and the view goes to it (`reveal`), or `keep` stays the
+     * current one where there are as many hits.
+     */
+    const runFind = async (query: string, how: { reveal: boolean; keep?: number; same?: Hit["box"] }) => {
+      searching?.abort();
+      const mine = (searching = new AbortController());
+      const shown = drawing;
+      const idle = { query, count: 0, current: -1, capped: false };
+      if (!shown || folded(query) === "") {
+        hits = [];
+        findStore.set(idle);
+        return placeHit();
+      }
+      const strings = new Uint8Array(shown.textStrings);
+      await loadAdvances(shown.texts, strings);
+      // Only the text a layer shows: the layers on and not frozen, as drawn.
+      const found = await findText(shown.texts, strings, query, maxFindHits, { signal: mine.signal, visible: (layer) => visible[layer] ?? true, advances });
+      // Another search took over, or another layout was drawn since.
+      if (!found || mine.signal.aborted || destroyed || shown !== drawing) return;
+      hits = found.hits;
+      let current = hits.length === 0 ? -1 : Math.min(how.keep ?? 0, hits.length - 1);
+      // After a layer was switched: the hit the view was on, if it is still there.
+      const same = how.same;
+      const again = same ? hits.findIndex((h) => h.box.every((v, i) => v === same[i])) : -1;
+      if (again >= 0) current = again;
+      findStore.set({ query, count: hits.length, current, capped: found.capped });
+      if (how.reveal && current >= 0) goToHit(current);
+      else placeHit();
+    };
+    const find: FindController = {
+      ...findStore,
+      setQuery(query) {
+        wanted = query.slice(0, MAX_FIND_QUERY);
+        void runFind(wanted, { reveal: true });
+      },
+      next() {
+        if (hits.length > 0) goToHit((findStore.get().current + 1) % hits.length);
+      },
+      prev() {
+        if (hits.length > 0) goToHit((findStore.get().current - 1 + hits.length) % hits.length);
+      },
     };
 
     // ── pictures ──
@@ -657,7 +830,7 @@ export const renderer: PluginRenderer<CadOptions> = {
     }
 
     return {
-      controllers: { layers, layouts, ground: groundController, zoom, warnings, pictures: pictures.controller, viewport },
+      controllers: { layers, layouts, ground: groundController, zoom, find, warnings, pictures: pictures.controller, viewport },
       resize: onResize,
       destroy,
     };

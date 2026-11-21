@@ -37,7 +37,7 @@ use std::cell::RefCell;
 
 use crate::byte_source::{self, ByteSource, Lower};
 use crate::filetype::FileType;
-use crate::grams::{sweep, sweep_fed, GramStats, Grams, IndexAnchor, FOLD};
+use crate::grams::{sweep, sweep_fed, GramStats, Grams, IndexAnchor, FOLD, SWEEP_WINDOW};
 use crate::pass::Fed;
 use crate::pe::PeLayout;
 use crate::stream_regex::StreamRegex;
@@ -73,10 +73,17 @@ pub(crate) fn looks_like_image<B: ByteSource + ?Sized>(b: &B, all_formats: bool)
         || d.starts_with(b"BM")
 }
 
+/// Why an image's `fuzzy_img#` signatures are undecided.
+#[cfg(feature = "image-hash")]
+const IMAGE_HASH_REASON: &str = "the image hash needs the object within --max-object-bytes and its decoded pixels, with their grey copy and resize, within twice --max-object-bytes";
+
 /// The object's `fuzzy_img` hash, as ClamAV computes it, when it is an image
-/// of the formats `limits` allows. Decoding needs the whole image, and its
-/// pixels take no more than an object held whole may; past either, its
-/// `fuzzy_img#` signatures are undecided.
+/// of the formats `limits` allows. Decoding needs the whole object, up to
+/// `limits.materialize`, and the hash holds beside it twice that at most, at
+/// any one time: the decoded pixels with the grey copy made beside them where
+/// the layout is not greyed in place, then the grey pixels with the resize.
+/// Past either bound its `fuzzy_img#` signatures are undecided. An image of
+/// more than 512 MiB of pixels has no hash, as in ClamAV.
 #[cfg(feature = "image-hash")]
 fn image_hash(buf: &dyn ByteSource, limits: WholeLimits) -> Option<[u8; 8]> {
     use exav_imagehash::{Error, Format, Formats, Hasher, Params};
@@ -91,14 +98,16 @@ fn image_hash(buf: &dyn ByteSource, limits: WholeLimits) -> Option<[u8; 8]> {
     }
     let hasher = Hasher::with_params(Params {
         formats,
-        max_decode_bytes: limits.materialize as u64,
+        max_decode_bytes: (limits.materialize as u64).saturating_mul(2),
         ..Params::CLAMAV
     })
     .ok()?;
     match buf.materialize(limits.materialize).map(|bytes| hasher.hash(&bytes)) {
         Some(Ok(h)) => h.to_bytes().try_into().ok(),
         None | Some(Err(Error::TooLarge)) => {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_search_cut(|| {
+                IMAGE_HASH_REASON.into()
+            });
             None
         }
         Some(Err(_)) => None,
@@ -430,6 +439,10 @@ thread_local! {
     /// Why a check could not read part of an object that is malformed, the
     /// first such reason this scan. Setting it also sets [`SCAN_TRUNCATED`].
     static SCAN_UNREADABLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+
+    /// Why a signature search kept only part of its matches, the first such
+    /// reason this scan. Setting it also sets [`SCAN_TRUNCATED`].
+    static SCAN_SEARCH_CUT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Clear the per-scan verify-truncation flag. Call at the start of a top-level scan.
@@ -438,6 +451,7 @@ pub fn reset_scan_truncated() {
     SCAN_OVER_SIZE.with(|r| r.borrow_mut().take());
     SCAN_CAPPED.with(|r| r.borrow_mut().take());
     SCAN_UNREADABLE.with(|r| r.borrow_mut().take());
+    SCAN_SEARCH_CUT.with(|r| r.borrow_mut().take());
     CLEAN_SEEN.with(|m| m.borrow_mut().clear());
 }
 
@@ -533,6 +547,26 @@ pub(crate) fn scan_unreadable() -> Option<String> {
     SCAN_UNREADABLE.with(|r| r.borrow().clone())
 }
 
+/// Record that a signature search kept only part of its matches, and why.
+pub(crate) fn mark_search_cut(reason: impl FnOnce() -> String) {
+    SCAN_TRUNCATED.with(|c| c.set(true));
+    SCAN_SEARCH_CUT.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.is_none() {
+            *r = Some(reason());
+        }
+    });
+}
+
+/// `n` in decimal with a comma between groups of three digits, for the reason
+/// of a fixed bound: one reading for exav-unpack and the scan.
+pub(crate) use crate::unpack::grouped;
+
+/// The reason recorded by [`mark_search_cut`] this scan, if any.
+pub(crate) fn scan_search_cut() -> Option<String> {
+    SCAN_SEARCH_CUT.with(|r| r.borrow().clone())
+}
+
 /// Record that a check outside this module (YARA's condition step budget, the
 /// JavaScript view's output cap, the phishing allow-list budget) stopped short,
 /// so the scan is reported as incomplete.
@@ -577,6 +611,11 @@ fn matcher_bounds(len: u64, per_mib: Option<u64>) -> (u64, u64) {
     let size = u128::from(len).max(MATCHER_FLOOR_BYTES);
     let pool = u64::try_from((size * u128::from(rate)) >> 20).unwrap_or(u64::MAX);
     (pool, pool / GROUP_SHARE)
+}
+
+/// Record that the verifier spent the pool of steps of the object.
+fn mark_pool_spent() {
+    mark_search_cut(|| "the body-signature verifier ran out of --max-matcher-steps".into());
 }
 
 /// Per-scan account of simulator steps drawn per anchor group: the bound on
@@ -629,7 +668,9 @@ impl GroupCost {
         }
         let key = ((pidx as u64) << 32) | value as u64;
         if self.steps.get(&key).is_some_and(|&s| s > self.cap) {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_search_cut(|| {
+                "a group of body signatures sharing an anchor passed its share of --max-matcher-steps".into()
+            });
             return false;
         }
         true
@@ -869,14 +910,35 @@ pub(crate) fn same_view(a: FileType, b: FileType) -> bool {
     (0..=u8::MAX).all(|t| target_ok(t, a) == target_ok(t, b))
 }
 
-/// Run `f`, which sets the flag a scan reads at its end as it goes, and
-/// return whether it did, leaving the flag as it was. A scan that is run
-/// before it is known to be needed reports it if it is.
-pub(crate) fn deferred_flags<R>(f: impl FnOnce() -> R) -> (R, bool) {
+/// What a scan run before it is known to be needed marked, kept until it is:
+/// [`deferred_flags`].
+pub(crate) struct DeferredMarks {
+    truncated: bool,
+    search_cut: Option<String>,
+}
+
+impl DeferredMarks {
+    /// Mark the scan as the run did.
+    pub(crate) fn apply(&self) {
+        match &self.search_cut {
+            Some(reason) => mark_search_cut(|| reason.clone()),
+            None if self.truncated => mark_scan_truncated(),
+            None => {}
+        }
+    }
+}
+
+/// Run `f`, which sets the flag a scan reads at its end as it goes, with the
+/// reason a search gave for it, and return what it set, leaving the flag and
+/// the reason as they were. A scan that is run before it is known to be needed
+/// reports it if it is.
+pub(crate) fn deferred_flags<R>(f: impl FnOnce() -> R) -> (R, DeferredMarks) {
     let before = SCAN_TRUNCATED.with(|c| c.replace(false));
+    let before_cut = SCAN_SEARCH_CUT.with(|r| r.borrow_mut().take());
     let r = f();
-    let set = SCAN_TRUNCATED.with(|c| c.replace(before));
-    (r, set)
+    let truncated = SCAN_TRUNCATED.with(|c| c.replace(before));
+    let search_cut = SCAN_SEARCH_CUT.with(|r| r.replace(before_cut));
+    (r, DeferredMarks { truncated, search_cut })
 }
 
 /// Run `f`, leaving every flag and reason a scan reads at its end as they
@@ -887,11 +949,13 @@ pub(crate) fn unmarked<R>(f: impl FnOnce() -> R) -> R {
     let over_size = SCAN_OVER_SIZE.with(|r| r.borrow().clone());
     let capped = SCAN_CAPPED.with(|r| r.borrow().clone());
     let unreadable = SCAN_UNREADABLE.with(|r| r.borrow().clone());
+    let search_cut = SCAN_SEARCH_CUT.with(|r| r.borrow().clone());
     let r = f();
     SCAN_TRUNCATED.with(|c| c.set(truncated));
     SCAN_OVER_SIZE.with(|r| *r.borrow_mut() = over_size);
     SCAN_CAPPED.with(|r| *r.borrow_mut() = capped);
     SCAN_UNREADABLE.with(|r| *r.borrow_mut() = unreadable);
+    SCAN_SEARCH_CUT.with(|r| *r.borrow_mut() = search_cut);
     r
 }
 
@@ -1274,8 +1338,9 @@ fn build_backtracking(pattern: &str) -> Option<crate::fancy_regex::Regex> {
 #[derive(Clone, Copy)]
 pub(crate) struct WholeLimits {
     /// Largest object such a check (an image hash, a backtracking regex) may
-    /// read into memory when it is not held there, and the most an image's
-    /// decoded pixels may take.
+    /// read into memory when it is not held there. An image hash may also
+    /// hold twice this beside the object: its decoded pixels with their grey
+    /// copy, and then the grey pixels with the resize.
     pub(crate) materialize: usize,
     /// Largest object PCRE subsignatures run on (`--max-pcre-bytes`); past it
     /// they do not match, as ClamAV's `PCREMaxFileSize` has it.
@@ -1283,10 +1348,24 @@ pub(crate) struct WholeLimits {
     /// A PCRE subsignature not run past `pcre` makes the scan incomplete.
     /// Off under `--clamav-compat`, where clamscan says nothing of it.
     pub(crate) pcre_said: bool,
-    /// Steps the search of one subsignature may make in an object, for the
-    /// regex engines that can be made to take long (`--max-regex-steps`);
-    /// a search that reaches it stops and the scan is incomplete.
-    pub(crate) regex_steps: usize,
+    /// Steps per MiB of an object that the search of one subsignature or
+    /// pattern may make, for the regex engines that can be made to take long
+    /// (`--max-regex-steps`), `None` for no bound; see [`Self::regex_budget`].
+    /// A search that reaches its budget stops and the scan is incomplete.
+    pub(crate) regex_steps: Option<u64>,
+    /// An object under this many bytes counts as this many when
+    /// `regex_steps` is applied; [`REGEX_FLOOR_BYTES`] outside the tests.
+    pub(crate) regex_floor: u64,
+    /// Backtrack branches the search of one PCRE subsignature may hold, a
+    /// share of `--max-object-bytes` (one million at the default).
+    pub(crate) pcre_stack: usize,
+    /// Intervals one set of reachable positions of the body-signature
+    /// verifier may hold, a share of `--max-object-bytes` (1 << 20 at the
+    /// default).
+    pub(crate) reach: usize,
+    /// Steps the conditions of the YARA rules of one scan may take together
+    /// (`--max-yara-steps`), `None` for no bound.
+    pub(crate) yara_steps: Option<u64>,
     /// Steps per MiB of an object the body-signature verifier may take
     /// (`--max-matcher-steps`), `None` for no bound; see [`matcher_bounds`].
     pub(crate) matcher_steps: Option<u64>,
@@ -1303,22 +1382,61 @@ pub(crate) struct WholeLimits {
     /// (`--object-cache-bytes`).
     pub(crate) deferred_bytes: usize,
     /// The memory the state tables of the regexp searches that follow the read
-    /// of an object may take together (`--object-cache-bytes`). A search
-    /// that would take more is made on its own, after the read.
+    /// of an object may take together (`--object-cache-bytes`). Searches that
+    /// would take more are followed in further reads, as many as fit together
+    /// in each; one that would take more alone is made on its own, after.
     pub(crate) search_bytes: usize,
 }
 
-/// The default of `--max-regex-steps`.
-pub(crate) const DEFAULT_REGEX_STEPS: usize = 100_000_000;
+/// The default of `--max-regex-steps`: steps per MiB of an object.
+pub(crate) const DEFAULT_REGEX_STEPS: u64 = 2_000_000;
+
+/// An object counts as at least this many bytes when the budget of a regex
+/// search is worked out.
+pub(crate) const REGEX_FLOOR_BYTES: u64 = 50 << 20;
+
+/// The steps one regex search may make in an object of `len` bytes at
+/// `per_mib` steps per MiB (`None` = no bound), an object under `floor` bytes
+/// counting as `floor`. Computed wide and clamped, so no length or rate
+/// overflows.
+fn regex_budget_at(len: u64, per_mib: Option<u64>, floor: u64) -> usize {
+    let Some(rate) = per_mib else {
+        return usize::MAX;
+    };
+    let size = u128::from(len.max(floor));
+    usize::try_from((size * u128::from(rate)) >> 20).unwrap_or(usize::MAX)
+}
+
+/// Backtrack branches a PCRE subsignature's search holds at the default
+/// `--max-object-bytes`.
+pub(crate) const DEFAULT_PCRE_STACK: usize = crate::fancy_regex::MAX_STACK;
+
+/// Intervals a set of reachable positions holds at the default
+/// `--max-object-bytes` (16 bytes each, so 16 MiB).
+pub(crate) const DEFAULT_REACH: usize = 1 << 20;
+
+/// The default of `--max-yara-steps`.
+pub(crate) const DEFAULT_YARA_STEPS: u64 = 20_000_000;
 
 impl WholeLimits {
-    /// No bound on the size of an object. The step budgets stay at their
-    /// defaults: a search of a hostile pattern must end.
+    /// The steps one regex search may make in an object of `len` bytes, the
+    /// whole object and not the part the search reads.
+    pub(crate) fn regex_budget(&self, len: usize) -> usize {
+        regex_budget_at(len as u64, self.regex_steps, self.regex_floor)
+    }
+
+    /// No bound on the size of an object. The step budgets, the stack and the
+    /// reachable sets stay at their defaults: a search of a hostile pattern
+    /// must end.
     pub(crate) const NONE: WholeLimits = WholeLimits {
         materialize: usize::MAX,
         pcre: usize::MAX,
         pcre_said: true,
-        regex_steps: DEFAULT_REGEX_STEPS,
+        regex_steps: Some(DEFAULT_REGEX_STEPS),
+        regex_floor: REGEX_FLOOR_BYTES,
+        pcre_stack: DEFAULT_PCRE_STACK,
+        reach: DEFAULT_REACH,
+        yara_steps: Some(DEFAULT_YARA_STEPS),
         matcher_steps: Some(DEFAULT_MATCHER_STEPS),
         all_image_formats: true,
         near_reach: usize::MAX,
@@ -1459,7 +1577,7 @@ impl PcreSub {
     fn count(&self, hay: &Hay) -> u32 {
         if hay.src.len() > hay.limits.pcre {
             if hay.limits.pcre_said {
-                mark_scan_truncated();
+                mark_search_cut(|| "PCRE subsignatures are not run on an object past --max-pcre-bytes".into());
             }
             return 0;
         }
@@ -1467,7 +1585,7 @@ impl PcreSub {
             return 0;
         };
         match hay.src.as_slice() {
-            Some(buf) => self.count_in(&buf[w.lo..w.hi], &w, hay.limits.regex_steps),
+            Some(buf) => self.count_in(&buf[w.lo..w.hi], &w, &hay.limits, hay.src.len()),
             None => self.count_streamed(hay, &w),
         }
     }
@@ -1505,9 +1623,11 @@ impl PcreSub {
             }
         }
         match hay.bytes() {
-            Some(buf) => self.count_in(&buf[w.lo..w.hi], w, hay.limits.regex_steps),
+            Some(buf) => self.count_in(&buf[w.lo..w.hi], w, &hay.limits, hay.src.len()),
             None => {
-                SCAN_TRUNCATED.with(|c| c.set(true));
+                mark_search_cut(|| {
+                    "a PCRE subsignature needs the object read whole, which is past --max-object-bytes".into()
+                });
                 0
             }
         }
@@ -1524,8 +1644,11 @@ impl PcreSub {
     }
 
     /// `count` over the part searched, held in memory. The backtracking
-    /// searches of all its matches together give up after `steps`.
-    fn count_in(&self, part: &[u8], w: &Window, steps: usize) -> u32 {
+    /// searches of all its matches together give up after the steps
+    /// `limits.regex_steps` allows for an object of `object_len` bytes (the
+    /// whole object, not `part`), and none holds more than `limits.pcre_stack`
+    /// branches.
+    fn count_in(&self, part: &[u8], w: &Window, limits: &WholeLimits, object_len: usize) -> u32 {
         if let Some(r) = self.compiled_re() {
             return self
                 .count_matches(w, part.len(), |pos| Some(r.find_at(part, pos).map(|m| (m.start(), m.end()))))
@@ -1542,18 +1665,39 @@ impl PcreSub {
         let Some(r) = fre.as_ref() else {
             // Neither engine builds the pattern: it was not looked for, so the
             // scan is incomplete rather than clean.
-            mark_scan_truncated();
+            mark_search_cut(|| "a PCRE subsignature that neither regex engine compiles was not run".into());
             return 0;
         };
         // A search that ran out of its budget did not look at the rest of
         // the object: the scan is incomplete, and the matches found before it
         // still count.
-        let work = std::cell::Cell::new(steps.saturating_mul(crate::fancy_regex::STEP_BYTES));
-        let find = |pos| r.find_input(crate::fancy_regex::RegexInput::new(part).from_pos(pos).work(&work));
+        let work = std::cell::Cell::new(limits.regex_budget(object_len).saturating_mul(crate::fancy_regex::STEP_BYTES));
+        let find = |pos| {
+            r.find_input(
+                crate::fancy_regex::RegexInput::new(part)
+                    .from_pos(pos)
+                    .work(&work)
+                    .max_stack(limits.pcre_stack),
+            )
+        };
         self.count_matches(w, part.len(), |pos| match find(pos) {
             Ok(m) => Some(m.map(|m| (m.start(), m.end()))),
-            Err(_) => {
-                mark_scan_truncated();
+            Err(e) => {
+                use crate::fancy_regex::{Error, RuntimeError};
+                match e {
+                    Error::RuntimeError(RuntimeError::BacktrackLimitExceeded) => {
+                        mark_search_cut(|| "a PCRE subsignature ran out of --max-regex-steps".into());
+                    }
+                    Error::RuntimeError(RuntimeError::StackOverflow) => {
+                        mark_search_cut(|| {
+                            format!(
+                                "a PCRE subsignature's backtracking stack is full ({} entries, a share of --max-object-bytes)",
+                                grouped(limits.pcre_stack)
+                            )
+                        });
+                    }
+                    other => mark_search_cut(|| format!("a PCRE search ended with an error of the regex engine: {other}")),
+                }
                 None
             }
         })
@@ -1581,8 +1725,31 @@ impl ByteSource for Part<'_> {
         self.src.window(self.lo + off, len)
     }
 
+    fn chunks(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, &[u8]) -> bool) {
+        let to = to.min(self.len);
+        if from < to {
+            let lo = self.lo;
+            self.src
+                .chunks(lo + from, lo + to, &mut |at, c| f(at - lo, c));
+        }
+    }
+
+    fn find(&self, needle: &[u8], from: usize, to: usize) -> Option<usize> {
+        let to = to.min(self.len);
+        if from > to {
+            return None;
+        }
+        self.src
+            .find(needle, self.lo + from, self.lo + to)
+            .map(|p| p - self.lo)
+    }
+
     fn read_error(&self) -> Option<String> {
         self.src.read_error()
+    }
+
+    fn limit_hit(&self) -> Option<crate::unpack::LimitHit> {
+        self.src.limit_hit()
     }
 
     fn identity(&self) -> (usize, usize) {
@@ -1948,20 +2115,29 @@ impl Ldb {
 }
 
 /// Per-scan icon-matching context: the loaded `.idb` database plus the PE's
-/// computed icon metrics (computed lazily, once per scan, by the caller). An
+/// icon metrics, made by `measure` the first time a signature asks, once. An
 /// `IconGroup`-constrained logical signature fires only when `Self::matches`
 /// confirms a perceptual icon match.
 pub struct IconCtx<'a> {
     icons: &'a crate::icon::IconDb,
-    metrics: &'a [crate::icon::IconMetric],
+    measure: &'a dyn Fn() -> Vec<crate::icon::IconMetric>,
+    metrics: std::cell::OnceCell<Vec<crate::icon::IconMetric>>,
 }
 
 impl<'a> IconCtx<'a> {
-    pub fn new(icons: &'a crate::icon::IconDb, metrics: &'a [crate::icon::IconMetric]) -> Self {
-        IconCtx { icons, metrics }
+    pub fn new(
+        icons: &'a crate::icon::IconDb,
+        measure: &'a dyn Fn() -> Vec<crate::icon::IconMetric>,
+    ) -> Self {
+        IconCtx {
+            icons,
+            measure,
+            metrics: std::cell::OnceCell::new(),
+        }
     }
     fn matches(&self, g1: Option<&str>, g2: Option<&str>) -> bool {
-        self.icons.match_pe(self.metrics, g1, g2).is_some()
+        let metrics = self.metrics.get_or_init(|| (self.measure)());
+        self.icons.match_pe(metrics, g1, g2).is_some()
     }
 }
 
@@ -3473,42 +3649,44 @@ impl SigEngine {
         /// read each block with a hit again. A body that reads further than
         /// `near` around its hit is set aside, so a search of the rest of the
         /// object does not evict what the sweep reads next, and verified after
-        /// the sweep, in the order of its hits.
+        /// the sweep, in the order of its hits; the tokens it looks for are
+        /// searched as the sweep goes by ([`Ahead`]).
         #[allow(clippy::too_many_arguments)]
-        fn walk_candidates<B, L, F>(
+        fn walk_candidates<B: ByteSource + ?Sized>(
             &self,
             buf: &B,
             ft: FileType,
             is_image: bool,
             layout: Option<&PeLayout>,
-            lower: &L,
+            lower: &dyn ByteSource,
             tap: Option<&mut Fed>,
             limits: WholeLimits,
-            on_match: F,
-        ) where
-            B: ByteSource + ?Sized,
-            L: ByteSource + ?Sized,
-            F: FnMut(u64, usize, u64, u64) -> std::ops::ControlFlow<()>,
-        {
+            on_match: &mut OnMatch<'_>,
+        ) {
             let streamed = buf.as_slice().is_none();
             let (pool, group_cap) = matcher_bounds(buf.len() as u64, limits.matcher_steps);
-            let mut v = Verifier {
+            let far = streamed.then(|| {
+                let room = limits.deferred_bytes / std::mem::size_of::<Deferred>();
+                (self.reaches(), limits.near_reach, room)
+            });
+            // Shared by the hits the sweep finds and the windows it passes,
+            // which come one at a time.
+            let v = RefCell::new(Verifier {
                 eng: self,
                 buf,
                 layout,
                 lower,
                 budget: pool,
-                occ: OccCache::new(),
+                occ: if streamed { OccCache::for_stream() } else { OccCache::new() }.with_reach(limits.reach),
                 group_cost: GroupCost::new(group_cap),
                 on_match,
-                far: streamed.then(|| {
-                    let room = limits.deferred_bytes / std::mem::size_of::<Deferred>();
-                    (self.reaches(), limits.near_reach, room)
-                }),
+                far,
                 deferred: Vec::new(),
+                ahead: Ahead::new(far.map_or(0, |f| f.2), buf.len()),
+                noted: Default::default(),
                 slot: 0,
                 stopped_at: None,
-            };
+            });
             let cap = max_buffered_hits();
             // Nothing to gate without logical signatures.
             let mut hits = match (self.ldbs.is_empty(), streamed) {
@@ -3526,11 +3704,15 @@ impl SigEngine {
                         if buffered.len() + count.div_ceil(SweepHit::MAX_COUNT) <= cap {
                             SweepHit::push(buffered, pidx, value, start, count);
                             total += count as u64;
+                            // Verified after the sweep, if the gate lets it
+                            // be: what it looks for is searched as the sweep
+                            // goes by.
+                            v.borrow_mut().note_ahead(pidx, value, start, count);
                             return true;
                         }
                         let full = std::mem::take(buffered);
                         hits = Hits::Direct;
-                        if v.replay(&full, None) {
+                        if v.borrow_mut().replay(&full, None) {
                             return false;
                         }
                     }
@@ -3543,7 +3725,7 @@ impl SigEngine {
                     }
                     Hits::Direct => {}
                 }
-                !v.hit(pidx, value, start, count, None)
+                !v.borrow_mut().hit(pidx, value, start, count, None)
             };
             // The pinned bodies first, each a group of its own in the
             // partition past the last: a few checks where their offsets put
@@ -3554,10 +3736,15 @@ impl SigEngine {
                 take(pinned, bid as u32, at, 1)
             });
             let active = self.active(ft, is_image);
+            // What the bodies set aside look for is searched in the windows
+            // as the sweep reads them.
+            let mut swept = |at: usize, w: &[u8], end: usize| v.borrow_mut().swept(at, w, end);
+            let after = streamed.then_some(&mut swept as &mut dyn FnMut(usize, &[u8], usize));
             let whole = whole
-                && sweep_fed(&self.grams, &active, buf, tap, &mut |pidx, value, start, _, count| {
+                && sweep_fed(&self.grams, &active, buf, tap, after, &mut |pidx, value, start, _, count| {
                     take(pidx, value, start, count)
                 });
+            let mut v = v.into_inner();
             if let (true, Hits::Buffered(buffered)) = (whole, hits) {
                 let alive = self.ldb_alive(&buffered, &earlier, total);
                 v.replay(&buffered, alive.as_deref());
@@ -3660,7 +3847,7 @@ impl SigEngine {
     /// the order `on_match` is called in for an object read through a cache,
     /// where a body that reads far from its hit is verified last.
     #[allow(clippy::too_many_arguments)]
-    fn walk<B, F>(
+    fn walk<B: ByteSource + ?Sized>(
         &self,
         buf: &B,
         ft: FileType,
@@ -3668,11 +3855,8 @@ impl SigEngine {
         layout: Option<&PeLayout>,
         tap: Option<&mut Fed>,
         limits: WholeLimits,
-        on_match: F,
-    ) where
-        B: ByteSource + ?Sized,
-        F: FnMut(u64, usize, u64, u64) -> std::ops::ControlFlow<()>,
-    {
+        on_match: &mut OnMatch<'_>,
+    ) {
         // Verifying a case-insensitive body reads the object lowercased, at
         // the same positions (ASCII lowercasing preserves length). Held in
         // memory and small, the object is lowercased whole the first time one
@@ -3681,7 +3865,7 @@ impl SigEngine {
         // of a large object is held.
         if !self.needs_lower(ft, is_image) {
             let none: &[u8] = &[];
-            return self.walk_candidates(buf, ft, is_image, layout, none, tap, limits, on_match);
+            return self.walk_candidates(buf, ft, is_image, layout, &none, tap, limits, on_match);
         }
         match buf.as_slice() {
             Some(s) if s.len() <= LOWER_COPY_MAX => {
@@ -3726,7 +3910,7 @@ impl SigEngine {
         // The first by the order bodies are verified in, which a body that was
         // set aside until the sweep ended may precede.
         let mut ndb_hit: Option<(u64, String, u64, bool)> = None;
-        self.walk(buf, ft, is_image, layout, tap, limits, |slot, bid, start, n| {
+        self.walk(buf, ft, is_image, layout, tap, limits, &mut |slot, bid, start, n| {
             match &self.bodies[bid].owner {
                 Owner::Ndb { name, unofficial } => {
                     if skip(name, *unofficial) {
@@ -3896,7 +4080,7 @@ impl SigEngine {
         // may precede.
         let mut named: std::collections::HashMap<String, (u64, u64, bool)> = std::collections::HashMap::new();
         // Partition membership implies the target match.
-        self.walk(buf, ft, is_image, layout, tap, limits, |slot, bid, start, n| {
+        self.walk(buf, ft, is_image, layout, tap, limits, &mut |slot, bid, start, n| {
             match &self.bodies[bid].owner {
                 Owner::Ndb { name, unofficial } => {
                     named
@@ -4016,7 +4200,7 @@ impl SigEngine {
         let mut sc = Scratch::acquire(self.bodies.len());
         let is_image = looks_like_image(buf, limits.all_image_formats);
         // Partition membership implies the target match.
-        self.walk(buf, ft, is_image, layout, None, limits, |_, bid, start, n| {
+        self.walk(buf, ft, is_image, layout, None, limits, &mut |_, bid, start, n| {
             if let Owner::LdbSub = &self.bodies[bid].owner {
                 sc.record(bid, start, n);
             }
@@ -4154,6 +4338,421 @@ struct Deferred {
     value: u32,
 }
 
+/// The tokens that the bodies set aside by a [`Verifier`] look for in the
+/// object, searched into the occurrence memo as the sweep goes by, block by
+/// block, all together by one pass over the bytes ([`TokenIndex`]): those
+/// from the hit on, and those before an anchor when the range they are asked
+/// about for lies in what the sweep still holds. What they are asked about
+/// after the sweep is then held, and the walk over the object that would have
+/// searched it is not made.
+///
+/// A block is searched once the sweep has read up to the end of the longest
+/// token that starts in it. The bytes of the window and of the blocks not yet
+/// searched are kept to search from, with those of the block before the
+/// window, so that a hit near its start has its own block; a block the sweep
+/// did not read in one piece, because a run of one byte longer than a window
+/// lay across a window's end, is left to the walk after the sweep.
+struct Ahead<'e> {
+    tokens: Vec<AheadToken<'e>>,
+    index: std::collections::HashMap<(&'e [u8], bool), usize>,
+    /// Tokens not done.
+    live: usize,
+    /// Most tokens: as many as hits may be set aside.
+    room: usize,
+    /// The length of the object.
+    n: usize,
+    /// What looks for the live tokens in the bytes, built again when there
+    /// are tokens it does not know.
+    finder: Option<TokenIndex>,
+    stale: bool,
+    /// The swept bytes from `from`: the blocks some token has not searched,
+    /// and the one before the last window.
+    kept: Vec<u8>,
+    from: usize,
+    /// What a window found, per token, and which tokens it found any for.
+    found: Vec<Vec<OccRun>>,
+    frequent: Vec<bool>,
+    touched: Vec<usize>,
+}
+
+struct AheadToken<'e> {
+    needle: &'e [u8],
+    nocase: bool,
+    /// The next block to search.
+    block: usize,
+    /// The first block searched that the memo does not know of: a token that
+    /// is not found in a window is put in the memo with the next that is.
+    flushed: usize,
+    /// The last block it is asked about in.
+    last: usize,
+    /// Nothing more to search for now: its last block is reached, the memo
+    /// refused the token, or the sweep gave up.
+    done: bool,
+    /// Done for good: refused, or given up.
+    dead: bool,
+}
+
+impl AheadToken<'_> {
+    /// The block past the last it is asked about, in an object of `n` bytes;
+    /// `None` when the object has no room for it.
+    fn stop(&self, n: usize) -> Option<usize> {
+        Some(self.last.min(n.checked_sub(self.needle.len())? / OCC_BLOCK) + 1)
+    }
+
+    /// The blocks `self.block..end` that can be searched, in an object of `n`
+    /// bytes of which `complete` blocks are read; `None` when the token has
+    /// no block left, which makes it done.
+    fn upto(&self, n: usize, complete: usize) -> Option<usize> {
+        let stop = self.stop(n)?;
+        (self.block < stop).then(|| stop.min(complete))
+    }
+}
+
+impl<'e> Ahead<'e> {
+    fn new(room: usize, n: usize) -> Self {
+        Ahead {
+            tokens: Vec::new(),
+            index: Default::default(),
+            live: 0,
+            room,
+            n,
+            finder: None,
+            stale: false,
+            kept: Vec::new(),
+            from: 0,
+            found: Vec::new(),
+            frequent: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    /// `needle` is asked about for the starts `lo..=hi`: to the end of the
+    /// object when `hi` is past it. A token asked about for fewer, in a range
+    /// that starts before what is kept, is not noted: what is searched of it
+    /// would be a part of the range.
+    fn note(&mut self, needle: &'e [u8], nocase: bool, lo: usize, hi: usize) {
+        let (block, last) = (lo / OCC_BLOCK, hi / OCC_BLOCK);
+        if hi < self.n && block * OCC_BLOCK < self.from {
+            return;
+        }
+        match self.index.get(&(needle, nocase)) {
+            Some(&i) => {
+                let t = &mut self.tokens[i];
+                let before = t.last;
+                t.last = t.last.max(last);
+                // One that has searched the blocks it was asked about goes on
+                // with those it is asked about now.
+                if t.done && !t.dead && t.last > before && t.block.max(block) <= t.last {
+                    t.block = t.block.max(block);
+                    t.flushed = t.block;
+                    t.done = false;
+                    self.live += 1;
+                    self.stale = true;
+                }
+            }
+            None => {
+                if self.tokens.len() >= self.room {
+                    return;
+                }
+                self.index.insert((needle, nocase), self.tokens.len());
+                self.tokens.push(AheadToken {
+                    needle,
+                    nocase,
+                    block,
+                    flushed: block,
+                    last,
+                    done: false,
+                    dead: false,
+                });
+                self.live += 1;
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Nothing more is searched.
+    fn give_up(&mut self, to: usize) {
+        self.tokens.iter_mut().for_each(|t| (t.done, t.dead) = (true, true));
+        self.live = 0;
+        self.kept.clear();
+        self.from = to;
+    }
+
+    /// The sweep of an object has read `w`, which starts at `at`, and passed
+    /// over what lies up to `end`, a run of its last byte: search the blocks
+    /// of every token that it completes into `occ`.
+    fn window(&mut self, occ: &mut OccCache, at: usize, w: &[u8], end: usize) {
+        if self.from + self.kept.len() != at {
+            self.kept.clear();
+            self.from = at;
+        }
+        self.kept.extend_from_slice(w);
+        // A run of one byte the sweep passed over is held with the rest, up
+        // to a window of it: a longer one leaves a block to the walk.
+        let skipped = end.saturating_sub(at + w.len());
+        if let Some(&last) = w.last()
+            && skipped <= SWEEP_WINDOW
+        {
+            self.kept.resize(self.kept.len() + skipped, last);
+        }
+        let to = self.from + self.kept.len();
+        if self.live > 0 {
+            // Half of the memo is left to the tokens asked about: the
+            // biggest give way for the rest.
+            occ.shed_over_half();
+            if occ.total >= occ.cap / 2 {
+                self.give_up(to);
+            } else {
+                self.search(occ, to);
+            }
+        }
+        let behind = (to / OCC_BLOCK).saturating_sub(1) * OCC_BLOCK;
+        let keep = self.tokens.iter().filter(|t| !t.done).map(|t| t.block * OCC_BLOCK).min();
+        let k = keep.map_or(behind, |k| k.min(behind)).max(self.from);
+        if k < to {
+            self.kept.drain(..k - self.from);
+            self.from = k;
+        } else {
+            self.kept.clear();
+            self.from = to;
+        }
+    }
+
+    /// Search the blocks that the bytes up to `to` complete.
+    fn search(&mut self, occ: &mut OccCache, to: usize) {
+        let n = self.n;
+        if self.stale {
+            let live = self.tokens.iter().enumerate().filter(|(_, t)| !t.done);
+            self.finder = Some(TokenIndex::new(live.map(|(i, t)| (i, t.needle, t.nocase))));
+            self.stale = false;
+        }
+        let Some(longest) = self.finder.as_ref().map(|f| f.longest) else {
+            return;
+        };
+        // The blocks every start of which has its whole needle read.
+        let complete = match to >= n {
+            true => n.div_ceil(OCC_BLOCK),
+            false => (to + 1).saturating_sub(longest) / OCC_BLOCK,
+        };
+        let first_kept = self.from.div_ceil(OCC_BLOCK);
+        let mut lo = usize::MAX;
+        for t in &mut self.tokens {
+            if t.done {
+                continue;
+            }
+            // What the sweep passed before it was kept is searched by the
+            // walk after it.
+            if t.block * OCC_BLOCK < self.from {
+                if t.flush(occ) {
+                    (t.done, t.dead) = (true, true);
+                    self.live -= 1;
+                    continue;
+                }
+                t.block = first_kept;
+                t.flushed = first_kept;
+            }
+            match t.upto(n, complete) {
+                None => {
+                    t.done = true;
+                    self.live -= 1;
+                }
+                Some(end) if t.block < end => lo = lo.min(t.block),
+                Some(_) => {}
+            }
+        }
+        if lo == usize::MAX {
+            return;
+        }
+        let Some(finder) = &self.finder else {
+            return;
+        };
+        let (s, e) = (lo * OCC_BLOCK, (complete * OCC_BLOCK + longest.max(1) - 1).min(to));
+        let hay = &self.kept[s - self.from..e - self.from];
+        self.found.resize_with(self.tokens.len(), Vec::new);
+        self.frequent.resize(self.tokens.len(), false);
+        let budget = (occ.cap / 2).saturating_sub(occ.total);
+        let (mut units, mut over) = (0, false);
+        let (tokens, found, frequent, touched) =
+            (&self.tokens, &mut self.found, &mut self.frequent, &mut self.touched);
+        finder.find(hay, s, &mut |i, first, last| {
+            let t = &tokens[i];
+            let Some(end) = t.upto(n, complete).filter(|_| !t.done) else {
+                return true;
+            };
+            let (first, last) = (first.max(t.block * OCC_BLOCK), last.min(end * OCC_BLOCK - 1));
+            if first > last || frequent[i] {
+                return true;
+            }
+            if found[i].is_empty() {
+                touched.push(i);
+            }
+            let before = found[i].len();
+            // A token that occurs more often than the memo allows one.
+            if !OccRun::push(&mut found[i], occ.share, first, last) {
+                frequent[i] = true;
+                units -= before;
+                found[i] = Vec::new();
+                return true;
+            }
+            units += found[i].len() - before;
+            over = units > budget;
+            !over
+        });
+        if over {
+            self.give_up(to);
+        } else {
+            self.put(occ, complete);
+        }
+        for i in self.touched.drain(..) {
+            self.found[i] = Vec::new();
+            self.frequent[i] = false;
+        }
+    }
+
+    /// Put into `occ` what the first `complete` blocks hold of each token. A
+    /// token that is found in none of the blocks searched is put with the
+    /// next that holds it, with its last block, or by [`Self::flush`].
+    fn put(&mut self, occ: &mut OccCache, complete: usize) {
+        let n = self.n;
+        for (i, t) in self.tokens.iter_mut().enumerate() {
+            let Some(end) = t.upto(n, complete).filter(|_| !t.done) else {
+                continue;
+            };
+            if t.block >= end {
+                continue;
+            }
+            let (found, stop) = (&self.found[i], t.stop(n).unwrap_or(0));
+            let of = stop - t.block;
+            if self.frequent[i] || occ.frequent(found.len(), end - t.block, of) {
+                occ.refuse(t.needle, t.nocase);
+                (t.done, t.dead) = (true, true);
+                self.live -= 1;
+                // What it matches is no longer of use to the search.
+                self.stale = true;
+                continue;
+            }
+            let refused = (!found.is_empty() || end == stop)
+                && occ.put(t.needle, t.nocase, t.flushed, end, found) == Fill::Refused;
+            if refused {
+                (t.done, t.dead) = (true, true);
+                self.live -= 1;
+                self.stale = true;
+                continue;
+            }
+            if !found.is_empty() || end == stop {
+                t.flushed = end;
+            }
+            t.block = end;
+            if t.upto(n, complete).is_none() {
+                t.done = true;
+                self.live -= 1;
+            }
+        }
+    }
+
+    /// Put what the tokens were searched in into `occ`, wherever it has not
+    /// yet: the sweep is over, or its blocks are asked about.
+    fn flush(&mut self, occ: &mut OccCache) {
+        for t in self.tokens.iter_mut().filter(|t| !t.dead) {
+            if t.flush(occ) {
+                self.live -= !t.done as usize;
+                (t.done, t.dead) = (true, true);
+            }
+        }
+    }
+}
+
+impl AheadToken<'_> {
+    /// Put the blocks searched, and not known to the memo, into it. `true`
+    /// when the memo refuses the token.
+    fn flush(&mut self, occ: &mut OccCache) -> bool {
+        if self.flushed >= self.block {
+            return false;
+        }
+        let fill = occ.put(self.needle, self.nocase, self.flushed, self.block, &[]);
+        self.flushed = self.block;
+        fill == Fill::Refused
+    }
+}
+
+/// A set of literals looked for together in bytes in hand, by the index the
+/// anchors of the signatures are looked for with.
+struct TokenIndex {
+    /// The index, for more literals than [`DIRECT_TOKENS`].
+    grams: Option<Grams>,
+    /// A few literals are looked for one after the other: `(number, bytes,
+    /// case-insensitive)`, the bytes lowercased when it is.
+    direct: Vec<(usize, Vec<u8>, bool)>,
+    /// The length of the longest literal.
+    longest: usize,
+}
+
+/// Most literals that are looked for one by one: a pass of the index over the
+/// bytes costs what it costs whatever it looks for, a search for one literal
+/// costs less, and the sum of them does up to about this many.
+const DIRECT_TOKENS: usize = 32;
+
+impl TokenIndex {
+    /// Index `tokens`, each as `(its number, bytes, case-insensitive)`. None
+    /// is empty.
+    fn new<'a>(tokens: impl Iterator<Item = (usize, &'a [u8], bool)>) -> Self {
+        let anchors: Vec<IndexAnchor> = tokens
+            .map(|(i, bytes, nocase)| IndexAnchor {
+                part: 0,
+                nocase,
+                value: i as u32,
+                bytes,
+            })
+            .collect();
+        let longest = anchors.iter().map(|a| a.bytes.len()).max().unwrap_or(0);
+        if anchors.len() <= DIRECT_TOKENS {
+            let lowered = |a: &IndexAnchor| match a.nocase {
+                true => a.bytes.to_ascii_lowercase(),
+                false => a.bytes.to_vec(),
+            };
+            let direct = anchors.iter().map(|a| (a.value as usize, lowered(a), a.nocase)).collect();
+            return TokenIndex { grams: None, direct, longest };
+        }
+        let stats = GramStats::build(anchors.len(), |each| anchors.iter().for_each(|a| each(a.bytes)));
+        TokenIndex {
+            grams: Some(Grams::build(&anchors, &stats)),
+            direct: Vec::new(),
+            longest,
+        }
+    }
+
+    /// Hand `f` every occurrence of a literal in `hay`, which lies at `at` in
+    /// the object, as `f(number, first, last)`: the literal starts at each
+    /// position of `first..=last`, which are positions of the object. Stops
+    /// when `f` returns `false`.
+    fn find(&self, hay: &[u8], at: usize, f: &mut dyn FnMut(usize, usize, usize) -> bool) -> bool {
+        if let Some(grams) = &self.grams {
+            return sweep(grams, &[true], hay, &mut |_, value, start, _, count| {
+                f(value as usize, at + start, at + start + count - 1)
+            });
+        }
+        let mut lower: Option<Vec<u8>> = None;
+        for (i, pat, nocase) in &self.direct {
+            let Some(qmax) = hay.len().checked_sub(pat.len()) else {
+                continue;
+            };
+            let hay: &[u8] = match nocase {
+                true => lower.get_or_insert_with(|| hay.to_ascii_lowercase()),
+                false => hay,
+            };
+            if !for_each_occurrence(hay, pat, 0, qmax, |q, last| f(*i, at + q, at + last)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What a walk tells of each body that matches, `(slot, body, start, n)`: see
+/// [`Verifier`]. It runs once per match, so it is a `dyn` call, and the walk is
+/// compiled for the type of the object, not again for each scan that asks.
+type OnMatch<'a> = dyn FnMut(u64, usize, u64, u64) -> std::ops::ControlFlow<()> + 'a;
+
 /// What verifying the candidates of one scan carries from one anchor hit to
 /// the next: the step pool, the occurrence memo and the group costs.
 ///
@@ -4161,32 +4760,57 @@ struct Deferred {
 /// place of the body's verification in the order a scan verifies them in
 /// whether it ran where its hit is or after the sweep, so that what a scan
 /// reports first or reports in order does not depend on which.
-struct Verifier<'s, B: ?Sized, L: ?Sized, F> {
+struct Verifier<'s, B: ?Sized> {
     eng: &'s SigEngine,
     buf: &'s B,
     layout: Option<&'s PeLayout>,
-    lower: &'s L,
+    lower: &'s dyn ByteSource,
     budget: u64,
     occ: OccCache,
     group_cost: GroupCost,
-    on_match: F,
+    on_match: &'s mut OnMatch<'s>,
     /// For an object read through a cache, each body's reach, the most a
     /// body verified at its hit may have (the rest are set aside), and the
     /// most that may be.
     far: Option<(&'s [u32], usize, usize)>,
     deferred: Vec<Deferred>,
+    /// What the sweep searches for the bodies set aside as it goes by.
+    ahead: Ahead<'s>,
+    /// The block of the last hit [`Self::note_ahead`] was told of, per group.
+    noted: std::collections::HashMap<(u32, u32), usize>,
     /// The slot of the last body verified or set aside.
     slot: u64,
     /// The slot of the verification `on_match` stopped the scan at.
     stopped_at: Option<u64>,
 }
 
-impl<B, L, F> Verifier<'_, B, L, F>
-where
-    B: ByteSource + ?Sized,
-    L: ByteSource + ?Sized,
-    F: FnMut(u64, usize, u64, u64) -> std::ops::ControlFlow<()>,
-{
+impl<'s, B: ByteSource + ?Sized> Verifier<'s, B> {
+    /// The sweep has read `w`, which starts at `at`, and the run of one byte
+    /// it ended in, to `end`.
+    fn swept(&mut self, at: usize, w: &[u8], end: usize) {
+        self.ahead.window(&mut self.occ, at, w, end);
+    }
+
+    /// Tell [`Ahead`] what the bodies that read far around the hits of an
+    /// anchor group, a hit that is verified after the sweep, look for.
+    fn note_ahead(&mut self, pidx: usize, value: u32, start: usize, count: usize) {
+        let Some((reaches, near, _)) = self.far else {
+            return;
+        };
+        // One group asks for the same in the blocks of a hit.
+        if self.noted.insert((pidx as u32, value), start / OCC_BLOCK) == Some(start / OCC_BLOCK) {
+            return;
+        }
+        let (eng, ahead, n) = (self.eng, &mut self.ahead, self.buf.len());
+        for &bid in eng.group(pidx, &value) {
+            if reaches[bid as usize] as usize > near {
+                far_tokens(&eng.bodies[bid as usize], start, count, n, &mut |needle, nocase, lo, hi| {
+                    ahead.note(needle, nocase, lo, hi)
+                });
+            }
+        }
+    }
+
     /// Verify the bodies behind `count` hits of partition `pidx`'s anchor
     /// group `value`, from `start`, but those of logical signatures `alive`
     /// rules out; `true` when `on_match` asks to stop.
@@ -4216,6 +4840,10 @@ where
                     pidx: pidx as u32,
                     value,
                 });
+                let ahead = &mut self.ahead;
+                far_tokens(&eng.bodies[bid], start, count, self.buf.len(), &mut |needle, nocase, lo, hi| {
+                    ahead.note(needle, nocase, lo, hi)
+                });
                 continue;
             }
             if self.body(bid, start, count, (pidx, value), self.slot) {
@@ -4230,6 +4858,7 @@ where
     /// matches ends the scan, as it would have where its hit is.
     fn verify_deferred(&mut self) {
         let before = self.stopped_at.unwrap_or(u64::MAX);
+        self.ahead.flush(&mut self.occ);
         self.wish(before);
         for d in std::mem::take(&mut self.deferred) {
             if d.slot >= before {
@@ -4242,10 +4871,11 @@ where
     }
 
     /// Tell the occurrence memo what the bodies set aside before `before`
-    /// will look for past an open-ended gap. Each of them searches the rest
-    /// of the object for its token, a read of it each; the first to do so
-    /// searches the others' tokens in the blocks it passes, and the read
-    /// serves them all.
+    /// will look for. Each of them may search the rest of the object for a
+    /// token, a read of it each; the first to do so searches the others'
+    /// tokens in the blocks it passes, and the read serves them all. The
+    /// blocks [`Ahead`] searched as the sweep went by are held, and are not
+    /// read again.
     fn wish(&mut self, before: u64) {
         let eng = self.eng;
         let n = self.buf.len();
@@ -4320,12 +4950,31 @@ where
     }
 }
 
-/// What verifying `body` at the `count` anchor hits from `anchor` will
-/// certainly search an object of `n` bytes for, far from the hit: the token
-/// that follows the first open-ended gap, and, for an anchor past one, the
-/// first token before it. `f(token, nocase, lo, hi)` is told each with the
-/// start positions `lo..=hi` it will be asked about, or a superset of them.
-/// The tokens that come after those depend on where these are found.
+/// The literals `e` stands for, each handed to `f` as `f(token, nocase, lo,
+/// hi)` with the start positions `lo..=hi` it is asked about.
+fn each_token<'b>(
+    e: &'b Elem,
+    nocase: bool,
+    lo: usize,
+    hi: usize,
+    f: &mut impl FnMut(&'b [u8], bool, usize, usize),
+) {
+    match e {
+        Elem::Bytes(b) if !b.is_empty() => f(b, nocase, lo, hi),
+        Elem::Alt { opts, neg: false } => {
+            for o in opts.iter().filter(|o| !o.is_empty()) {
+                f(o, nocase, lo, hi);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What verifying `body` at the `count` anchor hits from `anchor` may
+/// search an object of `n` bytes for: its tokens, those before the anchor
+/// included. `f(token, nocase, lo, hi)` is told each with the start positions
+/// `lo..=hi` it may be asked about, or a superset of them. A token is
+/// searched only where what lies before it matches.
 fn far_tokens<'b>(
     body: &'b Body,
     anchor: usize,
@@ -4336,35 +4985,29 @@ fn far_tokens<'b>(
     let Some(elems) = &body.elems else {
         return;
     };
-    let mut token = |e: &'b Elem, lo: usize, hi: usize| match e {
-        Elem::Bytes(b) if !b.is_empty() => f(b, body.nocase, lo, hi),
-        Elem::Alt { opts, neg: false } => {
-            for o in opts.iter().filter(|o| !o.is_empty()) {
-                f(o, body.nocase, lo, hi);
-            }
-        }
-        _ => {}
+    // Where the elements the verification starts with start: the pattern's
+    // start for a fixed prefix, the anchor otherwise.
+    let (start, from) = match body.prefix {
+        Prefix::Fixed { len, .. } => (0, anchor.saturating_sub(len as usize)),
+        Prefix::Floating { anchor_idx } | Prefix::Internal { anchor_idx } => (anchor_idx as usize, anchor),
     };
-    let (forward, from) = match body.prefix {
-        Prefix::Fixed { len, .. } => (&elems[..], anchor.saturating_sub(len as usize)),
-        Prefix::Floating { anchor_idx } | Prefix::Internal { anchor_idx } => {
-            (&elems[anchor_idx as usize..], anchor)
-        }
-    };
-    if let Some(gap) = forward.iter().position(|e| matches!(e, Elem::Gap { max: None, .. }))
-        && let Some(next) = forward.get(gap + 1)
-    {
-        token(next, from, n);
+    // The most the elements before the one that comes take.
+    let mut width = Some(0usize);
+    for e in &elems[start..] {
+        let hi = width.map_or(n, |w| from.saturating_add(count).saturating_add(w));
+        each_token(e, body.nocase, from, hi.min(n), f);
+        width = width.and_then(|w| w.checked_add(max_total_width(std::slice::from_ref(e))?));
     }
     if let Prefix::Internal { anchor_idx } = body.prefix {
         let before = &elems[..anchor_idx as usize];
+        // The positions the part before the anchor starts at, and from them
+        // on as the elements before the token take.
         let lo = max_total_width(before).map_or(0, |w| anchor.saturating_sub(w));
-        let first = match before.first() {
-            Some(Elem::Gap { .. }) => before.get(1),
-            other => other,
-        };
-        if let Some(first) = first {
-            token(first, lo, anchor.saturating_add(count));
+        let mut width = Some(0usize);
+        for e in before {
+            let hi = width.map_or(n, |w| anchor.saturating_add(count).saturating_add(w));
+            each_token(e, body.nocase, lo, hi.min(n), f);
+            width = width.and_then(|w| w.checked_add(max_total_width(std::slice::from_ref(e))?));
         }
     }
 }
@@ -4574,7 +5217,7 @@ fn verify_inner<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     macro_rules! sim {
         ($toks:expr_2021, $at:expr_2021) => {{
             if *budget == 0 {
-                SCAN_TRUNCATED.with(|c| c.set(true));
+                mark_pool_spent();
                 return None;
             }
             gap_split_match($toks, buf, $at, body.nocase, lower, budget, occ)
@@ -4604,7 +5247,7 @@ fn verify_inner<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
                 return None;
             }
             if *budget == 0 {
-                SCAN_TRUNCATED.with(|c| c.set(true));
+                mark_pool_spent();
                 return None;
             }
             gap_split_match_backward(
@@ -4892,7 +5535,7 @@ fn match_backward<B: ByteSource + ?Sized>(
                         return Some(s);
                     }
                 if *budget == 0 {
-                    SCAN_TRUNCATED.with(|c| c.set(true));
+                    mark_pool_spent();
                     return None;
                 }
                 *budget -= 1;
@@ -4990,10 +5633,13 @@ fn coalesce(ivs: &mut Vec<(usize, usize)>) {
 /// so the per-buffer pool trips at the same verify in the same order. The
 /// block searches themselves are uncharged (each is made once).
 ///
-/// Memory is bounded: past [`MAX_OCC_TOTAL`] units (a cached run each, and a
-/// few per block) a token falls back to the direct per-verify search,
-/// remembered so later verifies go straight to it. Correctness is identical
-/// either way (only speed differs), so no truncation flag is involved.
+/// Memory is bounded: past [`MAX_OCC_TOTAL`] units (a cached run each, a few
+/// per block that has any, and a few per token and per stretch of blocks
+/// searched) a token falls back to the direct per-verify search, remembered
+/// so later verifies go straight to it, and gives back what it held. So does,
+/// for an object read through a cache, a token that would take more than an
+/// [`OCC_SHARES`]th of them. Correctness is identical either way (only speed
+/// differs), so no truncation flag is involved.
 struct OccCache {
     /// Split by case-folding rather than keyed on `(needle, nocase)`: a tuple
     /// key has to be *built* to be looked up, so every call (cache hits
@@ -5003,27 +5649,41 @@ struct OccCache {
     cs: std::collections::HashMap<Box<[u8]>, OccEntry>,
     ci: std::collections::HashMap<Box<[u8]>, OccEntry>,
     total: usize,
-    /// Runs allowed before memoising is refused. A field rather than
+    /// Units allowed before memoising is refused. A field rather than
     /// the bare constant so tests can force the direct path.
     cap: usize,
+    /// Units one token may take: one that occurs so often that it would take
+    /// more is searched where it is asked about, which stops where the
+    /// steps run out, and does not crowd the others out of the memo. All of
+    /// them for an object held in memory, where a search reads nothing.
+    share: usize,
     /// Tokens that verifications are likely to ask about, searched in the
     /// blocks of the walk that a token asked about is searched in.
-    wished: Vec<Wished>,
+    wished: Option<Wished>,
+    /// Intervals one set of reachable positions may hold ([`reach_push`]).
+    /// Not a part of the memo: every function that grows such a set has the
+    /// cache, so it carries this too.
+    reach: usize,
 }
 
-/// A token that verifications may ask about, and the starts `lo..=hi` they
-/// may ask about it for.
+/// The tokens that verifications may ask about, each with the starts
+/// `lo..=hi` they may ask about it for, and the blocks they were searched in.
 struct Wished {
+    tokens: Vec<WishedToken>,
+    index: TokenIndex,
+    /// The blocks searched for all of them.
+    done: Searched,
+}
+
+struct WishedToken {
     needle: Box<[u8]>,
     nocase: bool,
     lo: usize,
     hi: usize,
-    /// The needle lowercased, once a search of it needs it so.
-    folded: Option<Vec<u8>>,
 }
 
 /// What [`OccCache::fill`] did for a block.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Fill {
     /// The memo held it already.
     Held,
@@ -5035,20 +5695,78 @@ enum Fill {
 
 /// What the memo knows about one token.
 enum OccEntry {
-    /// The occurrences starting in each block searched so far, keyed by
-    /// block number, ascending, as [`OccRun`]s.
-    Blocks(rustc_hash::FxHashMap<usize, Vec<OccRun>>),
+    Held(HeldBlocks),
     /// Refused (would exceed the memory cap): direct search, immediately.
     Failed,
+}
+
+/// The blocks of a token that were searched, as ranges of block numbers.
+#[derive(Default)]
+struct Searched(Vec<(usize, usize)>);
+
+impl Searched {
+    fn has(&self, b: usize) -> bool {
+        let i = self.0.partition_point(|r| r.1 <= b);
+        self.0.get(i).is_some_and(|r| r.0 <= b)
+    }
+
+    /// The first block of `from..` that was not searched.
+    fn first_missing(&self, from: usize) -> usize {
+        let i = self.0.partition_point(|r| r.1 <= from);
+        match self.0.get(i) {
+            Some(r) if r.0 <= from => r.1,
+            _ => from,
+        }
+    }
+
+    /// Add the blocks `b0..b1`, merging the ranges they touch.
+    fn add(&mut self, b0: usize, b1: usize) {
+        let i = self.0.partition_point(|r| r.1 < b0);
+        let j = self.0.partition_point(|r| r.0 <= b1);
+        if i < j {
+            let merged = (b0.min(self.0[i].0), b1.max(self.0[j - 1].1));
+            self.0.splice(i..j, [merged]);
+        } else {
+            self.0.insert(i, (b0, b1));
+        }
+    }
+}
+
+/// What the memo holds of a token that is not refused.
+#[derive(Default)]
+struct HeldBlocks {
+    searched: Searched,
+    /// The occurrences starting in the blocks searched that have any, by block
+    /// number, as [`OccRun`]s: a block with none costs nothing here.
+    runs: std::collections::BTreeMap<usize, Vec<OccRun>>,
+    /// What `runs` costs, in memo units.
+    run_units: usize,
+}
+
+impl HeldBlocks {
+    /// The memo units it takes.
+    fn units(&self) -> usize {
+        OCC_TOKEN_COST + self.searched.0.len() * OCC_RANGE_COST + self.run_units
+    }
 }
 
 /// Start positions per block of [`OccCache`]: as many as one [`OccRun`]
 /// holds, so a run found in a block is one word.
 const OCC_BLOCK: usize = OccRun::MAX_LEN;
 
-/// What a block of [`OccCache`] costs against its cap, in runs: a map entry
-/// is about as large as four.
+/// What a block of [`OccCache`] that holds occurrences costs against its cap,
+/// in runs: a map entry is about as large as four.
 const OCC_BLOCK_COST: usize = 4;
+
+/// What a token costs, beside its blocks.
+const OCC_TOKEN_COST: usize = 16;
+
+/// How many tokens that fill the memo's units it can hold: the most one takes
+/// is this fraction of it.
+const OCC_SHARES: usize = 32;
+
+/// What a range of blocks searched costs.
+const OCC_RANGE_COST: usize = 2;
 
 /// Consecutive occurrence starts `first..=last` in a word, `first << 16 |
 /// (last - first)`: the size one start took before starts were grouped. A
@@ -5075,6 +5793,12 @@ impl OccRun {
         true
     }
 
+    /// The run `first..=last`, at most [`Self::MAX_LEN`] long.
+    fn new(first: usize, last: usize) -> OccRun {
+        debug_assert!(first <= last && last - first < Self::MAX_LEN);
+        OccRun((first as u64) << 16 | (last - first) as u64)
+    }
+
     fn first(self) -> usize {
         (self.0 >> 16) as usize
     }
@@ -5084,26 +5808,29 @@ impl OccRun {
     }
 }
 
-/// Cap on cached occurrence runs per scan (~32 MB of them).
+/// Cap on what the occurrence memo holds per scan, in units of a cached run
+/// (8 bytes): about 32 MB.
 const MAX_OCC_TOTAL: usize = 4_000_000;
-
-/// Most intervals one reachable set holds (16 bytes each, so 16 MiB). Only
-/// content that repeats a short pattern for megabytes comes near it: positions
-/// that touch merge, so a run of one byte is a single interval however long.
-/// Past it the set stops growing and the scan is flagged incomplete.
-const MAX_REACH: usize = 1 << 20;
 
 /// Add the reachable positions `lo..=hi` to `out`, extending its last
 /// interval when they touch it. `false`, with the scan flagged incomplete,
-/// when the set is full.
-fn reach_push(out: &mut Vec<(usize, usize)>, lo: usize, hi: usize) -> bool {
+/// when the set holds `max` intervals ([`WholeLimits::reach`], 16 bytes each:
+/// 16 MiB at the default). Only content that repeats a short pattern for
+/// megabytes comes near it: positions that touch merge, so a run of one byte
+/// is a single interval however long. Past it the set stops growing.
+fn reach_push(out: &mut Vec<(usize, usize)>, lo: usize, hi: usize, max: usize) -> bool {
     if let Some(last) = out.last_mut()
         && lo >= last.0 && lo <= last.1.saturating_add(1) {
             last.1 = last.1.max(hi);
             return true;
         }
-    if out.len() >= MAX_REACH {
-        SCAN_TRUNCATED.with(|c| c.set(true));
+    if out.len() >= max {
+        mark_search_cut(|| {
+            format!(
+                "the body-signature verifier's set of reachable positions is full ({} intervals, a share of --max-object-bytes)",
+                grouped(max)
+            )
+        });
         return false;
     }
     out.push((lo, hi));
@@ -5112,17 +5839,18 @@ fn reach_push(out: &mut Vec<(usize, usize)>, lo: usize, hi: usize) -> bool {
 
 /// The needle starts `qa..=qb` make `qa + l..=qb + l` reachable, for one budget
 /// unit each, the way one start at a time charged them: a start is kept, then
-/// the search stops once the pool is empty.
-fn reach_starts(out: &mut Vec<(usize, usize)>, budget: &mut u64, l: usize, qa: usize, qb: usize) -> bool {
+/// the search stops once the pool is empty. The set holds `max` intervals at
+/// most ([`reach_push`]).
+fn reach_starts(out: &mut Vec<(usize, usize)>, budget: &mut u64, l: usize, qa: usize, qb: usize, max: usize) -> bool {
     let count = (qb - qa + 1) as u64;
     if count <= *budget {
         *budget -= count;
-        return reach_push(out, qa + l, qb + l);
+        return reach_push(out, qa + l, qb + l, max);
     }
     let kept = (*budget as usize).saturating_add(1);
     *budget = 0;
-    SCAN_TRUNCATED.with(|c| c.set(true));
-    reach_push(out, qa + l, qa + kept - 1 + l);
+    mark_pool_spent();
+    reach_push(out, qa + l, qa + kept - 1 + l, max);
     false
 }
 
@@ -5188,17 +5916,35 @@ impl OccCache {
         Self::with_cap(MAX_OCC_TOTAL)
     }
 
-    /// A memo allowed `cap` cached runs. `0` refuses every token, forcing
-    /// the direct search, which is how the differential tests reach that path
-    /// on the small buffers they generate.
+    /// The memo of an object read through a cache, where a search of the rest
+    /// of the object that was not needed costs a read of it: a token takes no
+    /// more than a share of it.
+    fn for_stream() -> Self {
+        Self {
+            share: MAX_OCC_TOTAL / OCC_SHARES,
+            ..Self::new()
+        }
+    }
+
+    /// A memo allowed `cap` cached runs, of which a token may take any. `0`
+    /// refuses every token, forcing the direct search, which is how the
+    /// differential tests reach that path on the small buffers they generate.
     fn with_cap(cap: usize) -> Self {
         Self {
             cs: std::collections::HashMap::new(),
             ci: std::collections::HashMap::new(),
             total: 0,
             cap,
-            wished: Vec::new(),
+            share: cap,
+            wished: None,
+            reach: DEFAULT_REACH,
         }
+    }
+
+    /// The same memo, its sets of reachable positions holding up to `reach`
+    /// intervals.
+    fn with_reach(self, reach: usize) -> Self {
+        Self { reach, ..self }
     }
 
     /// Note the tokens that verifications are likely to ask about next, and
@@ -5208,39 +5954,132 @@ impl OccCache {
     /// them as well. Nothing is read for them otherwise: a token never asked
     /// about costs no read.
     fn wish(&mut self, tokens: impl IntoIterator<Item = (Box<[u8]>, bool, usize, usize)>) {
-        self.wished = tokens
+        let tokens: Vec<WishedToken> = tokens
             .into_iter()
-            .map(|(needle, nocase, lo, hi)| Wished {
-                needle,
-                nocase,
-                lo,
-                hi,
-                folded: None,
-            })
+            .filter(|t| !t.0.is_empty())
+            .map(|(needle, nocase, lo, hi)| WishedToken { needle, nocase, lo, hi })
             .collect();
+        self.wished = (!tokens.is_empty()).then(|| Wished {
+            index: TokenIndex::new(tokens.iter().enumerate().map(|(i, t)| (i, &t.needle[..], t.nocase))),
+            tokens,
+            done: Searched::default(),
+        });
     }
 
     /// Search block `b` of the wished tokens that cover it, while it is read
-    /// for another. They leave half the memo to the tokens asked about.
-    fn fill_wished<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
-        &mut self,
-        buf: &B,
-        lower: &L,
-        b: usize,
-    ) {
-        let mut wished = std::mem::take(&mut self.wished);
-        for w in &mut wished {
-            if self.total >= self.cap / 2 {
-                break;
+    /// for another, all in one pass over its bytes. They leave half the memo
+    /// to the tokens asked about.
+    fn fill_wished<B: ByteSource + ?Sized>(&mut self, buf: &B, b: usize) {
+        let Some(mut w) = self.wished.take() else {
+            return;
+        };
+        if self.total < self.cap / 2 && !w.done.has(b) && self.search_wished(&w, buf, b) {
+            w.done.add(b, b + 1);
+        }
+        self.wished = Some(w);
+    }
+
+    /// Put block `b` of the tokens wished for into the memo; `false` when the
+    /// half of it they may take is full.
+    fn search_wished<B: ByteSource + ?Sized>(&mut self, w: &Wished, buf: &B, b: usize) -> bool {
+        let n = buf.len();
+        let s0 = b * OCC_BLOCK;
+        if s0 >= n {
+            return true;
+        }
+        let covers = |t: &WishedToken| {
+            n.checked_sub(t.needle.len())
+                .is_some_and(|last| t.lo / OCC_BLOCK <= b && b <= t.hi.min(last) / OCC_BLOCK)
+        };
+        // What the block has of them already, when the sweep went by, is
+        // not searched for again.
+        if w.tokens.iter().all(|t| !covers(t) || self.probe(&t.needle, t.nocase, b).is_some()) {
+            return true;
+        }
+        let end = (s0 + OCC_BLOCK - 1 + w.index.longest).min(n);
+        let hay = buf.window(s0, end - s0);
+        let mut found: Vec<Vec<OccRun>> = Vec::new();
+        found.resize_with(w.tokens.len(), Vec::new);
+        let budget = (self.cap / 2).saturating_sub(self.total);
+        let (mut units, mut over) = (0, false);
+        // A block holds no more than a token may take of the memo.
+        let mut frequent = vec![false; w.tokens.len()];
+        w.index.find(&hay, s0, &mut |i, first, last| {
+            let last = last.min(s0 + OCC_BLOCK - 1);
+            if first > last || frequent[i] || !covers(&w.tokens[i]) {
+                return true;
             }
-            let Some(last_start) = buf.len().checked_sub(w.needle.len()) else {
+            let before = found[i].len();
+            if !OccRun::push(&mut found[i], self.share, first, last) {
+                frequent[i] = true;
+                units -= before;
+                found[i] = Vec::new();
+                return true;
+            }
+            units += found[i].len() - before;
+            over = units > budget;
+            !over
+        });
+        if over {
+            return false;
+        }
+        for (i, t) in w.tokens.iter().enumerate() {
+            if !covers(t) {
                 continue;
+            }
+            if self.total >= self.cap / 2 {
+                return false;
+            }
+            let of = n.checked_sub(t.needle.len()).map_or(0, |last| t.hi.min(last) / OCC_BLOCK + 1 - t.lo / OCC_BLOCK);
+            match frequent[i] || self.frequent(found[i].len(), 1, of) {
+                true => self.refuse(&t.needle, t.nocase),
+                false => self.put(&t.needle, t.nocase, b, b + 1, &found[i]),
             };
-            if !w.needle.is_empty() && w.lo / OCC_BLOCK <= b && b <= w.hi.min(last_start) / OCC_BLOCK {
-                self.fill(buf, lower, &w.needle, w.nocase, b, &mut w.folded);
+        }
+        true
+    }
+
+    /// When more than half of the memo is held, refuse the tokens that hold
+    /// the most until a quarter is. Those are the ones that occur the most,
+    /// which a search where they are asked about does well, and what the
+    /// others are searched in ahead of the walk is the half the tokens asked
+    /// about leave.
+    fn shed_over_half(&mut self) {
+        if self.total < self.cap / 2 {
+            return;
+        }
+        let mut held: Vec<(usize, bool, Box<[u8]>)> = Vec::new();
+        for (nocase, map) in [(false, &self.cs), (true, &self.ci)] {
+            for (needle, e) in map {
+                if let OccEntry::Held(h) = e {
+                    held.push((h.units(), nocase, needle.clone()));
+                }
             }
         }
-        self.wished = wished;
+        held.sort_unstable_by_key(|(units, ..)| std::cmp::Reverse(*units));
+        for (_, nocase, needle) in held {
+            if self.total <= self.cap / 4 {
+                break;
+            }
+            self.refuse(&needle, nocase);
+        }
+    }
+
+    /// Whether a token found `runs` times in `blocks` blocks would take more
+    /// of the memo than a token may, in the `of` blocks it is asked about.
+    fn frequent(&self, runs: usize, blocks: usize, of: usize) -> bool {
+        runs.saturating_mul(of) / blocks.max(1) > self.share
+    }
+
+    /// What the memo says about block `b` of a token, if it can say without a
+    /// search: it holds it, or refuses the token.
+    fn probe(&self, needle: &[u8], nocase: bool, b: usize) -> Option<Fill> {
+        let map = if nocase { &self.ci } else { &self.cs };
+        match map.get(needle) {
+            Some(OccEntry::Failed) => Some(Fill::Refused),
+            Some(OccEntry::Held(h)) if h.searched.has(b) => Some(Fill::Held),
+            _ => None,
+        }
     }
 
     /// Search block `b` of `needle`'s starts into the memo, unless it holds
@@ -5255,40 +6094,106 @@ impl OccCache {
         b: usize,
         folded: &mut Option<Vec<u8>>,
     ) -> Fill {
-        let map = if nocase { &mut self.ci } else { &mut self.cs };
-        // Looked up by borrowed slice, so a hit allocates nothing.
-        if !map.contains_key(needle) {
-            map.insert(needle.into(), OccEntry::Blocks(Default::default()));
-        }
-        let Some(entry) = map.get_mut(needle) else {
-            return Fill::Refused;
-        };
-        let OccEntry::Blocks(blocks) = entry else {
-            return Fill::Refused;
-        };
-        if blocks.contains_key(&b) {
-            return Fill::Held;
+        if let Some(known) = self.probe(needle, nocase, b) {
+            return known;
         }
         let last_start = buf.len() - needle.len();
         // Bounded by what is left of the cap, so what the cap exists to
         // bound cannot be built oversized first and measured after.
-        let room = self.cap - self.total.min(self.cap);
+        let room = (self.cap - self.total.min(self.cap)).min(self.share);
         let (s0, s1) = (b * OCC_BLOCK, ((b + 1) * OCC_BLOCK - 1).min(last_start));
         let mut runs = Vec::new();
-        let mut push = |q: usize, last: usize| OccRun::push(&mut runs, room, q, last);
+        let mut push = |q, last| OccRun::push(&mut runs, room, q, last);
         let whole = if nocase {
             let pat = folded.get_or_insert_with(|| needle.to_ascii_lowercase());
             for_each_occurrence(lower, pat, s0, s1, &mut push)
         } else {
             for_each_occurrence(buf, needle, s0, s1, &mut push)
         };
-        if !whole || runs.len() + OCC_BLOCK_COST > room {
-            *entry = OccEntry::Failed;
+        if !whole {
+            return self.refuse(needle, nocase);
+        }
+        let blocks = if runs.is_empty() { Vec::new() } else { vec![(b, runs)] };
+        self.store(needle, nocase, b, b + 1, blocks)
+    }
+
+    /// Put `runs`, the occurrences of `needle` that start in blocks `b0..b1`,
+    /// ascending, into the memo; those of a block it holds are left as they
+    /// are.
+    fn put(&mut self, needle: &[u8], nocase: bool, b0: usize, b1: usize, runs: &[OccRun]) -> Fill {
+        debug_assert!(runs.windows(2).all(|w| w[0].last() < w[1].first()));
+        let mut blocks: Vec<(usize, Vec<OccRun>)> = Vec::new();
+        for r in runs {
+            let (mut first, last) = (r.first(), r.last());
+            while first <= last {
+                let b = first / OCC_BLOCK;
+                let part = last.min((b + 1) * OCC_BLOCK - 1);
+                debug_assert!((b0..b1).contains(&b));
+                match blocks.last_mut() {
+                    Some((last_b, v)) if *last_b == b => v.push(OccRun::new(first, part)),
+                    _ => blocks.push((b, vec![OccRun::new(first, part)])),
+                }
+                first = part + 1;
+            }
+        }
+        self.store(needle, nocase, b0, b1, blocks)
+    }
+
+    /// Hold blocks `b0..b1` of a token as searched, `blocks` being those of
+    /// them that have occurrences. Refuses the token, giving back what it
+    /// held, when the memo has not the room.
+    fn store(
+        &mut self,
+        needle: &[u8],
+        nocase: bool,
+        b0: usize,
+        b1: usize,
+        blocks: Vec<(usize, Vec<OccRun>)>,
+    ) -> Fill {
+        let room_left = |total: usize, cap: usize| cap - total.min(cap);
+        let map = if nocase { &mut self.ci } else { &mut self.cs };
+        // Looked up by borrowed slice, so a hit allocates nothing.
+        if !map.contains_key(needle) {
+            let fits = room_left(self.total, self.cap) >= OCC_TOKEN_COST;
+            let entry = if fits { OccEntry::Held(HeldBlocks::default()) } else { OccEntry::Failed };
+            map.insert(needle.into(), entry);
+            self.total += OCC_TOKEN_COST;
+        }
+        let Some(OccEntry::Held(held)) = map.get_mut(needle) else {
+            return Fill::Refused;
+        };
+        if held.searched.first_missing(b0) >= b1 {
+            return Fill::Held;
+        }
+        let before = held.units();
+        let room = room_left(self.total, self.cap);
+        let fresh: Vec<_> = blocks.into_iter().filter(|(b, _)| !held.searched.has(*b)).collect();
+        held.searched.add(b0, b1);
+        for (b, runs) in fresh {
+            held.run_units += runs.len() + OCC_BLOCK_COST;
+            held.runs.insert(b, runs);
+        }
+        let after = held.units();
+        if after > before + room || after > self.share {
+            // What it held is what the memo counted before this.
+            map.insert(needle.into(), OccEntry::Failed);
+            self.total = self.total + OCC_TOKEN_COST - before;
             return Fill::Refused;
         }
-        self.total += runs.len() + OCC_BLOCK_COST;
-        blocks.insert(b, runs);
+        self.total = self.total + after - before;
         Fill::Searched
+    }
+
+    /// Refuse a token: what it held is given back.
+    fn refuse(&mut self, needle: &[u8], nocase: bool) -> Fill {
+        let map = if nocase { &mut self.ci } else { &mut self.cs };
+        let held = match map.insert(needle.into(), OccEntry::Failed) {
+            Some(OccEntry::Held(h)) => h.units(),
+            Some(OccEntry::Failed) => OCC_TOKEN_COST,
+            None => 0,
+        };
+        self.total = self.total + OCC_TOKEN_COST - held;
+        Fill::Refused
     }
 
     /// Hand `f` the occurrences of `needle` (in `lower` when `nocase`: same
@@ -5315,19 +6220,29 @@ impl OccCache {
         }
         let range = lo / OCC_BLOCK..=qmax / OCC_BLOCK;
         let mut folded = None;
-        for b in range.clone() {
+        let mut b = *range.start();
+        loop {
+            let map = if nocase { &self.ci } else { &self.cs };
+            b = match map.get(needle) {
+                Some(OccEntry::Failed) => return None,
+                Some(OccEntry::Held(held)) => held.searched.first_missing(b),
+                None => b,
+            };
+            if b > *range.end() {
+                break;
+            }
             match self.fill(buf, lower, needle, nocase, b, &mut folded) {
                 Fill::Refused => return None,
-                Fill::Searched => self.fill_wished(buf, lower, b),
+                Fill::Searched => self.fill_wished(buf, b),
                 Fill::Held => {}
             }
+            b += 1;
         }
         let map = if nocase { &self.ci } else { &self.cs };
-        let Some(OccEntry::Blocks(blocks)) = map.get(needle) else {
+        let Some(OccEntry::Held(held)) = map.get(needle) else {
             return None;
         };
-        for b in range {
-            let runs = &blocks[&b];
+        for runs in held.runs.range(range).map(|(_, runs)| runs) {
             let first = runs.partition_point(|r| r.last() < lo);
             for r in runs[first..].iter().take_while(|r| r.first() <= qmax) {
                 if !f(r.first().max(lo), r.last().min(qmax)) {
@@ -5368,12 +6283,13 @@ fn advance_literal<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         return;
     }
     let last_start = n - l; // greatest position a length-l needle can start at
+    let max = occ.reach;
     for (k, &(lo, hi)) in cur.iter().enumerate() {
         if lo > last_start {
             continue;
         }
         if *budget == 0 {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_pool_spent();
             return;
         }
         *budget -= 1;
@@ -5381,7 +6297,7 @@ fn advance_literal<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         // Ascending, so `out` keeps the order the direct search produces
         // (matters only for determinism of downstream first-match offsets,
         // which read minima).
-        let visit = |a, b| reach_starts(out, budget, l, a, b);
+        let visit = |a, b| reach_starts(out, budget, l, a, b, max);
         match occ.visit(buf, lower, needle, nocase, lo, qmax, visit) {
             Some(true) => continue,
             Some(false) => return,
@@ -5390,7 +6306,7 @@ fn advance_literal<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         // Not memoised: this interval and the rest are searched directly,
         // this one's unit already charged.
         *budget += 1;
-        advance_literal_direct(&cur[k..], buf, lower, needle, nocase, out, budget);
+        advance_literal_direct(&cur[k..], buf, lower, needle, nocase, out, budget, max);
         return;
     }
 }
@@ -5405,6 +6321,7 @@ fn advance_literal_direct<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     nocase: bool,
     out: &mut Vec<(usize, usize)>,
     budget: &mut u64,
+    max_reach: usize,
 ) {
     let l = needle.len();
     let last_start = buf.len() - l;
@@ -5420,7 +6337,7 @@ fn advance_literal_direct<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             continue;
         }
         if *budget == 0 {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_pool_spent();
             return;
         }
         *budget -= 1;
@@ -5431,9 +6348,9 @@ fn advance_literal_direct<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         // every start: the reachable set is the exact union the token program
         // admits, never a non-overlapping subset.
         let whole = if nocase {
-            for_each_occurrence(lower, pat, lo, qmax, |qa, qb| reach_starts(out, budget, l, qa, qb))
+            for_each_occurrence(lower, pat, lo, qmax, |qa, qb| reach_starts(out, budget, l, qa, qb, max_reach))
         } else {
-            for_each_occurrence(buf, pat, lo, qmax, |qa, qb| reach_starts(out, budget, l, qa, qb))
+            for_each_occurrence(buf, pat, lo, qmax, |qa, qb| reach_starts(out, budget, l, qa, qb, max_reach))
         };
         if !whole {
             return;
@@ -5456,6 +6373,7 @@ fn advance_masked_alt<B: ByteSource + ?Sized>(
     nocase: bool,
     out: &mut Vec<(usize, usize)>,
     budget: &mut u64,
+    max_reach: usize,
 ) {
     let n = buf.len();
     for &(lo, hi) in cur {
@@ -5467,7 +6385,7 @@ fn advance_masked_alt<B: ByteSource + ?Sized>(
             // An empty branch consumes nothing: every reachable position stays
             // reachable. This is the `(abc|)` "optional run" form.
             if w == 0 {
-                if !reach_push(out, lo, hi.min(n)) {
+                if !reach_push(out, lo, hi.min(n), max_reach) {
                     return;
                 }
                 continue;
@@ -5480,7 +6398,7 @@ fn advance_masked_alt<B: ByteSource + ?Sized>(
                 continue;
             }
             if *budget == 0 {
-                SCAN_TRUNCATED.with(|c| c.set(true));
+                mark_pool_spent();
                 return;
             }
             // A window at a time, each running `w - 1` bytes into the next so
@@ -5490,7 +6408,9 @@ fn advance_masked_alt<B: ByteSource + ?Sized>(
                 let starts = (qmax - q0 + 1).min(byte_source::CHUNK);
                 let win = buf.window(q0, starts + w - 1);
                 for k in 0..starts {
-                    if masked_eq(branch, &win[k..k + w], nocase) && !reach_push(out, q0 + k + w, q0 + k + w) {
+                    if masked_eq(branch, &win[k..k + w], nocase)
+                        && !reach_push(out, q0 + k + w, q0 + k + w, max_reach)
+                    {
                         return;
                     }
                 }
@@ -5507,6 +6427,7 @@ fn advance_class<B: ByteSource + ?Sized>(
     elem: &Elem,
     out: &mut Vec<(usize, usize)>,
     budget: &mut u64,
+    max_reach: usize,
 ) {
     let n = buf.len();
     for &(lo, hi) in cur {
@@ -5514,14 +6435,14 @@ fn advance_class<B: ByteSource + ?Sized>(
             continue; // no byte to consume at end of buffer
         }
         if *budget == 0 {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_pool_spent();
             return;
         }
         *budget -= 1;
         let qmax = hi.min(n - 1);
         let (mask, want) = match *elem {
             Elem::AnyByte => {
-                if !reach_push(out, lo + 1, qmax + 1) {
+                if !reach_push(out, lo + 1, qmax + 1, max_reach) {
                     return;
                 }
                 continue;
@@ -5533,7 +6454,7 @@ fn advance_class<B: ByteSource + ?Sized>(
         let mut full = false;
         buf.chunks(lo, qmax + 1, &mut |at, chunk| {
             for (k, &b) in chunk.iter().enumerate() {
-                if b & mask == want && !reach_push(out, at + k + 1, at + k + 1) {
+                if b & mask == want && !reach_push(out, at + k + 1, at + k + 1, max_reach) {
                     full = true;
                     return false;
                 }
@@ -5552,6 +6473,7 @@ fn advance_class<B: ByteSource + ?Sized>(
 /// `l`-byte window at `q` equals *none* of them. Each source interval shifts by
 /// `l` and then has the (few) excluded end-positions, where a window did match
 /// an option, carved out, so the result stays a compact interval set.
+#[allow(clippy::too_many_arguments)]
 fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     cur: &[(usize, usize)],
     buf: &B,
@@ -5560,6 +6482,7 @@ fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     nocase: bool,
     out: &mut Vec<(usize, usize)>,
     budget: &mut u64,
+    max_reach: usize,
 ) {
     let n = buf.len();
     let l = match opts.first() {
@@ -5582,7 +6505,7 @@ fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             continue;
         }
         if *budget == 0 {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_pool_spent();
             return;
         }
         *budget -= 1;
@@ -5592,7 +6515,7 @@ fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         // so a run of matching windows is one hole.
         excluded.clear();
         for pat in pats {
-            let hole = |qa: usize, qb: usize| reach_push(&mut excluded, qa + l, qb + l);
+            let hole = |qa: usize, qb: usize| reach_push(&mut excluded, qa + l, qb + l, max_reach);
             let whole = if nocase {
                 for_each_occurrence(lower, pat, lo, qmax, hole)
             } else {
@@ -5609,12 +6532,12 @@ fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         let (a, b) = (lo + l, qmax + l);
         let mut cursor = a;
         for &(e0, e1) in &excluded {
-            if e0 > cursor && !reach_push(out, cursor, e0 - 1) {
+            if e0 > cursor && !reach_push(out, cursor, e0 - 1, max_reach) {
                 return;
             }
             cursor = e1 + 1;
         }
-        if cursor <= b && !reach_push(out, cursor, b) {
+        if cursor <= b && !reach_push(out, cursor, b, max_reach) {
             return;
         }
     }
@@ -5665,7 +6588,7 @@ fn gap_split_match<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             return false;
         }
         if *budget == 0 {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_pool_spent();
             return false;
         }
         match tok {
@@ -5693,19 +6616,19 @@ fn gap_split_match<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             }
             Elem::AnyByte | Elem::HiNibble(_) | Elem::LoNibble(_) => {
                 next.clear();
-                advance_class(&cur, buf, tok, &mut next, budget);
+                advance_class(&cur, buf, tok, &mut next, budget, occ.reach);
                 coalesce(&mut next);
                 std::mem::swap(&mut cur, &mut next);
             }
             Elem::Alt { opts, neg: true } => {
                 next.clear();
-                advance_neg_alt(&cur, buf, lower, opts, nocase, &mut next, budget);
+                advance_neg_alt(&cur, buf, lower, opts, nocase, &mut next, budget, occ.reach);
                 coalesce(&mut next);
                 std::mem::swap(&mut cur, &mut next);
             }
             Elem::AltMasked { opts } => {
                 next.clear();
-                advance_masked_alt(&cur, buf, opts, nocase, &mut next, budget);
+                advance_masked_alt(&cur, buf, opts, nocase, &mut next, budget, occ.reach);
                 coalesce(&mut next);
                 std::mem::swap(&mut cur, &mut next);
             }
@@ -5803,7 +6726,7 @@ fn gap_split_match_backward<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             return None;
         }
         if *budget == 0 {
-            SCAN_TRUNCATED.with(|c| c.set(true));
+            mark_pool_spent();
             return None;
         }
         let mut next = Vec::new();
@@ -5823,15 +6746,15 @@ fn gap_split_match_backward<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
                 coalesce(&mut next);
             }
             Elem::AnyByte | Elem::HiNibble(_) | Elem::LoNibble(_) => {
-                advance_class(cur, buf, tok, &mut next, budget);
+                advance_class(cur, buf, tok, &mut next, budget, occ.reach);
                 coalesce(&mut next);
             }
             Elem::Alt { opts, neg: true } => {
-                advance_neg_alt(cur, buf, lower, opts, nocase, &mut next, budget);
+                advance_neg_alt(cur, buf, lower, opts, nocase, &mut next, budget, occ.reach);
                 coalesce(&mut next);
             }
             Elem::AltMasked { opts } => {
-                advance_masked_alt(cur, buf, opts, nocase, &mut next, budget);
+                advance_masked_alt(cur, buf, opts, nocase, &mut next, budget, occ.reach);
                 coalesce(&mut next);
             }
             Elem::Gap { min, max } => {
@@ -5947,10 +6870,63 @@ enum Cmp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grams::{anchor_score, MIN_SKIP_RUN, NO_RUN_COLLAPSE, SWEEP_WINDOW};
+    use crate::grams::{anchor_score, MIN_SKIP_RUN, NO_RUN_COLLAPSE};
 
     /// A pool for a verify run by hand.
     const SIM_BUDGET: u64 = 500_000_000;
+
+    /// A part of an object is read as the object is asked to read: a pass over
+    /// the part is a pass over the object, and so is a search in it.
+    #[test]
+    fn a_part_of_an_object_passes_and_searches_as_the_object_does() {
+        use crate::byte_source::CHUNK;
+        use crate::byte_source::spied::Spy;
+        let mut data: Vec<u8> = (0..3 * CHUNK + 150).map(|i| (i % 200) as u8).collect();
+        data[2 * CHUNK + 7..2 * CHUNK + 13].copy_from_slice(b"needle");
+        let spy = Spy::new(&data);
+        let part = Part {
+            src: &spy,
+            lo: 100,
+            len: 3 * CHUNK,
+        };
+        let mut got = Vec::new();
+        part.chunks(10, usize::MAX, &mut |at, c| {
+            assert_eq!(at, 10 + got.len());
+            got.extend_from_slice(c);
+            true
+        });
+        assert!(got == data[110..100 + 3 * CHUNK]);
+        assert_eq!(spy.reads(), (0, 1));
+        // The needle is at 8099 of the part, and is found only whole in the
+        // range asked.
+        let at = 2 * CHUNK + 7 - 100;
+        assert_eq!(part.find(b"needle", 0, usize::MAX), Some(at));
+        assert_eq!(part.find(b"needle", at - 50, usize::MAX), Some(at));
+        assert_eq!(part.find(b"needle", 0, at + 5), None);
+        assert_eq!(part.find(b"needle", 0, at + 6), Some(at));
+        assert_eq!(part.find(b"needle", at + 1, usize::MAX), None);
+        assert_eq!(spy.searches(), 5);
+    }
+
+    /// A part of an object says what the object says that a limit stopped.
+    #[test]
+    fn a_part_of_a_stopped_object_says_so() {
+        use crate::byte_source::stopped::{Stopped, says_what_the_source_under_it_says};
+        let stopped = Stopped(100);
+        let part = Part {
+            src: &stopped,
+            lo: 10,
+            len: 50,
+        };
+        says_what_the_source_under_it_says(&part);
+        let fine = vec![1u8; 100];
+        let part = Part {
+            src: &fine,
+            lo: 10,
+            len: 50,
+        };
+        assert!(part.limit_hit().is_none() && part.read_error().is_none());
+    }
 
     thread_local! {
         /// Builds on this thread pin no body: the reference the pinned
@@ -6164,13 +7140,9 @@ mod tests {
         }
     }
 
+    /// A 64 by 64 gradient, as a PNG.
     #[cfg(feature = "image-hash")]
-    #[test]
-    fn fuzzy_img_ldb_fires_despite_target5_gate() {
-        // Regression: a `fuzzy_img#` signature is written `Target:5` (graphics),
-        // a type exav doesn't model, so `target_ok(5)` is false and the sig used
-        // to be dropped, even though the perceptual hash matched exactly. Now a
-        // fuzzy sig fires on an image regardless of the Target:5 gate.
+    fn gradient_png() -> Vec<u8> {
         let mut img = image::RgbImage::new(64, 64);
         for (x, y, p) in img.enumerate_pixels_mut() {
             *p = image::Rgb([(x.wrapping_mul(4)) as u8, (y.wrapping_mul(4)) as u8, 128]);
@@ -6182,7 +7154,74 @@ mod tests {
                 .write_image(img.as_raw(), 64, 64, image::ExtendedColorType::Rgb8)
                 .unwrap();
         }
-        let h = exav_imagehash::Hasher::new(exav_imagehash::Preset::ClamAv)
+        png
+    }
+
+    /// An image whose pixels do not fit in what an object held whole may take
+    /// is not hashed, and the scan says why.
+    #[cfg(feature = "image-hash")]
+    #[test]
+    fn an_image_too_large_to_decode_names_the_flag() {
+        let png = gradient_png();
+        let mut b = EngineBuilder::new();
+        b.add_ldb("Test.FuzzyImg;Engine:1-999,Target:5;0;fuzzy_img#0123456789abcdef", false);
+        let e = b.build();
+        let scan = |materialize: usize| {
+            reset_scan_truncated();
+            let limits = WholeLimits { materialize, ..WholeLimits::NONE };
+            let png = png.as_slice();
+            let found = e.scan_first_source(&png, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+            (found.is_some(), scan_was_truncated(), scan_search_cut())
+        };
+        assert_eq!(scan(1 << 20), (false, false, None));
+        assert_eq!(
+            scan(1000),
+            (false, true, Some(IMAGE_HASH_REASON.to_string()))
+        );
+        reset_scan_truncated();
+    }
+
+    /// A very wide image decodes within the limit, but its resize does not
+    /// fit: not hashed, and the scan says so.
+    #[cfg(feature = "image-hash")]
+    #[test]
+    fn a_wide_image_whose_resize_does_not_fit_names_the_flag() {
+        const W: u32 = 100_000;
+        let img = image::GrayImage::from_fn(W, 1, |x, _| image::Luma([(x * 7 % 251) as u8]));
+        let mut png = Vec::new();
+        {
+            use image::ImageEncoder;
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(img.as_raw(), W, 1, image::ExtendedColorType::L8)
+                .unwrap();
+        }
+        let mut b = EngineBuilder::new();
+        b.add_ldb("Test.FuzzyImg;Engine:1-999,Target:5;0;fuzzy_img#0123456789abcdef", false);
+        let e = b.build();
+        let scan = |materialize: usize| {
+            reset_scan_truncated();
+            let limits = WholeLimits { materialize, ..WholeLimits::NONE };
+            let png = png.as_slice();
+            let found = e.scan_first_source(&png, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+            (found.is_some(), scan_was_truncated(), scan_search_cut())
+        };
+        assert_eq!(scan(64 << 20), (false, false, None));
+        assert_eq!(
+            scan(1 << 20),
+            (false, true, Some(IMAGE_HASH_REASON.to_string()))
+        );
+        reset_scan_truncated();
+    }
+
+    #[cfg(feature = "image-hash")]
+    #[test]
+    fn fuzzy_img_ldb_fires_despite_target5_gate() {
+        // Regression: a `fuzzy_img#` signature is written `Target:5` (graphics),
+        // a type exav doesn't model, so `target_ok(5)` is false and the sig used
+        // to be dropped, even though the perceptual hash matched exactly. Now a
+        // fuzzy sig fires on an image regardless of the Target:5 gate.
+        let png = gradient_png();
+        let h =exav_imagehash::Hasher::new(exav_imagehash::Preset::ClamAv)
             .hash(&png)
             .expect("image hashes");
         let hex = h.to_string();
@@ -6608,35 +7647,67 @@ mod tests {
         assert!(e.scan(b"\x00\xffAAB\x80", FileType::Unknown).is_none());
     }
 
+    /// The budget of a search grows with the object: the same search, which
+    /// takes more than 1,000 steps and fewer than 33,000, is cut in an object at
+    /// the floor and finishes in a larger one.
     #[test]
-    fn pcre_backtracking_is_bounded() {
-        // A classic catastrophic-backtracking pattern (nested quantifier +
-        // backreference, forcing the fancy-regex path) on adversarial all-`a`
-        // input must NOT hang: the backtrack limit bounds it and `is_match`
-        // returns no-match quickly.
-        let mut b = EngineBuilder::new();
-        assert!(b.add_ldb_line("Test.Redos;Target:0;0&1;6161;0/(a+)+\\1c/", false).is_ok());
-        let e = b.build();
-        let adversarial = vec![b'a'; 100]; // 100 'a's, no trailing 'c'
-        let start = std::time::Instant::now();
-        let hit = e.scan(&adversarial, FileType::Unknown);
-        let elapsed = start.elapsed();
-        assert!(hit.is_none());
-        assert!(
-            elapsed.as_secs() < 3,
-            "backtracking must be bounded, took {elapsed:?}"
-        );
-        // A repeat the backtracking engine runs itself, past its budget: the
-        // search stopped is not a search that found nothing.
+    fn a_larger_object_gets_a_larger_regex_budget() {
         let mut b = EngineBuilder::new();
         assert!(b.add_ldb_line("Test.Redos2;Target:0;0&1;6161;0/(?:(a+)\\1)+c/", false).is_ok());
         let e = b.build();
+        // 16 bytes (the object with no padding) are the floor, and get 1,000
+        // steps; each byte past it gets 62.5 more.
+        let searched = |padding: usize| {
+            let mut input = vec![b'x'; padding];
+            input.extend([b'a'; 14]);
+            input.extend(b"bc");
+            let limits = WholeLimits {
+                regex_steps: Some(1000 * 65_536),
+                regex_floor: 16,
+                ..WholeLimits::NONE
+            };
+            reset_scan_truncated();
+            let found = e.scan_first_source(&&input[..], FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+            let stopped = scan_was_truncated();
+            reset_scan_truncated();
+            assert!(found.is_none());
+            stopped
+        };
+        assert!(searched(0), "at the floor");
+        assert!(!searched(512), "past it");
+    }
+
+    #[test]
+    fn pcre_backtracking_is_bounded() {
+        // Nested repeats around a backreference run on the backtracking engine
+        // and take exponential steps on `a`s with no `c`. The search is
+        // bounded by its step budget (`--max-regex-steps`, per MiB of the
+        // object), counted in steps and not in time, and a search it stopped
+        // is not a search that found nothing: the scan is incomplete.
+        let searched = |line: &str, input: &[u8]| {
+            let mut b = EngineBuilder::new();
+            assert!(b.add_ldb_line(line, false).is_ok(), "{line}");
+            let e = b.build();
+            let limits = WholeLimits {
+                // 10,000 steps for an object under the 50 MiB floor.
+                regex_steps: Some(200),
+                ..WholeLimits::NONE
+            };
+            reset_scan_truncated();
+            let found = e.scan_first_source(&input, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+            let stopped = scan_was_truncated();
+            reset_scan_truncated();
+            (found.is_some(), stopped)
+        };
+        let adversarial = vec![b'a'; 100]; // no trailing 'c'
+        assert_eq!(searched("Test.Redos;Target:0;0&1;6161;0/(a+)+\\1c/", &adversarial), (false, true));
+        // A repeat the backtracking engine runs itself.
         let mut adversarial = vec![b'a'; 100];
         adversarial.extend(b"bc");
-        reset_scan_truncated();
-        assert!(e.scan(&adversarial, FileType::Unknown).is_none());
-        assert!(scan_was_truncated());
-        reset_scan_truncated();
+        assert_eq!(
+            searched("Test.Redos2;Target:0;0&1;6161;0/(?:(a+)\\1)+c/", &adversarial),
+            (false, true)
+        );
     }
 
     #[test]
@@ -6646,31 +7717,115 @@ mod tests {
         let mut payload = b"aac".to_vec();
         payload.extend([b'a'; 100]);
         payload.extend(b"bc");
+        let limits = WholeLimits {
+            regex_steps: Some(200),
+            ..WholeLimits::NONE
+        };
         reset_scan_truncated();
-        assert!(pcre_fires(r"(?:(a+)\1)+c", "g", &payload));
+        assert!(pcre_fires_within(limits, r"(?:(a+)\1)+c", "g", &payload));
         assert!(scan_was_truncated());
+        reset_scan_truncated();
+    }
+
+    /// A run made ahead of its use, and dropped, leaves neither the flag nor
+    /// the reason of a search; one that is applied gives both, after a reason
+    /// the scan already had.
+    #[test]
+    fn a_deferred_run_marks_the_scan_with_its_reason_only_when_applied() {
+        reset_scan_truncated();
+        let ((), run) = deferred_flags(|| mark_search_cut(|| "later".into()));
+        assert!(!scan_was_truncated());
+        assert_eq!(scan_search_cut(), None);
+        run.apply();
+        assert!(scan_was_truncated());
+        assert_eq!(scan_search_cut().as_deref(), Some("later"));
+
+        reset_scan_truncated();
+        mark_search_cut(|| "first".into());
+        let ((), run) = deferred_flags(|| mark_search_cut(|| "later".into()));
+        assert_eq!(scan_search_cut().as_deref(), Some("first"));
+        run.apply();
+        assert_eq!(scan_search_cut().as_deref(), Some("first"));
+
+        reset_scan_truncated();
+        let ((), run) = deferred_flags(mark_scan_truncated);
+        run.apply();
+        assert!(scan_was_truncated());
+        assert_eq!(scan_search_cut(), None);
+        reset_scan_truncated();
+    }
+
+    /// A run of a million `a` keeps a branch for each one in `(a|b)*`: the
+    /// stack of the backtracking engine fills at the million entries that the
+    /// default `--max-object-bytes` gives, and the reason says that it
+    /// follows that flag.
+    #[test]
+    fn a_pcre_whose_backtracking_stack_fills_names_the_bound() {
+        reset_scan_truncated();
+        assert!(!pcre_fires(r"(a|b)*\1c", "", &vec![b'a'; 1_100_000]));
+        assert!(scan_was_truncated());
+        assert_eq!(
+            scan_search_cut().as_deref(),
+            Some("a PCRE subsignature's backtracking stack is full (1,000,000 entries, a share of --max-object-bytes)")
+        );
+        reset_scan_truncated();
+    }
+
+    /// The stack of the backtracking engine holds the branches the limits
+    /// give: a run of 1500 `a` fills one of 1000 and not one of 100,000 or
+    /// none.
+    #[test]
+    fn the_backtracking_stack_holds_the_branches_the_limits_allow() {
+        let hay = vec![b'a'; 1500];
+        let scan = |pcre_stack: usize| {
+            reset_scan_truncated();
+            let limits = WholeLimits { pcre_stack, ..WholeLimits::NONE };
+            let fired = pcre_fires_within(limits, r"(a|b)*\1c", "", &hay);
+            (fired, scan_search_cut())
+        };
+        assert_eq!(scan(DEFAULT_PCRE_STACK), (false, None));
+        assert_eq!(scan(100_000), (false, None));
+        assert_eq!(scan(usize::MAX), (false, None));
+        assert_eq!(
+            scan(1000),
+            (
+                false,
+                Some("a PCRE subsignature's backtracking stack is full (1,000 entries, a share of --max-object-bytes)".to_string())
+            )
+        );
         reset_scan_truncated();
     }
 
     #[test]
     fn a_pcre_the_backtracking_engine_cannot_build_is_not_a_clean_scan() {
         // A variable-length lookbehind on a high byte: the translation accepts
-        // it, so the signature loads. Either the engine runs it and finds the
-        // match, or it cannot build it and the scan is reported incomplete.
+        // it, so the signature loads, and neither engine compiles it. It is not
+        // looked for, and the scan is reported incomplete, with the reason.
         reset_scan_truncated();
-        let fired = pcre_fires(r"(?<=\xe9{1,2})x", "", b"\xe9x");
-        assert!(fired || scan_was_truncated(), "a pattern that was never run counted as no match");
+        assert!(!pcre_fires(r"(?<=\xe9{1,2})x", "", b"\xe9x"));
+        assert!(scan_was_truncated(), "a pattern that was never run counted as no match");
+        assert_eq!(
+            scan_search_cut().as_deref(),
+            Some("a PCRE subsignature that neither regex engine compiles was not run")
+        );
         reset_scan_truncated();
     }
 
     /// Whether a logical signature whose PCRE subsig is `/pcre/flags` fires
     /// on `MARK ` followed by `payload`.
     fn pcre_fires(pcre: &str, flags: &str, payload: &[u8]) -> bool {
+        pcre_fires_within(WholeLimits::NONE, pcre, flags, payload)
+    }
+
+    /// [`pcre_fires`] within `limits`.
+    fn pcre_fires_within(limits: WholeLimits, pcre: &str, flags: &str, payload: &[u8]) -> bool {
         let mut b = EngineBuilder::new();
         let line = format!("T.Pcre;Engine:81-255,Target:0;0&1;4d41524b;0/{pcre}/{flags}");
         assert!(b.add_ldb_line(&line, false).is_ok(), "{line}");
         let buf = [b"MARK ".as_slice(), payload].concat();
-        b.build().scan(&buf, FileType::Unknown).is_some()
+        let buf = buf.as_slice();
+        let found = b.build().scan_first_source(&buf, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+        found.is_some()
     }
 
     /// Each answer is clamscan 1.5.4's on the same signature and bytes: PCRE
@@ -8009,6 +9164,43 @@ mod tests {
     }
 
     #[test]
+    fn the_regex_budget_scales_with_the_object() {
+        const MIB: u64 = 1 << 20;
+        let rate = Some(DEFAULT_REGEX_STEPS);
+        let at = |len: u64, rate: Option<u64>| regex_budget_at(len, rate, REGEX_FLOOR_BYTES);
+        // Under 50 MiB, and at it, the floor: 100 million at the default.
+        assert_eq!(at(0, rate), 100_000_000);
+        assert_eq!(at(1, rate), 100_000_000);
+        assert_eq!(at(50 * MIB, rate), 100_000_000);
+        // Past it, in proportion.
+        assert_eq!(at(50 * MIB + 1, rate), 100_000_001);
+        assert_eq!(at(51 * MIB, rate), 102_000_000);
+        assert_eq!(at(1024 * MIB, rate), 2_048_000_000);
+        // A small rate gives a small budget.
+        assert_eq!(at(1, Some(200)), 10_000);
+        // The floor is a parameter: a few bytes stand for the 50 MiB.
+        assert_eq!(regex_budget_at(1, Some(MIB), 100), 100);
+        assert_eq!(regex_budget_at(100, Some(MIB), 100), 100);
+        assert_eq!(regex_budget_at(250, Some(MIB), 100), 250);
+        assert_eq!(regex_budget_at(500, Some(MIB), 100), 5 * 100);
+        // No bound.
+        assert_eq!(at(1, None), usize::MAX);
+        assert_eq!(at(u64::MAX, None), usize::MAX);
+        // A huge length or rate saturates.
+        assert_eq!(at(u64::MAX, rate), usize::MAX);
+        assert_eq!(at(u64::MAX, Some(u64::MAX)), usize::MAX);
+        assert_eq!(at(1, Some(u64::MAX)), usize::MAX);
+        // The limits of a scan take the length of the whole object.
+        let limits = WholeLimits {
+            regex_steps: Some(MIB),
+            ..WholeLimits::NONE
+        };
+        assert_eq!(limits.regex_budget(1), 50 << 20);
+        assert_eq!(limits.regex_budget(60 << 20), 60 << 20);
+        assert_eq!(WholeLimits { regex_steps: None, ..limits }.regex_budget(1), usize::MAX);
+    }
+
+    #[test]
     fn the_matcher_bounds_scale_with_the_object() {
         const MIB: u64 = 1 << 20;
         let rate = Some(DEFAULT_MATCHER_STEPS);
@@ -8160,11 +9352,268 @@ mod tests {
         (crate::byte_source::BlockCache::with_sizes(src, block, held).unwrap(), read)
     }
 
+    /// Bodies set aside whose token past an open-ended gap comes after their
+    /// hit have it searched in the windows the sweep reads as it goes by, so
+    /// no walk over the object follows the sweep: it is read once, and again
+    /// around the hits. The answers are those of the object in memory, with
+    /// the token where the last of the bodies looks for it, in the middle, or
+    /// not at all.
+    #[test]
+    fn the_tokens_past_a_gap_are_searched_as_the_sweep_goes_by() {
+        const BODIES: usize = 8;
+        const SIZE: usize = 4 << 20;
+        let mut rng = Rng(0xbeef);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let head = |i: usize| [0xc0 | i as u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb];
+        let tail = |i: usize| [0xd0 | i as u8, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5];
+        let mut b = EngineBuilder::new();
+        for i in 0..BODIES {
+            b.add_ndb(&format!("Far{i}:0:*:{}*{}", hex(&head(i)), hex(&tail(i))), false);
+        }
+        let e = b.build();
+        for (matching, tail_at) in [(None, 0), (Some(5), 3 << 20), (Some(7), SIZE - 100)] {
+            let mut buf: Vec<u8> = (0..SIZE).map(|_| rng.next() as u8).collect();
+            for i in 0..BODIES {
+                let at = (i + 1) * 40_000;
+                buf[at..at + 12].copy_from_slice(&head(i));
+            }
+            if let Some(i) = matching {
+                buf[tail_at..tail_at + 6].copy_from_slice(&tail(i));
+            }
+            let limits = WholeLimits { near_reach: 1 << 14, ..WholeLimits::NONE };
+            let want_first = e.scan(&buf, FileType::Unknown);
+            let mut want_all = Vec::new();
+            e.scan_all_with_layout(&buf, FileType::Unknown, None, None, &mut want_all);
+            assert_eq!(want_first.is_some(), matching.is_some(), "{matching:?}");
+
+            let (src, read) = counted_cache(buf.clone(), 64 << 10, 512 << 10);
+            let first = e.scan_first_source(&src, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+            assert_eq!(first, want_first, "{matching:?}");
+            let reads = read.get() as f64 / SIZE as f64;
+            assert!(reads < 1.4, "{matching:?}: the object was read {reads:.2} times");
+            let (src, read) = counted_cache(buf.clone(), 64 << 10, 512 << 10);
+            let mut all = Vec::new();
+            e.scan_all_source(&src, FileType::Unknown, None, None, None, &mut all, limits, None);
+            assert_eq!(all, want_all, "{matching:?}");
+            let reads = read.get() as f64 / SIZE as f64;
+            assert!(reads < 1.4, "{matching:?}: the object was read {reads:.2} times");
+        }
+    }
+
+    /// The blocks searched as windows go by are those the direct search
+    /// finds, whatever the sizes of the windows and the gaps between them
+    /// (the runs of one byte the sweep skips), in either case, for the tokens
+    /// of any length that occur, or do not, in either case; a run of one
+    /// byte that is not longer than a window leaves no block unsearched.
+    #[test]
+    fn the_blocks_searched_ahead_are_those_of_the_direct_search() {
+        let mut rng = Rng(0xa11);
+        let naive = |hay: &[u8], pat: &[u8], b: usize| -> Vec<usize> {
+            let last = hay.len() - pat.len();
+            (b * OCC_BLOCK..=((b + 1) * OCC_BLOCK - 1).min(last))
+                .filter(|&q| &hay[q..q + pat.len()] == pat)
+                .collect()
+        };
+        let (mut searched, mut skipped_over, mut whole) = (0, 0, 0);
+        for round in 0..40 {
+            let n = 3 * OCC_BLOCK + rng.below(OCC_BLOCK);
+            let mut buf: Vec<u8> = (0..n).map(|_| b"abAB"[rng.below(4)]).collect();
+            // Few enough to be looked for one by one, or many.
+            let needles: Vec<(Vec<u8>, bool)> = (0..if round % 3 == 0 { 3 * DIRECT_TOKENS } else { 8 })
+                .map(|_| {
+                    let len = 1 + rng.below(5);
+                    ((0..len).map(|_| b"abAB"[rng.below(4)]).collect(), rng.below(2) == 0)
+                })
+                .collect();
+            // The windows, and the run of the last byte of each that the
+            // sweep may have passed over.
+            let skips = round % 2 == 0;
+            let (mut windows, mut at, mut longest_run) = (Vec::new(), 0, 0);
+            while at < n {
+                let len = [1, 999, 1000, 4096, 65_000, OCC_BLOCK, OCC_BLOCK + 7][rng.below(7)].min(n - at);
+                let mut end = at + len;
+                if skips && rng.below(4) == 0 {
+                    end = (end + rng.below(3 * SWEEP_WINDOW)).min(n);
+                    let last = buf[at + len - 1];
+                    buf[at + len..end].fill(last);
+                    longest_run = longest_run.max(end - at - len);
+                    skipped_over += 1;
+                }
+                windows.push((at, len, end));
+                at = end;
+            }
+            let lower = buf.to_ascii_lowercase();
+            let mut occ = OccCache::new();
+            let mut ahead = Ahead::new(usize::MAX, n);
+            let los: Vec<usize> = needles.iter().map(|_| rng.below(n)).collect();
+            for ((needle, nocase), &lo) in needles.iter().zip(&los) {
+                ahead.note(needle, *nocase, lo, n);
+            }
+            for &(at, len, end) in &windows {
+                ahead.window(&mut occ, at, &buf[at..at + len], end);
+            }
+            ahead.flush(&mut occ);
+            for ((needle, nocase), _) in needles.iter().zip(&los) {
+                // The first the token was noted for, if it was noted twice.
+                let at = needles.iter().position(|(n, c)| (n, c) == (needle, nocase)).unwrap();
+                let lo = los[at];
+                let map = if *nocase { &occ.ci } else { &occ.cs };
+                let Some(OccEntry::Held(held)) = map.get(&needle[..]) else {
+                    // Left to the walk after the sweep, when a run of one
+                    // byte was too long to be held.
+                    assert!(longest_run > SWEEP_WINDOW, "round {round}: {needle:?} is not held");
+                    continue;
+                };
+                let (hay, pat) = match nocase {
+                    true => (&lower[..], needle.to_ascii_lowercase()),
+                    false => (&buf[..], needle.clone()),
+                };
+                for b in (0..n.div_ceil(OCC_BLOCK)).filter(|&b| held.searched.has(b)) {
+                    let runs = held.runs.get(&b).map_or(&[][..], |v| &v[..]);
+                    let got: Vec<usize> = runs.iter().flat_map(|r| r.first()..=r.last()).collect();
+                    assert_eq!(got, naive(hay, &pat, b), "round {round}, block {b}, needle {needle:?}");
+                    assert!(b >= lo / OCC_BLOCK, "round {round}: block {b} before the hit at {lo}");
+                    searched += 1;
+                }
+                // To the object's end, and in one piece, when no run of one
+                // byte was too long to be held.
+                if longest_run <= SWEEP_WINDOW {
+                    let last = (n - needle.len()) / OCC_BLOCK;
+                    assert!(held.searched.has(last), "round {round}: {needle:?} not searched to the end");
+                    assert_eq!(held.searched.0.len(), 1, "round {round}: a hole in {:?}", held.searched.0);
+                    whole += 1;
+                }
+            }
+            assert_eq!(ahead.live, 0, "round {round}: the token was not searched to the end");
+        }
+        assert!(searched > 300 && skipped_over > 20 && whole > 100, "{searched} blocks, {skipped_over} gaps");
+
+        // A memo that is half held by what was asked about: nothing is
+        // searched ahead, and nothing is refused.
+        let n = 6 * OCC_BLOCK;
+        let buf: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+        let needles: Vec<Vec<u8>> = (0..3).map(|i| vec![0xf0 | i, 0xe0, 0xd0]).collect();
+        let mut occ = OccCache::with_cap(1000);
+        occ.total = occ.cap / 2;
+        let mut ahead = Ahead::new(usize::MAX, n);
+        for needle in &needles {
+            ahead.note(needle, false, 0, n);
+        }
+        for (i, w) in buf[..].chunks(OCC_BLOCK).enumerate() {
+            ahead.window(&mut occ, i * OCC_BLOCK, w, (i + 1) * OCC_BLOCK);
+        }
+        assert_eq!(occ.total, occ.cap / 2);
+        assert_eq!(ahead.live, 0);
+        // The block before the last window is what stays.
+        assert!(ahead.kept.len() <= 2 * OCC_BLOCK, "{} bytes kept", ahead.kept.len());
+        assert!(occ.cs.is_empty(), "something was searched");
+    }
+
+    /// What the sweep searches for the bodies set aside as it goes by changes
+    /// no answer: gapped signatures of every shape, over objects with their
+    /// parts and tokens across the edges of the sweep's windows and of the
+    /// memo's blocks, and runs of one byte over the windows' ends, answer as
+    /// they do on the object in memory, in the order they are found in and
+    /// with the same cut-short scans.
+    #[test]
+    fn what_the_sweep_searches_for_the_bodies_set_aside_changes_no_answer() {
+        use crate::byte_source::BlockCache;
+        let mut rng = Rng(0x7a11);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let (mut matched, mut matching_gapped) = (0, 0);
+        // The last rounds have thousands of signatures, and of tokens.
+        for round in 0..32 {
+            let big = round >= 30;
+            let size = 140_000 + rng.below(200_000);
+            // Letters, so that a case-insensitive body has a case to fold.
+            let frags: Vec<Vec<u8>> = (0..if big { 3000 } else { 12 })
+                .map(|_| (0..8 + rng.below(5)).map(|_| b'a' + rng.below(26) as u8).collect())
+                .collect();
+            let planted = if big { 1500 } else { 10 };
+            let mut buf: Vec<u8> = (0..size).map(|_| rng.next() as u8).collect();
+            for _ in 0..rng.below(5) {
+                let (at, len) = (rng.below(size - 3000), 64 + rng.below(2500));
+                buf[at..at + len].fill(0);
+            }
+            // The last two fragments are never in the object.
+            for f in &frags[..planted] {
+                for _ in 0..1 + rng.below(3) {
+                    let at = match rng.below(3) {
+                        0 => rng.below(size - f.len()),
+                        // Across the edge of a window of the sweep, or of a
+                        // block of the memo.
+                        k => {
+                            let step = if k == 1 { SWEEP_WINDOW } else { OCC_BLOCK };
+                            (1 + rng.below(size / step - 1)) * step - rng.below(f.len() + 1)
+                        }
+                    };
+                    let at = at.min(size - f.len());
+                    buf[at..at + f.len()].copy_from_slice(f);
+                    if rng.below(3) == 0 {
+                        buf[at..at + f.len()].make_ascii_uppercase();
+                    }
+                }
+            }
+            let mut b = EngineBuilder::new();
+            let mut sigs = Vec::new();
+            for i in 0..if big { 2500 } else { 10 } {
+                let pick = |rng: &mut Rng| hex(&frags[rng.below(frags.len())]);
+                let (a, c, d) = (pick(&mut rng), pick(&mut rng), pick(&mut rng));
+                let line = match rng.below(7) {
+                    0 => format!("N{i}:0:*:{a}*{c}"),
+                    1 => format!("N{i}:0:*:{a}*{c}*{d}"),
+                    2 => format!("N{i}:0:*:{a}{{2-6}}{c}*{d}"),
+                    3 => format!("N{i}:0:*:({a}|{c})*{d}"),
+                    4 => format!("N{i}:0:*:{a}??*{c}"),
+                    5 => format!("N{i}:0:*:{a}*({c}|{d})"),
+                    _ => format!("L{i};Engine:81-255,Target:0;0;{a}*{c}::i"),
+                };
+                if line.starts_with('L') {
+                    b.add_ldb(&line, false);
+                } else {
+                    b.add_ndb(&line, false);
+                }
+                sigs.push(line);
+            }
+            let e = b.build();
+
+            reset_scan_truncated();
+            let want = e.scan(&buf, FileType::Unknown);
+            let want_truncated = scan_was_truncated();
+            let mut want_all = Vec::new();
+            e.scan_all_with_layout(&buf, FileType::Unknown, None, None, &mut want_all);
+            matched += want.is_some() as usize;
+            matching_gapped += want_all.len();
+
+            for (block, held) in [(61, 4 * 61), (4096, 64 << 10)] {
+                let src = BlockCache::with_sizes(std::io::Cursor::new(buf.clone()), block, held).unwrap();
+                // Hits verified as they come, and buffered for the gate of
+                // the logical signatures from the first.
+                for (near, gate) in [(0, GATE_MIN_HITS), (16, GATE_MIN_HITS), (0, 1)] {
+                    GATE_HITS_MIN.set(gate);
+                    let limits = WholeLimits { near_reach: near, ..WholeLimits::NONE };
+                    let ctx = || format!("round {round}, near {near}, gate {gate}, block {block}: {sigs:?}");
+                    reset_scan_truncated();
+                    let first = e.scan_first_source(&src, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+                    assert_eq!(first, want, "{}", ctx());
+                    assert_eq!(scan_was_truncated(), want_truncated, "{}", ctx());
+                    let mut all = Vec::new();
+                    e.scan_all_source(&src, FileType::Unknown, None, None, None, &mut all, limits, None);
+                    assert_eq!(all, want_all, "{}", ctx());
+                }
+                GATE_HITS_MIN.set(GATE_MIN_HITS);
+            }
+        }
+        reset_scan_truncated();
+        assert!(matched > 10, "too few matching rounds ({matched}) to exercise anything");
+        assert!(matching_gapped > 30, "too few matches ({matching_gapped}) to exercise anything");
+    }
+
     /// Bodies set aside that each look past an open-ended gap for a token of
-    /// their own are served by one walk over the object after the sweep, not
-    /// a walk each; the answers are those of the object in memory, for the
-    /// first match and for all of them, and with the token in the object
-    /// where the last of them looks for it, or not at all.
+    /// their own are served by the sweep and one walk over the object after
+    /// it, not a walk each; the answers are those of the object in memory,
+    /// for the first match and for all of them, and with the token in the
+    /// object where the last of them looks for it, or not at all.
     #[test]
     fn the_tokens_of_the_bodies_set_aside_are_searched_in_one_walk() {
         const BODIES: usize = 8;
@@ -8205,11 +9654,13 @@ mod tests {
             e.scan_all_source(&src, FileType::Unknown, None, None, None, &mut all, limits, None);
             assert_eq!(first, want_first, "{matching:?}");
             assert_eq!(all, want_all, "{matching:?}");
-            // The two scans each make the sweep and a walk, not a walk for
-            // each of the nine tokens: 3.8 times the object, where one walk
-            // each makes 18.
+            // The two scans each make the sweep, which searches the tokens
+            // past a gap as it goes by, and a walk for the token before the
+            // anchor of `Back`, which is far back when the sweep finds the
+            // anchor: 3.7 times the object, where one walk for each of the
+            // nine tokens makes 18.
             let reads = read.get() as f64 / SIZE as f64;
-            assert!(reads < 4.5, "{matching:?}: the object was read {reads:.2} times");
+            assert!(reads < 4.0, "{matching:?}: the object was read {reads:.2} times");
         }
     }
 
@@ -8219,11 +9670,18 @@ mod tests {
     /// searched in the blocks the walk passes and no others.
     #[test]
     fn tokens_wished_for_leave_half_the_memo_to_the_token_asked_about() {
-        let buf = vec![b'.'; 4 * OCC_BLOCK];
+        let mut buf = vec![b'.'; 4 * OCC_BLOCK];
         let last = buf.len() - 1;
-        let cap = 4 * OCC_BLOCK_COST * 4;
+        let cap = 800;
         let mut occ = OccCache::with_cap(cap);
         let needles: Vec<Vec<u8>> = (0..20).map(|i| format!("wished{i}").into_bytes()).collect();
+        // Each wished token occurs once in each block.
+        for b in 0..4 {
+            for (i, n) in needles.iter().enumerate() {
+                let at = b * OCC_BLOCK + 100 + 20 * i;
+                buf[at..at + n.len()].copy_from_slice(n);
+            }
+        }
         // The last wished token asks for the second block only.
         occ.wish(needles.iter().enumerate().map(|(i, n)| {
             let (lo, hi) = if i == 19 { (OCC_BLOCK, OCC_BLOCK + 5) } else { (0, last) };
@@ -8232,18 +9690,392 @@ mod tests {
         let asked = occ.visit(&buf[..], &buf[..], b"asked", false, 0, last - 5, |_, _| true);
         assert_eq!(asked, Some(true), "the token asked about was refused");
         assert!(occ.total >= cap / 2 && occ.total <= cap, "{} of {cap}", occ.total);
-        // Searched, some of the wished tokens, in the blocks of the walk.
-        let held = |occ: &OccCache, n: &[u8]| match occ.cs.get(n) {
-            Some(OccEntry::Blocks(b)) => b.len(),
-            _ => 0,
+        // The blocks a token holds.
+        let held = |occ: &OccCache, n: &[u8]| -> Vec<usize> {
+            match occ.cs.get(n) {
+                Some(OccEntry::Held(h)) => (0..4).filter(|&b| h.searched.has(b)).collect(),
+                _ => Vec::new(),
+            }
         };
-        let wished: usize = needles.iter().map(|n| held(&occ, n)).sum();
-        assert!((5..=9).contains(&wished), "{wished} blocks of wished tokens");
+        assert_eq!(held(&occ, b"asked"), [0, 1, 2, 3]);
+        // Searched, some of the wished tokens, in the first block of the walk.
+        let wished = needles.iter().filter(|n| !held(&occ, n).is_empty()).count();
+        assert!((10..=19).contains(&wished), "{wished} wished tokens held");
+        assert!(needles.iter().all(|n| held(&occ, n).is_empty() || held(&occ, n) == [0]));
         // Past the half, the rest were left alone, not marked refused.
-        assert!(needles.iter().any(|n| held(&occ, n) == 0));
         assert!(needles.iter().all(|n| !matches!(occ.cs.get(&n[..]), Some(OccEntry::Failed))));
         // A wished token holds no block the walk did not pass.
-        assert!(held(&occ, &needles[19]) <= 1);
+        assert!(held(&occ, &needles[19]).is_empty());
+    }
+
+    /// A sweep that a match stops half way leaves the blocks it searched for
+    /// the bodies set aside held, those that have no occurrence of the token
+    /// as well: verifying them does not read the object again from their
+    /// hits to where the sweep stopped.
+    #[test]
+    fn a_sweep_that_stops_leaves_what_it_searched_held() {
+        const SIZE: usize = 4 << 20;
+        let mut rng = Rng(0x57d9);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let head = [0xc3, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+        let tail = [0xd3, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5];
+        let near = [0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f, 0x1f, 0x2f];
+        let mut b = EngineBuilder::new();
+        b.add_ndb(&format!("Far:0:*:{}*{}", hex(&head), hex(&tail)), false);
+        b.add_ndb(&format!("Near:0:*:{}", hex(&near)), false);
+        let e = b.build();
+        let mut buf: Vec<u8> = (0..SIZE).map(|_| rng.next() as u8).collect();
+        buf[100_000..100_010].copy_from_slice(&head);
+        buf[3 << 20..(3 << 20) + 8].copy_from_slice(&near);
+        let limits = WholeLimits { near_reach: 1 << 14, ..WholeLimits::NONE };
+        let want = e.scan(&buf, FileType::Unknown);
+        assert_eq!(want.as_ref().map(|m| m.0.as_str()), Some("Near"));
+        let (src, read) = counted_cache(buf.clone(), 64 << 10, 512 << 10);
+        let first = e.scan_first_source(&src, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+        assert_eq!(first, want);
+        // The sweep to the match, and the rest of the object for the token.
+        let reads = read.get() as f64 / SIZE as f64;
+        assert!(reads < 1.4, "the object was read {reads:.2} times");
+    }
+
+    /// What the memo says it holds, counted again: a token that holds its
+    /// blocks, and a token refused.
+    fn held_units(occ: &OccCache) -> usize {
+        let units = |e: &OccEntry| match e {
+            OccEntry::Held(h) => h.units(),
+            OccEntry::Failed => OCC_TOKEN_COST,
+        };
+        occ.cs.values().chain(occ.ci.values()).map(units).sum()
+    }
+
+    /// The memo counts what it holds, whatever it refuses: a token refused
+    /// gives back what it took, however it came to be refused (a block that
+    /// does not fit, a token that occurs too often, the biggest giving way),
+    /// and the count is the sum of what the tokens hold.
+    #[test]
+    fn the_memo_counts_what_it_holds_whatever_it_refuses() {
+        let mut rng = Rng(0xacc7);
+        let buf: Vec<u8> = (0..4 * OCC_BLOCK).map(|_| b"abcd"[rng.below(4)]).collect();
+        let (mut refused, mut shed) = (0, 0);
+        for round in 0..90 {
+            let cap = [300, 2000, 30_000][round % 3];
+            let mut occ = OccCache::with_cap(cap);
+            if round % 2 == 0 {
+                occ.share = cap / 8;
+            }
+            let needles: Vec<Vec<u8>> = (0..10)
+                .map(|_| (0..1 + rng.below(4)).map(|_| b"abcd"[rng.below(4)]).collect())
+                .collect();
+            for step in 0..40 {
+                let needle = &needles[rng.below(needles.len())];
+                let lo = rng.below(buf.len() - 8);
+                let hi = lo + rng.below(buf.len() - 8 - lo + 1);
+                match rng.below(5) {
+                    0..=2 => {
+                        occ.visit(&buf[..], &buf[..], needle, false, lo, hi, |_, _| true);
+                    }
+                    3 => {
+                        let before = occ.total;
+                        occ.shed_over_half();
+                        shed += (occ.total < before) as usize;
+                    }
+                    _ => {
+                        let b = rng.below(4);
+                        occ.put(needle, false, b, b + 1, &[]);
+                    }
+                }
+                let failed = occ.cs.values().filter(|e| matches!(e, OccEntry::Failed)).count();
+                assert_eq!(occ.total, held_units(&occ), "round {round}, step {step}");
+                // A token that was refused for want of room was counted
+                // after the memo was full.
+                assert!(occ.total <= cap + failed * OCC_TOKEN_COST, "round {round}: {} of {cap}", occ.total);
+                refused += failed;
+            }
+        }
+        assert!(refused > 200 && shed > 5, "{refused} refused, {shed} shed");
+    }
+
+    /// A block without an occurrence costs the memo nothing, so that a memo
+    /// holds thousands of tokens that were searched in all the blocks of a
+    /// large object.
+    #[test]
+    fn blocks_without_an_occurrence_cost_the_memo_nothing() {
+        let mut occ = OccCache::new();
+        // The blocks of an object of 64 MiB.
+        let blocks = 1024;
+        for i in 0..5000u32 {
+            let fill = occ.put(&i.to_le_bytes(), false, 0, blocks, &[]);
+            assert!(fill != Fill::Refused, "token {i} was refused");
+        }
+        assert!(occ.total <= 5000 * (OCC_TOKEN_COST + OCC_RANGE_COST), "{}", occ.total);
+        assert_eq!(occ.probe(&777u32.to_le_bytes(), false, 700), Some(Fill::Held));
+        // A token that occurs costs for the blocks it occurs in only.
+        let at = 700 * OCC_BLOCK + 5;
+        occ.put(b"occurs", false, 0, blocks, &[OccRun::new(at, at + 2)]);
+        assert_eq!(occ.total, 5000 * (OCC_TOKEN_COST + OCC_RANGE_COST) + OCC_TOKEN_COST + OCC_RANGE_COST + 1 + OCC_BLOCK_COST);
+    }
+
+    /// A token that occurs too often to hold a share of the memo is left to
+    /// the search where it is asked about, and the others are held: asked
+    /// about, and searched ahead.
+    #[test]
+    fn a_token_that_occurs_too_often_leaves_room_for_the_others() {
+        let n = 4 * OCC_BLOCK;
+        let mut buf = b"ab".repeat(n / 2);
+        for b in 0..4 {
+            buf[b * OCC_BLOCK + 1000..b * OCC_BLOCK + 1003].copy_from_slice(b"zzq");
+        }
+        // `ac` every 32 bytes: not so many in a block that it is refused for
+        // them, but over the share in the blocks it is asked about.
+        for i in (1..n).step_by(32) {
+            buf[i] = b'c';
+        }
+        let last = n - 4;
+        let mut occ = OccCache::with_cap(1_000_000);
+        occ.share = 5000;
+        assert_eq!(occ.visit(&buf[..], &buf[..], b"ab", false, 0, last, |_, _| true), None);
+        assert!(matches!(occ.cs.get(&b"ab"[..]), Some(OccEntry::Failed)));
+        assert_eq!(occ.total, OCC_TOKEN_COST, "it kept what it held");
+        assert_eq!(occ.visit(&buf[..], &buf[..], b"zzq", false, 0, last, |_, _| true), Some(true));
+
+        let mut occ = OccCache::with_cap(1_000_000);
+        occ.share = 5000;
+        let mut ahead = Ahead::new(usize::MAX, n);
+        for token in [&b"ab"[..], b"ac", b"zzq"] {
+            ahead.note(token, false, 0, n);
+        }
+        for (i, w) in buf[..].chunks(OCC_BLOCK / 2).enumerate() {
+            ahead.window(&mut occ, i * OCC_BLOCK / 2, w, (i + 1) * OCC_BLOCK / 2);
+            // `ac` occurs 2048 times in the first block, and would in the
+            // four of them: it is refused when the first is searched.
+            if i == 2 {
+                assert!(matches!(occ.cs.get(&b"ac"[..]), Some(OccEntry::Failed)), "ac is held");
+            }
+        }
+        ahead.flush(&mut occ);
+        assert!(matches!(occ.cs.get(&b"ab"[..]), Some(OccEntry::Failed)));
+        match occ.cs.get(&b"zzq"[..]) {
+            Some(OccEntry::Held(held)) => assert_eq!(held.searched.0, [(0, 4)]),
+            _ => panic!("the rare token was not held"),
+        }
+        assert_eq!(occ.total, held_units(&occ));
+    }
+
+    /// Past half of the memo, the tokens that hold the most give way to what
+    /// is searched ahead, and what the others hold is not touched.
+    #[test]
+    fn the_biggest_tokens_give_way_to_what_is_searched_ahead() {
+        let n = 4 * OCC_BLOCK;
+        let mut rng = Rng(0xb16);
+        let buf: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+        let mut occ = OccCache::with_cap(3000);
+        let runs: Vec<OccRun> = (0..1500).map(|i| OccRun::new(2 * i, 2 * i)).collect();
+        occ.put(b"big", false, 0, 1, &runs);
+        occ.put(b"mid", false, 0, 1, &runs[..100]);
+        assert!(occ.total >= occ.cap / 2);
+        let mid = occ.total - OCC_TOKEN_COST - OCC_RANGE_COST - 1500 - OCC_BLOCK_COST;
+        let mut ahead = Ahead::new(usize::MAX, n);
+        ahead.note(b"\xf0\xe0\xd0", false, 0, n);
+        for (i, w) in buf[..].chunks(OCC_BLOCK).enumerate() {
+            ahead.window(&mut occ, i * OCC_BLOCK, w, (i + 1) * OCC_BLOCK);
+        }
+        ahead.flush(&mut occ);
+        assert!(matches!(occ.cs.get(&b"big"[..]), Some(OccEntry::Failed)));
+        match occ.cs.get(&b"mid"[..]) {
+            Some(OccEntry::Held(h)) => assert_eq!(h.units(), mid),
+            _ => panic!("the smaller token was refused"),
+        }
+        match occ.cs.get(&b"\xf0\xe0\xd0"[..]) {
+            Some(OccEntry::Held(h)) => assert_eq!(h.searched.0, [(0, 4)]),
+            _ => panic!("the token searched ahead was not held"),
+        }
+        assert_eq!(occ.total, held_units(&occ));
+    }
+
+    /// A hit at the start of a window has the block it starts in searched,
+    /// when the block lies in the one before the window: the sweep keeps it.
+    /// A token asked about only near a hit, in what the sweep has dropped, is
+    /// left to the search where it is asked about.
+    #[test]
+    fn a_hit_near_the_start_of_a_window_has_its_own_block_searched() {
+        let mut rng = Rng(0x10ac);
+        let n = 5 * OCC_BLOCK;
+        let buf: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+        let mut occ = OccCache::new();
+        let mut ahead = Ahead::new(usize::MAX, n);
+        ahead.window(&mut occ, 0, &buf[..2 * OCC_BLOCK], 2 * OCC_BLOCK);
+        let at = 2 * OCC_BLOCK - 20;
+        let needle = &buf[at..at + 5];
+        ahead.note(needle, false, at, n);
+        // Asked about for a few bytes, a block the sweep let go of.
+        ahead.note(b"gone", false, 10, 100);
+        assert_eq!(ahead.tokens.len(), 1);
+        for (i, w) in buf[2 * OCC_BLOCK..].chunks(OCC_BLOCK).enumerate() {
+            let at = (2 + i) * OCC_BLOCK;
+            ahead.window(&mut occ, at, w, at + w.len());
+        }
+        ahead.flush(&mut occ);
+        match occ.cs.get(needle) {
+            Some(OccEntry::Held(held)) => assert_eq!(held.searched.0, [(1, 5)]),
+            _ => panic!("the token was not held"),
+        }
+    }
+
+    /// Everything a token index finds is what a search finds, for tokens of
+    /// any length, in either case, one byte repeated or not, over bytes with
+    /// long runs of one byte, wherever they lie in the object.
+    #[test]
+    fn a_token_index_finds_what_a_search_finds() {
+        let mut rng = Rng(0x7011);
+        let (mut found_any, mut by_grams) = (0, 0);
+        for round in 0..80 {
+            let n = 1 + rng.below(20_000);
+            let mut hay: Vec<u8> = (0..n).map(|_| b"abAB\0"[rng.below(5)]).collect();
+            for _ in 0..rng.below(4) {
+                let (at, len) = (rng.below(n), rng.below(3000));
+                hay[at..(at + len).min(n)].fill(b"aB\0"[rng.below(3)]);
+            }
+            // Few enough to be looked for one by one, or many.
+            let tokens: Vec<(Vec<u8>, bool)> = (0..1 + rng.below(2 * DIRECT_TOKENS))
+                .map(|_| {
+                    let len = if rng.below(8) == 0 { 40 + rng.below(100) } else { 1 + rng.below(8) };
+                    let token = match rng.below(5) {
+                        0 => vec![b"aB\0"[rng.below(3)]; len],
+                        _ => (0..len).map(|_| b"abAB\0"[rng.below(5)]).collect(),
+                    };
+                    (token, rng.below(2) == 0)
+                })
+                .collect();
+            let index = TokenIndex::new(tokens.iter().enumerate().map(|(i, (t, c))| (i, &t[..], *c)));
+            by_grams += index.grams.is_some() as usize;
+            let at = rng.below(1000);
+            let mut got: Vec<Vec<usize>> = vec![Vec::new(); tokens.len()];
+            index.find(&hay, at, &mut |i, first, last| {
+                got[i].extend(first..=last);
+                true
+            });
+            for (i, (t, nocase)) in tokens.iter().enumerate() {
+                let same = |w: &[u8]| if *nocase { w.eq_ignore_ascii_case(t) } else { w == &t[..] };
+                let want: Vec<usize> = hay.windows(t.len()).enumerate().filter(|(_, w)| same(w)).map(|(q, _)| q + at).collect();
+                assert_eq!(got[i], want, "round {round}, token {i} {t:?}, nocase {nocase}");
+                found_any += !want.is_empty() as usize;
+            }
+        }
+        assert!(found_any > 400, "{found_any}");
+        assert!((20..60).contains(&by_grams), "{by_grams} of 80 by the index");
+    }
+
+    /// The blocks around the hits of bodies set aside, which verifying them
+    /// looks the token of their anchor up in, are searched as the sweep goes
+    /// by: the object is not read again around each hit, however many there
+    /// are and wherever they lie. Same for hits that wait for the gate of the
+    /// logical signatures. The answers are those of the object in memory.
+    #[test]
+    fn the_blocks_around_the_hits_set_aside_are_searched_as_the_sweep_goes_by() {
+        const SIZE: usize = 4 << 20;
+        let mut rng = Rng(0xa9c8);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let anchor = [0xc1, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f];
+        let tail = [0xd1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6];
+        let mut b = EngineBuilder::new();
+        b.add_ndb(&format!("Far:0:*:{}*{}", hex(&anchor), hex(&tail)), false);
+        // A logical signature, for a gate.
+        b.add_ldb("L;Engine:81-255,Target:0;0&1;0102030405060708090a0b;0b0a090807060504030201", false);
+        let e = b.build();
+        for (matching, gate) in [(false, GATE_MIN_HITS), (true, GATE_MIN_HITS), (false, 1), (true, 1)] {
+            let mut buf: Vec<u8> = (0..SIZE).map(|_| rng.next() as u8).collect();
+            // A hit in each of the blocks of the object.
+            for k in 0..SIZE / OCC_BLOCK {
+                let at = k * OCC_BLOCK + 1000 + rng.below(50_000);
+                buf[at..at + 6].copy_from_slice(&anchor);
+            }
+            if matching {
+                buf[SIZE - 100..SIZE - 94].copy_from_slice(&tail);
+            }
+            GATE_HITS_MIN.set(gate);
+            let limits = WholeLimits { near_reach: 1 << 14, ..WholeLimits::NONE };
+            let want_first = e.scan(&buf, FileType::Unknown);
+            let mut want_all = Vec::new();
+            e.scan_all_with_layout(&buf, FileType::Unknown, None, None, &mut want_all);
+            assert_eq!(want_first.is_some(), matching);
+
+            let (src, read) = counted_cache(buf.clone(), 64 << 10, 512 << 10);
+            let first = e.scan_first_source(&src, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+            assert_eq!(first, want_first, "gate {gate}, matching {matching}");
+            let reads = read.get() as f64 / SIZE as f64;
+            assert!(reads < 1.4, "gate {gate}, matching {matching}: the object was read {reads:.2} times");
+            let (src, read) = counted_cache(buf.clone(), 64 << 10, 512 << 10);
+            let mut all = Vec::new();
+            e.scan_all_source(&src, FileType::Unknown, None, None, None, &mut all, limits, None);
+            assert_eq!(all, want_all, "gate {gate}, matching {matching}");
+            let reads = read.get() as f64 / SIZE as f64;
+            assert!(reads < 1.4, "gate {gate}, matching {matching}: the object was read {reads:.2} times");
+        }
+        GATE_HITS_MIN.set(GATE_MIN_HITS);
+    }
+
+    /// Thousands of bodies set aside, each with tokens of its own, are served
+    /// by the sweep: the object is read as many times as with a few, and the
+    /// answers are those of the object in memory, the first match and all of
+    /// them, with the tokens of the matching bodies far from their hits or
+    /// near them.
+    #[test]
+    fn thousands_of_bodies_set_aside_are_served_by_the_sweep() {
+        const BODIES: usize = 2500;
+        const SIZE: usize = 4 << 20;
+        let mut rng = Rng(0x2500);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let mut random = |n: usize| -> Vec<u8> { (0..n).map(|_| rng.next() as u8).collect() };
+        let heads: Vec<Vec<u8>> = (0..BODIES).map(|_| random(10)).collect();
+        let mids: Vec<Vec<u8>> = (0..BODIES).map(|_| random(7)).collect();
+        let tails: Vec<Vec<u8>> = (0..BODIES).map(|_| random(6)).collect();
+        let mut b = EngineBuilder::new();
+        for i in 0..BODIES {
+            let line = match i % 3 {
+                0 => format!("T{i}:0:*:{}*{}", hex(&heads[i]), hex(&tails[i])),
+                1 => format!("T{i}:0:*:{}*{}*{}", hex(&heads[i]), hex(&mids[i]), hex(&tails[i])),
+                _ => format!("T{i}:0:*:{}{{2-9}}{}*{}", hex(&heads[i]), hex(&mids[i]), hex(&tails[i])),
+            };
+            b.add_ndb(&line, false);
+        }
+        let e = b.build();
+        // `i * SIZE` passes 32 bits.
+        let place = |i: usize| 100 + (i as u64 * (SIZE as u64 - 4000) / BODIES as u64) as usize;
+        for matching in [None, Some(1000), Some(2000)] {
+            let mut buf = random(SIZE);
+            for i in 0..BODIES {
+                let at = place(i);
+                buf[at..at + 10].copy_from_slice(&heads[i]);
+                if i % 3 == 2 {
+                    buf[at + 14..at + 21].copy_from_slice(&mids[i]);
+                }
+            }
+            if let Some(i) = matching {
+                // The body is where its hit is, or its tokens are far from it.
+                let at = place(i);
+                if i % 3 == 1 {
+                    buf[at + 90_000..at + 90_007].copy_from_slice(&mids[i]);
+                }
+                buf[SIZE - 500 - i..SIZE - 494 - i].copy_from_slice(&tails[i]);
+            }
+            let limits = WholeLimits { near_reach: 1 << 14, ..WholeLimits::NONE };
+            let want_first = e.scan(&buf, FileType::Unknown);
+            let mut want_all = Vec::new();
+            e.scan_all_with_layout(&buf, FileType::Unknown, None, None, &mut want_all);
+            assert_eq!(want_first.is_some(), matching.is_some(), "{matching:?}");
+
+            let (src, read) = counted_cache(buf.clone(), 64 << 10, 512 << 10);
+            let first = e.scan_first_source(&src, FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+            assert_eq!(first, want_first, "{matching:?}");
+            let reads = read.get() as f64 / SIZE as f64;
+            assert!(reads < 1.4, "{matching:?}: the object was read {reads:.2} times");
+            let (src, read) = counted_cache(buf.clone(), 64 << 10, 512 << 10);
+            let mut all = Vec::new();
+            e.scan_all_source(&src, FileType::Unknown, None, None, None, &mut all, limits, None);
+            assert_eq!(all, want_all, "{matching:?}");
+            let reads = read.get() as f64 / SIZE as f64;
+            assert!(reads < 1.4, "{matching:?}: the object was read {reads:.2} times");
+        }
     }
 
     /// A body that reads far around its hit is verified after the sweep, in
@@ -8267,7 +10099,7 @@ mod tests {
                 ..WholeLimits::NONE
             };
             let mut seen = Vec::new();
-            e.walk(&src, FileType::Unknown, false, None, None, limits, |slot, bid, _, _| {
+            e.walk(&src, FileType::Unknown, false, None, None, limits, &mut |slot, bid, _, _| {
                 seen.push((slot, bid));
                 std::ops::ControlFlow::Continue(())
             });
@@ -8659,10 +10491,10 @@ mod tests {
             assert_eq!(out, [(4, n)], "literal, occurrence cache cap {cap}");
         }
         let (mut out, mut budget) = (Vec::new(), u64::MAX);
-        advance_class(&cur, &buf[..], &Elem::HiNibble(0), &mut out, &mut budget);
+        advance_class(&cur, &buf[..], &Elem::HiNibble(0), &mut out, &mut budget, DEFAULT_REACH);
         assert_eq!(out, [(1, n)], "nibble");
         let (mut out, mut budget) = (Vec::new(), u64::MAX);
-        advance_masked_alt(&cur, &buf[..], &[vec![(0, 0xf0), (0, 0)]], false, &mut out, &mut budget);
+        advance_masked_alt(&cur, &buf[..], &[vec![(0, 0xf0), (0, 0)]], false, &mut out, &mut budget, DEFAULT_REACH);
         assert_eq!(out, [(2, n)], "masked alternation");
 
         reset_scan_truncated();
@@ -8724,7 +10556,7 @@ mod tests {
         let point = 3 * OCC_BLOCK + 17;
         advance_literal(&[(point, point)], &buf[..], &lower[..], b"zab", false, &mut out, &mut budget, &mut occ);
         match occ.cs.get(&b"zab"[..]) {
-            Some(OccEntry::Blocks(blocks)) => assert_eq!(blocks.len(), 1),
+            Some(OccEntry::Held(held)) => assert_eq!(held.searched.0, [(3, 4)]),
             _ => panic!("the token was not memoised"),
         }
     }
@@ -8745,18 +10577,95 @@ mod tests {
     }
 
     /// A reachable set that cannot be merged, a two-byte pattern repeated for
-    /// megabytes, stops at [`MAX_REACH`] intervals with the scan flagged
+    /// megabytes, stops at [`DEFAULT_REACH`] intervals with the scan flagged
     /// incomplete: `LIMITS-EXCEEDED`, never an allocation failure.
     #[test]
     fn a_reachable_set_is_capped() {
         reset_scan_truncated();
-        let buf: Vec<u8> = std::iter::repeat_n([0u8, 1], MAX_REACH + 10).flatten().collect();
+        let buf: Vec<u8> = std::iter::repeat_n([0u8, 1], DEFAULT_REACH + 10).flatten().collect();
         let (mut out, mut budget) = (Vec::new(), u64::MAX);
         let mut occ = OccCache::with_cap(0);
         advance_literal(&[(0, buf.len())], &buf[..], &buf[..], b"\0", false, &mut out, &mut budget, &mut occ);
-        assert_eq!(out.len(), MAX_REACH);
+        assert_eq!(out.len(), 1_048_576);
         assert!(scan_was_truncated());
+        assert_eq!(
+            scan_search_cut().as_deref(),
+            Some("the body-signature verifier's set of reachable positions is full (1,048,576 intervals, a share of --max-object-bytes)")
+        );
         reset_scan_truncated();
+    }
+
+    /// Every way a reachable set grows stops at the intervals it is given,
+    /// and says how many: the search of a literal, with the memo and without
+    /// it, a nibble, a masked alternation and a negated one.
+    #[test]
+    fn a_reachable_set_stops_at_the_intervals_it_is_given() {
+        const ROOM: usize = 1000;
+        let buf: Vec<u8> = std::iter::repeat_n([0u8, 1], ROOM + 10).flatten().collect();
+        let cur = [(0, buf.len())];
+        let why = "the body-signature verifier's set of reachable positions is full (1,000 intervals, a share of --max-object-bytes)";
+        type Grow<'a> = Box<dyn Fn(&mut Vec<(usize, usize)>, &mut u64) + 'a>;
+        let grows: Vec<(&str, Grow<'_>)> = vec![
+            ("literal, memoised", Box::new(|out, budget| {
+                let mut occ = OccCache::new().with_reach(ROOM);
+                advance_literal(&cur, &buf[..], &buf[..], b"\0", false, out, budget, &mut occ);
+            })),
+            ("literal, direct", Box::new(|out, budget| {
+                let mut occ = OccCache::with_cap(0).with_reach(ROOM);
+                advance_literal(&cur, &buf[..], &buf[..], b"\0", false, out, budget, &mut occ);
+            })),
+            ("nibble", Box::new(|out, budget| {
+                advance_class(&cur, &buf[..], &Elem::LoNibble(0), out, budget, ROOM);
+            })),
+            ("masked alternation", Box::new(|out, budget| {
+                advance_masked_alt(&cur, &buf[..], &[vec![(0, 0xff)]], false, out, budget, ROOM);
+            })),
+            ("negated alternation", Box::new(|out, budget| {
+                advance_neg_alt(&cur, &buf[..], &buf[..], &[vec![1u8]], false, out, budget, ROOM);
+            })),
+        ];
+        for (name, grow) in &grows {
+            reset_scan_truncated();
+            let (mut out, mut budget) = (Vec::new(), u64::MAX);
+            grow(&mut out, &mut budget);
+            assert!(out.len() <= ROOM && scan_was_truncated(), "{name}: {} intervals", out.len());
+            assert_eq!(scan_search_cut().as_deref(), Some(why), "{name}");
+        }
+        reset_scan_truncated();
+    }
+
+    /// The verifier takes the intervals of a reachable set from the limits of
+    /// the scan: past them the scan is incomplete and the reason says so, and
+    /// within them it is not.
+    #[test]
+    fn the_verifier_holds_the_reachable_set_the_limits_allow() {
+        let zeros: Vec<u8> = std::iter::repeat_n([0u8, 1], 3000).flatten().collect();
+        // The part of a body after the anchor is matched forward from it, the
+        // part before it backward, and each reaches the position after every
+        // zero byte, 3000 sets of one position, with no `ff` to follow: a
+        // literal, a nibble, an alternation with nibbles and a negated one.
+        let after = ([b"AAAA".as_slice(), &zeros].concat(), "41414141*{}*ff");
+        let before = ([zeros.as_slice(), b"AAAA"].concat(), "{}*ff*41414141");
+        let full = "the body-signature verifier's set of reachable positions is full (1,000 \
+                    intervals, a share of --max-object-bytes)";
+        let mut wrong = Vec::new();
+        for (buf, line) in [after, before] {
+            for body in ["00", "?0", "(?0|?f)", "!(01|02)"] {
+                let e = ndb(&format!("T.Reach:0:*:{}", line.replace("{}", body)));
+                let scan = |reach: usize| {
+                    reset_scan_truncated();
+                    let limits = WholeLimits { reach, ..WholeLimits::NONE };
+                    let found = e.scan_first_source(&&buf[..], FileType::Unknown, None, None, None, &|_, _| false, limits, None);
+                    (found.is_some(), scan_search_cut())
+                };
+                let (room, none, small) = (scan(DEFAULT_REACH), scan(usize::MAX), scan(1000));
+                if room != (false, None) || none != (false, None) || small != (false, Some(full.into())) {
+                    wrong.push(format!("{line} with {body}: {room:?}, {none:?}, {small:?}"));
+                }
+            }
+        }
+        reset_scan_truncated();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// `::f` reads the byte before a match and the one after it, so a run of

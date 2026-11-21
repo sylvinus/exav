@@ -19,8 +19,24 @@ export function violations(page: Page): string[] {
  * (`shouldToggleStyleSheetToSyncAnimations`, screenshotter.ts), whatever the
  * options: a sandboxed frame's policy refuses it, twice a screenshot.
  */
-export function screenshotting(page: Page): void {
+function screenshotting(page: Page): void {
   screenshots.set(page, (screenshots.get(page) ?? 0) + 1);
+}
+
+type Shooter = { screenshot(...args: unknown[]): Promise<Buffer>; page?: () => Page };
+const counted = new Set<object>();
+
+/** Has every screenshot of the page, or of a locator on it, counted by `screenshotting`. */
+function countScreenshots(page: Page): void {
+  for (const proto of [Object.getPrototypeOf(page), Object.getPrototypeOf(page.locator("html"))] as Shooter[]) {
+    if (counted.has(proto)) continue;
+    counted.add(proto);
+    const real = proto.screenshot;
+    proto.screenshot = function (this: Shooter, ...args: unknown[]) {
+      screenshotting(typeof this.page === "function" ? this.page() : (this as unknown as Page));
+      return real.apply(this, args);
+    };
+  }
 }
 
 const SCREENSHOT_STYLE = /\/frame\/index\.html: style-src-elem inline$/;
@@ -30,6 +46,7 @@ export function failOnViolations(): void {
   test.beforeEach(async ({ page }) => {
     const list: string[] = [];
     seen.set(page, list);
+    countScreenshots(page);
     await page.exposeBinding("exavReportViolation", ({ frame }, v: string) => void list.push(`${frame.url()}: ${v}`));
     await page.addInitScript(() => {
       document.addEventListener("securitypolicyviolation", (e) => {

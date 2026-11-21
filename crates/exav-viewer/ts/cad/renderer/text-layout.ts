@@ -2,6 +2,12 @@ import type { GlyphAtlas, GlyphRequest } from './glyph-atlas.js'
 
 /** Bytes per text placement record, matching crates/exav-render/src/formats/dwg/text.rs. */
 export const TEXT_RECORD_BYTES = 48
+/**
+ * Offset in a record of its `searchOnly` byte: 1 for text drawn in the
+ * stroke font, which is lines among the strokes and is recorded only for the
+ * search. Such a record is never laid out as glyphs.
+ */
+export const SEARCH_ONLY_AT = 45
 /** Bytes per glyph instance in the buffer this module produces. */
 export const GLYPH_BYTES = 44
 
@@ -48,11 +54,11 @@ export function glyphsNeeded(records: ArrayBuffer, strings: Uint8Array): GlyphRe
     const o = i * TEXT_RECORD_BYTES
     const strOffset = view.getUint32(o + 32, true)
     const strLen = view.getUint16(o + 36, true)
-    if (strLen === 0) continue
+    if (strLen === 0 || view.getUint8(o + SEARCH_ONLY_AT) === 1) continue
     const faceByte = view.getUint8(o + 44)
     const text = decoder.decode(strings.subarray(strOffset, strOffset + strLen))
     for (const ch of text) {
-      const k = `${faceByte}\u0000${ch}`
+      const k =`${faceByte}\u0000${ch}`
       if (seen.has(k)) continue
       seen.add(k)
       out.push({ faceByte, ch })
@@ -68,6 +74,7 @@ export function facesUsed(records: ArrayBuffer): Set<number> {
   const out = new Set<number>()
   for (let i = 0; i < runCount; i++) {
     if (view.getUint16(i * TEXT_RECORD_BYTES + 36, true) === 0) continue
+    if (view.getUint8(i * TEXT_RECORD_BYTES + SEARCH_ONLY_AT) === 1) continue
     out.add(view.getUint8(i * TEXT_RECORD_BYTES + 44))
   }
   return out
@@ -114,7 +121,7 @@ export function layoutText(
     const o = i * TEXT_RECORD_BYTES
     const strOffset = view.getUint32(o + 32, true)
     const strLen = view.getUint16(o + 36, true)
-    if (strLen === 0) continue
+    if (strLen === 0 || view.getUint8(o + SEARCH_ONLY_AT) === 1) continue
     const text = decoder.decode(strings.subarray(strOffset, strOffset + strLen))
     if (!text) continue
 

@@ -37,8 +37,8 @@ So we are deliberate about what we pull in.
      in) and drawings (exav-render's model, already in). No C.
    - **Office formats** (exav-render's `office-sheets`, `office-slides`,
      `office-docs`, off by default; `visible-text-office` and `text-office` add
-     their text): `zip`, `quick-xml`, `encoding_rs`, `md-5` and `sha1`
-     (Numbers and iWork) and what they pull in: 21 more crates than the
+     their text): exav-unpack's ZIP reader, `quick-xml`, `encoding_rs`, `md-5` and
+     `sha1` (Numbers and iWork) and what they pull in: 26 more crates than the
      default `exav-render` tree (`cargo tree -p exav-render --features
      office`). The viewer builds them for the browser; the scanner reads them
      only when `visible-text-office` is on.
@@ -398,7 +398,9 @@ What we want, in this order when they conflict:
 2. **No `unsafe` in what ships**, ours or theirs. A dependency's `unsafe` goes
    by turning off the feature that holds it, by vendoring the safe part, or by
    replacing the crate. Only then is it accepted, and it is listed with its
-   reason on the site's dependencies page.
+   reason on the site's dependencies page. A feature only another crate's
+   manifest can turn off (`simd-adler32` through flate2 and png, `moxcms`
+   through `image`) is a vendoring decision, not a switch.
 3. **One copy of each thing**: one version of a crate in the tree, one reader
    per format ([ARCHITECTURE.md](ARCHITECTURE.md)), one vendored copy of an
    upstream.
@@ -412,10 +414,19 @@ format with a heavy decoder lands behind a feature, and an old feature moves
 into the default only when it fits the numbers below.
 
 `docs/dependencies.toml` holds what a script cannot know: why each `=` pin
-exists and what lets it go, each `[patch]`, and every vendored copy with its
-upstream, the version it was taken from and its return condition.
+exists and what lets it go, each `[patch]`, every vendored copy with its
+upstream, the version it was taken from and its return condition, and each
+`[[switch]]`: a feature left off (or turned on) to remove `unsafe`, the version
+of the crate it was counted on and the keywords it holds.
 `scripts/deps-review.py` reads it with the manifests, the lock files, the
-source of every crate in them and crates.io (`make deps-review`).
+source of every crate in them and crates.io (`make deps-review`). For each
+switch it asks `cargo tree`, for each binary the release workflow builds, whether
+the feature is as recorded: only then are its keywords taken off the totals. A
+switch that another crate undid (a dependency that turns the feature on), or
+whose crate is locked at another version than the one counted, is flagged and
+takes nothing off. `scripts/test-deps-review.py` tests that part and the count,
+`scripts/test-rustlex.py` the reader (`scripts/rustlex.py`) that the count and
+`scripts/stats.py` share.
 
 ### The numbers
 
@@ -425,13 +436,37 @@ that the late pass compares with it:
 
 - crates in the default shipped tree of the CLI, and in the tree with every
   feature on;
-- `unsafe` keywords in each (the same count as the site's tables: comments
-  stripped, `src/` only, so it is surface to review, not risk);
+- `unsafe` tokens in each, read with the Rust lexer of `scripts/rustlex.py`
+  that `scripts/stats.py` counts with (comments and strings do not count;
+  tests, benches, examples, the build script and code compiled for tests only
+  are left out; `#[no_mangle]`, `#[export_name]`, `#[link_section]` and
+  `global_asm!` count too, in both scripts, as the `unsafe_code` lint flags
+  them in edition 2021 code). A feature that the build leaves off still counts, so
+  it is surface to review, not risk. The same without what the `[[switch]]`
+  entries remove for the features that are as recorded in the build
+  (`unsafe_after`, `unsafe_all_after`);
 - crates resolved at two versions;
 - vendored copies, and how many have an upstream that moved;
 - pins, patches and `deny.toml` ignores.
 
 A number that goes up is explained in the changelog or the backlog.
+
+**The method changes from this review.** The two `unsafe` fields above, and the
+tokens, start with the review of the release in progress. The `[[review]]`
+entries before it counted the word `unsafe` in the text of `src/` with
+comments stripped, which also counts a string (the name of a feature in a
+`cfg`) and test code, so they are higher. The same tree of 2026-11-25, counted
+both ways:
+
+| | the word in the text | tokens | tokens, switches taken off |
+|---|---|---|---|
+| root, default (the scanner) | 4437 | 4227 | 4203 |
+| root, every feature | 7212 | 6513 | 6489 |
+| unpack-wasm | 2170 | 2044 | 2020 |
+| viewer | 3343 | 2878 | 2878 |
+
+The first review with tokens is not a drop of that size: the older entries are
+left as they were.
 
 ### Two passes a release
 
@@ -462,7 +497,9 @@ find what a change broke.
    has a fixed release; `npm audit`; the MSRV.
 4. Bring the register up to date (versions of vendored copies, pins, the new
    `[[review]]` entry), the `NOTICE` versions, and the counts in the site's
-   dependencies tables.
+   dependencies tables. For 0.0.4, those counts and the paragraph that says how
+   they are made change to tokens (see "The method changes from this review"),
+   and the `find ... grep -cw unsafe` snippet there goes.
 
 ### The questions
 
@@ -474,7 +511,7 @@ bad decides.
 | Is it used? | the script's "never named in its sources"; `grep` | remove it |
 | Does the default build need it? | `optional = true`, the feature graph | gate it behind a feature |
 | Is it maintained? | release age and releases a year in the report; its repository | replace, or vendor what is used |
-| How much `unsafe`, and can a feature turn it off? | the report; the crate's features | turn it off; else vendor the safe part; else replace |
+| How much `unsafe`, and can a feature turn it off? | the report; the crate's features | turn it off and record a `[[switch]]`; else vendor the safe part; else replace |
 | What does it pull in alone? | `cargo tree -e no-dev -i <crate>` | replace with a leaf, or write the reader |
 | Is a smaller reader enough? | how much of the crate we call; an oracle to test against | write it in-tree, keep the crate as a dev-dependency oracle (as `iced-x86`) |
 | Is the reason for its pin, patch or vendoring still true? | `docs/dependencies.toml` | act on its `until` or `return_when` |

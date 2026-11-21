@@ -11,7 +11,16 @@
 use crate::byte_source::{ByteSource, CHUNK};
 use crate::engine;
 use crate::filetype::FileType;
-use crate::{Facts, ScanOptions, Scanner, Shared, hashes, mail_inside, pe, profile};
+use crate::normalize::Normaliser;
+use crate::spill::SpillOut;
+use crate::{
+    Facts, ScanOptions, Scanner, Shared, View, ViewKind, hashes, mail_inside, pe, profile,
+};
+#[cfg(feature = "base64scan")]
+use crate::{
+    assets_limits, runs_limits, scripts_limits,
+    unpack::payload_scan::{Base64Scan, MarkupScan, ScriptScan},
+};
 
 /// A search fed the bytes of an object, in order, once.
 pub(crate) trait Tap {
@@ -59,26 +68,35 @@ impl<'a> Fed<'a> {
 
     /// Read what lies between what was fed and `to`, and feed it.
     fn fill(&mut self, to: usize) {
-        while self.at < to {
-            let w = self.data.window(self.at, (to - self.at).min(CHUNK));
-            if w.is_empty() {
-                return;
-            }
-            self.tap.feed(self.at, &w);
-            self.at += w.len();
-        }
+        self.run(to, false);
     }
 
     /// Read the rest of the object, as far as the tap wants it, and feed it.
     pub(crate) fn drain(&mut self) {
-        let len = self.data.len();
-        while self.at < len && self.tap.wants_more() {
-            let w = self.data.window(self.at, (len - self.at).min(CHUNK));
-            if w.is_empty() {
-                return;
+        self.run(self.data.len(), true);
+    }
+
+    /// Feed the tap what lies between what was fed and `to`, a chunk at a time,
+    /// and, if `ask`, only while the tap wants more. An object that is not
+    /// held is read as chunks (`ByteSource::chunks`) in place of windows, so
+    /// that a source that has to decode it again for a pass does so once.
+    fn run(&mut self, to: usize, ask: bool) {
+        let Fed { tap, data, at } = self;
+        if data.as_slice().is_some() {
+            while *at < to && (!ask || tap.wants_more()) {
+                let w = data.window(*at, (to - *at).min(CHUNK));
+                if w.is_empty() {
+                    return;
+                }
+                tap.feed(*at, &w);
+                *at += w.len();
             }
-            self.tap.feed(self.at, &w);
-            self.at += w.len();
+        } else if *at < to && (!ask || tap.wants_more()) {
+            data.chunks(*at, to, &mut |from, w| {
+                tap.feed(from, w);
+                *at = from + w.len();
+                !ask || tap.wants_more()
+            });
         }
     }
 }
@@ -123,8 +141,9 @@ pub(crate) struct EngineRun {
     pub(crate) fired: Vec<engine::Fired>,
     /// A type a `HandlerType:` signature decided.
     retype: Option<FileType>,
-    /// Whether a check stopped short, which the scan reports if it is not clean.
-    truncated: bool,
+    /// Whether a check stopped short, and why, which the scan reports if it is
+    /// not clean.
+    truncated: engine::DeferredMarks,
     /// Whether the detection ended the sweep.
     stopped: bool,
 }
@@ -133,9 +152,7 @@ impl EngineRun {
     /// Take on the effects the run had in the engine's own state, now that
     /// the core uses its answer.
     pub(crate) fn apply(&self, data: &dyn ByteSource) {
-        if self.truncated {
-            engine::mark_scan_truncated();
-        }
+        self.truncated.apply();
         if let Some(ft) = self.retype {
             engine::set_retype(data, ft);
         }
@@ -163,6 +180,18 @@ struct Taps<'a> {
     mail: Option<mail_inside::Search>,
     #[cfg(feature = "yara")]
     yara: Option<crate::yara::YaraFeed<'a>>,
+    /// The normalised views of the object, written as it goes by.
+    views: Vec<(ViewKind, Normaliser<SpillOut>)>,
+    /// The search for base64 runs that decode to an executable or an
+    /// archive, with the limits it is made under.
+    #[cfg(feature = "base64scan")]
+    runs: Option<((u64, u64, u64), Base64Scan)>,
+    /// The search for a page's embedded assets, with its limits.
+    #[cfg(feature = "base64scan")]
+    assets: Option<((u64, u64), MarkupScan)>,
+    /// The search for encoded scripts, with its limits.
+    #[cfg(feature = "base64scan")]
+    scripts: Option<((u64, u64), ScriptScan)>,
     /// The window and what follows it, which carving sees across the seam.
     ahead: Vec<u8>,
 }
@@ -209,6 +238,21 @@ impl Tap for Taps<'_> {
         if let Some(y) = &mut self.yara {
             y.feed(at, w);
         }
+        for (_, view) in &mut self.views {
+            view.feed(w);
+        }
+        #[cfg(feature = "base64scan")]
+        {
+            if let Some((_, s)) = self.runs.as_mut().filter(|(_, s)| !s.done()) {
+                s.feed(w);
+            }
+            if let Some((_, s)) = self.assets.as_mut().filter(|(_, s)| !s.done()) {
+                s.feed(w);
+            }
+            if let Some((_, s)) = self.scripts.as_mut().filter(|(_, s)| !s.done()) {
+                s.feed(w);
+            }
+        }
     }
 
     fn wants_more(&self) -> bool {
@@ -216,7 +260,18 @@ impl Tap for Taps<'_> {
         let yara = self.yara.as_ref().is_some_and(|y| y.wants_more());
         #[cfg(not(feature = "yara"))]
         let yara = false;
-        self.hashing.is_some() || self.counts.is_some() || self.searching() || yara
+        #[cfg(feature = "base64scan")]
+        let carried = self.runs.as_ref().is_some_and(|(_, s)| !s.done())
+            || self.assets.as_ref().is_some_and(|(_, s)| !s.done())
+            || self.scripts.as_ref().is_some_and(|(_, s)| !s.done());
+        #[cfg(not(feature = "base64scan"))]
+        let carried = false;
+        self.hashing.is_some()
+            || self.counts.is_some()
+            || self.searching()
+            || yara
+            || carried
+            || !self.views.is_empty()
     }
 }
 
@@ -257,8 +312,10 @@ impl<'a> Facts<'a> {
     }
 
     /// Whether the object holds a UPX pack header, as
-    /// [`pe::upx_header_in`] says: in its start.
+    /// [`pe::upx_header_in`] says: in its start. Detection says it from its
+    /// read of the start; where it did not read the start, this reads it.
     pub(crate) fn upx_header(&self) -> bool {
+        self.format();
         *self.upx.get_or_init(|| pe::upx_header_in(self.data))
     }
 
@@ -329,6 +386,29 @@ impl<'a> Facts<'a> {
         {
             return;
         }
+        // What YARA's `hash` and `math` functions ask of all of the object is
+        // worked out in this read too.
+        #[cfg(feature = "yara")]
+        let (want, counts) = match &yara {
+            Some(y) => {
+                let used = y.whole_use();
+                (want.union(used.want), counts || used.counts)
+            }
+            None => (want, counts),
+        };
+        // The type the engine runs as decides the views its read writes.
+        let ft = engine.map(|m| m.core_type.unwrap_or_else(|| m.db.identify_inner(self)));
+        let views = match (matching, ft) {
+            (Some(m), Some(ft)) => self.start_views(m, ft),
+            _ => Vec::new(),
+        };
+        #[cfg(feature = "base64scan")]
+        let (runs, assets, scripts) = {
+            // The type the scan finds is the one the engine ran as when the
+            // container does not decide it.
+            let found = engine.filter(|m| m.core_type.is_none()).and(ft);
+            matching.map_or((None, None, None), |m| self.start_carried(m, found))
+        };
         let mut taps = Taps {
             data,
             len,
@@ -339,13 +419,20 @@ impl<'a> Facts<'a> {
             mail: mail.then(mail_inside::Search::new),
             #[cfg(feature = "yara")]
             yara,
+            views,
+            #[cfg(feature = "base64scan")]
+            runs,
+            #[cfg(feature = "base64scan")]
+            assets,
+            #[cfg(feature = "base64scan")]
+            scripts,
             ahead: Vec::new(),
         };
         let mut run = None;
         {
             let mut fed = Fed::new(&mut taps, data);
-            if let Some(m) = engine {
-                run = self.run_engine(m, &mut fed);
+            if let (Some(m), Some(ft)) = (engine, ft) {
+                run = Some(self.run_engine(m, ft, &mut fed));
             }
             // The core stops at a detection. When the matching core asked for
             // the read and the engine detected, the rest of the object is not
@@ -358,44 +445,140 @@ impl<'a> Facts<'a> {
         // What a search saw all it needed of is kept; the others are made when
         // a step asks, by a read of their own.
         let complete = taps.fully_fed();
-        if let Some(h) = taps.hashing.filter(|_| complete) {
-            let _ = self.digests.set(h.finish());
-        }
+        let digests = taps.hashing.filter(|_| complete).map(|h| h.finish());
+        let counts = taps.counts.filter(|_| complete);
         if let Some(mut c) = taps.carving.filter(|c| complete || c.full()) {
             c.settle(data);
             *self.embedded.borrow_mut() = Some(c.found);
         }
-        if let Some(c) = taps.counts.filter(|_| complete) {
-            let _ = self.counts.set(c);
-        }
         *self.mail.borrow_mut() = taps.mail.filter(|m| complete || m.done());
         #[cfg(feature = "yara")]
         {
-            *self.yara_pass.borrow_mut() = taps.yara.and_then(|y| y.finish());
+            *self.yara_pass.borrow_mut() = taps
+                .yara
+                .and_then(|y| y.finish())
+                .map(|p| p.with_whole(digests.as_ref(), counts.as_deref()));
+        }
+        // A detection ends the scan of the object: its views are not matched.
+        let detected = run.as_ref().is_some_and(|r| r.stopped);
+        if let (Some(m), true) = (matching, complete && !detected) {
+            let mut views = self.views.borrow_mut();
+            for (kind, view) in taps.views {
+                let cache = m.opts.cache_sizes();
+                views.push((kind, view.finish().finish(cache).map(View::Spilled)));
+            }
+        }
+        // A search that saw all of the text, or all it could use of it.
+        #[cfg(feature = "base64scan")]
+        {
+            let mut carried = self.carried.borrow_mut();
+            carried.runs = taps
+                .runs
+                .filter(|(_, s)| complete || s.done())
+                .map(|(under, s)| (under, s.finish()));
+            carried.assets = taps
+                .assets
+                .filter(|(_, s)| complete || s.done())
+                .map(|(under, s)| (under, s.finish()));
+            carried.scripts = taps
+                .scripts
+                .filter(|(_, s)| complete || s.done())
+                .map(|(under, s)| (under, s.finish()));
+        }
+        if let Some(d) = digests {
+            let _ = self.digests.set(d);
+        }
+        if let Some(c) = counts {
+            let _ = self.counts.set(c);
         }
         *self.engine_run.borrow_mut() = run;
     }
 
-    /// Run the signature engine over the object as the core will, feeding the
-    /// read to `fed`. `None` when the engine has to run on its own: the type
-    /// the core will take the object for is a PE and a signature database
-    /// of icons is loaded, which the core matches against its image.
-    fn run_engine(&self, m: Matching<'a>, fed: &mut Fed) -> Option<EngineRun> {
-        let (db, opts, data) = (m.db, m.opts, self.data);
-        let ft = m.core_type.unwrap_or_else(|| db.identify_inner(self));
-        if ft == FileType::Pe && !db.icons.is_empty() {
-            return None;
+    /// The searches for the payloads the text of the object carries that the
+    /// scan will make (see `scan_carried`), to be fed by the read. `found` is
+    /// the type the scan will find for the object, when the read knows it;
+    /// without it, the assets are searched for in any text, since asking for
+    /// the type here would read what the read itself leaves in the cache for
+    /// it.
+    #[cfg(feature = "base64scan")]
+    #[allow(clippy::type_complexity)]
+    fn start_carried(
+        &self,
+        m: Matching<'a>,
+        found: Option<FileType>,
+    ) -> (
+        Option<((u64, u64, u64), Base64Scan)>,
+        Option<((u64, u64), MarkupScan)>,
+        Option<((u64, u64), ScriptScan)>,
+    ) {
+        let limits = &m.opts.limits;
+        // Encoded scripts are found as the typing of an object finds them,
+        // whatever `--decode` says. Whether the scan uses them is its own
+        // step's to say.
+        let scripts =
+            (limits.allows(crate::unpack::Format::Screnc) && self.text_anywhere()).then(|| {
+                let under = scripts_limits(limits);
+                (under, ScriptScan::new(under.0, under.1))
+            });
+        if !m.opts.decode_base64 {
+            return (None, None, scripts);
         }
+        let runs = self.text_anywhere().then(|| {
+            let under = runs_limits(limits);
+            (under, Base64Scan::new(under.0, under.1, under.2))
+        });
+        let head = self.data.window(0, crate::normalize::SAMPLE);
+        let markup = match found {
+            Some(ft) => crate::markup_cltype(ft, &head[..head.len().min(4096)]).is_some(),
+            None => crate::normalize::is_textual(&head),
+        };
+        let assets = markup.then(|| {
+            let under = assets_limits(limits);
+            (under, MarkupScan::new(under.0, under.1))
+        });
+        (runs, assets, scripts)
+    }
+
+    /// Start writing the normalised views the core will make of the object
+    /// as `ft`, those that can be written as its bytes go by. A view that
+    /// cannot get its spill file is not made, and the core says why.
+    fn start_views(&self, m: Matching<'a>, ft: FileType) -> Vec<(ViewKind, Normaliser<SpillOut>)> {
+        let mut writing = Vec::new();
+        for (kind, _) in crate::views_of(m.db, ft, self.data, m.opts) {
+            let kind = match kind {
+                ViewKind::PageScripts => ViewKind::HtmlScripts,
+                kind => kind,
+            };
+            if kind == ViewKind::Deobfuscated {
+                continue;
+            }
+            match &m.opts.spill {
+                Some(spill) => writing.extend(
+                    crate::view_maker(kind, SpillOut::lazy(spill.clone())).map(|v| (kind, v)),
+                ),
+                None => {
+                    let why = "spilling to disk is off".to_string();
+                    self.views.borrow_mut().push((kind, Err(why)));
+                }
+            }
+        }
+        writing
+    }
+
+    /// Run the signature engine over the object as the core will, feeding the
+    /// read to `fed`.
+    fn run_engine(&self, m: Matching<'a>, ft: FileType, fed: &mut Fed) -> EngineRun {
+        let (db, opts, data) = (m.db, m.opts, self.data);
         // The layout as the core finds it. The core marks the scan if a PE's
         // image does not fit, when it asks: not made here, where the scan may
         // end without it.
-        let layout = engine::unmarked(|| {
-            crate::layout_of(ft, crate::pe_image(ft, data, opts).as_deref(), data)
-        });
+        let layout =
+            engine::unmarked(|| crate::layout_of(ft, crate::pe_image(ft, self, opts), data));
         let limits = crate::whole_limits(opts);
         let suffix = opts.unofficial_suffix;
         let skip = |name: &str, unofficial: bool| crate::is_ignored(db, name, unofficial, suffix);
-        let icons = engine::IconCtx::new(&db.icons, &[]);
+        let measure = || crate::icon_metrics(db, self, ft, opts);
+        let icons = engine::IconCtx::new(&db.icons, &measure);
         let mut fired = Vec::new();
         let mut found = Vec::new();
         let ((), truncated) = engine::deferred_flags(|| {
@@ -432,14 +615,14 @@ impl<'a> Facts<'a> {
         // Taken here, so it cannot outlive the object and retype a later one
         // at the same address; given back when the core takes the answer.
         let retype = engine::take_retype_source(data);
-        Some(EngineRun {
+        EngineRun {
             ft,
             stopped: !m.all && !found.is_empty(),
             found,
             fired,
             retype,
             truncated,
-        })
+        }
     }
 }
 
@@ -527,6 +710,52 @@ mod tests {
         fed.feed(2003, &[4, 5]);
         fed.drain();
         assert_eq!(rec.bytes, d);
+    }
+
+    /// A source that says how it was read.
+    struct Reads<'a> {
+        data: &'a [u8],
+        chunks: std::cell::Cell<usize>,
+        windows: std::cell::Cell<usize>,
+    }
+
+    impl ByteSource for Reads<'_> {
+        fn len(&self) -> usize {
+            self.data.len()
+        }
+
+        fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+            self.windows.set(self.windows.get() + 1);
+            ByteSource::window(self.data, off, len)
+        }
+
+        fn chunks(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, &[u8]) -> bool) {
+            self.chunks.set(self.chunks.get() + 1);
+            ByteSource::chunks(self.data, from, to, f)
+        }
+
+        fn identity(&self) -> (usize, usize) {
+            (0, self.data.len())
+        }
+    }
+
+    /// The reads of a pass over an object are `chunks`, in which a source that
+    /// decodes the object again reads it once; a gap and the rest of the object
+    /// are each one.
+    #[test]
+    fn a_pass_over_an_object_is_a_read_of_chunks() {
+        let d = data(3 * CHUNK + 100);
+        let src = Reads {
+            data: &d,
+            chunks: Default::default(),
+            windows: Default::default(),
+        };
+        let mut rec = Recorder::default();
+        let mut fed = Fed::new(&mut rec, &src);
+        fed.feed(2 * CHUNK, &d[2 * CHUNK..2 * CHUNK + 5]);
+        fed.drain();
+        assert_eq!(rec.bytes, d);
+        assert_eq!((src.chunks.get(), src.windows.get()), (2, 0));
     }
 
     /// A drain reads only while the tap wants more, a chunk at a time.

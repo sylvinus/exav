@@ -4,6 +4,7 @@
 
 use base64::Engine;
 use exav_core::{ScanOptions, Scanner, Verdict, analyze};
+use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 
 // The standard EICAR test string: the built-in DB carries a signature for it.
 // Assembled at runtime; see `exav_core::unpack::eicar` for why it is never a
@@ -168,6 +169,17 @@ fn a_payload_behind_many_executables_is_found_or_the_scan_says_it_stopped() {
 
 /// The three numbers are `Limits`: a lower one stops the scan before the
 /// payload and says so, `u64::MAX` (`off`) takes it.
+/// A ZIP of deflated EICAR, whose base64 is under the 1400 characters from
+/// which a text's runs are decoded.
+fn small_zip() -> Vec<u8> {
+    use std::io::Write;
+    let deflated = FileOptions::default().method(Method::Deflated);
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    z.start_file("e.com", deflated).unwrap();
+    z.write_all(&[eicar(), b"\n"].concat().repeat(40)).unwrap();
+    z.finish().unwrap().into_inner()
+}
+
 #[test]
 fn the_base64_limits_are_limits() {
     let db = Scanner::builtin();
@@ -199,15 +211,7 @@ fn the_base64_limits_are_limits() {
         format!("<a href=\"data:{mime};base64,{b64}\">x</a>")
     };
     // Too short for a base64 run of a text: only the page's assets reach it.
-    let small_zip = {
-        use std::io::Write;
-        let deflated = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        z.start_file("e.com", deflated).unwrap();
-        z.write_all(&[eicar(), b"\n"].concat().repeat(40)).unwrap();
-        z.finish().unwrap().into_inner()
-    };
+    let small_zip = small_zip();
     let png = [&b"\x89PNG\r\n\x1a\n"[..], &[7u8; 120]].concat();
     let page = format!(
         "<html><body>{}{}{}</body></html>",
@@ -243,11 +247,9 @@ fn a_script_behind_a_long_run_of_high_bytes_is_still_read_as_text() {
 /// compress, which is also how it comes to be long enough for the scan to read.
 fn zip_with_payload() -> Vec<u8> {
     use std::io::Write;
-    let deflated = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    let stored =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let deflated = FileOptions::default().method(Method::Deflated);
+    let stored = FileOptions::default().method(Method::Stored);
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     z.start_file("e.com", deflated).unwrap();
     z.write_all(&[eicar(), b"\n"].concat().repeat(40)).unwrap();
     z.start_file("pad.bin", stored).unwrap();
@@ -273,6 +275,74 @@ fn a_zip_in_base64_in_a_script_is_opened() {
         "{:?}",
         verdict_of(&blob)
     );
+}
+
+/// A base64 archive that decodes to more than `--max-object-bytes` is not
+/// opened, and the scan says so: it does not read as clean.
+#[test]
+fn a_base64_archive_over_the_object_limit_is_a_limit() {
+    let zip = zip_with_payload();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&zip);
+    let blob = format!("var z = atob(\"{b64}\");\r\nsave(z, 'invoice.zip');\r\n").into_bytes();
+    let db = Scanner::builtin();
+    let scan = |cap: u64| {
+        let mut opts = ScanOptions::default();
+        opts.limits.max_buffer_bytes = cap;
+        analyze(&db, &blob, &opts).verdict
+    };
+    let under = scan(zip.len() as u64);
+    assert!(matches!(under, Verdict::Infected { .. }), "{under:?}");
+    // Whatever its length, short of the run's size by one, two or three bytes.
+    for short in 1..=3 {
+        let over = scan(zip.len() as u64 - short);
+        assert!(
+            matches!(&over, Verdict::LimitsExceeded { reason }
+                if reason.contains("base64") && reason.contains("--max-object-bytes")),
+            "{short}: {over:?}"
+        );
+    }
+}
+
+/// A `data:` URI or element body of a page that decodes to more than
+/// `--max-object-bytes` is not opened, and the scan says so: it does not read
+/// as clean.
+#[test]
+fn a_page_asset_over_the_object_limit_is_a_limit() {
+    let zip = small_zip();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&zip);
+    assert!(b64.len() < 1400, "{}", b64.len());
+    // Word 2003 XML pages, not read as HTML, whose script views a cap this low
+    // would cut first.
+    let wrap = |body: &str| {
+        format!(
+            r#"<?xml version="1.0"?><?mso-application progid="Word.Document"?><w:wordDocument xmlns:w="urn:w">{body}</w:wordDocument>"#
+        )
+        .into_bytes()
+    };
+    let pages = [
+        wrap(&format!(r#"<w:binData w:name="a.zip">{b64}</w:binData>"#)),
+        wrap(&format!(
+            r#"<w:hlink w:dest="data:application/zip;base64,{b64}"/>"#
+        )),
+    ];
+    let db = Scanner::builtin();
+    for page in &pages {
+        let scan = |cap: u64| {
+            let mut opts = ScanOptions::default();
+            opts.limits.max_buffer_bytes = cap;
+            analyze(&db, page, &opts).verdict
+        };
+        let under = scan(zip.len() as u64);
+        assert!(matches!(under, Verdict::Infected { .. }), "{under:?}");
+        for cap in [zip.len() as u64 - 1, zip.len() as u64 - 3] {
+            let over = scan(cap);
+            assert!(
+                matches!(&over, Verdict::LimitsExceeded { reason }
+                    if reason.contains("base64") && reason.contains("--max-object-bytes")),
+                "cap {cap}: {over:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -302,6 +372,137 @@ fn a_run_that_only_starts_like_a_zip_is_not_an_archive() {
         "{:?}",
         verdict_of(&blob)
     );
+}
+
+/// A script as Microsoft's Script Encoder writes it (the published test vector
+/// of the decoder): `CreateObject("WScript.Shell")` and a call, once decoded.
+const ENCODED_SCRIPT: &[u8] = b"\x23\x40\x7e\x5e\x41\x41\x41\x41\x41\x41\x3d\x3d\x6a\x7f\x59\x7e\x6b\x50\x7b\x50\x5a\x4d\x2b\x6d\x4f\x2b\x7d\x34\x25\x2b\x31\x59\x63\x45\x71\x3f\x6d\x4d\x72\x77\x44\x52\x3f\x34\x6e\x73\x56\x72\x23\x40\x23\x40\x26\x64\x52\x5d\x3b\x09\x50\x45\x6d\x6d\x73\x6d\x63\x2b\x61\x6e\x72\x40\x23\x40\x26\x6e\x2d\x6d\x56\x63\x4a\x38\x51\x38\x4a\x62\x40\x23\x40\x26\x42\x42\x42\x42\x42\x42\x3d\x3d\x5e\x23\x7e\x40";
+
+/// An encoded script in a page is decoded and scanned wherever it lies in the
+/// page, past the start that file typing reads too, in a page held in memory
+/// and in one read through a cache.
+#[test]
+fn an_encoded_script_in_a_page_is_decoded_wherever_it_lies() {
+    use exav_core::{loader, scan_seekable};
+    let hex: String =
+        br#"CreateObject("WScript.Shell")"#.iter().map(|b| format!("{b:02x}")).collect();
+    let mut l = loader::Builder::new();
+    l.add_named_bytes("t.ndb", format!("Test.Script:0:*:{hex}\n").as_bytes(), true);
+    let db = l.build().unwrap();
+    let page = |gap: usize, script: &[u8]| {
+        let mut p = b"<html><body><script language=\"VBScript.Encode\">".to_vec();
+        p.extend(std::iter::repeat_n(b' ', gap));
+        p.extend_from_slice(script);
+        p.extend_from_slice(b"</script></body></html>");
+        p
+    };
+    let verdicts = |file: &[u8]| {
+        let mut o = ScanOptions::default();
+        o.limits.max_buffer_bytes = file.len() as u64 / 2;
+        let streamed = scan_seekable(
+            &db,
+            std::io::Cursor::new(file.to_vec()),
+            file.len() as u64,
+            &o,
+        )
+        .unwrap()
+        .verdict;
+        [
+            analyze(&db, file, &ScanOptions::default()).verdict,
+            streamed,
+        ]
+    };
+    // At the start, past it, and far past it.
+    for gap in [0, 5 << 20, 12 << 20] {
+        for v in verdicts(&page(gap, ENCODED_SCRIPT)) {
+            assert!(matches!(v, Verdict::Infected { .. }), "gap {gap}: {v:?}");
+        }
+    }
+    // The same page with no script in it, and with one that is cut: nothing
+    // is found (a page read through a cache is also said not fully scanned).
+    let cut = &ENCODED_SCRIPT[..ENCODED_SCRIPT.len() - 8];
+    for script in [&b""[..], cut] {
+        let [held, streamed] = verdicts(&page(5 << 20, script));
+        assert!(matches!(held, Verdict::Clean), "{held:?}");
+        assert!(
+            !matches!(streamed, Verdict::Infected { .. }),
+            "{streamed:?}"
+        );
+    }
+}
+
+/// An encoded script past the start of a text that is no page is decoded as
+/// the one in the start is: whatever `--decode` says, not when the format is
+/// not allowed, and the number of them has a limit message of its own.
+#[test]
+fn an_encoded_script_in_a_script_text_past_the_start_is_decoded_whatever_decode_says() {
+    use exav_core::{loader, scan_seekable};
+    let hex: String =
+        br#"CreateObject("WScript.Shell")"#.iter().map(|b| format!("{b:02x}")).collect();
+    let mut l = loader::Builder::new();
+    l.add_named_bytes("t.ndb", format!("Test.Script:0:*:{hex}\n").as_bytes(), true);
+    let db = l.build().unwrap();
+    let text = |gap: usize, scripts: usize| {
+        let mut t = b"WScript.Echo \"hello\"\r\n".to_vec();
+        t.extend(b"' filler line of a script\r\n".iter().cycle().take(gap));
+        for _ in 0..scripts {
+            t.extend_from_slice(ENCODED_SCRIPT);
+            t.extend_from_slice(b"\r\n");
+        }
+        t
+    };
+    let scan = |file: &[u8], opts: &ScanOptions| {
+        let mut streamed = opts.clone();
+        streamed.limits.max_buffer_bytes = file.len() as u64 / 2;
+        let held = analyze(&db, file, opts).verdict;
+        let cached = scan_seekable(
+            &db,
+            std::io::Cursor::new(file.to_vec()),
+            file.len() as u64,
+            &streamed,
+        )
+        .unwrap()
+        .verdict;
+        [held, cached]
+    };
+    let mut off = ScanOptions::default();
+    off.decode_base64 = false;
+    for v in scan(&text(5 << 20, 1), &off) {
+        assert!(matches!(v, Verdict::Infected { .. }), "{v:?}");
+    }
+    // Not when the format is not one that may be opened.
+    let mut refused = off.clone();
+    refused.limits.allowed_formats = Some(std::collections::BTreeSet::from([
+        exav_core::unpack::Format::Zip,
+    ]));
+    for v in scan(&text(5 << 20, 1), &refused) {
+        assert!(!matches!(v, Verdict::Infected { .. }), "{v:?}");
+    }
+    // More of them than are decoded: said so, in words about them.
+    let builtin = Scanner::builtin();
+    let mut two = ScanOptions::default();
+    two.limits.max_page_assets = 1;
+    let file = text(5 << 20, 2);
+    match analyze(&builtin, &file, &two).verdict {
+        Verdict::LimitsExceeded { reason } => {
+            assert!(reason.contains("Script Encoder"), "{reason}");
+            assert!(!reason.contains("base64"), "{reason}");
+        }
+        v => panic!("{v:?}"),
+    }
+    two.limits.max_page_assets = 2;
+    assert!(matches!(
+        analyze(&builtin, &file, &two).verdict,
+        Verdict::Clean
+    ));
+    // Scripts in the start are read as Script Encoder files are, which has
+    // no such number: they are not decoded a second time.
+    two.limits.max_page_assets = 1;
+    let early = text(1000, 2);
+    assert!(matches!(
+        analyze(&builtin, &early, &two).verdict,
+        Verdict::Clean
+    ));
 }
 
 #[test]

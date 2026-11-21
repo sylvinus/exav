@@ -32,7 +32,7 @@ What happens past `--max-object-bytes` (256 MiB), by kind of input:
 | Input | Held in memory | Needs disk | A 20 GB input |
 |---|---|---|---|
 | A file on disk: executable, script, document, raw disk or filesystem image | Block cache, 32 MiB | No | Every signature on its bytes is matched. A PE is [parsed](#past-it-through-a-block-cache) from its image (the headers and sections, up to the end of the last section's data), and YARA's `elf` module reads an ELF's own image, so a small executable with a large overlay gets every check; a PE whose image is past the limit, and an ELF or Mach-O past it for the packer checks, are `LIMITS-EXCEEDED` if nothing is found |
-| ZIP, tar, CAB, ISO, LHA, `ar`, cpio, 7z, WIM, xar, RAR (and RAR volume sets), CHM, OLE (MSI included), email and mailboxes, the single-stream compressors, self-extracting executables, and the formats built on them | One member, up to 256 MiB | Only for a compressed member over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Scanned member by member. A [stored member](#archive-members) over 256 MiB is read where it lies, with no copy, no disk and no spill ceiling (`--max-matcher-bytes` counts it). A compressed member past the spill ceiling, or with `--spill-dir off`, has only its first 256 MiB scanned and the file is `LIMITS-EXCEEDED` unless they hold a detection. A RAR with encrypted headers, encrypted members or RAR5 links is decoded whole, under 256 MiB |
+| ZIP, tar, CAB, ISO, LHA, `ar`, cpio, 7z, WIM, xar, RAR (and RAR volume sets), CHM, OLE (MSI included), email and mailboxes, the single-stream compressors, self-extracting executables, and the formats built on them | One member, up to 256 MiB | Only for a compressed member over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Scanned member by member. A [stored member](#archive-members) over 256 MiB is read where it lies, with no copy, no disk and no spill ceiling (`--max-matcher-bytes` counts it). A compressed member past the spill ceiling, or with `--spill-dir off`, is scanned whole without being written anywhere: it is [decoded again](#decoded-again) from its start for each read that goes back, and what is decoded again counts toward `--max-matcher-bytes`, past which the file is `LIMITS-EXCEEDED`. A RAR with encrypted headers, encrypted members or RAR5 links is read in place too: decrypted as it goes, a link decoded again from the member it names |
 | Disk images (VHD, VHDX, QCOW2, VMDK, DMG) and the filesystems inside them or on their own: FAT, exFAT, NTFS, ext, SquashFS, cramfs, romfs, EROFS, HFS+, APFS | A cache of up to 32 MiB, and one file up to 256 MiB | Only for a file over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Walked in place, each file read from where the volume has it, and one past 256 MiB goes to a spill file as a ZIP member does. A file stored compressed is read a unit at a time: a block of HFS+ and APFS (decmpfs), an extent of EROFS, a compression unit of NTFS. A raw image's own bytes are matched as part of the image |
 | PDF, ARJ and the other formats [read whole](/scanner/reference/formats/#size-what-is-read-as-it-goes-and-what-is-read-whole) | Not held: the container is not opened | No | The file's own bytes are scanned, its members are not unpacked, and the result is `LIMITS-EXCEEDED` unless something is found. Raising `--max-object-bytes` to cover it takes that much RAM |
 | Stdin, `INSTREAM`, an ICAP body | 16 MiB | Yes: the stream is written to a temporary file to make it seekable | The first 2 GiB is scanned and the result is `LIMITS-EXCEEDED PARTIAL`. With `--spill-dir off`, the first 16 MiB. Raise `--max-spill-bytes` and give it the disk, or hand the daemon a path instead |
@@ -54,7 +54,8 @@ A file up to `--max-object-bytes` (256 MiB by default) is read into memory, and
 so is an HTTP source that size. Memory is roughly the file's size, plus a
 lowercase copy when a case-insensitive signature has to be checked and, for
 text, one normalised copy at a time. The deobfuscated
-JavaScript view stops at 32 MiB; a script whose view is longer is reported
+JavaScript view stops at a quarter of `--max-object-bytes` (64 MiB by
+default); a script whose view is longer is reported
 `LIMITS-EXCEEDED` unless something is found, though its raw bytes are still
 scanned in full.
 
@@ -149,8 +150,11 @@ A few things need the file whole and are not done past the limit:
 
 - the structure of a PE whose image, the part up to the end of its last
   section, is past the limit: entry-point and section offsets, section hashes,
-  imports, icons; and UPX and packer unpacking, which takes the executable
-  whole;
+  imports, icons, the packer check, and the run of a packer's stub, which maps
+  the image;
+- a record of an AutoIt script or a block of a UPX file that is itself past
+  the limit (an NSIS installer's blocks are decoded as they are read, whatever
+  their size);
 - YARA's `pe`, `elf` and `dotnet` modules, when the image is past the limit;
 - a PCRE subsignature with a lookaround or a backreference, and the
   `fuzzy_img` image hash;
@@ -345,9 +349,9 @@ disk, and `--max-spill-bytes` does not apply. `--max-matcher-bytes` and
 `--max-scan-secs` still count it. It is read over a file or HTTP alike, and an
 archive inside it is opened there too. A compressed
 member past the limit is written to a temporary file and scanned from there;
-with `--spill-dir off`, or past `--max-spill-bytes`, only its first
-`--max-object-bytes` bytes are scanned and the file is `LIMITS-EXCEEDED` unless
-they hold a detection. A stored member past the limit whose size runs past
+with `--spill-dir off`, or past `--max-spill-bytes`, it is
+[decoded again](#decoded-again) where a read needs it instead. A stored member
+past the limit whose size runs past
 the end of its archive is scanned as far as the archive goes and reported
 `UNSCANNABLE`.
 
@@ -379,8 +383,9 @@ buffered stream then goes through the same scan as a file. A stream past
   text views of a large text file, are written to spill files and read back
   through a block cache. A stream past its budget, or past the threshold with
   --spill-dir off, has what was held scanned; with --spill-dir off, such a
-  member has its first --max-object-bytes bytes scanned and such a view is not
-  scanned. Either way a scan that finds nothing is LIMITS-EXCEEDED.</desc>
+  member is decoded again where a read needs it and such a view is not
+  scanned. Either way a scan that finds nothing is LIMITS-EXCEEDED where
+  something was not scanned.</desc>
   <defs>
     <marker id="sp-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
       <path d="M0 0 L8 4 L0 8 z" fill="currentColor"/>
@@ -440,11 +445,35 @@ The library never writes to disk itself: the host hands a scan somewhere to
 spill (the `exav` binary passes its `--spill-dir` files and budgets). Only a
 member decoded as it is read can spill; one decoded whole is bounded by
 `--max-object-bytes`, and one stored as it stands needs no spill. Without a
-spill, a compressed member that decodes past
-`--max-object-bytes` has only its first `--max-object-bytes` bytes scanned, the
-normalised views of a text file that
-large are skipped, and a scan that found nothing is `LIMITS-EXCEEDED` rather
-than `OK`.
+spill, the normalised views of a text file that large are skipped, and a scan
+that found nothing is `LIMITS-EXCEEDED` rather than `OK`; a compressed member
+that decodes past `--max-object-bytes` is decoded again, as below.
+
+### Decoded again
+
+A compressed member past `--max-object-bytes` that no spill file takes (there is
+none, or the member is past `--max-spill-bytes` or `--max-total-spill-bytes`) is
+scanned whole all the same. It is decoded once to count it, as it would be to
+write it to a file, and then its container is read a second time and the scan of
+the member runs in that reading: the decoder it hands over serves the reads that
+go forward, as the file would. A read that goes back (the bytes around a hit, a
+signature anchored far back, the structure of an executable, the members of a
+container inside it) reads the container again and decodes the member from its
+start up to where it is wanted, and a read of a range (the feed of the matcher,
+the digests, the searches of the YARA patterns) does so once for the range,
+where a read of a window at a time would for each read-ahead. Nothing is kept
+for it beyond the block cache, three blocks of the member's end (which is what
+detection reads; a member of three blocks or less, 3 MiB by default, is kept
+whole), and a read-ahead of a quarter of the cache; at most two decoders of the
+member are alive. There is no setting for it: what goes back, what the decoder
+skips to reach a read ahead of it, and what the container's reader decodes to
+reach the member each time the container is read again (the members of a solid
+block before it) count toward `--max-matcher-bytes`, so a member that forces
+many goings back ends the scan `LIMITS-EXCEEDED`, naming that flag, where a
+spill file would have read the same bytes from disk. What the decoder gives in
+order is the pass a spill file would have been read back for, and is not
+counted: a member read once, from its start to its end, costs what it does with
+a spill.
 
 ## The database, not the file, is what uses memory
 
@@ -457,7 +486,7 @@ is built once on a capable host and loads at about its final size.
 `--max-object-bytes` (256M) is the most memory one object may use, a file, a
 decompressed member, an LZ window or a decrypted blob; several such buffers are
 alive at once across nesting levels, so it does not bound the total. What
-formats decoded whole hold across one top-level file is charged against 1G, and
+formats decoded whole hold across one top-level file is charged against `--max-extracted-bytes` (1G), and
 `--max-process-bytes` keeps both inside the memory a scan gets. Every bound, and
 which one to change, is in [Limits and tuning](/scanner/reference/limits/); a
 worked example is in [Sizing a server](/scanner/guides/sizing/).

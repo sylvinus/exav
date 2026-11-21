@@ -13,14 +13,16 @@ backups/2024.zip!home/dev/keys.tar!id_rsa:1:-----BEGIN RSA PRIVATE KEY-----
 ```
 
 ```rust
+use std::io::Write;
 use exav_grep::{Matcher, Options, Searcher};
 
 let matcher = Matcher::fixed("password", false)?;
 let mut searcher = Searcher::new(matcher, Options::default());
-// The sink returns `true` to keep going, `false` to stop the search.
+let mut out = std::io::stdout().lock();
+// The sink returns `true` to keep going, `false` to stop the search. A path
+// and a line are bytes: `write_to` writes them as they are.
 searcher.search_path(std::path::Path::new("backup.zip"), &mut |ev| {
-    println!("{ev}");
-    true
+    ev.write_to(&mut out).and_then(|()| out.write_all(b"\n")).is_ok()
 })?;
 ```
 
@@ -31,12 +33,14 @@ class of bug does not arise: there is no path to traverse to. Extraction runs
 under the same decompression-bomb budgets the exav scanner uses, so a malicious
 archive cannot turn a search into an unbounded allocation.
 
-A file is never read whole past 16 MiB: a container is walked through a block
+A file is never read whole past `--max-object-bytes`: a container is walked through a block
 cache, and anything else is searched a megabyte at a time. A 3.4 GB log was
 searched with an 18 MB peak, and a 1.5 GB stored member of a ZIP with 280 MB.
 A member up to `--max-object-bytes` (256 MiB) is held, so that a container
 inside it can be opened; a longer one is searched as it is read, and a
-container in it is reported unreadable. So is a line longer than that limit.
+container in it is opened through a spill file or, with none, over the member
+decoded again where a read needs it (counted toward `--max-matcher-bytes`).
+A line longer than that limit is reported unreadable.
 
 `#![forbid(unsafe_code)]`, in this crate and in the extractor beneath it.
 

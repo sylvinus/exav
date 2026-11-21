@@ -12,7 +12,8 @@ use super::model::*;
 use crate::formats::office::text::Out;
 use std::collections::{HashMap, HashSet};
 
-/// Nesting of tables, shapes and fields followed. Deeper content is left out.
+/// Nesting of tables, shapes and fields followed. Deeper content is left out,
+/// and the text says so ([`Out::cut_deep`]).
 const MAX_DEPTH: u32 = 64;
 /// Complex fields open at once. Marks past it are counted, not tracked.
 const MAX_FIELDS: usize = 64;
@@ -290,6 +291,7 @@ impl<'a, 'b> Walk<'a, 'b> {
         }
         let items = std::mem::take(&mut self.pending);
         if self.depth >= MAX_DEPTH {
+            self.out.cut_deep(MAX_DEPTH);
             return;
         }
         self.depth += 1;
@@ -313,6 +315,7 @@ impl<'a, 'b> Walk<'a, 'b> {
 
     fn table(&mut self, t: &'a Table) {
         if self.depth >= MAX_DEPTH {
+            self.out.cut_deep(MAX_DEPTH);
             return;
         }
         self.depth += 1;
@@ -347,6 +350,7 @@ impl<'a, 'b> Walk<'a, 'b> {
 
     fn inlines(&mut self, content: &'a [Inline]) {
         if self.depth >= MAX_DEPTH {
+            self.out.cut_deep(MAX_DEPTH);
             return;
         }
         self.depth += 1;
@@ -510,11 +514,16 @@ impl<'a, 'b> Walk<'a, 'b> {
     // ---- links ----
 
     fn push_link(&mut self, target: String) {
-        if !target.is_empty() && self.links.len() < MAX_LINKS_OPEN {
+        if target.is_empty() {
+            return;
+        }
+        if self.links.len() < MAX_LINKS_OPEN {
             self.links.push(Link {
                 target,
                 open: false,
             });
+        } else {
+            self.out.cut_links(MAX_LINKS_OPEN);
         }
     }
 
@@ -849,10 +858,17 @@ mod tests {
         for _ in 0..500 {
             b = table(vec![vec![vec![p("level"), b]]]);
         }
-        let t = body_text(vec![b]);
-        assert!(t.contains("level"));
-        assert!(!t.contains("deep"));
+        let t = read(&doc(vec![b]));
+        assert!(t.text.contains("level"));
+        assert!(!t.text.contains("deep"));
+        // What is left out is said: the text is not all of the document's.
+        assert!(t.truncated);
+        assert_eq!(t.cut.as_deref(), Some(DEEP));
     }
+
+    /// The reason of content nested past [`MAX_DEPTH`].
+    const DEEP: &str = "the document nests tables, shapes or runs more than 64 levels deep, a \
+                        fixed bound: what is inside is not read";
 
     #[test]
     fn hidden_runs_are_left_out_and_struck_ones_are_not() {
@@ -1023,7 +1039,7 @@ mod tests {
             run("lost"),
         ])]);
         d.footnotes.push(Note {
-            id: 1,
+            id: Key::new(1),
             content: vec![para(vec![
                 mark(FieldCharKind::Separate),
                 run("note"),
@@ -1225,6 +1241,15 @@ mod tests {
         );
         assert_eq!(t.text.matches(" (https://").count(), MAX_LINKS_OPEN);
         assert_eq!(t.links.len(), MAX_LINKS_OPEN);
+        // A link whose target is not shown is a link not examined.
+        assert!(t.truncated);
+        assert_eq!(
+            t.cut.as_deref(),
+            Some(
+                "the document nests more than 8 links one inside another, a fixed bound: the \
+                 inner ones are not checked"
+            )
+        );
     }
 
     #[test]
@@ -1264,9 +1289,29 @@ mod tests {
         for _ in 0..500 {
             b = para(vec![run("level"), items(vec![shape(vec![b])])]);
         }
-        let t = body_text(vec![b]);
-        assert!(t.contains("level"));
-        assert!(!t.contains("deep"));
+        let t = read(&doc(vec![b]));
+        assert!(t.text.contains("level"));
+        assert!(!t.text.contains("deep"));
+        assert!(t.truncated);
+        assert_eq!(t.cut.as_deref(), Some(DEEP));
+    }
+
+    /// Runs nested past the bound, here anchors inside anchors (no link to an
+    /// outside target), are said to be left out too.
+    #[test]
+    fn inlines_nested_past_the_bound_are_left_out_and_the_text_says_so() {
+        let mut inner = vec![run("deep")];
+        for _ in 0..70 {
+            inner = vec![Inline::Hyperlink {
+                target: None,
+                anchor: Some("top".into()),
+                tooltip: None,
+                content: inner,
+            }];
+        }
+        let t = read(&doc(vec![para(inner)]));
+        assert!(!t.text.contains("deep"), "{}", t.text);
+        assert_eq!(t.cut.as_deref(), Some(DEEP));
     }
 
     #[test]
@@ -1338,7 +1383,7 @@ mod tests {
             table(vec![vec![vec![with_section("c", cellsec)]]]),
         ]);
         d.footnotes.push(Note {
-            id: 1,
+            id: Key::new(1),
             content: vec![with_section("n", section_with(Some("IN NOTE"), None))],
         });
         let t = read(&d);
@@ -1351,19 +1396,19 @@ mod tests {
         d.section = section_with(Some("HEAD"), None);
         d.footnotes = vec![
             Note {
-                id: 1,
+                id: Key::new(1),
                 content: vec![para(vec![
                     items(vec![RunItem::NoteMark(false)]),
                     run(" first note"),
                 ])],
             },
             Note {
-                id: 2,
+                id: Key::new(2),
                 content: vec![p("second note")],
             },
         ];
         d.endnotes = vec![Note {
-            id: 1,
+            id: Key::new(1),
             content: vec![p("an endnote")],
         }];
         d.comments = vec![Comment {

@@ -18,11 +18,20 @@ past the limit (the cabinet of an MSI) is a `Read` handed over as a streamed
 member. The streams the passes after the walk need (embedded objects, a
 presentation's records, a workbook, a VBA project) are held until those have
 run, and one past the limit is reported as not examined by them. An
-`EncryptedPackage` past the limit is reported, not decrypted. A mailbox past the
-limit is split at its `From ` lines, a message within the limit is read as one
-in memory is, and a larger one is read part by part with the header block of
-one part held, each leaf's base64 or quoted-printable body decoded as it is
-read.
+`EncryptedPackage` past the limit is decrypted as it is read (the standard and
+agile schemes, with the default passwords and those given: `PackageReader` in
+`ole_crypto.rs`, the one decryption the held path uses too) and handed over as
+a streamed member, so the ZIP in it is scanned as any other large member. A
+mailbox past the limit is split at its `From ` lines, a message within the
+limit is read as one in memory is, and a larger one is read part by part with
+the header block of one part held, each leaf's base64 or quoted-printable body
+decoded as it is read. The headers of a part are read by the parser the
+in-memory reader uses, and a delimiter is `--` and the boundary anywhere in a
+line, as that parser finds it. A message attached to a message is taken apart
+where it lies, its headers being the next header block, down to the nesting
+setting (`--max-unpack-depth`), and so are the multiparts open at once in a
+message; past it the walk stops at a limit. An attached message with no empty
+line before the next delimiter is a text part of its lines, in memory too.
 
 **7z, WIM and xar** read their header, their directory tree or their table of
 contents from where it is in the source, and each member from its place in it,
@@ -32,7 +41,7 @@ decoded and dropped, which is charged to the scan budget before it is done. A
 WIM resource is a `ResourceReader` that decodes a chunk at a time; an xar
 member is a zlib reader over its range of the heap. What is still held is
 named in each: a 7z's header and a WIM's directory tree are held under the
-buffer limit, and an xar's table of contents under 64 MiB. An encrypted 7z
+buffer limit, and an xar's table of contents under it too (`--max-object-bytes`). An encrypted 7z
 folder (AES, on a chain or on each stream of a BCJ2 graph) is decrypted a
 64 KiB chunk at a time; its password is found by decoding its first CRC'd
 member once before it is scanned; a folder with no CRC is read with the first
@@ -45,7 +54,7 @@ held.
 
 - *DMG.* The HFS+/APFS readers get the disk over `DmgReader`, which
   decompresses a BLKX run when the filesystem first reaches it and keeps the
-  last 32 MiB of decoded runs. An encrypted image is decrypted whole, under the
+  last `--object-cache-bytes` (32 MiB) of decoded runs. An encrypted image is decrypted whole, under the
   buffer limit.
 - *VHD (fixed and dynamic), VHDX, QCOW2, VMDK (sparse and streamOptimized).*
   `formats/vdisk.rs` gives each as a `VDisk`, a `Read + Seek` over a layout that
@@ -54,12 +63,14 @@ held.
   directory costs reads, not memory. A stored unit is read straight from the
   source, an unallocated one reads as zeros and costs nothing, and a compressed
   one (QCOW2 deflate or zstd, a VMDK grain) is decoded into a cache of at most
-  32 MiB and decoded again if it was evicted. The one structure that is held is
-  a streamOptimized VMDK's index of grains, one entry per grain found by one
+  `--object-cache-bytes` (32 MiB) and decoded again if it was evicted. A streamOptimized VMDK is read
+  through its grain tables, in its header or its footer, as VMware reads it.
+  The one structure that is held is the index of grains of a streamOptimized
+  VMDK whose tables are missing, cut or empty, one entry per grain found by one
   pass over its markers, counted against the buffer limit. What a disk decodes
-  is charged to the scan budget, and a read that would pass what is left of it
-  fails: an image that lands the filesystem walker on a different compressed unit
-  for every small read stops there.
+  (a DMG's runs too) is charged to the scan budget, and a read that would pass
+  what is left of it fails: an image that lands the filesystem walker on a
+  different compressed unit for every small read stops there.
 - *The filesystems.* Read in place over a `Read + Seek`: `ntfs.rs` follows the
   MFT record by record through `$MFT`'s own runs; `fat.rs`, `exfat.rs`,
   `ext.rs`, `hfsplus.rs`, `apfs.rs`, `squashfs.rs`, `cramfs.rs`, `romfs.rs` and
@@ -88,10 +99,13 @@ walked in place, and each file comes out under the partition's name. A larger
 one that is not is streamed from a raw file, where those bytes are the input,
 and reported from a virtual disk, where the size is only what a header declares
 and reading it could be a long walk through zeros. The bytes before the first
-partition (the boot code) come out as `<boot-area>`, up to 1 MiB.
+partition (the boot code) come out as `<boot-area>`, up to 1 MiB. A larger
+volume that is not a filesystem but starts with a partition table is walked
+through that table, its partitions named under the volume's and counted as
+members.
 
-Not covered: a partition table inside a partition; differencing VHD and VHDX and QCOW2 with a
-backing file, which are reported because the parent is not in the file.
+Not covered: differencing VHD and VHDX and QCOW2 with a backing file, which are
+reported because the parent is not in the file.
 
 **RAR: done.** `rar.rs` reads RAR4 and RAR5 where they lie: each header
 through a window of the source, each member's packed bytes through a reader

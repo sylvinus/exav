@@ -2,6 +2,7 @@
 //! Units are XLSX's: column widths in characters as `<col width>` stores
 //! them, row heights in points, colours as RGB.
 
+use crate::formats::office::common::covering::Covering;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -674,8 +675,34 @@ impl Sheet {
         }
     }
 
+    /// The first definition that covers column `c`, for the tests: code that
+    /// looks up many columns makes a [`ColIndex`] once.
+    #[cfg(test)]
     pub fn col_info(&self, c: u32) -> Option<&ColInfo> {
-        self.cols.iter().find(|x| c >= x.first && c <= x.last)
+        ColIndex::new(&self.cols).get(c)
+    }
+}
+
+/// Column definitions by column, for many lookups: the first one that covers
+/// a column, found by a search. It borrows the definitions, which cannot
+/// change while it lives.
+pub struct ColIndex<'a> {
+    cols: &'a [ColInfo],
+    covering: Covering,
+}
+
+impl<'a> ColIndex<'a> {
+    pub fn new(cols: &'a [ColInfo]) -> Self {
+        let covering = Covering::new(
+            cols.iter()
+                .map(|c| (u64::from(c.first), u64::from(c.last) + 1)),
+        );
+        ColIndex { cols, covering }
+    }
+
+    /// The first definition that covers column `c`.
+    pub fn get(&self, c: u32) -> Option<&'a ColInfo> {
+        self.covering.at(u64::from(c)).map(|k| &self.cols[k])
     }
 }
 

@@ -135,8 +135,8 @@ each axis. (For the catalogue see [Supported formats](/scanner/reference/formats
 | **Archive codecs** | none | ZIP members compressed with LZMA, zstd, XZ, PPMd, Shrink or Reduce are decoded (ClamAV reads stored, Deflate, Deflate64, bzip2 and Implode). Members whose sizes are deferred to a trailing data descriptor are carved and scanned. |
 | **Container formats** | none | Virtual disks ClamAV does not open: VHD, VHDX, QCOW2 (compressed clusters included) and VMDK (sparse and streamOptimized, as inside an OVA), reconstructed to the guest disk and rescanned, with the filesystems inside them (NTFS, FAT, exFAT, ext2/3/4, HFS+, APFS). Also SquashFS, cramfs, romfs, EROFS, UDF, WIM, KWAJ, LZ4, ARC and Unix `compress` (`.Z`). |
 | **Decryption** | none | ZIP, 7z and RAR3/RAR5 (encrypted headers included), encrypted DMG, PDF and Office are decrypted with the password pool and the built-in passwords ([details](/scanner/reference/formats/#encryption-and-passwords)). What stays encrypted, PKWARE Strong Encryption included, is reported `PASSWORD-PROTECTED`; ClamAV returns `OK` for an encrypted archive unless `--alert-encrypted-archive` is passed. |
-| **PE unpacking** | none | UPX and the aPLib family are unpacked by decoders, and the result is rebuilt in ClamAV's layout so ClamAV hash signatures over its rebuilt image match. Everything else that looks packed has its stub run under a bounded x86 interpreter ([how](/scanner/concepts/pe-emulation/)); ClamAV ships a hand-written unpacker per family. |
-| **PE trust** | Authenticode is parsed and matched against a block list; the certificate chain is not verified. | none |
+| **PE unpacking** | none | UPX is unpacked by a decoder, and the result is rebuilt in ClamAV's layout so ClamAV hash signatures over its rebuilt image match. Everything else that looks packed has its stub run under a bounded x86 interpreter ([how](/scanner/concepts/pe-emulation/)); ClamAV ships a hand-written unpacker per family. |
+| **PE trust** | Authenticode is parsed and matched against a block list (`.crb` block entries; trust entries are ignored). Signatures are not verified, and a file is never trusted for being signed. | none |
 | **Heuristics** | A few of ClamAV's default-on heuristics are missing, all per-family detection content written as engine code ([details](#heuristic-alerts)). Deep PDF-JavaScript analysis and VBA-stomping detection are partial; the static scorer is a hand-weighted baseline, not a trained classifier. | Opt-in heuristics of exav's own: TLSH fuzzy hashing, the static scorer, packer names and suspicious import sets (`--detect exav-heuristics`, `--detect packed`). |
 | **Updating** | No `.cdiff` patching, no DNS `TXT` version probing, no database signature (`dsig`) verification: full downloads only. `freshclam` or `cvdupdate` fetch the official database; `--auto-update` fetches from a mirror you run ([details](/scanner/guides/signatures/)). | A prebuilt [`.exavdb`](/scanner/guides/prebuilt-database/) compiles a large set once and loads quickly everywhere, hot-reloading in the daemon. |
 | **Signature content** | exav ships no signatures; it runs ClamAV's. | none |
@@ -243,7 +243,7 @@ members went unexamined.
 |---|---|---|
 | ACE | No support: 200 members of a real ACE went unextracted | `UNSCANNABLE` |
 | StuffIt / StuffIt X | No support: real `.sit` and `.sitx` unextracted | `UNSCANNABLE` |
-| Inno Setup | No support: stops at "Recognized MS-EXE/DLL", 71 members unreached | Decoded from 5.1.5 to 6.4; other versions `UNSCANNABLE` |
+| Inno Setup | No support: stops at "Recognized MS-EXE/DLL", 71 members unreached | Decoded from 5.1.5 to 7.1.0; other versions `UNSCANNABLE` |
 | ZIP method 10 (DCL Implode) | Enumerates the entry, then `unsupported method (10)` | `UNSCANNABLE` |
 | ZIP methods 94 / 96 / 97 (MP3, JPEG, WavPack) | No support | `UNSCANNABLE` |
 | PKWARE Strong Encryption | No support | `PASSWORD-PROTECTED` |
@@ -285,6 +285,7 @@ reached, and the scan can come back clean.
 | VHD, VHDX, QCOW2, VMDK, NTFS, FAT, HFS+, APFS | No support | Decoded |
 | InstallShield InstallScript cabinet | No support | Decoded (files in other cabinets of a set reported `UNSCANNABLE`) |
 | AppleSingle / AppleDouble | No support | Decoded |
+| The pictures stored in a JPEG (Exif thumbnail, multi-picture file), a TIFF (its other directories) and a camera RAW file (its previews) | Typed as one graphic, the pictures inside are not extracted | Each is a member, scanned as a file of its own |
 | lrzip | No support | Recognised, reported `UNSCANNABLE` |
 | lz4, zstd, ARC | No support | Decoded |
 | `.lnk`, `.pyc`, Java class, pickle and safetensors members | Typed, nothing extracted | Strings or body scanned |
@@ -294,8 +295,8 @@ reached, and the scan can come back clean.
 [Evidence for what ClamAV does not open](#evidence-for-what-clamav-does-not-open)
 has the disk image measurements.
 
-ClamAV natively unpacks 10 PE packer families. exav unpacks four of them with
-decoders (UPX, Petite, FSG, NsPack) and the other six by
+ClamAV natively unpacks 10 PE packer families. exav unpacks one of them with a
+decoder (UPX) and the other nine by
 [running the stub](/scanner/concepts/pe-emulation/), which also reaches packers nobody
 has written a decoder for, MPRESS among them. ClamAV unpacks MPRESS only
 through a bytecode program in its signature database, which exav runs too.
@@ -406,7 +407,10 @@ not while scanning, and so is a JPEG 2000 or JBIG2 image, which neither
 reads: it hashes as the same pixels do in a PNG. A build without the
 `image-hash` feature keeps to the five. `Target:5` signatures run on graphics, and a `fuzzy_img#` subsignature
 is matched against them whatever its target. The hash is ClamAV's to the bit
-([exav-imagehash](/subprojects/exav-imagehash/)).
+([exav-imagehash](/subprojects/exav-imagehash/)), and an image is hashed up to
+the same size: twice `--max-object-bytes` of pixels, 512 MiB at the default
+(about 179 megapixels of RGB). An image past it has no hash in either, and one
+that fits that but not the memory a scan is given is `LIMITS-EXCEEDED` in exav.
 
 The entry point and sections are read from the headers of a PE, an ELF or a
 Mach-O. On an ELF, `EP` is the entry point's file offset, found through the
@@ -466,8 +470,8 @@ size limit (`--max-pcre-bytes`), and none of the rest.
 
 | Missing | ClamAV default | Why it matters |
 |---|---|---|
-| `MAX_SCANTIME` | 120 s | exav has no in-engine wall-clock limit. Its in-core budgets count bytes, members and steps; wall clock is bounded by the kernel-level `--max-scan-secs` (120 s per job under the prefork daemon, opt-in on a one-shot run). There is none under `--workers threads`, on Windows, or in a library embedding. |
-| `PCRE_MATCH_LIMIT` / `PCRE_RECMATCH_LIMIT` | 100000 / 2000 | Backtracking PCRE subsignatures run under a fixed step limit that is not tunable. |
+| `MAX_SCANTIME` | 120 s | exav has no in-engine wall-clock limit. Its in-core budgets count bytes, members and steps; wall clock is bounded by the kernel-level `--max-scan-secs` (120 s per job under the prefork daemon, opt-in on a one-shot run). Under the daemon the job's clock includes the time a client takes to send an `INSTREAM`, which ClamAV's does not. There is none under `--workers threads`, on Windows, or in a library embedding. |
+| `PCRE_MATCH_LIMIT` / `PCRE_RECMATCH_LIMIT` | 100000 / 2000 | Backtracking PCRE subsignatures run under a step limit that is counted differently (`--max-regex-steps`, per MiB of the object, 100 million steps for an object under 50 MiB), not in match calls. |
 | `CACHE_SIZE` / `DISABLE_CACHE` | 65536 entries | ClamAV caches clean-file hashes; exav does not, which costs time on trees with repeated files. |
 | `MAX_EMBEDDEDPE`, `MAX_HTMLNORMALIZE`, `MAX_HTMLNOTAGS`, `MAX_SCRIPTNORMALIZE`, `MAX_ZIPTYPERCG`, `MAX_PARTITIONS`, `MAX_ICONSPE`, `MAX_RECHWP3` | various | Per-subsystem caps exav applies globally or not at all. |
 | 13 `CL_SCAN_PARSE_*` toggles | all on | An operator can disable a single parser (`--scan-pe=no`, `--scan-ole2=no`, …); a migrated configuration that does so changes meaning under exav. |

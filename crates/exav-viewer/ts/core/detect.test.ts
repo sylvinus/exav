@@ -155,6 +155,11 @@ describe("what the viewer can show", () => {
     expect(kind({ type: "model/gltf-binary" })).toBe("gltf");
     expect(kind({ path: "x/chair.gltf" })).toBe("gltf");
     expect(kind({ type: "application/octet-stream", path: "x/chair.glb" })).toBe("gltf");
+    // A 3MF is a zip: the extension answers over a zip type.
+    expect(kind({ type: "model/3mf" })).toBe("3mf");
+    expect(kind({ path: "x/bracket.3MF" })).toBe("3mf");
+    expect(kind({ type: "application/zip", path: "x/bracket.3mf" })).toBe("3mf");
+    expect(kind({ type: "application/zip", path: "x/bracket.zip" })).toBe("archive");
     // Plain text is claimed by name only, and only for these extensions.
     expect(kind({ type: "text/plain", path: "x/chair.txt" })).not.toBe("obj");
     expect(kind({ type: "text/plain" })).toBeNull();
@@ -219,6 +224,10 @@ describe("what the viewer can show", () => {
     expect(kind({ type: "application/zip", path: "x/talk.key" })).toBe("keynote");
     expect(kind({ type: "application/x-iwork-numbers-sffnumbers" })).toBe("numbers");
     expect(kind({ path: "x/budget.numbers" })).toBe("numbers");
+    expect(kind({ type: "application/vnd.apple.pages" })).toBe("pages");
+    expect(kind({ type: "application/x-iwork-pages-sffpages" })).toBe("pages");
+    expect(kind({ type: "application/zip", path: "x/notes.pages" })).toBe("pages");
+    expect(kind({ path: "x/notes.pages" })).toBe("pages");
   });
 
   it("claims the drawing and page layout formats, which are converted", () => {
@@ -260,7 +269,6 @@ describe("what the viewer can show", () => {
   it("leaves everything else to the browser", () => {
     expect(kind({ type: "application/vnd.ms-excel" })).toBeNull();
     expect(kind({ type: "application/vnd.ms-project" })).toBeNull();
-    expect(kind({ type: "application/x-iwork-pages-sffpages" })).toBeNull();
   });
 
   it("follows a link rather than drawing it", () => {
@@ -274,7 +282,7 @@ describe("what the viewer can show", () => {
     expect(kind({ path: "documents/plan.mpp" })).toBeNull();
     expect(kind({ type: "application/octet-stream", path: "documents/photo.jpg" })).toBe("image");
     expect(kind({ type: "application/octet-stream", path: "documents/notes.rtf" })).toBe("rtf");
-    expect(kind({ type: "application/octet-stream", path: "documents/notes.pages" })).toBeNull();
+    expect(kind({ type: "application/octet-stream", path: "documents/notes.pages" })).toBe("pages");
     // RTF is text, and typed so by some systems.
     expect(kind({ type: "text/plain", path: "documents/notes.rtf" })).toBe("rtf");
     // A picture named plan.pdf is a picture: the type is believed.
@@ -690,6 +698,14 @@ describe("a ZIP told by its members", () => {
     expect(await as("x.zip", parts("visio/document.xml"))).toBe("visio");
   });
 
+  it("opens a ZIP with a 3D model part as a 3MF, whatever the case of the part's name", async () => {
+    const model = (name: string) => zipOf(["[Content_Types].xml", "<Types/>"], ["_rels/.rels", "<Relationships/>"], [name, "<model/>"]);
+    for (const name of ["x.zip", "", "x.bin"]) expect(await as(name, model("3D/3dmodel.model")), name).toBe("3mf");
+    expect(await as("x.zip", model("3D/3dModel.model"))).toBe("3mf");
+    // Another part under 3D/ is not the model.
+    expect(await as("x.zip", model("3D/Objects/other.model"))).toBe("archive");
+  });
+
   it("opens an OpenDocument package, by its mimetype or by its members", async () => {
     const odf = (kind: string) => zipOf(["mimetype", `application/vnd.oasis.opendocument.${kind}`], ["content.xml", "<office:document-content/>"]);
     expect(await as("x.zip", odf("text"))).toBe("odt");
@@ -722,6 +738,9 @@ describe("a ZIP told by its members", () => {
     expect(await as("x.pdf", docx)).toBe("archive");
     // No way to read the end of the file: the name and the type decide.
     expect(await office.detectFile({ name: "x.zip", type: "" }, docx, docx.length)).toBe("archive");
+    // An archive's member is held whole: its end is there.
+    expect(await office.detectBytes("x.zip", docx, docx.length)).toBe("docx");
+    expect(await office.detectBytes("x.zip", docx.subarray(0, 100), docx.length)).toBe("archive");
     // And with no engine for the members.
     expect(await as("x.zip", docx, "", rust)).toBe("archive");
   });

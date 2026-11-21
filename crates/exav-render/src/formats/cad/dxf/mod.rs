@@ -56,6 +56,8 @@ pub(crate) struct Ctx<'l> {
     pub version: Version,
     pub warnings: Vec<Warning>,
     pub warnings_dropped: usize,
+    /// The first limit reached, whatever room `warnings` has.
+    pub limit_reached: Option<String>,
     /// Entities read so far, attributes included.
     pub entities: usize,
     entity_limit_hit: bool,
@@ -80,6 +82,7 @@ impl<'l> Ctx<'l> {
             version: Version::R12,
             warnings: Vec::new(),
             warnings_dropped: 0,
+            limit_reached: None,
             entities: 0,
             entity_limit_hit: false,
             item_limit_hit: false,
@@ -90,11 +93,12 @@ impl<'l> Ctx<'l> {
     }
 
     pub fn warn(&mut self, kind: WarningKind, message: impl Into<String>) {
+        let message = message.into();
+        if kind == WarningKind::LimitReached && self.limit_reached.is_none() {
+            self.limit_reached = Some(message.clone());
+        }
         if self.warnings.len() < self.limits.max_warnings {
-            self.warnings.push(Warning {
-                kind,
-                message: message.into(),
-            });
+            self.warnings.push(Warning { kind, message });
         } else {
             self.warnings_dropped = self.warnings_dropped.saturating_add(1);
         }
@@ -148,9 +152,10 @@ impl<'l> Ctx<'l> {
             end -= 1;
         }
         into.push_str(more.get(..end).unwrap_or(""));
+        let max = self.limits.max_string_bytes;
         self.warn(
             WarningKind::LimitReached,
-            "a text was cut to the string limit",
+            format!("a text was cut to the string limit of {max} bytes"),
         );
     }
 
@@ -216,12 +221,18 @@ pub(crate) struct Raw {
     pub mline_styles: Vec<MLineStyle>,
     pub mleader_styles: Vec<MLeaderStyle>,
     pub preview: Option<Preview>,
+    /// The hyperlinks of the records' extended data, each distinct one once.
+    pub hyperlinks: Vec<Hyperlink>,
 }
 
 struct Reader<'a, 'l> {
     records: Records<'a>,
     ctx: Ctx<'l>,
     raw: Raw,
+    /// The links of `raw.hyperlinks`, to leave out a repeat.
+    link_seen: std::collections::HashSet<Hyperlink>,
+    /// A link was left out for the limit on entities.
+    link_cut: bool,
 }
 
 pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
@@ -232,6 +243,8 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
         records: Records::new(bytes),
         ctx: Ctx::new(limits),
         raw: Raw::default(),
+        link_seen: Default::default(),
+        link_cut: false,
     };
     let mut sections = 0;
     let mut ended = false;
@@ -252,6 +265,15 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
     }
     if sections == 0 {
         return Err(Error::Damaged("no section".to_string()));
+    }
+    if r.link_cut {
+        r.ctx.warn(
+            WarningKind::LimitReached,
+            format!(
+                "hyperlinks past the first {} were dropped",
+                r.raw.hyperlinks.len()
+            ),
+        );
     }
     match r.records.stop().cloned() {
         Some(Stop::BadCode(at)) => r.ctx.warn(
@@ -301,6 +323,40 @@ impl<'a> Reader<'a, '_> {
                 self.skip_to_endsec();
             }
             _ => self.skip_to_endsec(),
+        }
+    }
+
+    /// The hyperlinks in the extended data of `rec`, read as the DWG reader
+    /// reads them (`exav_unpack::dwg::parse_hyperlinks`): the strings of group
+    /// 1000 and the braces of group 1002 after the group 1001 `PE_URL`. Each
+    /// distinct link is kept once, up to the limit on entities.
+    fn links(&mut self, rec: &Record<'a>) {
+        if !rec.tags.iter().any(|t| t.code == 1001) {
+            return;
+        }
+        let parts = Parts::new(&rec.tags, false);
+        let Some(tags) = parts.xdata(exav_unpack::dwg::HYPERLINK_APP) else {
+            return;
+        };
+        let items: Vec<(i16, exav_unpack::dwg::EedValue<'_>)> = tags
+            .iter()
+            .filter_map(|t| match t.code {
+                1000 => Some((1000, exav_unpack::dwg::EedValue::Unicode(self.ctx.text(t)))),
+                1002 if t.is("{") => Some((1002, exav_unpack::dwg::EedValue::Open(true))),
+                1002 if t.is("}") => Some((1002, exav_unpack::dwg::EedValue::Open(false))),
+                _ => None,
+            })
+            .collect();
+        for link in exav_unpack::dwg::parse_hyperlinks(&items, &Decoder::UTF8) {
+            if self.link_seen.contains(&link) {
+                continue;
+            }
+            if self.raw.hyperlinks.len() >= self.ctx.limits.max_entities {
+                self.link_cut = true;
+                return;
+            }
+            self.link_seen.insert(link.clone());
+            self.raw.hyperlinks.push(link);
         }
     }
 
@@ -427,6 +483,7 @@ impl<'a> Reader<'a, '_> {
                 );
                 continue;
             }
+            self.links(&rec);
             let counted = self.ctx.count_entity();
             self.ctx.start_record();
             let entity = counted.then(|| entities::entity(&rec, &mut self.ctx));
@@ -454,6 +511,7 @@ impl<'a> Reader<'a, '_> {
             _ => return,
         };
         while let Some(rec) = self.records.next_if(|r| r.is(follower)) {
+            self.links(&rec);
             self.ctx.start_record();
             match &mut e.kind {
                 EntityKind::Insert(ins) if is_insert => {
@@ -483,6 +541,7 @@ impl<'a> Reader<'a, '_> {
             let Some(rec) = self.records.next() else {
                 break;
             };
+            self.links(&rec);
             self.ctx.start_record();
             objects::object(&rec, &mut self.raw, &mut self.ctx);
         }

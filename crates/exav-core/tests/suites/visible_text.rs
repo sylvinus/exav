@@ -286,6 +286,113 @@ fn a_link_that_says_one_site_and_goes_to_another_is_phishing_in_markdown_too() {
     ));
 }
 
+#[test]
+fn links_past_the_bound_are_a_limit_that_names_the_flag() {
+    let md =
+        b"[one](https://a.example/1) [two](https://b.example/2) [three](https://c.example/3)\n";
+    let scan = |max_page_links: u64| {
+        let mut o = ScanOptions::default();
+        o.filename = Some("many.md".to_string());
+        o.limits.max_page_links = max_page_links;
+        analyze(&scanner(7, "never present"), md, &o).verdict
+    };
+    assert!(matches!(scan(3), Verdict::Clean));
+    match scan(2) {
+        Verdict::LimitsExceeded { reason } => {
+            assert!(reason.contains("--max-page-links"), "{reason}")
+        }
+        v => panic!("{v:?}"),
+    }
+}
+
+/// A Markdown document of some 9 KB whose reference link, used a thousand
+/// times, is a target of 2 KB: the text it makes is some 108 KB, more than
+/// four times the document and 64 KiB.
+fn repeated_reference() -> Vec<u8> {
+    repeated_reference_of(1000)
+}
+
+/// [`repeated_reference`], the link used `uses` times.
+fn repeated_reference_of(uses: usize) -> Vec<u8> {
+    let mut md = format!("[x]: http://e.example/{}\n\n", "a".repeat(2000));
+    md.push_str(&"[a][x] ".repeat(uses));
+    md.into_bytes()
+}
+
+/// A text cut where it reaches four times the document and a share of the
+/// object limit (64 KiB at the default) says how far that is and names the
+/// flag; the share follows the limit, and with none the text is not cut.
+#[test]
+fn a_text_cut_at_four_times_the_document_names_the_flag() {
+    // Some 108 KB of text from 9 KB: past the 101,632 bytes of the default
+    // and not past the 167,168 of a limit twice as large.
+    let md = repeated_reference();
+    let scan = |max_buffer_bytes: u64| {
+        let mut o = ScanOptions::default();
+        o.filename = Some("repeat.md".to_string());
+        o.limits.max_buffer_bytes = max_buffer_bytes;
+        analyze(&scanner(7, "never present"), &md, &o).verdict
+    };
+    let cut_at = |room: usize| {
+        let cap = exav_core::unpack::grouped(4 * md.len() + room);
+        format!(
+            "the text of a document reached four times its size and a share of \
+             --max-object-bytes ({cap} bytes), and was cut"
+        )
+    };
+    for (limit, room) in [
+        (256 << 20, 64 << 10),
+        (64 << 20, 16 << 10),
+        (16 << 20, 4 << 10),
+    ] {
+        match scan(limit) {
+            Verdict::LimitsExceeded { reason } => assert_eq!(reason, cut_at(room), "{limit}"),
+            v => panic!("{limit}: {v:?}"),
+        }
+    }
+    for limit in [512 << 20, u64::MAX] {
+        assert!(matches!(scan(limit), Verdict::Clean), "{limit}");
+    }
+}
+
+/// Where the object limit is the less, it is the cap of the text, and the
+/// reason names its flag.
+#[test]
+fn a_text_cut_at_the_object_limit_names_the_flag() {
+    let mut o = ScanOptions::default();
+    o.filename = Some("repeat.md".to_string());
+    o.limits.max_buffer_bytes = 30_000;
+    match analyze(&scanner(7, "never present"), &repeated_reference(), &o).verdict {
+        Verdict::LimitsExceeded { reason } => assert_eq!(
+            reason,
+            "the text of a document reached --max-object-bytes and was cut"
+        ),
+        v => panic!("{v:?}"),
+    }
+}
+
+/// A reader of its own that stops short gives its reason: here the drawing
+/// reader, past the entities the object limit leaves it room for.
+#[test]
+fn a_drawing_the_reader_left_data_out_of_says_which_limit() {
+    let mut dxf = String::from("  0\nSECTION\n  2\nENTITIES\n");
+    for _ in 0..1000 {
+        dxf.push_str("  0\nLINE\n 10\n0\n 20\n0\n 11\n1\n 21\n1\n");
+    }
+    dxf.push_str("  0\nTEXT\n  1\nafter the lines\n 10\n0\n 20\n0\n  0\nENDSEC\n  0\nEOF\n");
+    let mut o = ScanOptions::default();
+    o.filename = Some("plan.dxf".to_string());
+    o.limits.max_buffer_bytes = 100 * 512;
+    match analyze(&scanner(7, "never present"), dxf.as_bytes(), &o).verdict {
+        Verdict::LimitsExceeded { reason } => assert_eq!(
+            reason,
+            "the drawing reader reached a limit and left data out (entities past the first 100 \
+             were dropped); its limits follow --max-object-bytes"
+        ),
+        v => panic!("{v:?}"),
+    }
+}
+
 /// The drawings of exav-unpack's `fixtures/dwg/links/` (`make.py` there), one
 /// to a version: a LINE whose hyperlink says https://www.paypal.com/login and
 /// goes to https://evil.example/steal, three others whose links are what they
@@ -348,6 +455,33 @@ fn the_hyperlinks_of_a_dwg_are_matched_as_text() {
             "{v}"
         );
     }
+}
+
+/// A DXF drawing of a LINE whose hyperlink (extended data of the application
+/// `PE_URL`, as AutoCAD writes it) says https://www.paypal.com/login and goes
+/// to https://evil.example/steal, and a POINT whose extended data is another
+/// application's.
+fn links_dxf() -> Vec<u8> {
+    b"0\nSECTION\n2\nENTITIES\n\
+      0\nLINE\n5\n1A\n8\n0\n10\n0\n20\n0\n11\n1\n21\n1\n\
+      1001\nPE_URL\n1000\nhttps://evil.example/steal\n1002\n{\n\
+      1000\nhttps://www.paypal.com/login\n1002\n{\n1071\n0\n1002\n}\n1002\n}\n\
+      0\nPOINT\n5\n1B\n8\n0\n10\n0\n20\n0\n\
+      1001\nOTHER_APP\n1000\nhttps://other.example/not-a-link\n\
+      0\nENDSEC\n0\nEOF\n"
+        .to_vec()
+}
+
+#[test]
+fn a_dxf_hyperlink_that_says_one_site_and_goes_to_another_is_phishing() {
+    let dxf = links_dxf();
+    match phishing("plan.dxf", &dxf, true) {
+        Verdict::Infected { signature, .. } => {
+            assert_eq!(signature, "Heuristics.Phishing.Email.SpoofedDomain")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(phishing("plan.dxf", &dxf, false), Verdict::Clean));
 }
 
 #[test]
@@ -465,11 +599,11 @@ fn an_object_not_held_in_memory_is_not_reported_clean_when_it_has_text() {
 
 /// A deflated ZIP of `members`, as an office application writes a package.
 fn package(members: &[(&str, &str)]) -> Vec<u8> {
+    use exav_unpack::zip_write::{FileOptions, ZipWriter};
     use std::io::Write;
-    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, data) in members {
-        w.start_file(*name, zip::write::SimpleFileOptions::default())
-            .unwrap();
+        w.start_file(name, FileOptions::default()).unwrap();
         w.write_all(data.as_bytes()).unwrap();
     }
     w.finish().unwrap().into_inner()
@@ -576,6 +710,43 @@ fn a_pdf_link_annotations_target_is_judged() {
     }
     assert!(matches!(
         phishing("statement.pdf", pdf, false),
+        Verdict::Clean
+    ));
+}
+
+#[cfg(feature = "visible-text-pdf")]
+#[test]
+fn a_pdf_link_whose_text_names_another_site_than_its_target_is_phishing() {
+    let spoof = |label: &str| {
+        format!(
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R/Annots[6 0 R]>>endobj\n\
+             4 0 obj<</Length 60>>\nstream\nBT /F1 12 Tf 72 700 Td ({label}) Tj ET\nendstream\nendobj\n\
+             5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>endobj\n\
+             6 0 obj<</Type/Annot/Subtype/Link/Rect[70 695 300 715]/A<</S/URI/URI(https://evil.example/steal)>>>>endobj\n\
+             trailer<</Root 1 0 R>>\n%%EOF\n"
+        )
+        .into_bytes()
+    };
+    match phishing("invoice.pdf", &spoof("https://www.paypal.com/signin"), true) {
+        Verdict::Infected { signature, .. } => {
+            assert_eq!(signature, "Heuristics.Phishing.Email.SpoofedDomain")
+        }
+        v => panic!("{v:?}"),
+    }
+    assert!(matches!(
+        phishing(
+            "invoice.pdf",
+            &spoof("https://www.paypal.com/signin"),
+            false
+        ),
+        Verdict::Clean
+    ));
+    // The link's label names its own target.
+    let honest = spoof("https://evil.example/steal").to_vec();
+    assert!(matches!(
+        phishing("invoice.pdf", &honest, true),
         Verdict::Clean
     ));
 }

@@ -97,6 +97,24 @@ fn a_pool_that_runs_out_is_incomplete_not_clean() {
     assert!(incomplete(&v), "{v:?}");
 }
 
+/// The reason of a search the verifier's bounds stopped names the flag, for
+/// the group that passed its share and for the pool that ran out.
+#[test]
+fn a_matcher_bound_names_its_flag() {
+    let reason = |(db, data): (Scanner, Vec<u8>)| match verdict(&db, &data, Some(1)) {
+        Verdict::LimitsExceeded { reason } => reason,
+        other => panic!("expected LIMITS-EXCEEDED, got {other:?}"),
+    };
+    assert_eq!(
+        reason(one_group()),
+        "a group of body signatures sharing an anchor passed its share of --max-matcher-steps"
+    );
+    assert_eq!(
+        reason(many_groups()),
+        "the body-signature verifier ran out of --max-matcher-steps"
+    );
+}
+
 #[test]
 fn off_lifts_both_bounds() {
     for (db, data) in [one_group(), many_groups()] {

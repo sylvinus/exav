@@ -69,11 +69,7 @@ pub fn find_and_rank_possible_neighbors(
         }
     }
 
-    res.sort_unstable_by(|a, b| {
-        (a.score)
-            .partial_cmp(&(b.score))
-            .expect("Neighbor distance should never cause a div by 0")
-    });
+    res.sort_unstable_by(|a, b| a.score.total_cmp(&b.score));
     meter.release(res.len() as u64 * set_bytes + list_bytes);
     Some(res.iter().map(|n| (n.h_index, n.v_index)).collect())
 }

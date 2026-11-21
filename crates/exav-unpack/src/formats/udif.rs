@@ -7,6 +7,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,6 +15,7 @@ use base64::Engine;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use super::vdisk::Health;
 use crate::LimitHit;
 
 const KOLY_MAGIC: u32 = 0x6B6F_6C79; // b"koly"
@@ -30,8 +32,6 @@ const BLK_LZFSE: u32 = 0x8000_0007;
 const BLK_LZMA: u32 = 0x8000_0008;
 const BLK_COMMENT: u32 = 0x7FFF_FFFE;
 const BLK_TERM: u32 = 0xFFFF_FFFF;
-
-const MAX_RUN_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct BlkxRun {
@@ -77,10 +77,6 @@ impl Partition {
     }
 }
 
-/// Decompressed runs kept, in bytes: a filesystem walk goes back and forth
-/// between its B-tree nodes and the files' data.
-const RUN_CACHE_BYTES: usize = 32 * 1024 * 1024;
-
 /// What a DMG is read from.
 pub(crate) type Source<'a> = Box<dyn crate::stream::Disk + 'a>;
 
@@ -95,6 +91,13 @@ pub(crate) struct DmgReader<'a> {
     runs: Vec<((usize, usize), Run)>,
     /// Set once a run decoded so far fails part way.
     damaged: Arc<AtomicBool>,
+    /// What the runs decoded so far, against the most the disk may decode.
+    health: Rc<Health>,
+    /// The most one run may decode to (`--max-object-bytes`).
+    max_run: usize,
+    /// Decompressed runs kept, in bytes: a filesystem walk goes back and forth
+    /// between its B-tree nodes and the files' data (`--object-cache-bytes`).
+    cache_bytes: usize,
 }
 
 /// A run's decoded bytes, all of them or those before a failure.
@@ -107,7 +110,7 @@ struct Run {
 }
 
 impl<'a> DmgReader<'a> {
-    fn open(mut reader: Source<'a>) -> Result<Self, LimitHit> {
+    fn open(mut reader: Source<'a>, allowance: u64, sizes: Sizes) -> Result<Self, LimitHit> {
         let file_size = reader
             .seek(SeekFrom::End(0))
             .map_err(|e| LimitHit::corrupt(format!("UDIF: seek to end: {e}")))?;
@@ -159,6 +162,9 @@ impl<'a> DmgReader<'a> {
             position: 0,
             runs: Vec::new(),
             damaged: Arc::new(AtomicBool::new(false)),
+            health: Health::new(allowance),
+            max_run: sizes.max_run,
+            cache_bytes: sizes.cache_bytes,
         })
     }
 
@@ -170,24 +176,22 @@ impl<'a> DmgReader<'a> {
         } else {
             let expected = crate::bytes::to_usize(run.sector_count).saturating_mul(512);
             // A run's compressed form is not much larger than the run itself.
-            if expected > MAX_RUN_BYTES
-                || run.data_length > (MAX_RUN_BYTES as u64).saturating_mul(2)
+            if expected > self.max_run || run.data_length > (self.max_run as u64).saturating_mul(2)
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "block decompressed size exceeds cap",
-                ));
+                return Err(self.health.refuse_unit());
             }
+            self.health.charge(expected as u64)?;
             self.inner.seek(SeekFrom::Start(file_pos))?;
             let mut compressed = vec![0u8; crate::bytes::to_usize(run.data_length)];
             self.inner.read_exact(&mut compressed)?;
-            let decompressed = decompress(run.entry_type, &compressed, expected)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let decompressed =
+                decompress(run.entry_type, &compressed, expected, self.max_run as u64)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             if decompressed.damaged {
                 self.damaged.store(true, Ordering::Relaxed);
             }
             let mut held: usize = self.runs.iter().map(|(_, r)| r.data.len()).sum();
-            while held.saturating_add(decompressed.data.len()) > RUN_CACHE_BYTES
+            while held.saturating_add(decompressed.data.len()) > self.cache_bytes
                 && !self.runs.is_empty()
             {
                 held = held.saturating_sub(self.runs.remove(0).1.data.len());
@@ -318,7 +322,21 @@ pub(crate) enum Disk<'a> {
     Raw(Source<'a>),
 }
 
-pub(crate) fn disk(mut src: Source<'_>) -> Result<Disk<'_>, LimitHit> {
+/// What a DMG may hold of decoded runs.
+#[derive(Clone, Copy)]
+pub(crate) struct Sizes {
+    /// The most one run may decode to.
+    pub(crate) max_run: usize,
+    /// The runs kept, in bytes.
+    pub(crate) cache_bytes: usize,
+}
+
+/// The disk of `src`, which may decode `allowance` bytes of runs in all.
+pub(crate) fn disk(
+    mut src: Source<'_>,
+    allowance: u64,
+    sizes: Sizes,
+) -> Result<Disk<'_>, LimitHit> {
     let len = src
         .seek(SeekFrom::End(0))
         .map_err(|e| LimitHit::corrupt(format!("UDIF: seek to end: {e}")))?;
@@ -330,12 +348,20 @@ pub(crate) fn disk(mut src: Source<'_>) -> Result<Disk<'_>, LimitHit> {
         && src.read_exact(&mut sig).is_ok()
         && u32::from_be_bytes(sig) == KOLY_MAGIC;
     if koly {
-        return DmgReader::open(src).map(Disk::Udif);
+        return DmgReader::open(src, allowance, sizes).map(Disk::Udif);
     }
     Ok(Disk::Raw(src))
 }
 
 impl Disk<'_> {
+    /// What the runs read so far decoded, shared with the walker.
+    pub(crate) fn health(&self) -> Option<Rc<Health>> {
+        match self {
+            Disk::Udif(d) => Some(d.health.clone()),
+            Disk::Raw(_) => None,
+        }
+    }
+
     /// Set once a run read so far failed to decode part way: what was read
     /// from it may not be the disk's content, read on or not.
     pub(crate) fn damage(&self) -> Arc<AtomicBool> {
@@ -366,7 +392,12 @@ impl Seek for Disk<'_> {
 
 /// Decode a run of `expected_len` bytes, keeping what decoded before an
 /// error.
-fn decompress(entry_type: u32, compressed: &[u8], expected_len: usize) -> Result<Run, LimitHit> {
+fn decompress(
+    entry_type: u32,
+    compressed: &[u8],
+    expected_len: usize,
+    max_index: u64,
+) -> Result<Run, LimitHit> {
     let cap = expected_len as u64;
     let s = match entry_type {
         // Not flate2's `ZlibDecoder`, which drops the output of the read
@@ -385,7 +416,10 @@ fn decompress(entry_type: u32, compressed: &[u8], expected_len: usize) -> Result
             cap,
         ),
         // ULMO blocks are XZ-framed (stream magic FD 37 7A 58 5A 00).
-        BLK_LZMA => crate::salvage(super::xz::XzReader::new(Cursor::new(compressed)), cap),
+        BLK_LZMA => crate::salvage(
+            super::xz::XzReader::new(Cursor::new(compressed), max_index),
+            cap,
+        ),
         BLK_LZFSE => super::lzfse::decode(compressed, cap),
         BLK_ADC => {
             return Ok(Run {
@@ -631,9 +665,33 @@ mod tests {
     }
 
     fn open(image: Vec<u8>) -> Disk<'static> {
-        let d = disk(Box::new(Cursor::new(image))).unwrap();
+        open_allowing(image, u64::MAX)
+    }
+
+    fn open_allowing(image: Vec<u8>, allowance: u64) -> Disk<'static> {
+        let sizes = Sizes {
+            max_run: 64 << 20,
+            cache_bytes: 32 << 20,
+        };
+        let d = disk(Box::new(Cursor::new(image)), allowance, sizes).unwrap();
         assert!(matches!(d, Disk::Udif(_)));
         d
+    }
+
+    /// A run is charged by the bytes it decodes to, before it is decoded.
+    #[test]
+    fn a_run_past_the_decode_allowance_is_not_decoded() {
+        let t = text(4096);
+        let image = udif(BLK_ZLIB, 8, &zlib(&t, None));
+        let mut d = open_allowing(image.clone(), 4095);
+        let e = read_at(&mut d, 0, 16).unwrap_err();
+        assert_eq!(e.to_string(), "exav:virtual-disk-decode-allowance");
+        let health = d.health().unwrap();
+        assert!(health.over_allowance());
+        assert_eq!(health.decoded(), 0);
+        let mut d = open_allowing(image, 4096);
+        assert_eq!(read_at(&mut d, 0, 16).unwrap(), t[..16]);
+        assert_eq!(d.health().unwrap().decoded(), 4096);
     }
 
     fn read_at(d: &mut Disk<'_>, at: u64, n: usize) -> io::Result<Vec<u8>> {

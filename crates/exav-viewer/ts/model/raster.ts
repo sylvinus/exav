@@ -25,6 +25,7 @@ import {
   sceneCamera,
   supersampling,
   tileSize,
+  toModelPoint,
   viewOffset,
   type Ground,
   type GlLimits,
@@ -54,6 +55,8 @@ export interface ModelRasterConfig {
   frame: ModelFrame;
   /** Bounds the model, in the scene. */
   sphere: { center: Vec3; radius: number };
+  /** The camera, in the scene, that holds the whole model in a view as wide as it is tall; none: the camera the viewer opened on. */
+  home?(): { position: Vec3; target: Vec3 };
   /** The background of a picture that asks for none: the viewer's ground. */
   ground(): Ground;
   /** Objects of the scene that are the viewer's own and not the model (a grid, a selection). */
@@ -410,7 +413,13 @@ export function createModelRaster(config: ModelRasterConfig): ModelRaster {
   };
   // The view the viewer opens on, as it is when this is made.
   const initial = current();
-  const whole = (): CameraRegion => ({ ...initial, aspect: current().aspect });
+  const whole = (): CameraRegion => {
+    const aspect = current().aspect;
+    const home = config.home?.();
+    if (!home) return { ...initial, aspect };
+    // The same place whatever the viewer's shape; a narrower view widens the field of view to hold the model.
+    return fitCamera({ ...initial, aspect: 1, position: toModelPoint(frame, home.position), target: toModelPoint(frame, home.target) }, aspect, "contain");
+  };
 
   const store = writable<Viewport | null>(null);
   let published: CameraRegion | null = null;

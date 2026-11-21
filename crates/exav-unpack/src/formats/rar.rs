@@ -20,6 +20,7 @@
 //!   [crc u32], comp_info vint, host_os vint, name_len vint, name[…]` then
 //!   `data_size` data bytes. comp_info method bits (7..9) == 0 = stored.
 #![allow(unused_imports)]
+use crate::formats::RAR5_MAX_HEADER;
 #[cfg(feature = "decrypt")]
 use crate::formats::rar3_crypt;
 use crate::formats::rar3_unpack;
@@ -29,6 +30,8 @@ use crate::formats::rar5_unpack;
 use crate::*;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 
+#[cfg(feature = "decrypt")]
+mod crypt;
 mod span;
 pub use span::RarSpan;
 
@@ -41,14 +44,49 @@ const RAR_UNSUPPORTED: &str = "unsupported RAR compression";
 /// A RAR5 member whose compression version is neither 0 nor 1.
 const RAR5_VERSION: &str = "RAR5 member of an unknown compression version";
 
+/// An encrypted member whose passwords were not all tried: the scan reached
+/// its bound on key derivations.
+const RAR_KDF_STOPPED: &str = "encrypted RAR member: the passwords were not all tried, the scan's \
+                               bound on key derivations (--max-kdf-rounds) was reached";
+
+/// An archive whose headers are encrypted, and whose passwords were not all
+/// tried: the scan reached its bound on key derivations.
+const RAR_SEALED_KDF_STOPPED: &str = "RAR archive with encrypted headers: the passwords were not \
+                                      all tried, the scan's bound on key derivations \
+                                      (--max-kdf-rounds) was reached";
+
+/// What the scan has refused of key derivations so far, to tell by
+/// [`locked_why`] whether a member's own were.
+#[cfg(feature = "decrypt")]
+fn kdf_mark(budget: &Budget) -> u64 {
+    budget.kdf.refusals()
+}
+
+#[cfg(not(feature = "decrypt"))]
+fn kdf_mark(_: &Budget) -> u64 {
+    0
+}
+
+/// Why a member that no password opened is reported encrypted: `mark` is
+/// [`kdf_mark`] from before its passwords were tried.
+fn locked_why(budget: &Budget, mark: u64) -> &'static str {
+    if kdf_mark(budget) > mark {
+        RAR_KDF_STOPPED
+    } else {
+        "encrypted RAR member"
+    }
+}
+
 /// The kind of reason `why` is, for the member it is the reason of:
 /// [`RAR_UNSUPPORTED`] and [`RAR5_VERSION`] are a method that is not decoded,
-/// a dictionary, model or member over the object limit is that limit.
+/// a dictionary, model or member over the object limit is that limit, and
+/// passwords not all tried are the bound on key derivations.
 fn kind_of(why: &str) -> Option<crate::tree::ReasonKind> {
     use crate::tree::ReasonKind;
     match why {
         RAR_UNSUPPORTED | RAR5_VERSION => Some(ReasonKind::Unsupported),
         WINDOW_OVER_LIMIT | PPMD_OVER_LIMIT | RAR_OVER_LIMIT => Some(ReasonKind::OVER_SIZE),
+        RAR_KDF_STOPPED | RAR_SEALED_KDF_STOPPED => Some(ReasonKind::KDF_BOUND),
         _ => None,
     }
 }
@@ -58,19 +96,17 @@ fn kind_of(why: &str) -> Option<crate::tree::ReasonKind> {
 const RAR_STALE: &str =
     "RAR solid member follows one that was not decoded, so it cannot be decoded either";
 
+/// A file header whose fields do not parse: the block is skipped, its data
+/// with it.
+const RAR_DAMAGED_FILE: &str = "RAR file header does not parse: its data was not scanned";
+
 /// A member the archive ends inside, decoded as far as it goes, when
 /// checksums are verified: as [`crate::checksum_cut`] says it.
 const RAR_CUT: &str = "RAR CRC-32 not checked: the archive ends inside the member";
 
-/// A block header that does not parse, with bytes after it: where the next
-/// block starts is not known, so the rest of the archive is not walked. (A
-/// header the archive ends inside is cut, and what is missing is absent.)
-const RAR_DAMAGED: &str =
-    "RAR block header does not parse: the rest of the archive was not scanned";
-
-/// A file header whose fields do not parse: the block is skipped, its data
-/// with it.
-const RAR_DAMAGED_FILE: &str = "RAR file header does not parse: its data was not scanned";
+/// A member that decoded to its end and did not match its recorded CRC, when
+/// checksums are verified.
+const RAR_CRC_MISMATCH: &str = "RAR member did not match its recorded CRC after decoding";
 
 /// A compressed member whose stream does not decode.
 const RAR_UNDECODED: &str = "RAR member could not be decoded";
@@ -79,60 +115,18 @@ const RAR_UNDECODED: &str = "RAR member could not be decoded";
 /// limit.
 const RAR_OVER_LIMIT: &str = "RAR member is larger than the object limit (--max-object-bytes)";
 
-/// A compressed member's decode in memory, `got`, as the walk takes it: its
-/// bytes, or the reason it has none: damage, `over` when the decoder says its
-/// window or model is over the buffer limit, or its size over the object
-/// limit. One over what is left of the total a scan may extract ends the walk
-/// ([`Budget::over_cap`]).
-fn settle(
-    got: Result<Vec<u8>, LimitHit>,
-    over: Option<&'static str>,
-    name: &str,
-    budget: &mut Budget,
-) -> Result<Result<Vec<u8>, &'static str>, LimitHit> {
-    match got {
-        Ok(bytes) => Ok(Ok(bytes)),
-        Err(e) if e.is_corrupt() => Ok(Err(RAR_UNDECODED)),
-        Err(_) => {
-            if let Some(why) = over {
-                return Ok(Err(why));
-            }
-            let cap = budget.reserve()?;
-            if cap < budget.limits.max_buffer_bytes {
-                let shown = crate::tree::quoted(name);
-                budget.over_cap(cap, 0, format_args!("rar member '{shown}'"))?;
-            }
-            Ok(Err(RAR_OVER_LIMIT))
-        }
-    }
-}
-
 /// The end of a walk that reaches a block header that does not parse, at `at`.
 fn damaged(at: usize) -> LimitHit {
     LimitHit::corrupt(format!("rar: block header at offset {at} does not parse"))
 }
 
-/// What a walk that collects its members gives in place of an error for a
-/// header it cannot read (an error would drop the members it has collected).
-fn damaged_member(out: &mut Vec<Entry>, budget: &mut Budget) -> Result<(), LimitHit> {
-    budget.count_entry()?;
-    out.push(Entry::unsupported(
-        "rar-damaged-header".to_string(),
-        0,
-        false,
-        RAR_DAMAGED,
-    ));
-    Ok(())
-}
-
-pub(crate) fn extract_rar(data: &[u8], budget: &mut Budget) -> Result<Vec<Entry>, LimitHit> {
-    if data.starts_with(RAR5_MAGIC) {
-        extract_rar5(data, RAR5_MAGIC.len(), budget)
-    } else if data.starts_with(RAR4_MAGIC) {
-        extract_rar4(data, RAR4_MAGIC.len(), budget)
-    } else {
-        Ok(vec![])
-    }
+/// The end of a walk that read a block header whose CRC (of `bits` bits) does
+/// not match, the first at `at`. The header was read as it stands and the walk
+/// went on, but a field it changed may have dropped a member.
+fn bad_header_crc(at: usize, bits: u8) -> LimitHit {
+    LimitHit::corrupt(format!(
+        "rar: block header at offset {at} fails its CRC-{bits}"
+    ))
 }
 
 #[inline]
@@ -149,67 +143,9 @@ fn u32le(d: &[u8], o: usize) -> Option<u32> {
     ]))
 }
 
-/// Read a RAR5 variable-length integer (base-128, little-endian, high bit =
-/// continuation). Returns `(value, byte_len)`. Caps at 10 bytes (64 bits).
-pub(crate) fn vint(d: &[u8], o: usize) -> Option<(u64, usize)> {
-    let mut val: u64 = 0;
-    let mut shift = 0u32;
-    let mut i = 0usize;
-    while i < 10 {
-        let b = *d.get(o + i)?;
-        val |= ((b & 0x7f) as u64) << shift;
-        i += 1;
-        if b & 0x80 == 0 {
-            return Some((val, i));
-        }
-        shift += 7;
-    }
-    None
-}
-
-fn push_stored(
-    out: &mut Vec<Entry>,
-    budget: &mut Budget,
-    name: String,
-    data: &[u8],
-    off: usize,
-    pack: u64,
-    encrypted: bool,
-) -> Result<(), LimitHit> {
-    budget.count_entry()?;
-    if encrypted {
-        // Can't read the bytes; record the member (for `.cdb`) with no data,
-        // flagged so the scan reports Unscannable rather than silently clean.
-        out.push(Entry::unsupported(name, pack, true, "encrypted RAR member"));
-        return Ok(());
-    }
-    // The archive can end inside the member: the bytes present are the member
-    // and the rest is absent.
-    let end = off
-        .saturating_add(crate::bytes::to_usize(pack))
-        .min(data.len());
-    let present = data.get(off..end).unwrap_or_default();
-    let shown = crate::tree::quoted(&name);
-    let member = format_args!("rar member '{shown}'");
-    if budget.reserve_for(present.len() as u64, member)?.is_none() {
-        return Ok(());
-    }
-    let bytes = present.to_vec();
-    budget.commit(bytes.len() as u64);
-    out.push(Entry {
-        comp_size: pack,
-        name,
-        data: bytes,
-        ..Entry::default()
-    });
-    Ok(())
-}
+pub(crate) use crate::bytes::vint;
 
 // ---- RAR4 ------------------------------------------------------------------
-
-fn extract_rar4(data: &[u8], start: usize, budget: &mut Budget) -> Result<Vec<Entry>, LimitHit> {
-    extract_rar4_keyed(data, start, budget, &mut Rar4Crypt::default())
-}
 
 /// The keys derived so far in a RAR4 archive, and the password that opened it.
 #[cfg(feature = "decrypt")]
@@ -233,426 +169,6 @@ struct Rar4Member {
     win_bits: u32,
 }
 
-/// The content of an encrypted RAR4 member, when a candidate password opens
-/// it. The format has no password check, so a candidate is right when the
-/// member decodes to its checksum; the password that does is then the only one
-/// tried on the rest of the archive.
-#[cfg(feature = "decrypt")]
-fn rar4_decrypt_member(
-    raw: &[u8],
-    salt: Option<[u8; 8]>,
-    m: &Rar4Member,
-    budget: &mut Budget,
-    solid_dec: &mut Option<rar3_unpack::Unpacker29>,
-    crypt: &mut Rar4Crypt,
-) -> Result<Option<Vec<u8>>, LimitHit> {
-    let Some(salt) = salt else {
-        return Ok(None);
-    };
-    let lz = m.unp_ver == 29 && (0x31..=0x35).contains(&m.method);
-    if raw.len() as u64 > budget.limits.max_buffer_bytes || !(lz || m.method == 0x30) {
-        return Ok(None);
-    }
-    let tries = match &crypt.password {
-        Some(p) => vec![p.clone()],
-        None => rar3_crypt::candidates(&budget.passwords),
-    };
-    for pw in tries {
-        let Some(keys) = crypt.keys.get(&pw, &salt, &budget.rar3_derivations) else {
-            break; // no more derivations: the member stays encrypted
-        };
-        let mut buf = raw.to_vec();
-        rar3_crypt::decrypt(&keys, &mut buf);
-        let plain = if lz {
-            if !m.solid || solid_dec.is_none() {
-                *solid_dec = rar3_unpack::Unpacker29::new(m.win_bits, budget).ok();
-            }
-            solid_dec
-                .as_mut()
-                .and_then(|d| d.member(&buf, m.unp, m.solid, budget).ok())
-        } else {
-            // Stored: the data is padded to the cipher's block.
-            buf.truncate(m.unp.min(buf.len() as u64) as usize);
-            Some(buf)
-        };
-        match plain {
-            Some(b) if crc32_ieee(&b) == m.crc => {
-                if !lz {
-                    if b.len() as u64 > budget.reserve()? {
-                        return Err(LimitHit::new("rar: stored member exceeds budget".into()));
-                    }
-                    budget.commit(b.len() as u64);
-                }
-                crypt.password = Some(pw);
-                return Ok(Some(b));
-            }
-            _ => *solid_dec = None,
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(not(feature = "decrypt"))]
-fn rar4_decrypt_member(
-    _: &[u8],
-    _: Option<[u8; 8]>,
-    _: &Rar4Member,
-    _: &mut Budget,
-    _: &mut Option<rar3_unpack::Unpacker29>,
-    _: &mut Rar4Crypt,
-) -> Result<Option<Vec<u8>>, LimitHit> {
-    Ok(None)
-}
-
-/// The archive with the blocks after its main header decrypted, when a
-/// candidate password opens them (`rar -hp`): each is an 8-byte salt, then the
-/// block's header encrypted to a multiple of 16 bytes, then its data as is. A
-/// header's own CRC tells a right password from a wrong one. The flag says
-/// whether every block read as a header, to the end block or the end of the
-/// archive: with a password that opens the first blocks and not the rest, it
-/// is `false`.
-#[cfg(feature = "decrypt")]
-fn rar4_open_headers(
-    data: &[u8],
-    main_at: usize,
-    main_end: usize,
-    budget: &Budget,
-    crypt: &mut Rar4Crypt,
-) -> Option<(Vec<u8>, bool)> {
-    let tries = match &crypt.password {
-        Some(p) => vec![p.clone()],
-        None => rar3_crypt::candidates(&budget.passwords),
-    };
-    'password: for pw in tries {
-        let mut plain = data.get(..main_end)?.to_vec();
-        // The main header no longer says the blocks after it are encrypted.
-        *plain.get_mut(main_at + 3)? &= !0x80;
-        let mut q = main_end;
-        let mut blocks = 0;
-        let mut whole = true;
-        while q < data.len() {
-            let salt: [u8; 8] = crate::bytes::at(data, q, 8)?.try_into().ok()?;
-            let keys = crypt.keys.get(&pw, &salt, &budget.rar3_derivations)?;
-            let mut first = data.get(q + 8..q + 24)?.to_vec();
-            rar3_crypt::decrypt(&keys, &mut first);
-            let head_size = usize::from(u16::from_le_bytes([first[5], first[6]]));
-            if head_size < 7 {
-                if blocks == 0 {
-                    continue 'password;
-                }
-                whole = false;
-                break;
-            }
-            let padded = head_size.checked_add(15)? / 16 * 16;
-            let mut h = data.get(q + 8..(q + 8).checked_add(padded)?)?.to_vec();
-            rar3_crypt::decrypt(&keys, &mut h);
-            h.truncate(head_size);
-            let crc_ok = (crc32_ieee(&h[2..]) & 0xffff) as u16 == u16::from_le_bytes([h[0], h[1]]);
-            if !crc_ok {
-                if blocks == 0 {
-                    continue 'password;
-                }
-                whole = false;
-                break;
-            }
-            blocks += 1;
-            let flags = u16::from_le_bytes([h[3], h[4]]);
-            let add = if flags & 0x8000 != 0 {
-                u32le(&h, 7).unwrap_or(0) as usize
-            } else {
-                0
-            };
-            let htype = h[2];
-            plain.extend_from_slice(&h);
-            let d = q + 8 + padded;
-            let end = d.checked_add(add)?.min(data.len());
-            plain.extend_from_slice(data.get(d..end)?);
-            q = end;
-            if htype == 0x7B {
-                break;
-            }
-        }
-        crypt.password = Some(pw);
-        return Some((plain, whole));
-    }
-    None
-}
-
-fn extract_rar4_keyed(
-    data: &[u8],
-    start: usize,
-    budget: &mut Budget,
-    crypt: &mut Rar4Crypt,
-) -> Result<Vec<Entry>, LimitHit> {
-    let mut out = Vec::new();
-    let mut pos = start;
-    // Kept across members: in a solid archive the files form one continuous LZ
-    // stream, so a member flagged solid needs the window and tables its
-    // predecessor left behind.
-    let mut solid_dec: Option<rar3_unpack::Unpacker29> = None;
-    // Whether the window holds every member before this one. A solid member
-    // decoded without them decodes to bytes that are not its own.
-    let mut in_step = true;
-    while pos.saturating_add(7) <= data.len() {
-        let flags = match u16le(data, pos + 3) {
-            Some(f) => f,
-            None => break,
-        };
-        let head_size = match u16le(data, pos + 5) {
-            Some(s) => s as usize,
-            None => break,
-        };
-        let htype = data[pos + 2];
-        if head_size < 7 {
-            // Where the next block starts is not known: the rest of the
-            // archive is reported, not left as an archive of fewer members.
-            damaged_member(&mut out, budget)?;
-            break;
-        }
-        // ADD_SIZE (data following the header) when flag 0x8000 is set.
-        let add_size = if flags & 0x8000 != 0 {
-            u32le(data, pos + 7).unwrap_or(0) as u64
-        } else {
-            0
-        };
-        if htype == 0x73 && flags & 0x0080 != 0 {
-            // MHD_PASSWORD: the BLOCK HEADERS themselves are encrypted (`rar -hp`),
-            // so the file table cannot be read at all: not one member name, let
-            // alone its content.
-            //
-            // Without this the walk simply finds no file headers and returns an
-            // empty list, and an archive with nothing in it scans CLEAN. That is
-            // the worst outcome available: a password-protected archive reported
-            // as containing no malware, when the truth is that nothing inside it
-            // was ever looked at. Report it, exactly as a member-level
-            // `LHD_PASSWORD` is reported below, unless a password opens it.
-            #[cfg(feature = "decrypt")]
-            if let Some((plain, whole)) =
-                rar4_open_headers(data, pos, pos + head_size, budget, crypt)
-            {
-                let mut opened = extract_rar4_keyed(&plain, start, budget, crypt)?;
-                if !whole {
-                    damaged_member(&mut opened, budget)?;
-                }
-                return Ok(opened);
-            }
-            budget.count_entry()?;
-            out.push(Entry::unsupported(
-                "rar-encrypted-headers".to_string(),
-                data.len() as u64,
-                true,
-                "RAR archive with encrypted headers",
-            ));
-            break;
-        }
-        if htype == 0x7B {
-            break; // archive-end block
-        }
-        if htype == 0x74 {
-            // File header. Fixed fields begin at pos+7.
-            let b = pos + 7;
-            let (pack, unp, crc, unp_ver, method, name_size, large) = (
-                u32le(data, b).unwrap_or(0) as u64,
-                u32le(data, b + 4).unwrap_or(0) as u64,
-                u32le(data, b + 9).unwrap_or(0), // FILE_CRC (after HOST_OS at b+8)
-                *data.get(b + 17).unwrap_or(&0), // UNP_VER
-                *data.get(b + 18).unwrap_or(&0xff),
-                u16le(data, b + 19).unwrap_or(0) as usize,
-                flags & 0x100 != 0,
-            );
-            let mut p = b + 25; // after ATTR(4) at b+21..b+25
-            let (pack, unp) = if large {
-                let hp = u32le(data, p).unwrap_or(0) as u64;
-                let hu = u32le(data, p + 4).unwrap_or(0) as u64;
-                p += 8; // HIGH_PACK_SIZE + HIGH_UNP_SIZE
-                ((hp << 32) | pack, (hu << 32) | unp)
-            } else {
-                (pack, unp)
-            };
-            let name = read_name(data, p, name_size);
-            let encrypted = flags & 0x04 != 0; // LHD_PASSWORD
-
-            // LHD_SALT: the 8-byte salt of an encrypted member, after its name.
-            let salt: Option<[u8; 8]> = if flags & 0x400 != 0 {
-                p.checked_add(name_size)
-                    .and_then(|s| data.get(s..s.checked_add(8)?))
-                    .and_then(|s| s.try_into().ok())
-            } else {
-                None
-            };
-            let data_off = pos
-                .checked_add(head_size)
-                .ok_or_else(|| LimitHit::corrupt("rar: header size overflow".to_string()))?;
-            // Stored method (0x30) and not a directory (flag 0xE0 dictionary bits).
-            let is_dir = (flags & 0xE0) == 0xE0;
-            // Window size bits from the dictionary flags (0..7) + 16.
-            let win_bits = (((flags & 0xE0) >> 5) as u32) + 16;
-            // LHD_SPLIT_BEFORE / LHD_SPLIT_AFTER. A member split across volumes
-            // has only part of its compressed data in this file; the rest is in
-            // a sibling `.partN.rar` that exav is not scanning. Reporting the
-            // real reason keeps a volume set from looking like a corrupt
-            // archive, and the member is still surfaced rather than skipped.
-            let split = flags & 0x03 != 0;
-            // Only the LZ branch below feeds the window.
-            let lz = !encrypted && unp_ver == 29 && (0x31..=0x35).contains(&method);
-            if !is_dir && (split || !lz) {
-                in_step = false;
-            }
-            if is_dir {
-                // skip directories
-            } else if encrypted && !split {
-                let dend = data_off
-                    .saturating_add(crate::bytes::to_usize(pack))
-                    .min(data.len());
-                let raw = &data[data_off.min(data.len())..dend];
-                let member = Rar4Member {
-                    method,
-                    unp_ver,
-                    unp,
-                    crc,
-                    solid: flags & 0x10 != 0,
-                    win_bits,
-                };
-                budget.count_entry()?;
-                match rar4_decrypt_member(raw, salt, &member, budget, &mut solid_dec, crypt)? {
-                    Some(bytes) => out.push(Entry {
-                        comp_size: pack,
-                        name,
-                        data: bytes,
-                        encrypted: true,
-                        ..Entry::default()
-                    }),
-                    None => {
-                        // A solid group cannot go on past a member it could
-                        // not read.
-                        solid_dec = None;
-                        out.push(Entry::unsupported(name, pack, true, "encrypted RAR member"));
-                    }
-                }
-            } else if method == 0x30 && (pack == unp || split) {
-                // Stored: what is in this volume is the file's own bytes. For a
-                // split member that is only part of the file, but part of a file
-                // is real content and scanning it beats reporting the whole
-                // member unreadable.
-                //
-                // A split member must ALSO be reported, though. The bytes handed
-                // over are a prefix, and an `Entry` with no `unsupported` reason
-                // reads as a complete member, so a stored member continuing
-                // into a sibling volume scanned as a clean OK, which is a silent
-                // truncation. Emit both: the readable prefix, and the reason the
-                // rest is missing.
-                if split {
-                    budget.count_entry()?;
-                    out.push(Entry::unsupported(
-                        name.clone(),
-                        pack,
-                        encrypted,
-                        "RAR member continues in another volume; only the part in \
-                         this volume was scanned",
-                    ));
-                }
-                push_stored(&mut out, budget, name, data, data_off, pack, encrypted)?;
-            } else if split {
-                budget.count_entry()?;
-                out.push(Entry::unsupported(
-                    name,
-                    pack,
-                    encrypted,
-                    "RAR member continues in another volume",
-                ));
-            } else if !encrypted && unp_ver == 29 && (0x31..=0x35).contains(&method) {
-                // RAR3 (unpack29) compressed LZ member: attempt decompression.
-                budget.count_entry()?;
-                let dend = data_off
-                    .saturating_add(crate::bytes::to_usize(pack))
-                    .min(data.len());
-                let packed = &data[data_off.min(data.len())..dend];
-                // LHD_SOLID. The window is sized once, from the first member of
-                // the group; a solid member's own dictionary flags describe the
-                // same shared window.
-                let solid = flags & 0x10 != 0;
-                // A member that is not solid starts afresh, on the window its
-                // own header asks for. Only a window over the limit fails.
-                if !solid || solid_dec.is_none() {
-                    solid_dec = rar3_unpack::Unpacker29::new(win_bits, budget).ok();
-                }
-                let stale = solid && !in_step;
-                let cut = data_off.saturating_add(crate::bytes::to_usize(pack)) > data.len();
-                let decoded = match solid_dec.as_mut() {
-                    Some(dec) => {
-                        dec.cut_by_archive_end(cut);
-                        let got = dec.member(packed, unp, solid, budget);
-                        let over = dec.over_limit().then_some(PPMD_OVER_LIMIT);
-                        settle(got, over, &name, budget)?
-                    }
-                    None => Err(WINDOW_OVER_LIMIT),
-                };
-                // A member that failed mid-group leaves the shared window out of
-                // step with the stream, so every later member would decode to
-                // garbage: those are reported (`stale`), not scanned as theirs.
-                if decoded.is_err() {
-                    solid_dec = None;
-                }
-                let crc_ok = decoded.as_ref().is_ok_and(|b| crc32_ieee(b) == crc);
-                in_step = decoded.is_ok() && (!stale || crc_ok);
-                match decoded {
-                    // A CRC mismatch after a full decode hides nothing: the
-                    // bytes are scanned, as a ZIP member's are, and reported
-                    // only when checksums are verified.
-                    Ok(bytes) if crc_ok || !(stale || budget.should_verify_checksums()) => {
-                        out.push(Entry {
-                            comp_size: pack,
-                            name,
-                            data: bytes,
-                            ..Entry::default()
-                        });
-                    }
-                    Ok(_) if stale => {
-                        out.push(Entry::unsupported(name, pack, false, RAR_STALE));
-                    }
-                    Ok(_) if cut => {
-                        out.push(Entry::unsupported(name, pack, false, RAR_CUT));
-                    }
-                    Ok(_) => {
-                        out.push(Entry::unsupported(
-                            name,
-                            pack,
-                            false,
-                            "RAR member did not match its recorded CRC after decoding",
-                        ));
-                    }
-                    Err(why) => {
-                        let mut e = Entry::unsupported(name, pack, false, why);
-                        e.reason_kind = kind_of(why);
-                        out.push(e);
-                    }
-                }
-            } else {
-                // Compressed with an older version or an unknown method, or
-                // encrypted, and not decoded: record metadata, flagged
-                // Unscannable so it isn't reported as clean.
-                let _ = crc;
-                budget.count_entry()?;
-                let mut e = Entry::unsupported(name, pack, encrypted, RAR_UNSUPPORTED);
-                e.reason_kind = kind_of(RAR_UNSUPPORTED);
-                out.push(e);
-            }
-            // The next block follows the member's data. With a 64-bit size
-            // (LHD_LARGE) that is more than ADD_SIZE, its low half.
-            let data_len = if large { pack } else { add_size };
-            pos = data_off.saturating_add(crate::bytes::to_usize(data_len));
-        } else {
-            pos = pos
-                .saturating_add(head_size)
-                .saturating_add(crate::bytes::to_usize(add_size));
-        }
-        if add_size == 0 && head_size == 0 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
 /// RAR4 names are raw bytes (optionally UTF-16-ish when the UNICODE flag is set;
 /// we keep the lossy UTF-8 of the leading raw bytes, which is enough for `.cdb`
 /// name matching and display).
@@ -672,349 +188,8 @@ fn read_name(data: &[u8], off: usize, len: usize) -> String {
 #[cfg(feature = "decrypt")]
 type KeyCache = Vec<([u8; 16], u8, Vec<u8>, rar5_crypt::Keys)>;
 #[cfg(not(feature = "decrypt"))]
-type KeyCache = ();
-
-fn extract_rar5(data: &[u8], start: usize, budget: &mut Budget) -> Result<Vec<Entry>, LimitHit> {
-    extract_rar5_keyed(data, start, budget, &mut KeyCache::default())
-}
-
-/// A RAR5 block header read from an archive held in memory, its offsets in the
-/// archive.
-struct Rar5Hdr {
-    hsize: u64,
-    /// Where the header content starts.
-    hdr: usize,
-    /// Where the block's data starts.
-    data_off: usize,
-    htype: u64,
-    hflags: u64,
-    /// Where the fields after the sizes start.
-    q: usize,
-    extra_size: u64,
-    data_size: u64,
-}
-
-/// The block header at `pos` of `data`, read as the walk from a source reads it.
-fn rar5_hdr_at(data: &[u8], pos: usize) -> Result<Rar5Hdr, HeadErr> {
-    let b = rar5_head(&data, pos)?;
-    Ok(Rar5Hdr {
-        hsize: b.hsize,
-        hdr: pos + b.hdr,
-        data_off: b.at + b.hdr + crate::bytes::to_usize(b.hsize),
-        htype: b.htype,
-        hflags: b.hflags,
-        q: pos + b.q,
-        extra_size: b.extra_size,
-        data_size: b.data_size,
-    })
-}
-
-#[cfg_attr(not(feature = "decrypt"), allow(unused_variables))]
-fn extract_rar5_keyed(
-    data: &[u8],
-    start: usize,
-    budget: &mut Budget,
-    keys: &mut KeyCache,
-) -> Result<Vec<Entry>, LimitHit> {
-    // Kept across members: a solid RAR5 group's files share one window, and a
-    // solid member's first block may declare no tables of its own.
-    let mut solid_dec: Option<rar5_unpack::Unpacker50> = None;
-    // Whether the window holds every member before this one.
-    let mut in_step = true;
-    let mut run = Rar5Run::default();
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos + 4 < data.len() {
-        let Rar5Hdr {
-            hsize,
-            hdr,
-            data_off,
-            htype,
-            hflags,
-            q,
-            extra_size,
-            data_size,
-        } = match rar5_hdr_at(data, pos) {
-            Ok(h) => h,
-            // Where the next block starts is not known: the rest of the
-            // archive is reported, not left as an archive of fewer members.
-            Err(HeadErr::Bad) => {
-                damaged_member(&mut out, budget)?;
-                break;
-            }
-            Err(HeadErr::Cut) => break,
-        };
-        if htype == 5 {
-            break; // end-of-archive
-        }
-        if htype == 4 {
-            // Every header after this one is encrypted. With a password that
-            // opens them, the archive is read again with them in the clear;
-            // without, it is one encrypted member, never an empty archive.
-            #[cfg(feature = "decrypt")]
-            if let Some((plain, whole)) = data
-                .get(q..data_off)
-                .and_then(|b| rar5_crypt::CryptRecord::parse(b, false))
-                .and_then(|rec| rar5_open_headers(data, start, data_off, &rec, budget, keys))
-            {
-                let mut opened = extract_rar5_keyed(&plain, start, budget, keys)?;
-                if !whole {
-                    damaged_member(&mut opened, budget)?;
-                }
-                return Ok(opened);
-            }
-            budget.count_entry()?;
-            out.push(Entry::unsupported(
-                "rar-encrypted-headers".to_string(),
-                data.len() as u64,
-                true,
-                "RAR archive with encrypted headers",
-            ));
-            break;
-        }
-        if htype == 2 {
-            // File header content continues at q.
-            if let Some(f) = rar5_file_fields(data, q, hdr, hsize, extra_size) {
-                let is_dir = f.file_flags & 0x01 != 0;
-                // Header flags 0x08 / 0x10: the member's data starts in the
-                // previous volume or continues into the next one.
-                let split = hflags & 0x18 != 0;
-                if is_dir {
-                    // skip
-                } else if split && f.method != 0 {
-                    in_step = false;
-                    budget.count_entry()?;
-                    out.push(Entry::unsupported(
-                        f.name,
-                        data_size,
-                        f.encrypted,
-                        "RAR member continues in another volume",
-                    ));
-                } else if let Some(target) = f.redirect.as_ref().and_then(|(kind, t)| {
-                    // A hard link (4) or a file copy (5) has no data: it is the
-                    // member it names, already in this archive.
-                    matches!(kind, 4 | 5).then_some(t)
-                }) {
-                    let copy = out
-                        .iter()
-                        .rev()
-                        .find(|e| e.unsupported.is_none() && same_member(&e.name, target))
-                        .map(|e| e.data.clone())
-                        .unwrap_or_default();
-                    budget.count_entry()?;
-                    if copy.len() as u64 > budget.reserve()? {
-                        return Err(LimitHit::new("rar: linked member exceeds budget".into()));
-                    }
-                    budget.commit(copy.len() as u64);
-                    out.push(Entry {
-                        name: f.name,
-                        data: copy,
-                        encrypted: f.encrypted,
-                        ..Entry::default()
-                    });
-                } else {
-                    let dataend = data_off.saturating_add(crate::bytes::to_usize(data_size));
-                    let raw = if data_off <= data.len() && dataend <= data.len() {
-                        &data[data_off..dataend]
-                    } else {
-                        &data[data_off.min(data.len())..]
-                    };
-                    // Encrypted data is decrypted first, when a password opens
-                    // it; the checksum may then be keyed to the password.
-                    let (plain, tweak) = if f.encrypted {
-                        match rar5_decrypt_member(data, &f, raw, budget, keys) {
-                            Some((p, t)) => (Some(p), t),
-                            None => (None, None),
-                        }
-                    } else {
-                        (None, None)
-                    };
-                    let crc_ok = |b: &[u8]| !f.has_crc || tweak_crc(tweak, crc32_ieee(b)) == f.crc;
-                    if f.encrypted && plain.is_none() {
-                        // A solid group cannot go on past a member it could
-                        // not read.
-                        solid_dec = None;
-                        in_step = false;
-                        budget.count_entry()?;
-                        out.push(Entry::unsupported(
-                            f.name,
-                            data_size,
-                            true,
-                            "encrypted RAR member",
-                        ));
-                    } else if f.method == 0 {
-                        // Stored. A split stored member is only a PREFIX of the
-                        // file, the rest in a sibling volume, so it is reported
-                        // as well as scanned: the partial bytes alone read as a
-                        // complete member, and a multi-volume archive as clean.
-                        in_step = false;
-                        if split {
-                            budget.count_entry()?;
-                            out.push(Entry::unsupported(
-                                f.name.clone(),
-                                data_size,
-                                f.encrypted,
-                                "RAR member continues in another volume; only the part in \
-                                 this volume was scanned",
-                            ));
-                        }
-                        match plain {
-                            // Decrypted: the data is padded to the cipher's
-                            // block, and the file is the first `unp_size` bytes.
-                            Some(mut p) => {
-                                p.truncate(f.unp_size.min(p.len() as u64) as usize);
-                                budget.count_entry()?;
-                                if p.len() as u64 > budget.reserve()? {
-                                    return Err(LimitHit::new(
-                                        "rar: stored member exceeds budget".into(),
-                                    ));
-                                }
-                                if split || crc_ok(&p) {
-                                    budget.commit(p.len() as u64);
-                                    out.push(Entry {
-                                        comp_size: data_size,
-                                        name: f.name,
-                                        data: p,
-                                        encrypted: true,
-                                        ..Entry::default()
-                                    });
-                                } else {
-                                    out.push(Entry::unsupported(
-                                        f.name,
-                                        data_size,
-                                        true,
-                                        "RAR member did not match its recorded CRC after \
-                                         decrypting",
-                                    ));
-                                }
-                            }
-                            None => push_stored(
-                                &mut out, budget, f.name, data, data_off, data_size, false,
-                            )?,
-                        }
-                    } else if !rar5_unpack::known_version(f.comp_info) {
-                        solid_dec = None;
-                        in_step = false;
-                        budget.count_entry()?;
-                        out.push(
-                            Entry::unsupported(f.name, data_size, f.encrypted, RAR5_VERSION)
-                                .of_kind(crate::tree::ReasonKind::Unsupported),
-                        );
-                    } else {
-                        self::decode_rar5_member(
-                            &mut out,
-                            budget,
-                            (&mut solid_dec, &mut in_step),
-                            (&f, run.output_at(&data, pos)),
-                            plain.as_deref().unwrap_or(raw),
-                            data_size,
-                            crc_ok,
-                        )?;
-                    }
-                }
-            } else {
-                // The fields do not parse: the member is not read, and its
-                // data is skipped with it.
-                budget.count_entry()?;
-                out.push(Entry::unsupported(
-                    "rar-entry".to_string(),
-                    data_size,
-                    false,
-                    RAR_DAMAGED_FILE,
-                ));
-            }
-        }
-        let Some(next) = data_off.checked_add(crate::bytes::to_usize(data_size)) else {
-            break;
-        };
-        if next <= pos {
-            break; // no progress: malformed
-        }
-        pos = next;
-    }
-    Ok(out)
-}
-
-/// Decode one compressed RAR5 member from `packed` and add it to `out`, or
-/// say why it could not be read. The pair after `budget` is the solid group's
-/// decoder and whether its window holds every member before this one; the
-/// next, the member and what a decoder started at it produces ([`Rar5Run`]).
-fn decode_rar5_member(
-    out: &mut Vec<Entry>,
-    budget: &mut Budget,
-    (solid_dec, in_step): (&mut Option<rar5_unpack::Unpacker50>, &mut bool),
-    (f, output): (&Rar5File, Option<u64>),
-    packed: &[u8],
-    data_size: u64,
-    crc_ok: impl Fn(&[u8]) -> bool,
-) -> Result<(), LimitHit> {
-    budget.count_entry()?;
-    // A member that is not solid starts afresh, on the window its own header
-    // asks for: reusing the first member's ran every later, larger member
-    // through a window too small for its distances.
-    if !f.solid || solid_dec.is_none() {
-        let window = rar5_unpack::window_for(f.comp_info, output);
-        let limit = budget.limits.max_buffer_bytes;
-        *solid_dec = (window <= limit)
-            .then(|| rar5_unpack::Unpacker50::with_window(window, f.comp_info, limit).ok())
-            .flatten();
-    }
-    let stale = f.solid && !*in_step;
-    let decoded = match solid_dec.as_mut() {
-        Some(dec) => {
-            let got = dec.member(packed, f.unp_size, f.solid, budget);
-            let over = dec.window_over_limit().then_some(WINDOW_OVER_LIMIT);
-            settle(got, over, &f.name, budget)?
-        }
-        None => Err(WINDOW_OVER_LIMIT),
-    };
-    // A member that failed mid-group leaves the shared window out of step with
-    // the stream, so every later member would decode to garbage: those are
-    // reported (`stale`), not scanned as theirs.
-    if decoded.is_err() {
-        *solid_dec = None;
-    }
-    let matches = decoded.as_deref().is_ok_and(&crc_ok);
-    *in_step = decoded.is_ok() && (!stale || matches);
-    // For an encrypted member the CRC is what confirms the password (RAR5's
-    // own check value is optional), so a mismatch there is always reported.
-    let checked = stale || f.encrypted || budget.should_verify_checksums();
-    let name = f.name.clone();
-    out.push(match decoded {
-        // A CRC mismatch after a full decode hides nothing: the bytes are
-        // scanned, as a ZIP member's are, and reported only when checksums
-        // are verified.
-        Ok(bytes) if matches || !checked => Entry {
-            comp_size: data_size,
-            name,
-            data: bytes,
-            encrypted: f.encrypted,
-            ..Entry::default()
-        },
-        Ok(_) if stale => Entry::unsupported(name, data_size, f.encrypted, RAR_STALE),
-        // The archive ends inside the member.
-        Ok(_) if (packed.len() as u64) < data_size => {
-            Entry::unsupported(name, data_size, f.encrypted, RAR_CUT)
-        }
-        Ok(_) => Entry::unsupported(
-            name,
-            data_size,
-            f.encrypted,
-            "RAR member did not match its recorded CRC after decoding",
-        ),
-        Err(why) => {
-            let mut e = Entry::unsupported(name, data_size, f.encrypted, why);
-            e.reason_kind = kind_of(why);
-            e
-        }
-    });
-    Ok(())
-}
-
-/// Whether two member paths name the same file, whichever separator each uses.
-fn same_member(a: &str, b: &str) -> bool {
-    a.split(['/', '\\']).eq(b.split(['/', '\\']))
-}
+#[derive(Default)]
+struct KeyCache {}
 
 /// A CRC-32 as a member stores it: keyed to the password when `key` is given.
 fn tweak_crc(key: Option<[u8; 32]>, crc: u32) -> u32 {
@@ -1024,99 +199,6 @@ fn tweak_crc(key: Option<[u8; 32]>, crc: u32) -> u32 {
     }
     let _ = key;
     crc
-}
-
-/// The decrypted data of an encrypted member, and the key its checksum is
-/// keyed to if it is, when a candidate password opens it.
-#[cfg(feature = "decrypt")]
-fn rar5_decrypt_member(
-    data: &[u8],
-    f: &Rar5File,
-    raw: &[u8],
-    budget: &Budget,
-    keys: &mut KeyCache,
-) -> Option<(Vec<u8>, Option<[u8; 32]>)> {
-    let rec = rar5_crypt::CryptRecord::parse(data.get(f.crypt.clone()?)?, true)?;
-    if raw.len() as u64 > budget.limits.max_buffer_bytes {
-        return None;
-    }
-    let k = rar5_crypt::find_keys(&rec, &budget.passwords, keys, &budget.kdf_rounds)?;
-    let mut buf = raw.to_vec();
-    rar5_crypt::decrypt(&k.key, &rec.iv, &mut buf);
-    Some((buf, rec.tweaked.then_some(k.hash_key)))
-}
-
-#[cfg(not(feature = "decrypt"))]
-fn rar5_decrypt_member(
-    _: &[u8],
-    _: &Rar5File,
-    _: &[u8],
-    _: &Budget,
-    _: &mut KeyCache,
-) -> Option<(Vec<u8>, Option<[u8; 32]>)> {
-    None
-}
-
-/// The archive from `start` with the headers after an archive encryption
-/// header decrypted, when a candidate password opens them: each is a 16-byte
-/// IV, then the header encrypted to a multiple of 16 bytes, then its data as
-/// is. `None` when no password opens them. The flag says whether every header
-/// read as one, to the end header or the end of the archive: with a key that
-/// opens the first headers and not the rest, it is `false`.
-#[cfg(feature = "decrypt")]
-fn rar5_open_headers(
-    data: &[u8],
-    start: usize,
-    mut p: usize,
-    rec: &rar5_crypt::CryptRecord,
-    budget: &Budget,
-    keys: &mut KeyCache,
-) -> Option<(Vec<u8>, bool)> {
-    let k = rar5_crypt::find_keys(rec, &budget.passwords, keys, &budget.kdf_rounds)?;
-    let mut plain = data.get(..start)?.to_vec();
-    let mut headers = 0;
-    while p < data.len() {
-        let iv: [u8; 16] = crate::bytes::at(data, p, 16)?.try_into().ok()?;
-        let mut first = data.get(p + 16..p + 32)?.to_vec();
-        rar5_crypt::decrypt(&k.key, &iv, &mut first);
-        let (hsize, n) = vint(&first, 4)?;
-        let total = 4usize
-            .checked_add(n)?
-            .checked_add(usize::try_from(hsize).ok()?)?;
-        let padded = total.checked_add(15)? / 16 * 16;
-        let mut h = data.get(p + 16..(p + 16).checked_add(padded)?)?.to_vec();
-        rar5_crypt::decrypt(&k.key, &iv, &mut h);
-        h.truncate(total);
-        // The header's type, flags, and data size, as the walk reads them.
-        let body = 4 + n;
-        let (htype, a) = vint(&h, body)?;
-        let (hflags, b) = vint(&h, body + a)?;
-        let mut q = body + a + b;
-        if hflags & 0x01 != 0 {
-            q += vint(&h, q)?.1;
-        }
-        let data_size = if hflags & 0x02 != 0 {
-            vint(&h, q)?.0
-        } else {
-            0
-        };
-        // A wrong key reads as a header of no known type.
-        if !(1..=5).contains(&htype) {
-            return (headers > 0).then_some((plain, false));
-        }
-        headers += 1;
-        plain.extend_from_slice(&h);
-        let d = p + 16 + padded;
-        let end = d
-            .checked_add(usize::try_from(data_size).ok()?)?
-            .min(data.len());
-        plain.extend_from_slice(data.get(d..end)?);
-        if htype == 5 {
-            break;
-        }
-        p = end;
-    }
-    Some((plain, true))
 }
 
 /// Parsed RAR5 file-header fields needed for extraction.
@@ -1262,10 +344,10 @@ fn rar5_extra(data: &[u8], end: usize, extra_size: u64) -> Rar5Extra {
 // The archive is read where it lies: each header through a window of the
 // source, each member's packed bytes through a reader over its range, and a
 // compressed member decoded as the visitor reads it, so what is held is the
-// LZ window and a bounded stretch of input. The branches are those of
-// `extract_rar4_keyed` and `extract_rar5_keyed`, which stay as the reader of
-// what this path hands to the whole-archive one: encrypted headers, encrypted
-// members and RAR5 links, when the archive fits the buffer limit.
+// LZ window and a bounded stretch of input. Encrypted headers and members
+// are decrypted as they are read, and a RAR5 link is read again from the
+// member it names, so none of them needs the archive held. This is the only
+// reader: every RAR scan and extraction goes through [`walk`].
 
 /// CRC-32 (IEEE) computed as the bytes go by.
 struct Crc32(u32);
@@ -1334,6 +416,29 @@ impl LzStream for rar5_unpack::Unpacker50 {
     }
 }
 
+/// A stored member under a password as the decoder of one: the first `left`
+/// bytes its source gives, which is its data without the cipher's padding.
+struct Stored {
+    left: u64,
+}
+
+impl LzStream for Stored {
+    fn read_member(&mut self, buf: &mut [u8], src: &mut dyn Read) -> Result<usize, LimitHit> {
+        let want = buf.len().min(crate::bytes::to_usize(self.left));
+        if want == 0 {
+            return Ok(0);
+        }
+        let n = src
+            .read(&mut buf[..want])
+            .map_err(|e| LimitHit::corrupt(format!("rar: {e}")))?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+    fn limit_reason(&self) -> &'static str {
+        RAR_OVER_LIMIT
+    }
+}
+
 /// A compressed member as the visitor reads it. At its end the CRC the
 /// archive records is checked: a mismatch is a checksum error, or, for a
 /// solid member decoded without one before it, an error that says its bytes
@@ -1350,11 +455,26 @@ struct LzMember<'d, 's> {
     /// The decode ran to the member's end without an error.
     decoded: bool,
     crc_ok: bool,
+    /// Why the member decoded to its end and failed its CRC.
+    mismatch: Option<&'static str>,
     /// Bytes given so far.
     given: u64,
     /// A limit stopped the decode part way ([`LzStream::limit_reason`]).
     limited: bool,
+    /// The member is under a password, which its checksum is what confirms.
+    locked: Option<Locked>,
 }
+
+/// A member under a password.
+#[derive(Clone, Copy, Default)]
+struct Locked {
+    /// The key its CRC is keyed to, when it is (RAR5).
+    tweak: Option<[u8; 32]>,
+}
+
+/// Why a member under a password does not match its CRC: a wrong password
+/// decodes to bytes that are not the member's.
+const RAR_WRONG_KEY: &str = "RAR member did not match its recorded CRC after decrypting";
 
 impl<'d, 's> LzMember<'d, 's> {
     fn new(
@@ -1362,6 +482,7 @@ impl<'d, 's> LzMember<'d, 's> {
         src: &'s mut dyn Read,
         (want, cut): (Option<u32>, bool),
         stale: bool,
+        locked: Option<Locked>,
     ) -> Self {
         LzMember {
             dec,
@@ -1373,8 +494,10 @@ impl<'d, 's> LzMember<'d, 's> {
             ended: false,
             decoded: false,
             crc_ok: false,
+            mismatch: None,
             given: 0,
             limited: false,
+            locked,
         }
     }
 
@@ -1402,17 +525,27 @@ impl Read for LzMember<'_, '_> {
             Ok(0) => {
                 self.ended = true;
                 self.decoded = true;
-                self.crc_ok = self.want.is_none_or(|c| c == self.crc.0);
+                let got = tweak_crc(self.locked.and_then(|l| l.tweak), self.crc.0);
+                self.crc_ok = self.want.is_none_or(|c| c == got);
                 if self.crc_ok {
                     Ok(0)
                 } else if self.stale {
+                    self.mismatch = Some(RAR_STALE);
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         RAR_STALE,
                     ))
                 } else if self.cut {
+                    self.mismatch = Some(RAR_CUT);
                     Err(crate::checksum_cut("RAR CRC-32"))
+                } else if self.locked.is_some() {
+                    self.mismatch = Some(RAR_WRONG_KEY);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        RAR_WRONG_KEY,
+                    ))
                 } else {
+                    self.mismatch = Some(RAR_CRC_MISMATCH);
                     Err(crate::checksum_mismatch("RAR CRC-32"))
                 }
             }
@@ -1437,52 +570,6 @@ impl Read for LzMember<'_, '_> {
     }
 }
 
-/// What a header pass finds that only the whole-archive path reads.
-fn rar_needs_whole(src: &dyn ByteSource, rar5: bool) -> bool {
-    let len = src.len();
-    if rar5 {
-        let mut pos = RAR5_MAGIC.len();
-        while pos + 4 < len {
-            let Ok(b) = rar5_head(src, pos) else { break };
-            if b.htype == 4 {
-                return true;
-            }
-            if b.htype == 2
-                && let Some(f) = rar5_file_fields(&b.bytes, b.q, b.hdr, b.hsize, b.extra_size)
-                && (f.encrypted || f.redirect.as_ref().is_some_and(|r| matches!(r.0, 4 | 5)))
-            {
-                return true;
-            }
-            if b.htype == 5 || b.next <= pos {
-                break;
-            }
-            pos = b.next;
-        }
-    } else {
-        let mut pos = RAR4_MAGIC.len();
-        while pos.saturating_add(7) <= len {
-            let w = src.window(pos, 7);
-            let (Some(flags), Some(head_size)) = (u16le(&w, 3), u16le(&w, 5)) else {
-                break;
-            };
-            let (htype, head_size) = (w[2], usize::from(head_size));
-            if head_size < 7 || htype == 0x7B {
-                break;
-            }
-            if (htype == 0x73 && flags & 0x0080 != 0) || (htype == 0x74 && flags & 0x04 != 0) {
-                return true;
-            }
-            let add = if flags & 0x8000 != 0 {
-                u32le(&src.window(pos + 7, 4), 0).unwrap_or(0) as usize
-            } else {
-                0
-            };
-            pos = pos.saturating_add(head_size).saturating_add(add);
-        }
-    }
-    false
-}
-
 /// Walk a RAR archive from its source, its compressed members decoded as
 /// they are read (see the section's head).
 pub(crate) fn walk(
@@ -1495,14 +582,44 @@ pub(crate) fn walk(
     if !rar5 && !head.starts_with(RAR4_MAGIC) {
         return Ok(None);
     }
-    if src.len() as u64 <= budget.limits.max_buffer_bytes && rar_needs_whole(src, rar5) {
-        return crate::stream::whole(crate::Format::Rar, src, budget, visit);
-    }
     if rar5 {
         stream_rar5(src, budget, visit)
     } else {
         stream_rar4(src, budget, visit)
     }
+}
+
+/// Where the RAR archive that `src` starts with ends, counted from its start:
+/// after its end-of-archive block. `None` when it has none, or its headers are
+/// encrypted or do not parse: the end is not known.
+pub(crate) fn archive_len(src: &dyn ByteSource) -> Option<u64> {
+    let head = src.window(0, RAR5_MAGIC.len());
+    let len = src.len();
+    if head.starts_with(RAR5_MAGIC) {
+        let mut pos = RAR5_MAGIC.len();
+        while pos.saturating_add(4) < len {
+            let b = rar5_head_in(src, pos, None).ok()?;
+            match b.htype {
+                5 => return Some(b.next as u64),
+                // Encrypted headers: nothing after this one reads.
+                4 => return None,
+                _ => pos = b.next,
+            }
+        }
+    } else if head.starts_with(RAR4_MAGIC) {
+        let mut pos = RAR4_MAGIC.len();
+        while pos.saturating_add(7) <= len {
+            let b = rar4_head(src, pos).ok()?;
+            let next = b.data_at.saturating_add(crate::bytes::to_usize(b.add_size));
+            match b.htype {
+                0x7B => return Some(next as u64),
+                // The main header: the blocks after it are encrypted.
+                0x73 if b.flags & 0x0080 != 0 => return None,
+                _ => pos = next,
+            }
+        }
+    }
+    None
 }
 
 /// A member reported with no content.
@@ -1527,8 +644,7 @@ fn report(
 }
 
 /// A stored member streamed from `[off, off + pack)`. The archive can end
-/// inside it, as the whole-archive path allows: the bytes present are the
-/// member and the rest is absent.
+/// inside it: the bytes present are the member and the rest is absent.
 fn stream_stored_member(
     src: &dyn ByteSource,
     budget: &mut Budget,
@@ -1564,10 +680,11 @@ const PPMD_OVER_LIMIT: &str =
 /// `(decoded, crc_ok)`: whether it decoded to its end, and matched its CRC.
 ///
 /// A stale member (solid, after one that was not decoded) is decoded first
-/// and handed over only if its CRC says the bytes are its own, as the
-/// whole-archive path does; it is held for that under the buffer limit, and
-/// reported when larger. `undecoded` is the reason for one that fails. `want`
-/// is the CRC, and whether the archive ends inside the member.
+/// and handed over only if its CRC says the bytes are its own; it is held
+/// for that under the buffer limit, and reported when larger. So is every
+/// member when checksums are verified. `undecoded` is the reason for one
+/// that fails. `want` is the CRC, and whether the archive ends inside the
+/// member; `locked` says it is read under a password.
 #[allow(clippy::too_many_arguments)]
 fn stream_lz_member(
     budget: &mut Budget,
@@ -1577,18 +694,19 @@ fn stream_lz_member(
     pack: u64,
     unp: u64,
     want: (Option<u32>, bool),
-    stale: bool,
-    packed: &mut crate::source::Reader<'_>,
+    (stale, locked): (bool, Option<Locked>),
+    packed: &mut dyn Read,
     undecoded: &'static str,
 ) -> Result<(Option<()>, bool, bool), LimitHit> {
     let mut meta = crate::stream::MemberMeta {
         name,
         comp_size: pack,
         size: Some(unp),
+        encrypted: locked.is_some(),
         ..Default::default()
     };
-    let mut m = LzMember::new(dec, packed, want, stale);
-    if stale {
+    let mut m = LzMember::new(dec, packed, want, stale, locked);
+    if stale || budget.should_verify_checksums() {
         // What is decoded and not handed over is charged to the scan, as the
         // rest of a member the visitor left is.
         let cap = budget.reserve()?.min(budget.remaining_scan());
@@ -1610,10 +728,10 @@ fn stream_lz_member(
             meta.size = None;
             let why = if m.limited {
                 m.dec.limit_reason()
-            } else if decoded || !fits {
-                RAR_STALE
+            } else if !fits {
+                if stale { RAR_STALE } else { RAR_OVER_LIMIT }
             } else {
-                undecoded
+                m.mismatch.unwrap_or(undecoded)
             };
             meta.unsupported = Some(why);
             meta.reason_kind = kind_of(why);
@@ -1646,43 +764,62 @@ fn stream_rar4(
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let len = src.len();
+    let mark = kdf_mark(budget);
     let mut pos = RAR4_MAGIC.len();
     let mut dec: Option<rar3_unpack::Unpacker29> = None;
     let mut in_step = true;
+    let mut crypt = Rar4Crypt::default();
+    // The blocks after the main header are encrypted, and whether one has
+    // been read.
+    let (mut sealed, mut sealed_read) = (false, false);
+    // Where the first header that fails its CRC-16 is.
+    let mut crc_failed: Option<usize> = None;
     while pos.saturating_add(7) <= len {
-        let w = src.window(pos, 7);
-        let (Some(flags), Some(head_size)) = (u16le(&w, 3), u16le(&w, 5)) else {
-            break;
+        let head = if sealed {
+            rar4_head_crypt(src, pos, budget, &mut crypt)
+        } else {
+            rar4_head(src, pos)
         };
-        let (htype, head_size) = (w[2], usize::from(head_size));
-        if head_size < 7 {
+        let head = match head {
+            Ok(h) => h,
             // Where the next block starts is not known: the rest of the
             // archive is reported, not left as an archive of fewer members.
-            return Err(damaged(pos));
-        }
-        let add_size = if flags & 0x8000 != 0 {
-            u32le(&src.window(pos + 7, 4), 0).unwrap_or(0) as u64
-        } else {
-            0
+            Err(Head4Err::Damaged) => return Err(damaged(pos)),
+            // Headers no password opens: one encrypted member, never an empty
+            // archive.
+            Err(Head4Err::Locked) => return report_sealed(src, budget, visit, mark),
+            Err(Head4Err::Cut) => break,
         };
-        if htype == 0x73 && flags & 0x0080 != 0 {
-            // Encrypted headers in an archive over the buffer limit: the
-            // whole-archive path refuses it by its size.
-            return crate::stream::whole(crate::Format::Rar, src, budget, visit);
+        if crc_failed.is_none() && !head.crc_ok() {
+            crc_failed = Some(pos);
+        }
+        let Rar4Head {
+            h,
+            flags,
+            htype,
+            add_size,
+            data_at: data_off,
+            ..
+        } = head;
+        sealed_read |= sealed;
+        if htype == 0x73 && flags & 0x0080 != 0 && !sealed {
+            // Every block after this one is encrypted: read as they come
+            // under a password that opens them.
+            if cfg!(feature = "decrypt") {
+                sealed = true;
+                pos = data_off;
+                continue;
+            }
+            return report_sealed(src, budget, visit, mark);
         }
         if htype == 0x7B {
             break;
         }
         if htype != 0x74 {
-            pos = pos
-                .saturating_add(head_size)
-                .saturating_add(crate::bytes::to_usize(add_size));
+            pos = data_off.saturating_add(crate::bytes::to_usize(add_size));
             continue;
         }
-        // The header and what the field offsets reach past it, as the
-        // whole-archive path reads them.
-        let name_size = usize::from(u16le(&src.window(pos + 26, 2), 0).unwrap_or(0));
-        let h = src.window(pos, head_size.max(41 + name_size + 8));
+        let name_size = usize::from(u16le(&h, 26).unwrap_or(0));
         let b = 7;
         let pack = u32le(&h, b).unwrap_or(0) as u64;
         let unp = u32le(&h, b + 4).unwrap_or(0) as u64;
@@ -1700,22 +837,72 @@ fn stream_rar4(
         };
         let name = read_name(&h, p, name_size);
         let encrypted = flags & 0x04 != 0;
-        let data_off = pos
-            .checked_add(head_size)
-            .ok_or_else(|| LimitHit::corrupt("rar: header size overflow".to_string()))?;
+        // LHD_SALT: the salt of an encrypted member, after its name.
+        let salt: Option<[u8; 8]> = (flags & 0x400 != 0)
+            .then(|| h.get(p + name_size..)?.get(..8)?.try_into().ok())
+            .flatten();
         let is_dir = (flags & 0xE0) == 0xE0;
         let win_bits = (((flags & 0xE0) >> 5) as u32) + 16;
         let split = flags & 0x03 != 0;
-        let lz = !encrypted && unp_ver == 29 && (0x31..=0x35).contains(&method);
+        let solid = flags & 0x10 != 0;
+        let end = data_off.saturating_add(crate::bytes::to_usize(pack));
+        // The keys of an encrypted member, when a password opens it: the
+        // format has no password check, so one is right when the member
+        // decodes to its checksum.
+        let tried = kdf_mark(budget);
+        let keys = if encrypted && !split && !is_dir {
+            let member = Rar4Member {
+                method,
+                unp_ver,
+                unp,
+                crc,
+                solid,
+                win_bits,
+            };
+            rar4_unlock(
+                src,
+                budget,
+                &mut crypt,
+                (&member, salt),
+                (data_off, end),
+                dec.is_some(),
+            )?
+        } else {
+            None
+        };
+        let locked = keys.is_some().then(Locked::default);
+        let lz =
+            unp_ver == 29 && (0x31..=0x35).contains(&method) && (!encrypted || locked.is_some());
         if !is_dir && (split || !lz) {
             in_step = false;
         }
         let r = if is_dir {
             None
-        } else if encrypted && !split {
-            // Over the buffer limit, so not tried with a password.
+        } else if encrypted && !split && keys.is_none() {
+            // No password opens it.
             dec = None;
-            report(budget, visit, name, pack, true, "encrypted RAR member")?
+            let why = locked_why(budget, tried);
+            report(budget, visit, name, pack, true, why)?
+        } else if method == 0x30 && locked.is_some() {
+            // Stored under a password: the data is padded to the cipher's
+            // block, and the file is its first `unp` bytes.
+            budget.count_entry()?;
+            let mut raw = crate::source::Reader::range(src, data_off, end);
+            let mut packed = rar4_packed(&mut raw, keys.as_ref());
+            let mut stored = Stored { left: unp };
+            let (out, ..) = stream_lz_member(
+                budget,
+                visit,
+                &mut stored,
+                name,
+                pack,
+                unp,
+                (Some(crc), end > len),
+                (false, locked),
+                &mut *packed,
+                RAR_UNDECODED,
+            )?;
+            out
         } else if method == 0x30 && (pack == unp || split) {
             if split
                 && let Some(t) = report(
@@ -1731,7 +918,8 @@ fn stream_rar4(
                 return Ok(Some(t));
             }
             if encrypted {
-                report(budget, visit, name, pack, true, "encrypted RAR member")?
+                let why = locked_why(budget, tried);
+                report(budget, visit, name, pack, true, why)?
             } else {
                 stream_stored_member(src, budget, visit, name, data_off, pack)?
             }
@@ -1746,7 +934,6 @@ fn stream_rar4(
             )?
         } else if lz {
             budget.count_entry()?;
-            let solid = flags & 0x10 != 0;
             let mut why = RAR_UNDECODED;
             if !solid || dec.is_none() {
                 let window = (1u64 << win_bits.min(30)).max(0x40000);
@@ -1758,11 +945,11 @@ fn stream_rar4(
                 };
             }
             let stale = solid && !in_step;
-            let end = data_off.saturating_add(crate::bytes::to_usize(pack));
-            let mut packed = crate::source::Reader::range(src, data_off, end);
+            let mut raw = crate::source::Reader::range(src, data_off, end);
+            let mut packed = rar4_packed(&mut raw, keys.as_ref());
             let started = dec.as_mut().is_some_and(|d| {
                 d.cut_by_archive_end(end > len);
-                d.start_member(unp, solid, &mut packed).is_ok()
+                d.start_member(unp, solid, &mut *packed).is_ok()
             });
             if !started && dec.as_ref().is_some_and(|d| d.over_limit()) {
                 why = PPMD_OVER_LIMIT;
@@ -1777,8 +964,8 @@ fn stream_rar4(
                         pack,
                         unp,
                         (Some(crc), end > len),
-                        stale,
-                        &mut packed,
+                        (stale, locked),
+                        &mut *packed,
                         RAR_UNDECODED,
                     )?;
                     if !decoded {
@@ -1793,6 +980,7 @@ fn stream_rar4(
                     let meta = crate::stream::MemberMeta {
                         name,
                         comp_size: pack,
+                        encrypted,
                         unsupported: Some(why),
                         reason_kind: kind_of(why),
                         ..Default::default()
@@ -1811,7 +999,271 @@ fn stream_rar4(
         let data_len = if flags & 0x100 != 0 { pack } else { add_size };
         pos = data_off.saturating_add(crate::bytes::to_usize(data_len));
     }
+    // Nothing after the main header that a password opened.
+    if sealed && !sealed_read {
+        return report_sealed(src, budget, visit, mark);
+    }
+    crc_failed.map_or(Ok(None), |at| Err(bad_header_crc(at, 16)))
+}
+
+/// A RAR4 block header as the walk reads it.
+struct Rar4Head<'a> {
+    /// The block's bytes from its start: the header, and for a file header
+    /// what its field offsets reach past it.
+    h: std::borrow::Cow<'a, [u8]>,
+    flags: u16,
+    htype: u8,
+    /// The header's size, `HEAD_SIZE`.
+    size: usize,
+    /// The data that follows the header, `ADD_SIZE`.
+    add_size: u64,
+    /// Where it starts, in the archive.
+    data_at: usize,
+}
+
+impl Rar4Head<'_> {
+    /// Whether the header matches the CRC-16 that opens it, the low half of
+    /// the CRC-32 of the rest of it. A header the archive ends inside has
+    /// nothing to check.
+    fn crc_ok(&self) -> bool {
+        let Some(head) = self.h.get(..self.size) else {
+            return true;
+        };
+        (crc32_ieee(&head[2..]) & 0xffff) as u16 == u16::from_le_bytes([head[0], head[1]])
+    }
+}
+
+/// Why a RAR4 block header could not be read.
+enum Head4Err {
+    /// The archive ends inside it.
+    Cut,
+    /// It does not parse, with bytes after it.
+    Damaged,
+    /// Encrypted, and no password opens it.
+    Locked,
+}
+
+fn rar4_head(src: &dyn ByteSource, pos: usize) -> Result<Rar4Head<'_>, Head4Err> {
+    let w = src.window(pos, 7);
+    let (Some(flags), Some(head_size)) = (u16le(&w, 3), u16le(&w, 5)) else {
+        return Err(Head4Err::Cut);
+    };
+    let (htype, head_size) = (w[2], usize::from(head_size));
+    if head_size < 7 {
+        return Err(Head4Err::Damaged);
+    }
+    let data_at = pos.checked_add(head_size).ok_or(Head4Err::Damaged)?;
+    let want = if htype == 0x74 {
+        let name_size = usize::from(u16le(&src.window(pos + 26, 2), 0).unwrap_or(0));
+        head_size.max(41 + name_size + 8)
+    } else {
+        head_size.max(11)
+    };
+    let h = src.window(pos, want);
+    let add_size = if flags & 0x8000 != 0 {
+        u64::from(u32le(&h, 7).unwrap_or(0))
+    } else {
+        0
+    };
+    Ok(Rar4Head {
+        h,
+        flags,
+        htype,
+        size: head_size,
+        add_size,
+        data_at,
+    })
+}
+
+/// [`rar4_head`] for the blocks after the main header of an archive that
+/// encrypts them (`rar -hp`): each is an 8-byte salt, then the block's header
+/// encrypted to a multiple of 16 bytes, then its data as is. A header's own
+/// CRC tells a right password from a wrong one.
+#[cfg(feature = "decrypt")]
+fn rar4_head_crypt<'a>(
+    src: &'a dyn ByteSource,
+    pos: usize,
+    budget: &Budget,
+    crypt: &mut Rar4Crypt,
+) -> Result<Rar4Head<'a>, Head4Err> {
+    let w = src.window(pos, 24);
+    let Some(salt) = w.get(..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) else {
+        return Err(Head4Err::Cut);
+    };
+    let Some(first) = w.get(8..24) else {
+        return Err(Head4Err::Cut);
+    };
+    // After the first block a password is known, and it alone is tried.
+    let known = crypt.password.is_some();
+    let tries = match &crypt.password {
+        Some(p) => vec![p.clone()],
+        None => rar3_crypt::candidates(&budget.passwords),
+    };
+    for pw in tries {
+        let Some(keys) = crypt.keys.get(&pw, &salt, &budget.kdf) else {
+            break;
+        };
+        let mut head = [0u8; 16];
+        head.copy_from_slice(first);
+        crypt::Cipher::rar3(&keys.key, &keys.iv).decrypt(&mut head);
+        let head_size = usize::from(u16::from_le_bytes([head[5], head[6]]));
+        if head_size < 7 {
+            continue;
+        }
+        // A size that runs past the archive does not say it is cut: with no
+        // checksum to read yet, it is as likely the garbage of a key that
+        // does not fit, so it is not a header.
+        let padded = head_size.div_ceil(16) * 16;
+        let enc = src.window(pos + 8, padded);
+        if enc.len() < padded {
+            continue;
+        }
+        let mut h = enc.into_owned();
+        crypt::Cipher::rar3(&keys.key, &keys.iv).decrypt(&mut h);
+        h.truncate(head_size);
+        if (crc32_ieee(&h[2..]) & 0xffff) as u16 != u16::from_le_bytes([h[0], h[1]]) {
+            continue;
+        }
+        crypt.password = Some(pw);
+        let flags = u16::from_le_bytes([h[3], h[4]]);
+        let add_size = if flags & 0x8000 != 0 {
+            u64::from(u32le(&h, 7).unwrap_or(0))
+        } else {
+            0
+        };
+        return Ok(Rar4Head {
+            htype: h[2],
+            h: std::borrow::Cow::Owned(h),
+            flags,
+            size: head_size,
+            add_size,
+            data_at: pos.checked_add(8 + padded).ok_or(Head4Err::Damaged)?,
+        });
+    }
+    Err(if known {
+        Head4Err::Damaged
+    } else {
+        Head4Err::Locked
+    })
+}
+
+#[cfg(not(feature = "decrypt"))]
+fn rar4_head_crypt<'a>(
+    _: &'a dyn ByteSource,
+    _: usize,
+    _: &Budget,
+    _: &mut Rar4Crypt,
+) -> Result<Rar4Head<'a>, Head4Err> {
+    Err(Head4Err::Locked)
+}
+
+/// The keys of an encrypted RAR4 member, when a candidate password opens it:
+/// the one that opened the archive's headers or an earlier member, or else
+/// the first of the candidates under which the member, decoded and dropped,
+/// matches its checksum. The member, `(method, solid..)`, is the one whose
+/// packed data is `[data_off, end)`. A solid member that continues a decoder
+/// in step is not tried: decoding it to see would break the group.
+#[cfg(feature = "decrypt")]
+fn rar4_unlock(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    crypt: &mut Rar4Crypt,
+    (m, salt): (&Rar4Member, Option<[u8; 8]>),
+    (data_off, end): (usize, usize),
+    in_group: bool,
+) -> Result<Option<rar3_crypt::Keys>, LimitHit> {
+    let lz = m.unp_ver == 29 && (0x31..=0x35).contains(&m.method);
+    let Some(salt) = salt.filter(|_| lz || m.method == 0x30) else {
+        return Ok(None);
+    };
+    if let Some(pw) = crypt.password.clone() {
+        return Ok(crypt.keys.get(&pw, &salt, &budget.kdf));
+    }
+    if m.solid && in_group {
+        return Ok(None);
+    }
+    for pw in rar3_crypt::candidates(&budget.passwords) {
+        let Some(keys) = crypt.keys.get(&pw, &salt, &budget.kdf) else {
+            break;
+        };
+        if rar4_trial(src, budget, &keys, m, (data_off, end), lz)? {
+            crypt.password = Some(pw);
+            return Ok(Some(keys));
+        }
+    }
     Ok(None)
+}
+
+#[cfg(not(feature = "decrypt"))]
+fn rar4_unlock(
+    _: &dyn ByteSource,
+    _: &mut Budget,
+    _: &mut Rar4Crypt,
+    _: (&Rar4Member, Option<[u8; 8]>),
+    _: (usize, usize),
+    _: bool,
+) -> Result<Option<Keys4>, LimitHit> {
+    Ok(None)
+}
+
+/// Whether a member decrypted under `keys` decodes to its checksum, its bytes
+/// dropped. What it decodes is charged to the scan, as decoding it is.
+#[cfg(feature = "decrypt")]
+fn rar4_trial(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    keys: &rar3_crypt::Keys,
+    m: &Rar4Member,
+    (data_off, end): (usize, usize),
+    lz: bool,
+) -> Result<bool, LimitHit> {
+    let len = src.len();
+    let mut raw = crate::source::Reader::range(src, data_off, end);
+    let mut packed = crypt::Decrypting::new(&mut raw, crypt::Cipher::rar3(&keys.key, &keys.iv));
+    let mut lz_dec;
+    let mut stored;
+    let dec: &mut dyn LzStream = if lz {
+        let Ok(mut d) = rar3_unpack::Unpacker29::new(m.win_bits, budget) else {
+            return Ok(false);
+        };
+        d.cut_by_archive_end(end > len);
+        if d.start_member(m.unp, m.solid, &mut packed).is_err() {
+            return Ok(false);
+        }
+        lz_dec = d;
+        &mut lz_dec
+    } else {
+        stored = Stored { left: m.unp };
+        &mut stored
+    };
+    let mut member = LzMember::new(
+        dec,
+        &mut packed,
+        (Some(m.crc), end > len),
+        false,
+        Some(Locked::default()),
+    );
+    member.finish(budget)?;
+    Ok(member.decoded && member.crc_ok)
+}
+
+/// What opens an encrypted RAR4 member.
+#[cfg(feature = "decrypt")]
+type Keys4 = rar3_crypt::Keys;
+#[cfg(not(feature = "decrypt"))]
+type Keys4 = std::convert::Infallible;
+
+/// A member's packed bytes from `raw`, decrypted when it has keys.
+fn rar4_packed<'a>(raw: &'a mut dyn Read, keys: Option<&Keys4>) -> Box<dyn Read + 'a> {
+    #[cfg(feature = "decrypt")]
+    if let Some(k) = keys {
+        return Box::new(crypt::Decrypting::new(
+            raw,
+            crypt::Cipher::rar3(&k.key, &k.iv),
+        ));
+    }
+    let _ = keys;
+    Box::new(raw)
 }
 
 /// A RAR5 block's header read from the source: its bytes from the block's
@@ -1827,12 +1279,32 @@ struct Rar5Head<'a> {
     q: usize,
     extra_size: u64,
     data_size: u64,
+    /// Where the block's data starts, in the archive.
+    data_at: usize,
     /// Where the next block starts, in the archive.
     next: usize,
 }
 
-/// The largest RAR5 header read: the format's is 2 MiB.
-const RAR5_MAX_HEADER: u64 = 4 << 20;
+impl Rar5Head<'_> {
+    /// Whether the header matches the CRC-32 that opens its block, which
+    /// covers it from its size field to its end.
+    fn crc_ok(&self) -> bool {
+        let end = self.hdr.saturating_add(crate::bytes::to_usize(self.hsize));
+        let (Some(want), Some(body)) = (u32le(&self.bytes, 0), self.bytes.get(4..end)) else {
+            return false;
+        };
+        let mut crc = Crc32(0);
+        crc.update(body);
+        crc.0 == want
+    }
+
+    /// Whether the block's data runs past an archive `len` bytes long.
+    fn ends_past(&self, len: usize) -> bool {
+        self.data_at
+            .saturating_add(crate::bytes::to_usize(self.data_size))
+            > len
+    }
+}
 
 /// Why a RAR5 block header could not be read.
 enum HeadErr {
@@ -1843,7 +1315,41 @@ enum HeadErr {
     Bad,
 }
 
-fn rar5_head(src: &dyn ByteSource, pos: usize) -> Result<Rar5Head<'_>, HeadErr> {
+/// The sizes and flags of a block header, from the header's bytes, whose
+/// content starts at `hdr`: its type, flags, where its fields go on, the size
+/// of its extra area and of its data.
+fn rar5_head_fields(bytes: &[u8], hdr: usize) -> Option<(u64, u64, usize, u64, u64)> {
+    let (htype, t1) = vint(bytes, hdr)?;
+    let (hflags, t2) = vint(bytes, hdr + t1)?;
+    let mut q = hdr + t1 + t2;
+    let mut extra_size = 0;
+    if hflags & 0x01 != 0 {
+        let (v, n) = vint(bytes, q)?;
+        extra_size = v;
+        q += n;
+    }
+    let mut data_size = 0;
+    if hflags & 0x02 != 0 {
+        let (v, n) = vint(bytes, q)?;
+        data_size = v;
+        q += n;
+    }
+    Some((htype, hflags, q, extra_size, data_size))
+}
+
+/// The header at `pos`, read as it lies, or, with the key of an archive
+/// encryption header, decrypted: each is a 16-byte IV, then the header
+/// encrypted to a multiple of 16 bytes, then its data as is.
+fn rar5_head_in<'a>(
+    src: &'a dyn ByteSource,
+    pos: usize,
+    key: Option<&[u8; 32]>,
+) -> Result<Rar5Head<'a>, HeadErr> {
+    #[cfg(feature = "decrypt")]
+    if let Some(key) = key {
+        return rar5_head_crypt(src, pos, key);
+    }
+    let _ = key;
     let w = src.window(pos, 14);
     // A size the end of the archive cuts is cut; ten bytes that all go on
     // are no integer.
@@ -1865,29 +1371,13 @@ fn rar5_head(src: &dyn ByteSource, pos: usize) -> Result<Rar5Head<'_>, HeadErr> 
     if data_off > src.len() {
         return Err(HeadErr::Cut);
     }
-    // The fields of a file header are read past a header too short for them,
-    // as the whole-archive path reads them.
+    // The fields of a file header are read past a header too short for them.
     let bytes = src.window(pos, hdr + crate::bytes::to_usize(hsize) + 80);
-    let fields = (|| {
-        let (htype, t1) = vint(&bytes, hdr)?;
-        let (hflags, t2) = vint(&bytes, hdr + t1)?;
-        let mut q = hdr + t1 + t2;
-        let mut extra_size = 0;
-        if hflags & 0x01 != 0 {
-            let (v, n) = vint(&bytes, q)?;
-            extra_size = v;
-            q += n;
-        }
-        let mut data_size = 0;
-        if hflags & 0x02 != 0 {
-            let (v, n) = vint(&bytes, q)?;
-            data_size = v;
-            q += n;
-        }
-        let next = data_off.checked_add(crate::bytes::to_usize(data_size))?;
-        Some((htype, hflags, q, extra_size, data_size, next))
-    })();
-    let Some((htype, hflags, q, extra_size, data_size, next)) = fields else {
+    let fields = rar5_head_fields(&bytes, hdr).and_then(|f| {
+        let next = data_off.checked_add(crate::bytes::to_usize(f.4))?;
+        Some((f, next))
+    });
+    let Some(((htype, hflags, q, extra_size, data_size), next)) = fields else {
         return Err(HeadErr::Bad);
     };
     Ok(Rar5Head {
@@ -1900,6 +1390,61 @@ fn rar5_head(src: &dyn ByteSource, pos: usize) -> Result<Rar5Head<'_>, HeadErr> 
         q,
         extra_size,
         data_size,
+        data_at: data_off,
+        next,
+    })
+}
+
+/// [`rar5_head_in`] under the key of an archive encryption header. A key that
+/// is not the right one reads as a header of no known type.
+#[cfg(feature = "decrypt")]
+fn rar5_head_crypt<'a>(
+    src: &'a dyn ByteSource,
+    pos: usize,
+    key: &[u8; 32],
+) -> Result<Rar5Head<'a>, HeadErr> {
+    let w = src.window(pos, 32);
+    if w.len() < 32 {
+        return Err(HeadErr::Cut);
+    }
+    let iv: [u8; 16] = w[..16].try_into().map_err(|_| HeadErr::Bad)?;
+    let mut first = [0u8; 16];
+    first.copy_from_slice(&w[16..]);
+    crypt::Cipher::rar5(key, &iv).decrypt(&mut first);
+    let (hsize, n) = vint(&first, 4).ok_or(HeadErr::Bad)?;
+    if hsize == 0 || hsize > RAR5_MAX_HEADER {
+        return Err(HeadErr::Bad);
+    }
+    let hdr = 4 + n;
+    let total = hdr + crate::bytes::to_usize(hsize);
+    let padded = total.div_ceil(16) * 16;
+    let data_at = pos.checked_add(16 + padded).ok_or(HeadErr::Bad)?;
+    // A size that runs past the archive does not say it is cut: it is as
+    // likely the garbage of a key that does not fit.
+    let enc = src.window(pos + 16, padded);
+    if enc.len() < padded {
+        return Err(HeadErr::Bad);
+    }
+    let mut bytes = enc.into_owned();
+    crypt::Cipher::rar5(key, &iv).decrypt(&mut bytes);
+    bytes.truncate(total);
+    let Some(((htype, hflags, q, extra_size, data_size), next)) = rar5_head_fields(&bytes, hdr)
+        .filter(|f| (1..=5).contains(&f.0))
+        .and_then(|f| Some((f, data_at.checked_add(crate::bytes::to_usize(f.4))?)))
+    else {
+        return Err(HeadErr::Bad);
+    };
+    Ok(Rar5Head {
+        bytes: std::borrow::Cow::Owned(bytes),
+        at: pos,
+        hdr,
+        hsize,
+        htype,
+        hflags,
+        q,
+        extra_size,
+        data_size,
+        data_at,
         next,
     })
 }
@@ -1921,18 +1466,25 @@ struct Rar5Run {
 impl Rar5Run {
     /// [`Self::output`] for a decoder started at the member whose header is at
     /// `pos`. Inside the run last read, the whole run's, an upper bound.
-    fn output_at(&mut self, src: &dyn ByteSource, pos: usize) -> Option<u64> {
+    fn output_at(
+        &mut self,
+        src: &dyn ByteSource,
+        pos: usize,
+        key: Option<&[u8; 32]>,
+    ) -> Option<u64> {
         if !(self.from..self.to).contains(&pos) {
-            *self = Self::read(src, pos);
+            *self = Self::read(src, pos, key);
         }
         self.output
     }
 
-    fn read(src: &dyn ByteSource, from: usize) -> Self {
+    fn read(src: &dyn ByteSource, from: usize, key: Option<&[u8; 32]>) -> Self {
         let mut output = Some(0u64);
         let mut at = from;
-        while at + 4 < src.len() {
-            let Ok(b) = rar5_head(src, at) else { break };
+        while at.saturating_add(4) < src.len() {
+            let Ok(b) = rar5_head_in(src, at, key) else {
+                break;
+            };
             if matches!(b.htype, 4 | 5) {
                 break;
             }
@@ -1959,31 +1511,368 @@ impl Rar5Run {
     }
 }
 
+/// Where a member can be read again from: its header, and the header of the
+/// first member of the solid group it was decoded in.
+#[derive(Clone, Copy)]
+struct Rar5At {
+    header: usize,
+    group: usize,
+}
+
+/// The members of an archive seen so far, by the hash of their names, which
+/// the links that repeat them are read through. The header read at the offset
+/// says whether it is the one named.
+type Rar5Names = std::collections::HashMap<u64, Rar5At>;
+
+/// The hash of a member's path, whichever separator it uses.
+fn member_key(name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for part in name.split(['/', '\\']) {
+        part.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// What reads a RAR5 member's packed bytes decrypted: its key and IV, and the
+/// key its CRC is keyed to when it is.
+#[cfg_attr(not(feature = "decrypt"), allow(dead_code))]
+struct Rar5Unlock {
+    key: [u8; 32],
+    iv: [u8; 16],
+    tweak: Option<[u8; 32]>,
+}
+
+/// The keys of an encrypted member, when a candidate password opens it. `head`
+/// is the member's header. A member the archive ends inside (`cut`) has no CRC
+/// to say a password is right, so one with no password check of its own is not
+/// opened.
+#[cfg(feature = "decrypt")]
+fn rar5_unlock(
+    head: &[u8],
+    f: &Rar5File,
+    budget: &Budget,
+    keys: &mut KeyCache,
+    cut: bool,
+) -> Option<Rar5Unlock> {
+    let rec = rar5_crypt::CryptRecord::parse(head.get(f.crypt.clone()?)?, true)?;
+    if cut && rec.check.is_none() {
+        return None;
+    }
+    let k = rar5_crypt::find_keys(&rec, &budget.passwords, keys, &budget.kdf)?;
+    Some(Rar5Unlock {
+        key: k.key,
+        iv: rec.iv,
+        tweak: rec.tweaked.then_some(k.hash_key),
+    })
+}
+
+#[cfg(not(feature = "decrypt"))]
+fn rar5_unlock(
+    _: &[u8],
+    _: &Rar5File,
+    _: &Budget,
+    _: &mut KeyCache,
+    _: bool,
+) -> Option<Rar5Unlock> {
+    None
+}
+
+/// A member's packed bytes from `raw`, decrypted when it is under a password.
+fn rar5_packed<'a>(raw: &'a mut dyn Read, unlock: Option<&Rar5Unlock>) -> Box<dyn Read + 'a> {
+    #[cfg(feature = "decrypt")]
+    if let Some(u) = unlock {
+        return Box::new(crypt::Decrypting::new(
+            raw,
+            crypt::Cipher::rar5(&u.key, &u.iv),
+        ));
+    }
+    let _ = unlock;
+    Box::new(raw)
+}
+
+/// How many packed bytes a decoder started at the data `[from, to)` of an
+/// archive `len` long is given: those the archive holds, to a whole cipher
+/// block when they are decrypted.
+fn rar5_packed_len(from: usize, to: usize, len: usize, locked: bool) -> u64 {
+    let n = to.min(len).saturating_sub(from.min(len)) as u64;
+    if locked { n - n % 16 } else { n }
+}
+
+/// The end of an archive whose headers no password opens; `mark` is
+/// [`kdf_mark`] from before the archive was read.
+fn report_sealed(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+    mark: u64,
+) -> Result<Option<()>, LimitHit> {
+    let why = if kdf_mark(budget) > mark {
+        RAR_SEALED_KDF_STOPPED
+    } else {
+        "RAR archive with encrypted headers"
+    };
+    report(
+        budget,
+        visit,
+        "rar-encrypted-headers".to_string(),
+        src.len() as u64,
+        true,
+        why,
+    )
+}
+
+/// A stored member, `name` from the file header `h` with the fields `f`: read
+/// where it lies, or decrypted and cut to its size when it is under a password.
+fn stream_rar5_stored(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+    name: String,
+    (h, f): (&Rar5Head<'_>, &Rar5File),
+    unlock: Option<&Rar5Unlock>,
+) -> Result<Option<()>, LimitHit> {
+    let Some(u) = unlock else {
+        return stream_stored_member(src, budget, visit, name, h.data_at, h.data_size);
+    };
+    let split = h.hflags & 0x18 != 0;
+    let end = h
+        .data_at
+        .saturating_add(crate::bytes::to_usize(h.data_size));
+    let mut raw = crate::source::Reader::range(src, h.data_at, end);
+    let mut packed = rar5_packed(&mut raw, Some(u));
+    let mut stored = Stored { left: f.unp_size };
+    budget.count_entry()?;
+    // A part of a split member has no CRC of its own to match.
+    let crc = f.has_crc.then_some(f.crc).filter(|_| !split);
+    let (out, ..) = stream_lz_member(
+        budget,
+        visit,
+        &mut stored,
+        name,
+        h.data_size,
+        f.unp_size,
+        (crc, end > src.len()),
+        (false, Some(Locked { tweak: u.tweak })),
+        &mut *packed,
+        RAR_UNDECODED,
+    )?;
+    Ok(out)
+}
+
+/// A link, a hard link or a file copy: it has no data, it is the member it
+/// names, which is read again from where it lies. A member of a solid group is
+/// decoded again from the start of its group, and what comes before it there
+/// is decoded and dropped, charged to the scan as decoding it is.
+fn stream_rar5_link(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+    f: &Rar5File,
+    at: Option<Rar5At>,
+    (hk, keys): (Option<&[u8; 32]>, &mut KeyCache),
+) -> Result<Option<()>, LimitHit> {
+    let Some(at) = at else {
+        // No such member in the archive: nothing to repeat.
+        budget.count_entry()?;
+        let meta = crate::stream::MemberMeta {
+            name: f.name.clone(),
+            size: Some(0),
+            encrypted: f.encrypted,
+            ..Default::default()
+        };
+        return crate::stream::emit_bytes(&meta, Some(Vec::new()), budget, visit);
+    };
+    match rar5_repeat(src, budget, visit, f, at, (hk, keys))? {
+        Ok(out) => Ok(out),
+        Err(why) => report(budget, visit, f.name.clone(), 0, f.encrypted, why),
+    }
+}
+
+/// [`stream_rar5_link`] for a member found: `Err` with the reason when it
+/// cannot be read again, nothing having been handed over.
+fn rar5_repeat(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+    link: &Rar5File,
+    at: Rar5At,
+    (hk, keys): (Option<&[u8; 32]>, &mut KeyCache),
+) -> Result<Result<Option<()>, &'static str>, LimitHit> {
+    let len = src.len();
+    let fields = |h: &Rar5Head<'_>| {
+        (h.htype == 2)
+            .then(|| rar5_file_fields(&h.bytes, h.q, h.hdr, h.hsize, h.extra_size))
+            .flatten()
+    };
+    let Ok(th) = rar5_head_in(src, at.header, hk) else {
+        return Ok(Err(RAR_LINK_UNREAD));
+    };
+    let Some(tf) = fields(&th) else {
+        return Ok(Err(RAR_LINK_UNREAD));
+    };
+    // The name and the locks of the member the link stands for.
+    let mark = kdf_mark(budget);
+    let unlock = tf
+        .encrypted
+        .then(|| rar5_unlock(&th.bytes, &tf, budget, keys, th.ends_past(len)))
+        .flatten();
+    if tf.encrypted && unlock.is_none() {
+        return Ok(Err(locked_why(budget, mark)));
+    }
+    if tf.method == 0 {
+        let name = link.name.clone();
+        let out = stream_rar5_stored(src, budget, visit, name, (&th, &tf), unlock.as_ref())?;
+        return Ok(Ok(out));
+    }
+    // Compressed: a decoder at the start of its group, and every member of
+    // the group up to it.
+    let Some(gf) = rar5_head_in(src, at.group, hk)
+        .ok()
+        .and_then(|h| fields(&h))
+    else {
+        return Ok(Err(RAR_LINK_UNREAD));
+    };
+    if !rar5_unpack::known_version(gf.comp_info) {
+        return Ok(Err(RAR5_VERSION));
+    }
+    let window = rar5_unpack::window_for(gf.comp_info, Rar5Run::read(src, at.group, hk).output);
+    let limit = budget.limits.max_buffer_bytes;
+    if window > limit {
+        return Ok(Err(WINDOW_OVER_LIMIT));
+    }
+    let Ok(mut dec) = rar5_unpack::Unpacker50::with_window(window, gf.comp_info, limit) else {
+        return Ok(Err(RAR_UNDECODED));
+    };
+    let mut pos = at.group;
+    while pos <= at.header {
+        let Ok(h) = rar5_head_in(src, pos, hk) else {
+            break;
+        };
+        if let Some(mf) = fields(&h)
+            && mf.file_flags & 0x01 == 0
+            && mf.method != 0
+            && h.hflags & 0x18 == 0
+            && rar5_unpack::known_version(mf.comp_info)
+            && !mf
+                .redirect
+                .as_ref()
+                .is_some_and(|(kind, _)| matches!(kind, 4 | 5))
+        {
+            let mark = kdf_mark(budget);
+            let unlock = mf
+                .encrypted
+                .then(|| rar5_unlock(&h.bytes, &mf, budget, keys, h.ends_past(len)))
+                .flatten();
+            if mf.encrypted && unlock.is_none() {
+                return Ok(Err(locked_why(budget, mark)));
+            }
+            let end = h
+                .data_at
+                .saturating_add(crate::bytes::to_usize(h.data_size));
+            let mut raw = crate::source::Reader::range(src, h.data_at, end);
+            let mut packed = rar5_packed(&mut raw, unlock.as_ref());
+            dec.start_member(
+                rar5_packed_len(h.data_at, end, len, unlock.is_some()),
+                mf.solid,
+            );
+            if h.at == at.header {
+                budget.count_entry()?;
+                let locked = unlock.as_ref().map(|u| Locked { tweak: u.tweak });
+                let (out, ..) = stream_lz_member(
+                    budget,
+                    visit,
+                    &mut dec,
+                    link.name.clone(),
+                    h.data_size,
+                    mf.unp_size,
+                    (mf.has_crc.then_some(mf.crc), end > len),
+                    (false, locked),
+                    &mut *packed,
+                    RAR_UNDECODED,
+                )?;
+                return Ok(Ok(out));
+            }
+            let mut m = LzMember::new(&mut dec, &mut *packed, (None, false), false, None);
+            m.finish(budget)?;
+            if !m.decoded {
+                break;
+            }
+        }
+        if h.next <= pos {
+            break;
+        }
+        pos = h.next;
+    }
+    Ok(Err(RAR_UNDECODED))
+}
+
+/// Why a link is not read: the member it repeats cannot be read again.
+const RAR_LINK_UNREAD: &str = "RAR link to a member that could not be read again";
+
 fn stream_rar5(
     src: &dyn ByteSource,
     budget: &mut Budget,
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let len = src.len();
+    let mark = kdf_mark(budget);
     let mut dec: Option<rar5_unpack::Unpacker50> = None;
     let mut run = Rar5Run::default();
     let mut in_step = true;
+    // The key of an archive encryption header, once a password opens it, and
+    // whether a header has been read under it.
+    #[cfg_attr(not(feature = "decrypt"), allow(unused_mut))]
+    let mut hk: Option<[u8; 32]> = None;
+    let mut sealed_read = false;
+    // Where the first header that fails its CRC-32 is.
+    let mut crc_failed: Option<usize> = None;
+    let mut keys = KeyCache::default();
+    // The header of the first member of the solid group being decoded, and
+    // where each member seen is: what a link is read again from.
+    let mut group = RAR5_MAGIC.len();
+    let mut names = Rar5Names::new();
     let mut pos = RAR5_MAGIC.len();
-    while pos + 4 < len {
-        let b = match rar5_head(src, pos) {
+    while pos.saturating_add(4) < len {
+        let b = match rar5_head_in(src, pos, hk.as_ref()) {
             Ok(b) => b,
+            // Headers a password does not open: one encrypted member, never
+            // an empty archive.
+            Err(HeadErr::Bad) if hk.is_some() && !sealed_read => {
+                return report_sealed(src, budget, visit, mark);
+            }
             // Where the next block starts is not known: the rest of the
             // archive is reported, not left as an archive of fewer members.
             Err(HeadErr::Bad) => return Err(damaged(pos)),
             Err(HeadErr::Cut) => break,
         };
+        sealed_read |= hk.is_some();
+        if crc_failed.is_none() && !b.crc_ok() {
+            crc_failed = Some(b.at);
+        }
         if b.htype == 5 {
             break;
         }
         if b.htype == 4 {
-            return crate::stream::whole(crate::Format::Rar, src, budget, visit);
+            // Every header after this one is encrypted. With a password that
+            // opens them they are read as they come; without, the archive is
+            // one encrypted member.
+            #[cfg(feature = "decrypt")]
+            if hk.is_none()
+                && let Some(rec) = b
+                    .bytes
+                    .get(b.q..b.hdr + crate::bytes::to_usize(b.hsize))
+                    .and_then(|c| rar5_crypt::CryptRecord::parse(c, false))
+                && let Some(k) =
+                    rar5_crypt::find_keys(&rec, &budget.passwords, &mut keys, &budget.kdf)
+            {
+                hk = Some(k.key);
+                pos = b.next;
+                continue;
+            }
+            return report_sealed(src, budget, visit, mark);
         }
-        let data_off = b.at + b.hdr + crate::bytes::to_usize(b.hsize);
+        let data_off = b.data_at;
         let data_size = b.data_size;
         if b.htype == 2
             && let Some(f) = rar5_file_fields(&b.bytes, b.q, b.hdr, b.hsize, b.extra_size)
@@ -1991,6 +1880,18 @@ fn stream_rar5(
             let is_dir = f.file_flags & 0x01 != 0;
             let split = b.hflags & 0x18 != 0;
             let crc = f.has_crc.then_some(f.crc);
+            let link = f
+                .redirect
+                .as_ref()
+                .filter(|(kind, _)| matches!(kind, 4 | 5))
+                .map(|(_, target)| target.as_str());
+            let name_key = member_key(&f.name);
+            let tried = kdf_mark(budget);
+            let unlock = (f.encrypted && !is_dir && link.is_none() && !(split && f.method != 0))
+                .then(|| rar5_unlock(&b.bytes, &f, budget, &mut keys, b.ends_past(len)))
+                .flatten();
+            let locked = unlock.as_ref().map(|u| Locked { tweak: u.tweak });
+            let end = data_off.saturating_add(crate::bytes::to_usize(data_size));
             let r = if is_dir {
                 None
             } else if split && f.method != 0 {
@@ -2003,31 +1904,18 @@ fn stream_rar5(
                     f.encrypted,
                     "RAR member continues in another volume",
                 )?
-            } else if f
-                .redirect
-                .as_ref()
-                .is_some_and(|(kind, _)| matches!(kind, 4 | 5))
-            {
-                // Over the buffer limit, so the member it repeats is not kept.
-                report(
-                    budget,
-                    visit,
-                    f.name,
-                    data_size,
-                    f.encrypted,
-                    "RAR link to another member, in an archive over the buffer limit",
-                )?
-            } else if f.encrypted {
+            } else if let Some(target) = link {
+                // A link has no data: it is the member it names.
+                let at = names.get(&member_key(target)).copied();
+                if let Some(at) = at {
+                    names.insert(name_key, at);
+                }
+                stream_rar5_link(src, budget, visit, &f, at, (hk.as_ref(), &mut keys))?
+            } else if f.encrypted && unlock.is_none() {
                 dec = None;
                 in_step = false;
-                report(
-                    budget,
-                    visit,
-                    f.name,
-                    data_size,
-                    true,
-                    "encrypted RAR member",
-                )?
+                let why = locked_why(budget, tried);
+                report(budget, visit, f.name, data_size, true, why)?
             } else if f.method == 0 {
                 in_step = false;
                 if split
@@ -2036,23 +1924,32 @@ fn stream_rar5(
                         visit,
                         f.name.clone(),
                         data_size,
-                        false,
+                        f.encrypted,
                         "RAR member continues in another volume; only the part in this \
                          volume was scanned",
                     )?
                 {
                     return Ok(Some(t));
                 }
-                stream_stored_member(src, budget, visit, f.name, data_off, data_size)?
+                names.insert(
+                    name_key,
+                    Rar5At {
+                        header: b.at,
+                        group,
+                    },
+                );
+                let name = f.name.clone();
+                stream_rar5_stored(src, budget, visit, name, (&b, &f), unlock.as_ref())?
             } else if !rar5_unpack::known_version(f.comp_info) {
                 dec = None;
                 in_step = false;
-                report(budget, visit, f.name, data_size, false, RAR5_VERSION)?
+                report(budget, visit, f.name, data_size, f.encrypted, RAR5_VERSION)?
             } else {
                 budget.count_entry()?;
                 let mut why = RAR_UNDECODED;
                 if !f.solid || dec.is_none() {
-                    let output = run.output_at(src, b.at);
+                    group = b.at;
+                    let output = run.output_at(src, b.at, hk.as_ref());
                     let window = rar5_unpack::window_for(f.comp_info, output);
                     let limit = budget.limits.max_buffer_bytes;
                     dec = if window > limit {
@@ -2062,12 +1959,20 @@ fn stream_rar5(
                         rar5_unpack::Unpacker50::with_window(window, f.comp_info, limit).ok()
                     };
                 }
+                names.insert(
+                    name_key,
+                    Rar5At {
+                        header: b.at,
+                        group,
+                    },
+                );
                 let stale = f.solid && !in_step;
-                let end = data_off.saturating_add(crate::bytes::to_usize(data_size));
-                let mut packed = crate::source::Reader::range(src, data_off, end);
-                let packed_len = (end.min(len).saturating_sub(data_off.min(len))) as u64;
+                let mut raw = crate::source::Reader::range(src, data_off, end);
+                let mut packed = rar5_packed(&mut raw, unlock.as_ref());
+                let packed_len = rar5_packed_len(data_off, end, len, unlock.is_some());
                 match dec.as_mut() {
                     Some(d) => {
+                        d.cut_by_archive_end(end > len);
                         d.start_member(packed_len, f.solid);
                         let (out, decoded, crc_ok) = stream_lz_member(
                             budget,
@@ -2077,8 +1982,8 @@ fn stream_rar5(
                             data_size,
                             f.unp_size,
                             (crc, end > len),
-                            stale,
-                            &mut packed,
+                            (stale, locked),
+                            &mut *packed,
                             RAR_UNDECODED,
                         )?;
                         if !decoded {
@@ -2092,6 +1997,7 @@ fn stream_rar5(
                         let meta = crate::stream::MemberMeta {
                             name: f.name,
                             comp_size: data_size,
+                            encrypted: f.encrypted,
                             unsupported: Some(why),
                             reason_kind: kind_of(why),
                             ..Default::default()
@@ -2123,7 +2029,11 @@ fn stream_rar5(
         }
         pos = b.next;
     }
-    Ok(None)
+    // Nothing after the encryption header that a password opened.
+    if hk.is_some() && !sealed_read {
+        return report_sealed(src, budget, visit, mark);
+    }
+    crc_failed.map_or(Ok(None), |at| Err(bad_header_crc(at, 32)))
 }
 
 // ---- Volumes ----------------------------------------------------------------
@@ -2160,7 +2070,7 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::span::{rar5_block, rar5_crc, rar5_fields_at, rar5_name, vint_bytes};
+    use super::span::{rar5_block, rar5_crc, rar5_fields_at, rar5_header, rar5_name, vint_bytes};
     use super::*;
 
     /// The streaming walk holds a decoder while the visitor runs, and the
@@ -2205,18 +2115,30 @@ mod tests {
         Budget::new(Limits::default())
     }
 
+    /// The members of `data`, each held whole, as [`crate::extract`] reads them.
+    fn extract_rar(data: &[u8], budget: &mut Budget) -> Result<Vec<Entry>, LimitHit> {
+        crate::extract(crate::Format::Rar, &data, budget)
+    }
+
+    /// A RAR4 block with its header's CRC-16: `head` is the header from its
+    /// type byte on, and the data follows it.
+    fn block4(head: Vec<u8>) -> Vec<u8> {
+        let crc = (crc32_ieee(&head) & 0xffff) as u16;
+        [crc.to_le_bytes().to_vec(), head].concat()
+    }
+
     /// Hand-built RAR4 archive (per the documented layout) with one stored file
-    /// "hi.txt" containing `payload`. CRCs are left zero (the extractor doesn't
-    /// verify them; it parses sizes/offsets).
+    /// "hi.txt" containing `payload`. The data CRC is left zero (stored data
+    /// is not checked against it); the headers have theirs.
     fn rar4_stored(name: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(RAR4_MAGIC);
         // archive header (type 0x73), no add-size, head_size = 13 (typical MAIN)
-        v.extend_from_slice(&[0, 0]); // crc
-        v.push(0x73);
-        v.extend_from_slice(&0u16.to_le_bytes()); // flags
-        v.extend_from_slice(&13u16.to_le_bytes()); // head_size
-        v.extend_from_slice(&[0; 6]); // reserved1(2)+reserved2(4) = 6 -> total 13
+        let mut main = vec![0x73];
+        main.extend_from_slice(&0u16.to_le_bytes()); // flags
+        main.extend_from_slice(&13u16.to_le_bytes()); // head_size
+        main.extend_from_slice(&[0; 6]); // reserved1(2)+reserved2(4) = 6 -> total 13
+        v.extend(block4(main));
         // file header (type 0x74), flags 0x8000 (ADD_SIZE present)
         let mut fh = Vec::new();
         fh.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // PACK_SIZE
@@ -2232,11 +2154,11 @@ mod tests {
         // PACK_SIZE (first field of `fh`) doubles as the block's ADD_SIZE; there
         // is no separate ADD_SIZE field. Header = generic(7) + fields.
         let head_size = 7 + fh.len();
-        v.extend_from_slice(&[0, 0]); // crc
-        v.push(0x74);
-        v.extend_from_slice(&0x8000u16.to_le_bytes()); // flags (ADD_SIZE present)
-        v.extend_from_slice(&(head_size as u16).to_le_bytes());
-        v.extend_from_slice(&fh);
+        let mut head = vec![0x74];
+        head.extend_from_slice(&0x8000u16.to_le_bytes()); // flags (ADD_SIZE present)
+        head.extend_from_slice(&(head_size as u16).to_le_bytes());
+        head.extend_from_slice(&fh);
+        v.extend(block4(head));
         v.extend_from_slice(payload); // stored data
         v
     }
@@ -2253,6 +2175,17 @@ mod tests {
 
     /// Hand-built RAR5 archive with one stored file.
     fn rar5_stored(name: &[u8], payload: &[u8]) -> Vec<u8> {
+        rar5_stored_declaring(name, payload, payload.len() as u64, 0)
+    }
+
+    /// [`rar5_stored`], its header giving `declared` bytes as the size of the
+    /// data that follows it, and `comp_info` as its compression information.
+    fn rar5_stored_declaring(
+        name: &[u8],
+        payload: &[u8],
+        declared: u64,
+        comp_info: u64,
+    ) -> Vec<u8> {
         fn vint_enc(mut x: u64) -> Vec<u8> {
             let mut o = Vec::new();
             loop {
@@ -2274,26 +2207,61 @@ mod tests {
         mh.extend_from_slice(&vint_enc(1)); // type
         mh.extend_from_slice(&vint_enc(0)); // flags
         mh.extend_from_slice(&vint_enc(0)); // archive flags
-        v.extend_from_slice(&0u32.to_le_bytes()); // crc
-        v.extend_from_slice(&vint_enc(mh.len() as u64)); // header_size
-        v.extend_from_slice(&mh);
+        v.extend_from_slice(&rar5_header(&mh));
         // file header (type 2), flags 0x02 (data area present)
         let mut fh = Vec::new();
         fh.extend_from_slice(&vint_enc(2)); // type
         fh.extend_from_slice(&vint_enc(0x02)); // header flags: data present
-        fh.extend_from_slice(&vint_enc(payload.len() as u64)); // data_size
+        fh.extend_from_slice(&vint_enc(declared)); // data_size
         fh.extend_from_slice(&vint_enc(0)); // file_flags
         fh.extend_from_slice(&vint_enc(payload.len() as u64)); // unpacked size
         fh.extend_from_slice(&vint_enc(0)); // attributes
-        fh.extend_from_slice(&vint_enc(0)); // compression info (method 0 = stored)
+        fh.extend_from_slice(&vint_enc(comp_info)); // compression info (method 0 = stored)
         fh.extend_from_slice(&vint_enc(0)); // host os
         fh.extend_from_slice(&vint_enc(name.len() as u64)); // name length
         fh.extend_from_slice(name);
-        v.extend_from_slice(&0u32.to_le_bytes()); // crc
-        v.extend_from_slice(&vint_enc(fh.len() as u64)); // header_size
-        v.extend_from_slice(&fh);
+        v.extend_from_slice(&rar5_header(&fh));
         v.extend_from_slice(payload); // stored data
         v
+    }
+
+    /// A size that needs more than 64 bits is not the size its low 64 bits
+    /// give: the header is damaged, and the member after it is not read from
+    /// a length it does not have.
+    #[test]
+    fn a_rar5_size_over_64_bits_is_not_read_as_a_small_one() {
+        let payload = b"EXAV_RAR5_OVERFLOW";
+        // The archive with the data size of its file header as ten bytes of a
+        // number of 2^64 + 18 (`wrapped`), or as 18 as it should be.
+        let archive = |wrapped: bool| {
+            let n = payload.len() as u8;
+            let size = if wrapped {
+                [vec![n | 0x80], vec![0x80; 8], vec![0x02]].concat()
+            } else {
+                vec![n]
+            };
+            let mut v = RAR5_MAGIC.to_vec();
+            v.extend_from_slice(&rar5_header(&[1, 0, 0]));
+            // Type 2, flags 2 (data), the data size, then the file flags, the
+            // unpacked size, the attributes, the compression information
+            // (stored), the host and the name.
+            let mut fh = vec![2, 2];
+            fh.extend_from_slice(&size);
+            fh.extend_from_slice(&[0, n, 0, 0, 0, 5]);
+            fh.extend_from_slice(b"a.txt");
+            v.extend_from_slice(&rar5_header(&fh));
+            v.extend_from_slice(payload);
+            v
+        };
+        assert_eq!(
+            extract_rar(&archive(false), &mut budget()).unwrap()[0].data,
+            payload
+        );
+        let wrapped = extract_rar(&archive(true), &mut budget());
+        assert!(
+            !wrapped.is_ok_and(|e| e.iter().any(|m| m.data == payload)),
+            "read as 18 bytes"
+        );
     }
 
     #[test]
@@ -2304,6 +2272,34 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].name, "a/b.bin");
         assert_eq!(e[0].data, b"EXAV_RAR5_MARKER_payload");
+    }
+
+    /// A block whose data is declared to end one byte below the top of the
+    /// address space puts the next header past the archive: the walk ends
+    /// there, and the position past the last block does not overflow, on any
+    /// width of `usize`.
+    #[test]
+    fn a_block_declared_to_end_at_the_top_of_the_address_space_ends_the_walk() {
+        let payload = b"0123456789";
+        // The declared size depends on where the data starts, which depends
+        // on how long the size is written: settled in a few rounds.
+        // Stored, then compressed by method 3, which a decoder reads the run
+        // of members of.
+        for comp_info in [0, 3 << 7] {
+            let mut declared = 0u64;
+            for _ in 0..4 {
+                let arc = rar5_stored_declaring(b"a.bin", payload, declared, comp_info);
+                declared = (usize::MAX - 1 - (arc.len() - payload.len())) as u64;
+            }
+            let arc = rar5_stored_declaring(b"a.bin", payload, declared, comp_info);
+            let next = arc.len() - payload.len() + crate::bytes::to_usize(declared);
+            assert_eq!(next, usize::MAX - 1);
+            assert_eq!(archive_len(&arc), None);
+            let got = streamed(&arc, 4096, budget());
+            assert!(got.is_ok(), "{comp_info}: {got:?}");
+            let mut b = budget();
+            assert!(extract_rar(&arc, &mut b).is_ok(), "{comp_info}");
+        }
     }
 
     /// `arc`'s members cut into `chunk`-byte parts, a new volume at each cut,
@@ -2414,9 +2410,7 @@ mod tests {
             let at = (at as isize + shift) as usize;
             content[at..at + 4].copy_from_slice(&crc.to_le_bytes());
         }
-        let mut out = crc32_ieee(&content).to_le_bytes().to_vec();
-        out.extend(vint_bytes(content.len() as u64));
-        out.extend(content);
+        let mut out = rar5_header(&content);
         out.extend_from_slice(data);
         out
     }
@@ -2542,11 +2536,6 @@ mod tests {
                 "part 1 goes on with a member whose start is missing",
             );
             expect(
-                format!("{name} without its last volume"),
-                join(&[0, 1]),
-                "the last part ends inside a member",
-            );
-            expect(
                 format!("{name} with a volume given twice"),
                 join(&[0, 0]),
                 "part 2 drops a member mid-way",
@@ -2561,6 +2550,19 @@ mod tests {
             let refs: Vec<&[u8]> = [&gap[0], &gap[2]].iter().map(|v| v.as_slice()).collect();
             expect(
                 format!("{name} without the volume between"),
+                join_volumes(&refs),
+                "a stored member of 1000 bytes has 600 in the parts given",
+            );
+            // The same with the last volume cut: what it declares counts.
+            let mut cut_gap = gap.clone();
+            let end = cut_gap[2].len() - 50;
+            cut_gap[2].truncate(end);
+            let refs: Vec<&[u8]> = [&cut_gap[0], &cut_gap[2]]
+                .iter()
+                .map(|v| v.as_slice())
+                .collect();
+            expect(
+                format!("{name} without the volume between, the last cut"),
                 join_volumes(&refs),
                 "a stored member of 1000 bytes has 600 in the parts given",
             );
@@ -2586,6 +2588,96 @@ mod tests {
             "the first part is not a RAR archive",
         );
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// A stored member over three volumes: 400, 400 and 200 bytes of it.
+    fn three_volumes(arc: &[u8]) -> Vec<Vec<u8>> {
+        let vols = split(arc, 400);
+        assert_eq!(vols.len(), 3);
+        vols
+    }
+
+    fn payload() -> Vec<u8> {
+        (0..1000).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    /// A set whose last volume ends inside the member is joined as the archive
+    /// cut there is read: the bytes the volumes hold, with no reason, in the
+    /// walk of a source and of the joined archive alike. A volume but the
+    /// last that ends inside a block is still refused.
+    #[test]
+    fn a_set_whose_last_volume_ends_inside_a_member_reads_as_an_archive_cut_there() {
+        let payload = payload();
+        for (label, arc, name) in [
+            ("rar4", rar4_stored(b"hi.txt", &payload), "hi.txt"),
+            ("rar5", rar5_stored(b"a/b.bin", &payload), "a/b.bin"),
+        ] {
+            let vols = three_volumes(&arc);
+            let data_at = vols[2].len() - 200;
+            for kept in [0, 1, 150] {
+                let mut cut = vols.clone();
+                cut[2].truncate(data_at + kept);
+                let refs: Vec<&[u8]> = cut.iter().map(Vec::as_slice).collect();
+                let joined = join_volumes(&refs).unwrap_or_else(|e| panic!("{label} {kept}: {e}"));
+                let want = vec![(name.to_string(), payload[..800 + kept].to_vec(), false)];
+                assert_eq!(
+                    streamed(&joined, 4096, budget()),
+                    Ok(want.clone()),
+                    "{label} {kept}"
+                );
+                let span = RarSpan::new(sources(&cut, false), usize::MAX).unwrap();
+                assert_eq!(
+                    streamed_from(&span, 4096, budget()),
+                    Ok(want),
+                    "{label} {kept} streamed"
+                );
+            }
+            // A volume of the middle cut is a hole, not an end.
+            let mut hole = vols.clone();
+            let end = hole[1].len() - 3;
+            hole[1].truncate(end);
+            let refs: Vec<&[u8]> = hole.iter().map(Vec::as_slice).collect();
+            let why = join_volumes(&refs).unwrap_err();
+            assert!(why.contains("part 2 ends inside a block"), "{label}: {why}");
+        }
+    }
+
+    /// A set that ends where a member goes on, in a volume not given, joins
+    /// with that member flagged as continuing, as a volume read alone has it:
+    /// the members before are whole, and what the volumes hold of this one is
+    /// there.
+    #[test]
+    fn a_set_without_its_last_volume_has_its_last_member_flagged_as_going_on() {
+        let payload = payload();
+        for (label, arc) in [
+            ("rar4", rar4_stored(b"m", &payload)),
+            ("rar5", rar5_stored(b"m", &payload)),
+        ] {
+            let vols = three_volumes(&arc);
+            // The last volume given whole but one, and the last given cut
+            // inside the header of its part of the member.
+            let mut headless = vols.clone();
+            headless[2].truncate(vols[2].len() - 200 - 3);
+            for set in [
+                vec![&vols[0], &vols[1]],
+                vec![&vols[0], &vols[1], &headless[2]],
+            ] {
+                let refs: Vec<&[u8]> = set.iter().map(|v| v.as_slice()).collect();
+                let joined = join_volumes(&refs).unwrap_or_else(|e| panic!("{label}: {e}"));
+                let got = extract_rar(&joined, &mut budget()).unwrap();
+                let going_on: Vec<_> = got
+                    .iter()
+                    .filter_map(|e| e.unsupported)
+                    .filter(|w| w.contains("continues in another volume"))
+                    .collect();
+                assert_eq!(going_on.len(), 1, "{label}: {going_on:?}");
+                assert!(
+                    got.iter()
+                        .any(|e| e.unsupported.is_none() && e.data == payload[..800]),
+                    "{label}: the 800 bytes held"
+                );
+            }
+        }
     }
 
     /// A service block whose name length is the largest vint cannot place its
@@ -2742,8 +2834,8 @@ mod tests {
     #[test]
     fn what_follows_a_volumes_end_block_is_not_joined() {
         let mut vol = RAR4_MAGIC.to_vec();
-        vol.extend_from_slice(&[0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]);
-        vol.extend_from_slice(&[0, 0, 0x7B, 0x08, 0x00, 9, 0, 0, 0]);
+        vol.extend(block4(vec![0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]));
+        vol.extend(block4(vec![0x7B, 0x08, 0x00, 9, 0, 0, 0]));
         let clean = join_volumes(&[&vol]).unwrap();
         vol.extend_from_slice(&[0xff; 40]);
         assert_eq!(join_volumes(&[&vol]).unwrap(), clean);
@@ -2804,9 +2896,17 @@ mod tests {
     /// (name, and why it was reported), and the reason of the damage it ends
     /// on, `None` for an archive that ends as it should.
     fn walked(arc: &[u8]) -> (Vec<(String, Option<&'static str>)>, Option<String>) {
+        walked_in(arc, &mut budget())
+    }
+
+    /// [`walked`] under `budget`.
+    fn walked_in(
+        arc: &[u8],
+        budget: &mut Budget,
+    ) -> (Vec<(String, Option<&'static str>)>, Option<String>) {
         let mut seen = Vec::new();
         let src: &dyn ByteSource = &arc;
-        let end = walk(src, &mut budget(), &mut |m, _, _| {
+        let end = walk(src, budget, &mut |m, _, _| {
             seen.push((m.name.clone(), m.unsupported));
             None::<()>
         });
@@ -2817,7 +2917,7 @@ mod tests {
         (seen, end)
     }
 
-    /// The members the whole-archive path collects, as `walked` lists them.
+    /// The members [`crate::extract`] collects, as `walked` lists them.
     fn collected(arc: &[u8]) -> Vec<(String, Option<&'static str>)> {
         let entries = extract_rar(arc, &mut budget()).unwrap();
         entries
@@ -2826,21 +2926,15 @@ mod tests {
             .collect()
     }
 
-    /// A RAR5 block with the checksum the walk does not read.
+    /// A RAR5 block with its header's CRC-32.
     fn block5(content: Vec<u8>) -> Vec<u8> {
-        [vec![0; 4], vint_bytes(content.len() as u64), content].concat()
+        rar5_header(&content)
     }
 
     /// A header that is no block, with bytes after it, ends the walk with a
-    /// report, after the members before it, in the walk of a source and in
-    /// the whole-archive path alike. A marker followed by zeros is one.
+    /// report, after the members before it. A marker followed by zeros is one.
     #[test]
     fn a_block_header_that_does_not_parse_is_reported_damaged() {
-        let damaged_names = |m: Vec<(String, Option<&'static str>)>| {
-            m.into_iter()
-                .filter(|(_, why)| *why == Some(RAR_DAMAGED))
-                .count()
-        };
         let main5 = block5([1, 0, 0].map(vint_bytes).concat());
         let cases = [
             // The marker, then zeros: a size of 0 in RAR4, a header of size 0
@@ -2898,9 +2992,6 @@ mod tests {
             assert_eq!(seen.len(), members, "{name}: {seen:?}");
             let end = end.unwrap_or_else(|| panic!("{name}: the walk ended without a report"));
             assert!(end.contains("does not parse"), "{name}: {end}");
-            let got = collected(&arc);
-            assert_eq!(got.len(), members + 1, "{name}: {got:?}");
-            assert_eq!(damaged_names(got), 1, "{name}");
         }
     }
 
@@ -2911,7 +3002,7 @@ mod tests {
     fn an_archive_cut_by_its_end_is_not_reported() {
         let rar4 = rar4_stored(b"a", b"0123456789");
         let rar5 = rar5_stored(b"a", b"0123456789");
-        let end4 = vec![0x3d, 0x7b, 0x7b, 0, 0x40, 7, 0];
+        let end4 = block4(vec![0x7b, 0, 0x40, 7, 0]);
         let end5 = block5([5, 0, 0].map(vint_bytes).concat());
         let cases = [
             // Fewer bytes than the smallest header.
@@ -2934,17 +3025,11 @@ mod tests {
         for (i, (arc, members)) in cases.into_iter().enumerate() {
             let (seen, end) = walked(&arc);
             assert_eq!((seen.len(), end), (members, None), "case {i}: {seen:?}");
-            let got = collected(&arc);
-            assert!(
-                got.iter().all(|(n, _)| n != "rar-damaged-header"),
-                "case {i}: {got:?}"
-            );
         }
     }
 
-    /// A stored member the archive ends inside is the bytes present, in the
-    /// walk of a source and in the whole-archive path alike: the rest is
-    /// absent, which is no limit. A limit on what is present is still one.
+    /// A stored member the archive ends inside is the bytes present: the rest
+    /// is absent, which is no limit. A limit on what is present is still one.
     #[test]
     fn a_stored_member_cut_by_the_end_of_the_archive_is_the_bytes_present() {
         let payload = b"0123456789abcdef";
@@ -2956,11 +3041,6 @@ mod tests {
             for kept in [0, 1, 9, 15] {
                 let cut = &arc[..data_at + kept];
                 let want = vec![("a".to_string(), payload[..kept].to_vec(), false)];
-                assert_eq!(
-                    whole_path(cut, budget()),
-                    Ok(want.clone()),
-                    "{label} {kept}"
-                );
                 for step in [1, 4096] {
                     assert_eq!(
                         streamed(cut, step, budget()),
@@ -2975,47 +3055,246 @@ mod tests {
                     ..Limits::default()
                 })
             };
-            // Over the object limit: left out, and the walk goes on.
-            let mut b = small();
-            let got = extract_rar(&arc[..data_at + 9], &mut b).unwrap();
-            assert!(got.is_empty(), "{label}");
-            let e = b.skipped.expect("the member is noted");
-            assert!(!e.is_corrupt(), "{label}: {}", e.reason);
-            assert!(e.reason.contains("rar member 'a'"), "{label}: {}", e.reason);
-            let got = whole_path(&arc[..data_at + 8], small()).unwrap();
-            assert_eq!(got[0].1, payload[..8], "{label}");
+            // Over the object limit, a member is read as it streams.
+            for kept in [8, 9] {
+                let got = streamed(&arc[..data_at + kept], 4096, small()).unwrap();
+                assert_eq!(got[0].1, payload[..kept], "{label}");
+            }
         }
     }
 
-    /// A compressed RAR4 member the archive ends inside gives the bytes it
-    /// decodes to before the end, in both paths, as a RAR5 one does: the rest
-    /// is absent, not hidden.
+    /// `arc`, a RAR5 archive, with the data CRC-32 dropped from every file
+    /// header, as a header that keeps its hash another way has none.
+    fn without_data_crc(arc: &[u8]) -> Vec<u8> {
+        let mut out = RAR5_MAGIC.to_vec();
+        let mut pos = RAR5_MAGIC.len();
+        while let Ok(b) = rar5_head_in(&arc, pos, None) {
+            let c = &b.bytes[b.hdr..b.hdr + crate::bytes::to_usize(b.hsize)];
+            let layout = rar5_fields_at(c).filter(|_| b.htype == 2);
+            if let Some((from, at)) = layout.and_then(|l| Some((l.after_sizes, l.crc_at?))) {
+                let (flags, n) = vint(c, from).unwrap();
+                assert_eq!(n, 1);
+                let mut c2 = c[..from].to_vec();
+                c2.extend(vint_bytes(flags & !0x04));
+                c2.extend_from_slice(&c[from + n..at]);
+                c2.extend_from_slice(&c[at + 4..]);
+                out.extend(rar5_header(&c2));
+                out.extend_from_slice(&arc[b.data_at..b.next]);
+            } else {
+                out.extend_from_slice(&arc[pos..b.next]);
+            }
+            if b.htype == 5 || b.next <= pos {
+                break;
+            }
+            pos = b.next;
+        }
+        out
+    }
+
+    /// A compressed member the archive ends inside is scanned as far as it
+    /// decodes and is not reported: what is missing is absent, not hidden. The
+    /// bytes it gives are the start of the whole member's, and past a few
+    /// blocks' headers there are some. RAR4 and RAR5, LZ, the x86 filter and
+    /// PPMd, in the clear and under a password the headers confirm. A member
+    /// whose password nothing confirms before its CRC (RAR4 `-p`) is reported
+    /// as encrypted, as it is whole when no password opens it.
     #[test]
-    fn a_compressed_rar4_member_cut_by_the_end_of_the_archive_is_its_prefix() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rar4");
-        // LZ, the x86 filter and PPMd.
-        for f in ["two_windows.rar", "solid_x86.rar", "solid_ppmd.rar"] {
-            let arc = crate::read_fixture(&format!("{dir}/{f}")).unwrap();
-            let full = whole_path(&arc, budget()).unwrap();
+    fn a_compressed_member_cut_by_the_end_of_the_archive_is_its_prefix() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        // `some`: the cut member gives something past 30 % of the archive.
+        // `unconfirmed`: its key is confirmed by nothing but its CRC.
+        let check = |f: &str, arc: &[u8], some: bool, unconfirmed: bool| {
+            let full = streamed(arc, 4096, budget()).unwrap();
+            assert!(full.iter().all(|m| !m.2), "{f}: {full:?}");
             for pct in (2..100).step_by(2) {
                 let cut = &arc[..arc.len() * pct / 100];
-                for got in [whole_path(cut, budget()), streamed(cut, 4096, budget())] {
-                    let got = got.unwrap_or_else(|e| panic!("{f} {pct}%: {e}"));
+                for got in [streamed(cut, 1, budget()), streamed(cut, 4096, budget())] {
+                    // An archive that ends inside an encrypted header is damage.
+                    let got = match got {
+                        Ok(got) => got,
+                        Err(e) => {
+                            assert!(e.contains("does not parse"), "{f} {pct}%: {e}");
+                            continue;
+                        }
+                    };
                     for (name, data, bad) in &got {
-                        let whole = &full.iter().find(|m| &m.0 == name).unwrap().1;
-                        assert!(!bad, "{f} {pct}%: {name} reported");
+                        // A member of no name of the archive's is the report
+                        // of headers that were not read.
+                        let Some((_, whole, _)) = full.iter().find(|m| &m.0 == name) else {
+                            assert!(*bad, "{f} {pct}%: {name}");
+                            continue;
+                        };
                         assert!(whole.starts_with(data), "{f} {pct}%: {name}");
+                        assert_eq!(*bad, unconfirmed && data != whole, "{f} {pct}%: {name}");
                     }
-                    // Past a few blocks' headers, something of the cut member.
-                    let last = got.last().unwrap_or_else(|| panic!("{f} {pct}%"));
-                    assert!(pct < 30 || !last.1.is_empty(), "{f} {pct}%: {}", last.0);
+                    if some && pct >= 30 {
+                        let last = got.last().unwrap_or_else(|| panic!("{f} {pct}%"));
+                        assert!(!last.1.is_empty(), "{f} {pct}%: {}", last.0);
+                    }
+                }
+            }
+        };
+        // LZ, the x86 filter and PPMd, then RAR5, then both under a password.
+        let mut fixtures = vec![
+            ("rar4/two_windows.rar", true, false),
+            ("rar4/solid_x86.rar", true, false),
+            ("rar4/solid_ppmd.rar", true, false),
+            ("rar_solid/solid_rar5.rar", true, false),
+            ("rar_solid/two_windows.rar", true, false),
+            ("rar_solid/solid_x86.rar", false, false),
+        ];
+        if cfg!(feature = "decrypt") {
+            fixtures.extend([
+                ("rar4/enc_headers.rar", true, false),
+                ("rar4/enc_data.rar", false, true),
+                ("rar5/eicar_enc_hp.rar", false, false),
+                ("rar5/eicar_enc.rar", false, false),
+            ]);
+        }
+        for (f, some, unconfirmed) in fixtures {
+            let arc = crate::read_fixture(&format!("{dir}/{f}")).unwrap();
+            check(f, &arc, some, unconfirmed);
+        }
+        // With no CRC recorded a cut member is read the same.
+        let arc = crate::read_fixture(&format!("{dir}/rar_solid/two_windows.rar")).unwrap();
+        check(
+            "two_windows.rar without CRCs",
+            &without_data_crc(&arc),
+            true,
+            false,
+        );
+    }
+
+    /// Where the data of the first member of `arc` starts, and its size.
+    fn first_data(arc: &[u8]) -> (usize, usize) {
+        let src: &dyn ByteSource = &arc;
+        if arc.starts_with(RAR5_MAGIC) {
+            let mut pos = RAR5_MAGIC.len();
+            loop {
+                let b = rar5_head_in(src, pos, None).ok().expect("a header");
+                if b.htype == 2 {
+                    return (b.data_at, crate::bytes::to_usize(b.data_size));
+                }
+                pos = b.next;
+            }
+        }
+        let mut pos = RAR4_MAGIC.len();
+        loop {
+            let b = rar4_head(src, pos).ok().expect("a header");
+            if b.htype == 0x74 {
+                return (b.data_at, crate::bytes::to_usize(b.add_size));
+            }
+            pos = b.data_at + crate::bytes::to_usize(b.add_size);
+        }
+    }
+
+    /// A member cut in its first bytes, its block header and tables, is absent
+    /// from there, not damaged: nothing is reported, and what is given is the
+    /// start of the whole member.
+    #[test]
+    fn a_member_cut_in_its_first_bytes_is_its_prefix() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        for f in [
+            "rar4/two_windows.rar",
+            "rar4/solid_ppmd.rar",
+            "rar_solid/two_windows.rar",
+        ] {
+            let arc = crate::read_fixture(&format!("{dir}/{f}")).unwrap();
+            let full = streamed(&arc, 4096, budget()).unwrap();
+            let (from, size) = first_data(&arc);
+            for n in from..from + size.min(400) {
+                let got = streamed(&arc[..n], 4096, budget())
+                    .unwrap_or_else(|e| panic!("{f} cut at {n}: {e}"));
+                for (name, data, bad) in &got {
+                    let whole = &full
+                        .iter()
+                        .find(|m| &m.0 == name)
+                        .unwrap_or_else(|| panic!("{f} cut at {n}: {name}"))
+                        .1;
+                    assert!(!bad && whole.starts_with(data), "{f} cut at {n}: {name}");
                 }
             }
         }
     }
 
+    /// A member cut by the end of the archive gives every byte its present
+    /// input decodes to: those of the symbols whose bits are all there, and
+    /// none from the symbol the end cuts, whose missing bits no decoder can
+    /// read (`unrar x -kb` writes the bytes below, and then bytes it makes of
+    /// the symbol the end cuts). The numbers are the bytes all members give.
+    #[test]
+    fn a_cut_member_gives_every_byte_its_present_input_decodes_to() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let cases = [
+            ("rar4/two_windows.rar", 4999, 11700),
+            ("rar4/two_windows.rar", 9998, 16696),
+            ("rar4/two_windows.rar", 14997, 21692),
+            ("rar_solid/two_windows.rar", 9999, 10779),
+            ("rar_solid/two_windows.rar", 59994, 60686),
+            ("rar_solid/two_windows.rar", 69993, 70653),
+            // The range coder's bytes present tell one symbol more than unrar
+            // writes.
+            ("rar4/solid_ppmd.rar", 3998, 3762),
+            ("rar4/solid_ppmd.rar", 7996, 10289),
+        ];
+        for (f, cut, len) in cases {
+            let arc = crate::read_fixture(&format!("{dir}/{f}")).unwrap();
+            let full = streamed(&arc, 4096, budget()).unwrap();
+            let got = streamed(&arc[..cut], 4096, budget()).unwrap();
+            let all = |m: &[Got]| m.iter().flat_map(|g| g.1.clone()).collect::<Vec<u8>>();
+            let (whole, given) = (all(&full), all(&got));
+            assert!(whole.starts_with(&given), "{f} cut at {cut}");
+            assert_eq!(given.len(), len, "{f} cut at {cut}");
+        }
+    }
+
+    /// A member the archive ends inside has no CRC to say its password is
+    /// right: one whose record has no password check is not opened, though
+    /// the first candidate opens it whole.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn a_cut_member_whose_password_has_no_check_is_not_opened() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let arc = crate::read_fixture(&format!("{dir}/rar5/enc_data.rar")).unwrap();
+        // The check flag of each record cleared, and the header's CRC made right.
+        let src: &dyn ByteSource = &arc;
+        let mut unchecked = arc.clone();
+        let mut pos = RAR5_MAGIC.len();
+        let mut cut_at = 0;
+        while let Ok(b) = rar5_head_in(src, pos, None) {
+            if b.htype == 2
+                && let Some(f) = rar5_file_fields(&b.bytes, b.q, b.hdr, b.hsize, b.extra_size)
+                && let Some(rec) = f.crypt
+            {
+                unchecked[b.at + rec.start + 1] &= !1;
+                let end = b.at + b.hdr + crate::bytes::to_usize(b.hsize);
+                let crc = crc32_ieee(&unchecked[b.at + 4..end]);
+                unchecked[b.at..b.at + 4].copy_from_slice(&crc.to_le_bytes());
+                if cut_at == 0 {
+                    cut_at = b.data_at + crate::bytes::to_usize(b.data_size) / 2;
+                }
+            }
+            if b.htype == 5 {
+                break;
+            }
+            pos = b.next;
+        }
+        let names = |l: &[&str], why: Option<&'static str>| {
+            l.iter().map(|n| (n.to_string(), why)).collect::<Vec<_>>()
+        };
+        assert_eq!(walked(&unchecked), (names(&["a.txt", "b.txt"], None), None));
+        // Cut, the member is read under a password that has a check, and is
+        // not under one that has none.
+        assert_eq!(walked(&arc[..cut_at]), (names(&["a.txt"], None), None));
+        assert_eq!(
+            walked(&unchecked[..cut_at]),
+            (names(&["a.txt"], Some("encrypted RAR member")), None)
+        );
+    }
+
     /// With checksums verified, a compressed member the archive ends inside is
-    /// said to be cut, in both paths, not to have failed its CRC.
+    /// said to be cut, not to have failed its CRC; without, it is scanned as
+    /// far as it decodes and not said to be anything.
     #[cfg(feature = "checksums")]
     #[test]
     fn a_member_the_archive_ends_inside_is_said_to_be_cut_when_checksums_are_verified() {
@@ -3028,27 +3307,16 @@ mod tests {
         for f in ["rar4/two_windows.rar", "rar_solid/solid_rar5.rar"] {
             let arc = crate::read_fixture(&format!("{dir}/{f}")).unwrap();
             let cut = &arc[..arc.len() / 2];
-            let whole = extract_rar(cut, &mut verified()).unwrap();
-            let last = whole.last().and_then(|e| e.unsupported);
-            assert_eq!(last, Some(RAR_CUT), "{f}");
-            let mut errors = Vec::new();
-            let mut visit = |_: &crate::stream::MemberMeta,
-                             c: Option<crate::stream::Member<'_>>,
-                             _: &mut Budget| {
-                if let Some(crate::stream::Member::Stream(r)) = c
-                    && let Err(e) = std::io::copy(r, &mut std::io::sink())
-                {
-                    errors.push(e.to_string());
-                }
-                None::<()>
-            };
-            let src: &dyn ByteSource = &cut;
-            match cut.starts_with(RAR5_MAGIC) {
-                true => stream_rar5(src, &mut verified(), &mut visit),
-                false => stream_rar4(src, &mut verified(), &mut visit),
-            }
-            .unwrap();
-            assert_eq!(errors, [RAR_CUT], "{f}");
+            let checked = extract_rar(cut, &mut verified()).unwrap();
+            let last = checked.last().unwrap();
+            assert_eq!(last.unsupported, Some(RAR_CUT), "{f}");
+            let unchecked = extract_rar(cut, &mut budget()).unwrap();
+            let last = unchecked.last().unwrap();
+            assert_eq!(
+                (last.unsupported, last.data.is_empty()),
+                (None, false),
+                "{f}"
+            );
         }
     }
 
@@ -3086,34 +3354,159 @@ mod tests {
         assert_eq!(walked(&arc), (vec![("x".to_string(), None)], None));
     }
 
-    /// The members `arc` gives, as (name, why reported), with the keys and
-    /// passwords of `crypt` kept for the next call.
-    #[cfg(feature = "decrypt")]
-    fn opened4(arc: &[u8], crypt: &mut Rar4Crypt) -> Vec<(String, Option<&'static str>)> {
-        let mut b = Budget::with_passwords(Limits::default(), Vec::new());
-        let entries = extract_rar4_keyed(arc, RAR4_MAGIC.len(), &mut b, crypt).unwrap();
-        entries
-            .into_iter()
-            .map(|e| (e.name, e.unsupported))
-            .collect()
+    /// A RAR5 header that fails its CRC-32 is read as it stands and the walk
+    /// goes on, then ends on the damage: a changed field can drop a member (a
+    /// file header made a service block) with nothing else to tell of it.
+    #[test]
+    fn a_rar5_header_that_fails_its_crc_is_reported_after_the_members() {
+        let main = block5([1, 0, 0].map(vint_bytes).concat());
+        let end = block5([5, 0, 0].map(vint_bytes).concat());
+        let member = |name: &[u8]| {
+            rar5_stored(name, b"0123456789")[RAR5_MAGIC.len() + main.len()..].to_vec()
+        };
+        let (a, b) = (member(b"a"), member(b"b"));
+        let arc = [RAR5_MAGIC.to_vec(), main.clone(), a.clone(), b, end].concat();
+        let names = |l: &[&str]| {
+            l.iter()
+                .map(|n| (n.to_string(), None))
+                .collect::<Vec<(String, Option<&'static str>)>>()
+        };
+        assert_eq!(walked(&arc), (names(&["a", "b"]), None));
+        // The block of `b`: its CRC, its size, then its type; the last byte of
+        // its header is the one of its name.
+        let at_b = RAR5_MAGIC.len() + main.len() + a.len();
+        let name_at = at_b + 4 + usize::from(arc[at_b + 4]);
+        assert_eq!(arc[name_at], b'b');
+        let cases = [
+            ("its CRC", at_b, 1, names(&["a", "b"]), at_b),
+            ("its name", name_at, 1, names(&["a", "c"]), at_b),
+            ("its type", at_b + 5, 1, names(&["a"]), at_b),
+            (
+                "the main header's CRC",
+                RAR5_MAGIC.len(),
+                1,
+                names(&["a", "b"]),
+                8,
+            ),
+        ];
+        for (what, at, flip, members, first) in cases {
+            let mut changed = arc.clone();
+            changed[at] ^= flip;
+            let (seen, end) = walked(&changed);
+            assert_eq!(seen, members, "{what}");
+            let end = end.unwrap_or_else(|| panic!("{what}: the walk ended without a report"));
+            assert!(
+                end.ends_with(&format!("offset {first} fails its CRC-32")),
+                "{what}: {end}"
+            );
+        }
+        // The first of two is the one said.
+        let mut changed = arc.clone();
+        changed[name_at] ^= 1;
+        changed[RAR5_MAGIC.len()] ^= 1;
+        assert!(walked(&changed).1.is_some_and(|e| e.contains("offset 8 ")));
     }
 
+    /// The same for a RAR4 header, whose CRC is 16 bits.
+    #[test]
+    fn a_rar4_header_that_fails_its_crc_is_reported_after_the_members() {
+        let main_end = RAR4_MAGIC.len() + 13;
+        let end = block4(vec![0x7b, 0, 0x40, 7, 0]);
+        let member = |name: &[u8]| rar4_stored(name, b"0123456789")[main_end..].to_vec();
+        let (a, b) = (member(b"a"), member(b"b"));
+        let main = rar4_stored(b"a", b"")[..main_end].to_vec();
+        let arc = [main, a.clone(), b, end.clone()].concat();
+        let names = |l: &[&str]| {
+            l.iter()
+                .map(|n| (n.to_string(), None))
+                .collect::<Vec<(String, Option<&'static str>)>>()
+        };
+        assert_eq!(walked(&arc), (names(&["a", "b"]), None));
+        // The block of `b`: its CRC, its type, flags and size, then its fields
+        // up to the name.
+        let at_b = main_end + a.len();
+        let name_at = at_b + 32;
+        assert_eq!(arc[name_at], b'b');
+        let at_end = arc.len() - end.len();
+        let cases = [
+            ("its CRC", at_b, names(&["a", "b"]), at_b),
+            ("its name", name_at, names(&["a", "c"]), at_b),
+            ("its type", at_b + 2, names(&["a"]), at_b),
+            ("the end block", at_end + 2, names(&["a", "b"]), at_end),
+            (
+                "the main header's CRC",
+                RAR4_MAGIC.len(),
+                names(&["a", "b"]),
+                RAR4_MAGIC.len(),
+            ),
+        ];
+        for (what, at, members, first) in cases {
+            let mut changed = arc.clone();
+            changed[at] ^= 1;
+            let (seen, end) = walked(&changed);
+            assert_eq!(seen, members, "{what}");
+            let end = end.unwrap_or_else(|| panic!("{what}: the walk ended without a report"));
+            assert!(
+                end.ends_with(&format!("offset {first} fails its CRC-16")),
+                "{what}: {end}"
+            );
+        }
+        // The first of two is the one said.
+        let mut changed = arc.clone();
+        changed[name_at] ^= 1;
+        changed[at_end] ^= 1;
+        assert!(
+            walked(&changed)
+                .1
+                .is_some_and(|e| e.ends_with(&format!("offset {at_b} fails its CRC-16")))
+        );
+    }
+
+    /// The walk of `arc` under no password of its own: the members it gives
+    /// and how it ends.
     #[cfg(feature = "decrypt")]
-    fn opened5(arc: &[u8], keys: &mut KeyCache) -> Vec<(String, Option<&'static str>)> {
-        let mut b = Budget::with_passwords(Limits::default(), Vec::new());
-        let entries = extract_rar5_keyed(arc, RAR5_MAGIC.len(), &mut b, keys).unwrap();
-        entries
-            .into_iter()
-            .map(|e| (e.name, e.unsupported))
-            .collect()
+    fn opened(arc: &[u8]) -> (Vec<(String, Option<&'static str>)>, Option<String>) {
+        walked_in(
+            arc,
+            &mut Budget::with_passwords(Limits::default(), Vec::new()),
+        )
+    }
+
+    /// Where each header of `arc` starts, a RAR5 archive whose headers after
+    /// the first are encrypted: an IV, the header padded to 16 bytes, and its
+    /// data. With each, the size of the block's bytes before its type.
+    #[cfg(feature = "decrypt")]
+    fn encrypted_headers(arc: &[u8]) -> Vec<(usize, usize)> {
+        let src: &dyn ByteSource = &arc;
+        let first = rar5_head_in(src, RAR5_MAGIC.len(), None)
+            .ok()
+            .expect("the encryption header");
+        let b = Budget::with_passwords(Limits::default(), Vec::new());
+        let rec = arc
+            .get(RAR5_MAGIC.len() + first.q..first.next)
+            .and_then(|body| rar5_crypt::CryptRecord::parse(body, false))
+            .unwrap();
+        let k =
+            rar5_crypt::find_keys(&rec, &b.passwords, &mut KeyCache::default(), &b.kdf).unwrap();
+        let mut headers = Vec::new();
+        let mut q = first.next;
+        while let Ok(h) = rar5_head_in(src, q, Some(&k.key)) {
+            // The IV, and the bytes of the header before its type.
+            headers.push((q, h.hdr));
+            if h.htype == 5 || h.next <= q {
+                break;
+            }
+            q = h.next;
+        }
+        headers
     }
 
     /// With every header after the first encrypted (`rar -hp`), a header that
     /// stops reading as one while the key opens those before it is damage:
-    /// the members before it are given, then the damage is reported. Each
-    /// header of `enc_headers.rar` is an IV and the header encrypted under
-    /// one key, so changing a byte of an IV changes that byte of the header's
-    /// first block: its type is made one no block has.
+    /// the members before it are given, then the walk ends on the damage.
+    /// Each header of `enc_headers.rar` is an IV and the header encrypted
+    /// under one key, so changing a byte of an IV changes that byte of the
+    /// header's first block: its type is made one no block has.
     #[cfg(feature = "decrypt")]
     #[test]
     fn rar5_headers_that_stop_opening_part_way_are_reported_damaged() {
@@ -3122,62 +3515,94 @@ mod tests {
             "/tests/fixtures/rar5/enc_headers.rar"
         );
         let arc = crate::read_fixture(path).unwrap();
-        let mut keys = KeyCache::default();
-        let want = opened5(&arc, &mut keys);
-        assert_eq!(
-            want,
-            [("a.txt".to_string(), None), ("b.txt".to_string(), None)]
-        );
-        // Where the encrypted headers begin, and where each starts in the
-        // archive: the archive opened is the marker, then each header in the
-        // clear with its data, and in the archive each is an IV, the header
-        // padded to 16 bytes, and its data.
-        let src: &dyn ByteSource = &arc.as_slice();
-        let first = rar5_head(src, RAR5_MAGIC.len())
-            .ok()
-            .expect("the encryption header");
-        let b = Budget::with_passwords(Limits::default(), Vec::new());
-        let rec = arc
-            .get(RAR5_MAGIC.len() + first.q..first.next)
-            .and_then(|body| rar5_crypt::CryptRecord::parse(body, false))
-            .unwrap();
-        let (plain, whole) =
-            rar5_open_headers(&arc, RAR5_MAGIC.len(), first.next, &rec, &b, &mut keys).unwrap();
-        assert!(whole);
-        let plain_src: &dyn ByteSource = &plain.as_slice();
-        let (mut p, mut q) = (RAR5_MAGIC.len(), first.next);
-        let mut headers = Vec::new();
-        while let Ok(h) = rar5_head(plain_src, p) {
-            // The IV, the type, and the bytes of the header before the type.
-            headers.push((q, h.htype, h.hdr));
-            let size = h.hdr + crate::bytes::to_usize(h.hsize);
-            q += 16 + size.next_multiple_of(16) + crate::bytes::to_usize(h.data_size);
-            if h.htype == 5 || h.next <= p {
-                break;
-            }
-            p = h.next;
-        }
+        let want = opened(&arc);
+        let names = [("a.txt".to_string(), None), ("b.txt".to_string(), None)];
+        assert_eq!(want, (names.to_vec(), None));
+        let headers = encrypted_headers(&arc);
         // The main header, a.txt, b.txt, the end of the archive.
         assert_eq!(headers.len(), 4);
-        let damage = ("rar-damaged-header".to_string(), Some(RAR_DAMAGED));
-        let a = ("a.txt".to_string(), None);
-        let b = ("b.txt".to_string(), None);
+        // An archive that ends inside an encrypted header is damage, not an
+        // end: the size the header gives cannot be told from the garbage of
+        // a key that does not fit.
+        let (members, end) = opened(&arc[..headers[1].0 + 16 + 33]);
+        assert!(members.is_empty(), "{members:?}");
+        assert!(end.is_some_and(|e| e.contains("does not parse")));
+        // Nothing opens when the first header does not; then each header in
+        // turn ends the walk after the members before it.
+        for (i, (iv, before_type)) in headers.into_iter().enumerate() {
+            let mut damaged = arc.clone();
+            damaged[iv + before_type] ^= 0x40;
+            let (members, end) = opened(&damaged);
+            if i == 0 {
+                let unopened = (
+                    "rar-encrypted-headers".to_string(),
+                    Some("RAR archive with encrypted headers"),
+                );
+                assert_eq!((members, end), (vec![unopened], None), "header at {iv}");
+            } else {
+                assert_eq!(members, names[..i - 1], "header at {iv}");
+                let end = end.unwrap_or_else(|| panic!("header at {iv}: no report"));
+                assert!(end.contains("does not parse"), "header at {iv}: {end}");
+            }
+        }
+    }
+
+    /// The CRC-32 of an encrypted header is read as a plain one's is: it is the
+    /// first four bytes of the header, so changing a byte of the IV changes
+    /// the same byte of the CRC and nothing else.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn a_rar5_encrypted_header_that_fails_its_crc_is_reported_after_the_members() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/rar5/enc_headers.rar"
+        );
+        let arc = crate::read_fixture(path).unwrap();
+        let names = [("a.txt".to_string(), None), ("b.txt".to_string(), None)];
+        for (iv, _) in encrypted_headers(&arc) {
+            let mut changed = arc.clone();
+            changed[iv] ^= 1;
+            let (members, end) = opened(&changed);
+            assert_eq!(members, names, "header at {iv}");
+            let end = end.unwrap_or_else(|| panic!("header at {iv}: no report"));
+            assert!(
+                end.ends_with(&format!("offset {iv} fails its CRC-32")),
+                "header at {iv}: {end}"
+            );
+        }
+    }
+
+    /// An encryption header a password opens is followed by headers that were
+    /// never read, when the archive holds none after it, or ends inside the
+    /// first: the archive is reported as one whose headers are not read, as it
+    /// is when no password opens them.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn a_rar5_encryption_header_with_no_header_read_after_it_is_reported() {
+        // Version 0, no check value, 2^0 iterations, a salt.
+        let record = [vint_bytes(0), vint_bytes(0), vec![0], vec![7; 16]].concat();
+        let block = |flags: u64, sizes: Vec<u8>| {
+            block5([vint_bytes(4), vint_bytes(flags), sizes, record.clone()].concat())
+        };
         let unopened = (
             "rar-encrypted-headers".to_string(),
             Some("RAR archive with encrypted headers"),
         );
-        // Nothing opens when the first header does not; then each header in
-        // turn is damage after the members before it.
-        let expected = [
-            vec![unopened],
-            vec![damage.clone()],
-            vec![a.clone(), damage.clone()],
-            vec![a, b, damage],
+        let cases = [
+            // Nothing after it.
+            ("alone", block(0, Vec::new()), Vec::new()),
+            // Data it says follows, past the end of the archive.
+            (
+                "data past the end",
+                block(0x02, vint_bytes(7039)),
+                Vec::new(),
+            ),
+            // A header that the archive ends inside.
+            ("a cut header", block(0, Vec::new()), vec![0x55; 20]),
         ];
-        for ((iv, _, before_type), expected) in headers.into_iter().zip(expected) {
-            let mut damaged = arc.clone();
-            damaged[iv + before_type] ^= 0x40;
-            assert_eq!(opened5(&damaged, &mut keys), expected, "header at {iv}");
+        for (what, enc, after) in cases {
+            let arc = [RAR5_MAGIC.to_vec(), enc, after].concat();
+            assert_eq!(opened(&arc), (vec![unopened.clone()], None), "{what}");
         }
     }
 
@@ -3194,33 +3619,25 @@ mod tests {
             "/tests/fixtures/rar4/enc_headers.rar"
         );
         let arc = crate::read_fixture(path).unwrap();
-        let mut crypt = Rar4Crypt::default();
-        let want = opened4(&arc, &mut crypt);
-        assert_eq!(
-            want,
-            [
-                ("a_text.txt".to_string(), None),
-                ("e_text.txt".to_string(), None)
-            ]
-        );
+        let want = opened(&arc);
+        let names = [
+            ("a_text.txt".to_string(), None),
+            ("e_text.txt".to_string(), None),
+        ];
+        assert_eq!(want, (names.to_vec(), None));
         // Where each block is: a salt, the header padded to 16 bytes, its data.
         let main_end = RAR4_MAGIC.len() + 13;
         let b = Budget::with_passwords(Limits::default(), Vec::new());
-        let (plain, whole) =
-            rar4_open_headers(&arc, RAR4_MAGIC.len(), main_end, &b, &mut crypt).unwrap();
-        assert!(whole);
-        let (mut p, mut q) = (main_end, main_end);
+        let mut crypt = Rar4Crypt::default();
+        let src: &dyn ByteSource = &arc.as_slice();
         let mut blocks = Vec::new();
-        while p + 7 <= plain.len() {
-            let head = usize::from(u16le(&plain, p + 5).unwrap());
-            let add = match u16le(&plain, p + 3).unwrap() & 0x8000 {
-                0 => 0,
-                _ => u32le(&plain, p + 7).unwrap() as usize,
-            };
-            let padded = head.next_multiple_of(16);
-            blocks.push((q, q + 8 + padded));
-            p += head + add;
-            q += 8 + padded + add;
+        let mut q = main_end;
+        while let Ok(h) = rar4_head_crypt(src, q, &b, &mut crypt) {
+            blocks.push((q, h.data_at));
+            q = h.data_at + h.add_size as usize;
+            if h.htype == 0x7B {
+                break;
+            }
         }
         // Two file headers, and the end block.
         assert_eq!(blocks.len(), 3);
@@ -3229,19 +3646,18 @@ mod tests {
         // The second block of the second header, past its salt.
         let second = start + 8 + 16..start + 8 + 32;
         let mut damage_reported = 0;
-        for at in blocks[0].0..blocks[2].1 {
+        for at in blocks.iter().flat_map(|&(from, to)| from..to) {
             let mut damaged = arc.clone();
             damaged[at] ^= 0x40;
-            let got = opened4(&damaged, &mut crypt);
+            let got = opened(&damaged);
             assert!(
-                got == want || got.iter().any(|g| g.1.is_some()),
+                got == want || got.0.iter().any(|g| g.1.is_some()) || got.1.is_some(),
                 "a change at {at} dropped members with no report: {got:?}"
             );
-            let damage = got.iter().position(|g| g.1 == Some(RAR_DAMAGED));
-            damage_reported += usize::from(damage.is_some());
+            damage_reported += usize::from(got.1.is_some());
             if second.contains(&at) {
-                assert_eq!(damage, Some(1), "a change at {at}: {got:?}");
-                assert_eq!(got[0], want[0], "a change at {at}");
+                assert_eq!(got.0, names[..1], "a change at {at}: {got:?}");
+                assert!(got.1.is_some(), "a change at {at}: {got:?}");
             }
         }
         assert!(damage_reported >= second.len());
@@ -3250,25 +3666,22 @@ mod tests {
         // (the least a block has): found by trying blocks until one does.
         let salt: [u8; 8] = arc[start..start + 8].try_into().unwrap();
         let password = crypt.password.clone().unwrap();
-        let keys = crypt
-            .keys
-            .get(&password, &salt, &b.rar3_derivations)
-            .unwrap();
+        let keys = crypt.keys.get(&password, &salt, &b.kdf).unwrap();
         let block = (0u32..)
             .find_map(|n| {
                 let mut c = [0u8; 16];
                 c[..4].copy_from_slice(&n.to_le_bytes());
-                let mut p = c.to_vec();
-                rar3_crypt::decrypt(&keys, &mut p);
+                let mut p = c;
+                crypt::Cipher::rar3(&keys.key, &keys.iv).decrypt(&mut p);
                 (u16::from_le_bytes([p[5], p[6]]) < 7).then_some(c)
             })
             .unwrap();
         let mut damaged = arc.clone();
         damaged[start + 8..start + 24].copy_from_slice(&block);
-        let got = opened4(&damaged, &mut crypt);
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert_eq!(got[0], want[0]);
-        assert_eq!(got[1].1, Some(RAR_DAMAGED));
+        let got = opened(&damaged);
+        assert_eq!(got.0, names[..1], "{got:?}");
+        let end = got.1.as_deref().unwrap_or_default();
+        assert!(end.contains("does not parse"), "{got:?}");
     }
 
     /// A RAR4 member with a 64-bit size (LHD_LARGE): the next block starts
@@ -3290,10 +3703,11 @@ mod tests {
         fields.extend_from_slice(&1u32.to_le_bytes()); // HIGH_UNP_SIZE
         fields.extend_from_slice(name);
         let mut head = RAR4_MAGIC.to_vec();
-        head.extend_from_slice(&[0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]);
-        head.extend_from_slice(&[0, 0, 0x74, 0x00, 0x81]);
-        head.extend_from_slice(&((7 + fields.len()) as u16).to_le_bytes());
-        head.extend(fields);
+        head.extend(block4(vec![0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]));
+        let mut file = vec![0x74, 0x00, 0x81];
+        file.extend_from_slice(&((7 + fields.len()) as u16).to_le_bytes());
+        file.extend(fields);
+        head.extend(block4(file));
         let after = rar4_stored(b"after", b"0123456789");
         let after = after[RAR4_MAGIC.len() + 13..].to_vec();
         let data = (1u64 << 32) + 5;
@@ -3356,12 +3770,12 @@ mod tests {
     }
 
     /// A member as the walk hands it: name, bytes, and whether it was
-    /// reported or failed to decode (a checksum mismatch alone is neither,
-    /// as the whole-archive path scans such a member).
+    /// reported or failed to decode (a checksum mismatch alone is neither:
+    /// the bytes are scanned).
     type Got = (String, Vec<u8>, bool);
 
-    /// The members of `arc` streamed, each read `step` bytes at a time.
-    /// `Err` when the walk stopped on a limit or damage.
+    /// The members of `arc` as [`walk`] reads them, each read `step` bytes
+    /// at a time. `Err` when the walk stopped on a limit or damage.
     fn streamed(arc: &[u8], step: usize, b: Budget) -> Result<Vec<Got>, String> {
         streamed_from(&arc, step, b)
     }
@@ -3395,54 +3809,18 @@ mod tests {
             got.push((m.name.clone(), data, bad));
             None
         };
-        let r = if src.window(0, RAR5_MAGIC.len()).starts_with(RAR5_MAGIC) {
-            stream_rar5(src, &mut b, &mut visit)
-        } else {
-            stream_rar4(src, &mut b, &mut visit)
-        };
+        let r = walk(src, &mut b, &mut visit);
         r.map(|_| got).map_err(|e| e.reason)
     }
 
-    /// The members of `arc` as the whole-archive path reads them.
-    fn whole_path(arc: &[u8], mut b: Budget) -> Result<Vec<Got>, String> {
-        extract_rar(arc, &mut b)
-            .map(|es| {
-                es.into_iter()
-                    .map(|e| (e.name, e.data, e.unsupported.is_some()))
-                    .collect()
-            })
-            .map_err(|e| e.reason)
-    }
-
-    /// Whether the streaming walk reads `arc` as the whole-archive path does:
-    /// the same members, the same bytes for each it decodes, and the same
-    /// ones reported, at every read size. `None` when the archive is one the
-    /// walk hands to the whole-archive path.
+    /// Whether `arc` is read differently at some read size: the same members,
+    /// the same bytes for each, and the same ones reported, whatever the size
+    /// the visitor reads at.
     fn differs(arc: &[u8], limits: &Limits) -> Option<String> {
-        let rar5 = arc.starts_with(RAR5_MAGIC);
-        if !rar5 && !arc.starts_with(RAR4_MAGIC) || rar_needs_whole(&arc, rar5) {
-            return None;
-        }
-        let want = whole_path(arc, Budget::new(limits.clone()));
-        for step in [1, 7, 4096, 1 << 20] {
+        let want = streamed(arc, 1 << 20, Budget::new(limits.clone()));
+        for step in [1, 7, 4096] {
             let got = streamed(arc, step, Budget::new(limits.clone()));
-            // What the whole-archive path cannot hold, the walk streams: a
-            // member over the buffer limit, or one past the ratio it allows
-            // a streamed member.
-            let over = |g: &Got| g.1.len() as u64 > limits.max_buffer_bytes;
-            let same = match (&want, &got) {
-                (Ok(w), Ok(g)) => {
-                    w.len() == g.len()
-                        && w.iter().zip(g).all(|(w, g)| {
-                            w.0 == g.0
-                                && (w.2 == g.2 && (w.2 || w.1 == g.1) || w.2 && !g.2 && over(g))
-                        })
-                }
-                (Err(_), Err(_)) => true,
-                (Ok(_), Err(e)) => e.contains("compression ratio"),
-                _ => false,
-            };
-            if !same {
+            if want != got {
                 let show = |r: &Result<Vec<Got>, String>| match r {
                     Ok(v) => format!(
                         "{:?}",
@@ -3453,20 +3831,20 @@ mod tests {
                     Err(e) => e.clone(),
                 };
                 return Some(format!(
-                    "step {step}: whole {} streamed {}",
-                    show(&want),
-                    show(&got)
+                    "step {step}: {} against {}",
+                    show(&got),
+                    show(&want)
                 ));
             }
         }
         None
     }
 
-    /// Every RAR fixture of the crate's tests reads the same streamed as
-    /// whole: LZ, PPMd and the switches between them, solid groups, the x86
+    /// Every RAR fixture of the crate's tests reads the same at every read
+    /// size: LZ, PPMd and the switches between them, solid groups, the x86
     /// filters, two window sizes, empty members, volume parts.
     #[test]
-    fn the_streaming_walk_reads_every_fixture_as_the_whole_archive_path() {
+    fn the_walk_reads_every_fixture_the_same_at_every_read_size() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
         let mut seen = 0;
         for dir in ["rar", "rar4", "rar5", "rar_solid", "rar_volumes"] {
@@ -3494,11 +3872,11 @@ mod tests {
         assert!(seen >= 20, "{seen} fixtures");
     }
 
-    /// The archives of a directory, each read streamed and whole: run with
+    /// The archives of a directory, each read at every read size: run with
     /// `EXAV_DEBUG_RAR_DIFF=<dir>` over a corpus (the fuzz seeds, samples).
     #[test]
     #[ignore = "reads EXAV_DEBUG_RAR_DIFF; run with --ignored"]
-    fn the_streaming_walk_reads_a_corpus_as_the_whole_archive_path() {
+    fn the_walk_reads_a_corpus_the_same_at_every_read_size() {
         let Some(dir) = std::env::var_os("EXAV_DEBUG_RAR_DIFF") else {
             return;
         };
@@ -3612,7 +3990,7 @@ mod tests {
     fn with_comp_info(arc: &[u8], change: impl Fn(u64) -> u64) -> Vec<u8> {
         let mut out = arc.to_vec();
         let mut pos = RAR5_MAGIC.len();
-        while let Ok(b) = rar5_head(&arc, pos) {
+        while let Ok(b) = rar5_head_in(&arc, pos, None) {
             if b.htype == 2 {
                 let field = |q: &mut usize| {
                     let (v, n) = vint(&b.bytes, *q).unwrap();
@@ -3645,7 +4023,7 @@ mod tests {
     /// A member is decoded on a window that holds what its solid run
     /// produces when that is less than its dictionary: a 4 GiB dictionary
     /// over the buffer limit does not keep a small solid group from being
-    /// read, as it is not by the archive in memory.
+    /// read.
     #[test]
     fn a_dictionary_larger_than_what_the_run_produces_is_not_allocated() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rar_solid");
@@ -3678,7 +4056,7 @@ mod tests {
     }
 
     /// A RAR5 member of a compression version with no decoder here (2 to 63)
-    /// is reported, in memory and streamed, not decoded with version 0's
+    /// is reported, whole and streamed, not decoded with version 0's
     /// algorithm into bytes that are not its own.
     #[test]
     fn a_rar5_member_of_an_unknown_compression_version_is_reported() {
@@ -3723,7 +4101,7 @@ mod tests {
         let mut seen = 0;
         if arc.starts_with(RAR5_MAGIC) {
             let mut pos = RAR5_MAGIC.len();
-            while let Ok(b) = rar5_head(&arc, pos) {
+            while let Ok(b) = rar5_head_in(&arc, pos, None) {
                 if b.htype == 2 && seen == nth {
                     let (_, n) = vint(&b.bytes, b.q).unwrap();
                     let at = b.q + n;
@@ -3774,10 +4152,10 @@ mod tests {
         "rar4/solid_x86.rar",
     ];
 
-    /// A member's whole stream is scanned, in memory and streamed, whether its
-    /// header declares less or more than it holds: past a smaller declared
-    /// size (a window sized to that size growing as the stream goes on), and
-    /// as far as it goes before a larger one. No reason is given for either.
+    /// A member's whole stream is scanned, whatever the size its header
+    /// declares: past a smaller declared size (a window sized to that size
+    /// growing as the stream goes on), and as far as it goes before a larger
+    /// one. No reason is given for either.
     #[test]
     fn a_member_is_its_whole_stream_whatever_size_it_declares() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -3789,32 +4167,28 @@ mod tests {
         };
         for f in SIZED {
             let arc = crate::read_fixture(&format!("{dir}/{f}")).unwrap();
-            let want = short(whole_path(&arc, budget()));
+            let want = short(streamed(&arc, 4096, budget()));
             assert!(want.iter().all(|w| !w.3), "{f}: {want:?}");
             for (nth, w) in want.iter().enumerate() {
                 let len = w.1 as u64;
                 // 64 bytes: the smallest window, 128 KiB.
                 for size in [64, len / 2, len * 2] {
                     let changed = with_unp_size(&arc, nth, size);
-                    assert_eq!(
-                        short(whole_path(&changed, budget())),
-                        want,
-                        "{f}: member {nth} declared {size}, in memory"
-                    );
-                    assert_eq!(
-                        short(streamed(&changed, 4096, budget())),
-                        want,
-                        "{f}: member {nth} declared {size}, streamed"
-                    );
+                    for step in [1, 4096] {
+                        assert_eq!(
+                            short(streamed(&changed, step, budget())),
+                            want,
+                            "{f}: member {nth} declared {size}, read {step} at a time"
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// In memory, a member that cannot be decoded within the buffer limit is
-    /// that limit, for what is over it: a declared size, a dictionary, or a
-    /// window a stream past its declared size needs. Streamed, the last is
-    /// met part way: the member is left out and the walk says why.
+    /// A member whose stream, past its declared size, needs a window over the
+    /// buffer limit meets that limit part way: the member is left out and the
+    /// walk says why.
     #[test]
     fn a_member_over_the_buffer_limit_is_that_limit() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -3824,36 +4198,10 @@ mod tests {
                 ..Limits::default()
             })
         };
-        let reasons = |arc: &[u8], limit: u64| {
-            extract_rar(arc, &mut over(limit))
-                .unwrap()
-                .into_iter()
-                .map(|e| (e.name, e.unsupported, e.reason_kind))
-                .collect::<Vec<_>>()
-        };
-        let size = Some(crate::tree::ReasonKind::OVER_SIZE);
-        // RAR4: a 64 KiB window, its member declaring 100,000 bytes; then a
-        // 512 KiB window.
-        let arc = crate::read_fixture(&format!("{dir}/rar4/two_windows.rar")).unwrap();
-        let arc = with_unp_size(&arc, 0, 100_000);
-        assert_eq!(
-            reasons(&arc, 64 << 10),
-            [
-                ("e_text.txt".to_string(), Some(RAR_OVER_LIMIT), size),
-                ("g_far.bin".to_string(), Some(WINDOW_OVER_LIMIT), size),
-            ]
-        );
         // RAR5: a member of 270,345 bytes declaring 1,000 starts on a 128 KiB
         // window, which its distances make grow past the limit.
         let arc = crate::read_fixture(&format!("{dir}/rar_solid/two_windows.rar")).unwrap();
         let arc = with_unp_size(&arc, 1, 1000);
-        assert_eq!(
-            reasons(&arc, 200_000),
-            [
-                ("a.txt".to_string(), None, None),
-                ("b.bin".to_string(), Some(WINDOW_OVER_LIMIT), size),
-            ]
-        );
         let mut b = over(200_000);
         let mut names = Vec::new();
         let src: &dyn ByteSource = &arc;
@@ -3876,7 +4224,7 @@ mod tests {
 
     /// A RAR4 member cut by the end of its archive (a fuzz mutant, 2,633 of its
     /// 14,661 bytes there, as unrar writes them) whose decoder then reads a
-    /// filter index past the format's cap: damage, not a limit, in memory and
+    /// filter index past the format's cap: damage, not a limit, held whole and
     /// streamed, and streamed the bytes unrar writes.
     #[test]
     fn a_filter_index_past_the_cap_is_damage_not_a_limit() {
@@ -3902,7 +4250,7 @@ mod tests {
     }
 
     /// A damaged RAR5 member (a fuzz mutant) whose matches reach before the
-    /// start of the stream decodes, in memory and streamed, to the 14,201
+    /// start of the stream decodes, held whole and streamed, to the 14,201
     /// bytes unrar writes, those matches as zeros.
     #[test]
     fn a_rar5_match_from_before_the_start_is_zeros() {
@@ -3992,7 +4340,7 @@ mod tests {
             0,
             100 << 20,
             (Some(0), false),
-            true,
+            (true, None),
             &mut packed,
             "undecoded",
         );
@@ -4034,7 +4382,7 @@ mod tests {
             1,
             100 << 20,
             (Some(0), false),
-            false,
+            (false, None),
             &mut packed,
             "undecoded",
         );
@@ -4043,6 +4391,280 @@ mod tests {
         assert_eq!(read, 1000);
         assert!(dec.given <= 1001, "decoded {} bytes", dec.given);
         assert!(budget.skipped.is_some_and(|s| s.reason.contains("ratio")));
+    }
+
+    // ---- Encrypted archives and links, read in place ----------------------
+
+    /// The buffer limit the archives below are also read under: they are made
+    /// longer than it, so that they are past it.
+    const PAST: u64 = 8 << 20;
+
+    fn fixture_of(dir: &str, name: &str) -> Vec<u8> {
+        let p = format!("{}/tests/fixtures/{dir}/{name}", env!("CARGO_MANIFEST_DIR"));
+        crate::read_fixture(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
+    }
+
+    fn passwords(pw: &[&str]) -> Vec<String> {
+        pw.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// `arc` read by [`walk`] at every step, as it is and as an archive past
+    /// the buffer limit: the members are the same.
+    fn in_place(arc: &[u8], pw: &[&str]) -> Vec<Got> {
+        let mut long = arc.to_vec();
+        long.resize(PAST as usize + 1, 0);
+        let limits = Limits {
+            max_buffer_bytes: PAST,
+            ..Limits::default()
+        };
+        let want = streamed(
+            arc,
+            1 << 20,
+            Budget::with_passwords(Limits::default(), passwords(pw)),
+        )
+        .unwrap();
+        for step in [1, 7, 4096, 1 << 20] {
+            let b = Budget::with_passwords(limits.clone(), passwords(pw));
+            let got = streamed(&long, step, b).unwrap();
+            assert_eq!(got, want, "step {step}");
+            let b = Budget::with_passwords(Limits::default(), passwords(pw));
+            assert_eq!(streamed(arc, step, b).unwrap(), want, "step {step}");
+        }
+        want
+    }
+
+    fn member<'a>(got: &'a [Got], name: &str) -> &'a Got {
+        got.iter().find(|g| g.0 == name).unwrap_or_else(|| {
+            panic!(
+                "no {name} in {:?}",
+                got.iter().map(|g| &g.0).collect::<Vec<_>>()
+            )
+        })
+    }
+
+    /// The text members, and the EICAR test string in the ones that hold it.
+    fn assert_eicar_members(got: &[Got], names: &[&str]) {
+        for g in got {
+            assert!(!g.2, "{} was reported", g.0);
+            let has = g.1.windows(68).any(|w| w == crate::eicar());
+            assert_eq!(
+                has,
+                g.0.starts_with("eicar") || g.0.starts_with("dropper"),
+                "{}",
+                g.0
+            );
+        }
+        let mut seen: Vec<_> = got.iter().map(|g| g.0.as_str()).collect();
+        seen.sort();
+        let mut want = names.to_vec();
+        want.sort();
+        assert_eq!(seen, want);
+    }
+
+    /// Encrypted RAR5 members and headers, as `rar` writes them: each member
+    /// decrypted as its bytes are read, and its checksum, keyed to the
+    /// password, confirming it.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn encrypted_rar5_archives_are_read_in_place_past_the_limit() {
+        for name in [
+            "eicar_enc",
+            "eicar_enc_hp",
+            "eicar_enc_stored",
+            "eicar_enc_solid",
+            "eicar_enc_solid_hp",
+        ] {
+            let got = in_place(&fixture_of("rar5", &format!("{name}.rar")), &[]);
+            let names: &[&str] = if name == "eicar_enc_stored" {
+                &["note.txt", "eicar.txt"]
+            } else {
+                &["note.txt", "dropper.txt", "eicar.txt"]
+            };
+            assert_eicar_members(&got, names);
+        }
+    }
+
+    /// A password exav does not try opens an archive once it is given, and
+    /// without it the members, or the headers, are reported as before.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn a_password_not_tried_is_asked_for_in_place_too() {
+        for name in ["enc_stored_unknown", "enc_headers_unknown"] {
+            let arc = fixture_of("rar5", &format!("{name}.rar"));
+            let shut = in_place(&arc, &[]);
+            assert_eq!(shut.len(), 1, "{name}");
+            assert!(shut[0].2 && shut[0].1.is_empty(), "{name}");
+            let open = in_place(&arc, &["secret"]);
+            assert!(open.iter().all(|g| !g.2 && !g.1.is_empty()), "{name}");
+        }
+    }
+
+    /// RAR5 file copies and hard links, which have no data, are the members
+    /// they name, decoded again from where they lie: a member of a solid group
+    /// from the start of its group, one under a password with its key.
+    #[test]
+    fn rar5_links_are_read_in_place_past_the_limit() {
+        let all = ["note.txt", "dropper.txt", "eicar.txt"];
+        for (name, names) in [
+            (
+                "eicar_copy",
+                [&all[..], &["dropper_copy.txt", "eicar_copy.txt"]].concat(),
+            ),
+            (
+                "eicar_copy_solid",
+                [&all[..], &["dropper_copy.txt", "eicar_copy.txt"]].concat(),
+            ),
+            ("eicar_hard", [&all[..], &["note_link.txt"]].concat()),
+        ] {
+            let got = in_place(&fixture_of("rar5", &format!("{name}.rar")), &[]);
+            let names: Vec<&str> = names;
+            assert_eicar_members(&got, &names);
+            // The link is the member it names, and not an empty one.
+            if name == "eicar_hard" {
+                assert_eq!(member(&got, "note_link.txt").1, member(&got, "note.txt").1);
+                assert!(!member(&got, "note.txt").1.is_empty());
+            } else {
+                assert_eq!(
+                    member(&got, "dropper_copy.txt").1,
+                    member(&got, "dropper.txt").1
+                );
+                assert_eq!(
+                    member(&got, "eicar_copy.txt").1,
+                    member(&got, "eicar.txt").1
+                );
+                assert!(!member(&got, "dropper.txt").1.is_empty());
+            }
+        }
+    }
+
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn rar5_links_to_encrypted_members_are_read_in_place_past_the_limit() {
+        let got = in_place(&fixture_of("rar5", "eicar_copy_enc.rar"), &[]);
+        assert_eicar_members(
+            &got,
+            &[
+                "note.txt",
+                "dropper.txt",
+                "eicar.txt",
+                "dropper_copy.txt",
+                "eicar_copy.txt",
+            ],
+        );
+        assert_eq!(
+            member(&got, "dropper_copy.txt").1,
+            member(&got, "dropper.txt").1
+        );
+        assert_eq!(
+            member(&got, "eicar_copy.txt").1,
+            member(&got, "eicar.txt").1
+        );
+    }
+
+    /// Encrypted RAR4 members and headers, as `rar` 6 writes them: the
+    /// password is found by decoding the first member to its checksum.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn encrypted_rar4_archives_are_read_in_place_past_the_limit() {
+        for name in ["enc_data", "enc_headers"] {
+            let got = in_place(&fixture_of("rar4", &format!("{name}.rar")), &[]);
+            let mut names: Vec<_> = got.iter().map(|g| g.0.as_str()).collect();
+            names.sort();
+            assert_eq!(names, ["a_text.txt", "e_text.txt"], "{name}");
+            assert!(got.iter().all(|g| !g.2 && g.1.len() > 1000), "{name}");
+        }
+        let shut = in_place(&fixture_of("rar4", "enc_headers_unknown.rar"), &[]);
+        assert_eq!(shut.len(), 1);
+        assert!(shut[0].2 && shut[0].1.is_empty());
+        let open = in_place(&fixture_of("rar4", "enc_headers_unknown.rar"), &["secret"]);
+        assert!(open.iter().all(|g| !g.2 && !g.1.is_empty()));
+    }
+
+    /// RAR4 files each under a key of their own, the headers under another
+    /// (`-hp`), stored: the test string is found in the one that holds it.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn stored_encrypted_rar4_members_are_read_in_place_past_the_limit() {
+        let files: [(&str, &[u8]); 2] = [
+            ("note.txt", b"nothing to see in this one, only some words"),
+            ("eicar.txt", crate::eicar()),
+        ];
+        for hp in [false, true] {
+            let arc = rar4_locked(&files, "infected", hp);
+            let got = in_place(&arc, &[]);
+            assert_eq!(got.len(), 2, "hp {hp}");
+            assert_eq!(member(&got, "eicar.txt").1, crate::eicar(), "hp {hp}");
+            assert_eq!(member(&got, "note.txt").1, files[0].1, "hp {hp}");
+            // A password that is not tried and not given: reported, not read.
+            let arc = rar4_locked(&files, "secret", hp);
+            let shut = in_place(&arc, &[]);
+            assert!(
+                shut.iter().all(|g| g.2 && g.1.is_empty()),
+                "hp {hp}: {shut:?}"
+            );
+            let open = in_place(&arc, &["secret"]);
+            assert_eq!(member(&open, "eicar.txt").1, crate::eicar(), "hp {hp}");
+        }
+    }
+
+    /// A RAR4 archive of stored files under `password`: each file's data
+    /// encrypted under a salt of its own, and with `hp` each header after the
+    /// main one too.
+    #[cfg(feature = "decrypt")]
+    fn rar4_locked(files: &[(&str, &[u8])], password: &str, hp: bool) -> Vec<u8> {
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit};
+        let seal = |keys: &rar3_crypt::Keys, data: &mut Vec<u8>| {
+            data.resize(data.len().div_ceil(16) * 16, 0);
+            let mut c =
+                cbc::Encryptor::<aes::Aes128>::new_from_slices(&keys.key, &keys.iv).unwrap();
+            let (blocks, _) = aes::Block::slice_as_chunks_mut(data);
+            c.encrypt_blocks(blocks);
+        };
+        // A block's header: its CRC, type, flags and size, then its fields.
+        let header = |htype: u8, flags: u16, fields: &[u8]| {
+            let mut h = vec![0, 0, htype];
+            h.extend_from_slice(&flags.to_le_bytes());
+            h.extend_from_slice(&((7 + fields.len()) as u16).to_le_bytes());
+            h.extend_from_slice(fields);
+            let crc = (crc32_ieee(&h[2..]) & 0xffff) as u16;
+            h[..2].copy_from_slice(&crc.to_le_bytes());
+            h
+        };
+        let mut salt = 0u8;
+        let mut block = |h: Vec<u8>, out: &mut Vec<u8>| {
+            if !hp {
+                return out.extend_from_slice(&h);
+            }
+            salt += 1;
+            let s = [salt; 8];
+            let mut enc = h;
+            seal(&rar3_crypt::derive(password, &s), &mut enc);
+            out.extend_from_slice(&s);
+            out.extend_from_slice(&enc);
+        };
+        let mut v = RAR4_MAGIC.to_vec();
+        v.extend_from_slice(&header(0x73, if hp { 0x80 } else { 0 }, &[0; 6]));
+        for (i, (name, data)) in files.iter().enumerate() {
+            let s = [0x40 + i as u8; 8];
+            let mut enc = data.to_vec();
+            seal(&rar3_crypt::derive(password, &s), &mut enc);
+            let mut f = Vec::new();
+            f.extend_from_slice(&(enc.len() as u32).to_le_bytes()); // PACK_SIZE
+            f.extend_from_slice(&(data.len() as u32).to_le_bytes()); // UNP_SIZE
+            f.push(0); // HOST_OS
+            f.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+            f.extend_from_slice(&0u32.to_le_bytes()); // FTIME
+            f.extend_from_slice(&[29, 0x30]); // UNP_VER, stored
+            f.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            f.extend_from_slice(&0u32.to_le_bytes()); // ATTR
+            f.extend_from_slice(name.as_bytes());
+            f.extend_from_slice(&s); // LHD_SALT
+            // ADD_SIZE (flag 0x8000) is the packed size; LHD_PASSWORD, LHD_SALT.
+            block(header(0x74, 0x8000 | 0x04 | 0x400, &f), &mut v);
+            v.extend_from_slice(&enc);
+        }
+        block(header(0x7B, 0x4000, &[]), &mut v);
+        v
     }
 
     #[test]

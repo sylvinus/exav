@@ -73,6 +73,12 @@ spec:
             {{- /* The image CMD also sets --auto-update; the chart must not depend on the CMD. */}}
             - name: EXAV_AUTO_UPDATE
               value: "1"
+            {{- /* The probes below run `/exav --ping` in this environment, and --ping
+                     probes the health listener when there is one. Always set, so
+                     that the chart does not depend on the image's own default; an
+                     empty value turns it off. */}}
+            - name: EXAV_LISTEN_HEALTH
+              value: {{ .Values.probes.healthListen | quote }}
             {{- if .Values.signatures.allowNoDb }}
             - name: EXAV_ALLOW_NO_DB
               value: "1"

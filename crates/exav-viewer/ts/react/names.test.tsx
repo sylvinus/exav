@@ -89,5 +89,15 @@ describe("the default pieces", () => {
     expectShown(await render({ name: "DrawingRail", props: { layouts } }));
     const selection = writable({ name: HOSTILE, category: HOSTILE, storey: HOSTILE });
     expectShown(await render({ name: "DrawingRail", props: { selection } }));
+    // What the file says of the element: every text of it, the first set open.
+    const entry = { name: HOSTILE, value: HOSTILE, unit: HOSTILE };
+    const details = {
+      type: { class: HOSTILE, name: HOSTILE },
+      materials: [HOSTILE],
+      sets: [{ name: HOSTILE, quantities: false, fromType: true, items: [entry] }],
+      truncated: false,
+    };
+    const element = writable({ name: "Wall", category: "IFCWALL", globalId: HOSTILE, details });
+    expectShown(await render({ name: "DrawingRail", props: { selection: element } }));
   });
 });

@@ -266,6 +266,144 @@ fn blob_starts(at: &[u8]) -> bool {
         && at[MARKER.len() + 6..BLOB_HEAD] == *b"=="
 }
 
+/// The blobs of a text, found as it goes by in windows, whatever the text is
+/// and wherever they lie. Each is checked as [`blob_starts`] checks it, and
+/// has to end with its terminator.
+pub(crate) struct BlobScan {
+    state: Blob,
+    /// The most a blob may decode to, and so the most it may be long.
+    cap: u64,
+    /// A whole blob was left out because it decodes to more than `cap`.
+    skipped: bool,
+}
+
+enum Blob {
+    /// `matched` bytes of the marker seen.
+    Seek { matched: usize },
+    /// The marker and the bytes after it, up to the end of the header.
+    Head(Vec<u8>),
+    /// The blob so far, or `None` once it is longer than `cap` allows (its end
+    /// is still looked for), and `matched` bytes of the terminator seen.
+    Body {
+        blob: Option<Vec<u8>>,
+        matched: usize,
+    },
+}
+
+impl BlobScan {
+    /// A scan for blobs that decode to `cap` bytes at most.
+    pub(crate) fn new(cap: u64) -> Self {
+        BlobScan {
+            state: Blob::Seek { matched: 0 },
+            cap,
+            skipped: false,
+        }
+    }
+
+    /// Whether a whole blob was left out because it is longer than `cap`
+    /// allows.
+    pub(crate) fn skipped(&self) -> bool {
+        self.skipped
+    }
+
+    /// The next bytes of the text. `found` takes the plaintext of each blob
+    /// that decodes to something within the cap, and says whether to go on.
+    pub(crate) fn feed(&mut self, w: &[u8], found: &mut dyn FnMut(Vec<u8>) -> bool) {
+        let mut i = 0;
+        while i < w.len() {
+            match &mut self.state {
+                Blob::Seek { matched } => {
+                    if *matched == 0 {
+                        let Some(p) = memchr::memchr(MARKER[0], &w[i..]) else {
+                            return;
+                        };
+                        i += p;
+                    }
+                    let b = w[i];
+                    i += 1;
+                    *matched = match b {
+                        _ if b == MARKER[*matched] => *matched + 1,
+                        _ if b == MARKER[0] => 1,
+                        _ => 0,
+                    };
+                    if *matched == MARKER.len() {
+                        self.state = Blob::Head(MARKER.to_vec());
+                    }
+                }
+                Blob::Head(head) => {
+                    let b = w[i];
+                    let ok = if head.len() < MARKER.len() + 6 {
+                        b.is_ascii_alphanumeric() || b == b'+' || b == b'/'
+                    } else {
+                        b == b'='
+                    };
+                    if !ok {
+                        // Not a blob, and this byte may start a marker.
+                        self.state = Blob::Seek { matched: 0 };
+                        continue;
+                    }
+                    head.push(b);
+                    i += 1;
+                    if head.len() == MARKER.len() + HEADER_EXTRA {
+                        self.state = Blob::Body {
+                            blob: Some(std::mem::take(head)),
+                            matched: 0,
+                        };
+                    }
+                }
+                Blob::Body { blob, matched } => {
+                    let b = w[i];
+                    i += 1;
+                    if let Some(kept) = blob.as_mut() {
+                        kept.push(b);
+                        // A byte of the plaintext takes one byte of the blob, or
+                        // two when it is an escape.
+                        let room = self.cap.saturating_mul(2).saturating_add(BLOB_FRAME as u64);
+                        if kept.len() as u64 > room {
+                            *blob = None;
+                        }
+                    }
+                    *matched = match b {
+                        _ if b == TERMINATOR[*matched] => *matched + 1,
+                        _ if b == TERMINATOR[0] => 1,
+                        _ => 0,
+                    };
+                    if *matched == TERMINATOR.len() {
+                        let done = blob.take();
+                        self.state = Blob::Seek { matched: 0 };
+                        let script = match done {
+                            Some(b) => decode_blob(&b),
+                            None => {
+                                self.skipped = true;
+                                Vec::new()
+                            }
+                        };
+                        if script.len() as u64 > self.cap {
+                            self.skipped = true;
+                        } else if !script.is_empty() && !found(script) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a blob has besides its body: the marker, the header, the footer and the
+/// terminator.
+const BLOB_FRAME: usize = MARKER.len() + HEADER_EXTRA + FOOTER_LEN + TERMINATOR.len();
+
+/// The plaintext of the blob `blob`, from its marker to the end of its
+/// terminator.
+fn decode_blob(blob: &[u8]) -> Vec<u8> {
+    let end = blob.len().saturating_sub(TERMINATOR.len() + FOOTER_LEN);
+    match blob.get(MARKER.len() + HEADER_EXTRA..end) {
+        Some(body) if !body.is_empty() => decode_body(body),
+        _ => Vec::new(),
+    }
+}
+
 /// Find every `#@~^ … ^#~@` blob, decode each, and emit the recovered plaintext
 /// as a `screnc-decoded` member. Emits nothing if no blob decodes.
 pub(crate) fn extract_screnc(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
@@ -349,6 +487,45 @@ mod tests {
         );
         // Spot-check the malware-relevant substrings survive intact.
         assert!(entries[0].data.windows(13).any(|w| w == b"CreateObject("));
+    }
+
+    /// The blobs of a text are found whatever the windows it is fed in, and
+    /// only those that are whole, with a header, and that decode within the
+    /// cap.
+    #[test]
+    fn blobs_are_found_as_a_text_goes_by_in_windows() {
+        let mut page = b"<script>#@~^ junk #@~^QQ+/9z=x #@~^#@~^ ".to_vec();
+        page.extend_from_slice(REAL_VECTOR);
+        page.extend_from_slice(b" in the middle ");
+        page.extend_from_slice(REAL_VECTOR);
+        page.extend_from_slice(b" #@~^AAAAAA==truncated");
+        let found = |cap: u64, size: usize| {
+            let mut scan = BlobScan::new(cap);
+            let mut got = Vec::new();
+            for w in <[u8]>::chunks(&page, size) {
+                scan.feed(w, &mut |script| {
+                    got.push(script);
+                    true
+                });
+            }
+            got
+        };
+        for size in (1..40).chain([64, 4096]) {
+            let got = found(1 << 20, size);
+            assert_eq!(got.len(), 2, "windows of {size}");
+            assert!(got.iter().all(|g| g == EXPECTED_PLAINTEXT), "{size}");
+        }
+        // A cap under the script's length: no blob can decode to it.
+        assert!(found(EXPECTED_PLAINTEXT.len() as u64 - 1, 7).is_empty());
+        assert_eq!(found(EXPECTED_PLAINTEXT.len() as u64, 7).len(), 2);
+        // The caller can stop the search.
+        let mut scan = BlobScan::new(1 << 20);
+        let mut n = 0;
+        scan.feed(&page, &mut |_| {
+            n += 1;
+            false
+        });
+        assert_eq!(n, 1);
     }
 
     /// The marker counts at the start, or anywhere with a blob's header.

@@ -3,8 +3,8 @@
 use super::{Applied, Odt};
 use crate::formats::office::common::odf::text_of;
 use crate::formats::office::common::xml::{Child, Node};
+use crate::formats::office::docs::cost::PARA_BYTES;
 use crate::formats::office::docs::error::Result;
-use crate::formats::office::docs::limits::PARA_BYTES;
 use crate::formats::office::docs::model::*;
 
 #[derive(Clone, Debug)]
@@ -213,7 +213,11 @@ impl Odt<'_> {
         };
         let mut ppr = super::props::para_props(&ap.props, list.is_some());
         ppr.style = ap.style.clone();
-        let left = ap.props.twips("paragraph/fo:margin-left").unwrap_or(0);
+        let left = ap
+            .props
+            .margin("paragraph", "left")
+            .and_then(crate::formats::office::common::odf::twips)
+            .unwrap_or(0);
         let mut tabs = super::props::tabs(&ap.tabs, if list.is_some() { 0 } else { left });
         if !tabs.is_empty() {
             tabs.sort_by_key(|t| t.pos);
@@ -485,12 +489,7 @@ impl Odt<'_> {
 
     fn note(&mut self, n: &Node, ctx: &mut Inl, out: &mut Vec<Inline>) -> Result<()> {
         let endnote = n.attr("text:note-class") == Some("endnote");
-        let id = if endnote {
-            self.doc.endnotes.len() as u32 + 1
-        } else {
-            self.doc.footnotes.len() as u32 + 1
-        };
-        // The note is reserved first so that its own notes number after it.
+        let id = self.doc.reserve_note(endnote);
         let mut sup = ctx.rpr.clone();
         sup.vert_align = Some(VertAlign::Superscript);
         let item = if endnote {
@@ -499,17 +498,6 @@ impl Odt<'_> {
             RunItem::FootnoteRef(id)
         };
         push_item(out, &sup, item);
-        let slot = Note {
-            id,
-            content: vec![],
-        };
-        // Where it is kept: an id is a place in the list plus one.
-        let at = id as usize - 1;
-        if endnote {
-            self.doc.endnotes.push(slot);
-        } else {
-            self.doc.footnotes.push(slot);
-        }
         let mut content = match n.child("text:note-body") {
             // A note in a note is read twice over, and never deep in the tree.
             Some(b) if self.note_level < 3 && self.depth < 40 => {
@@ -545,14 +533,7 @@ impl Odt<'_> {
                 }),
             ),
         }
-        let list = if endnote {
-            &mut self.doc.endnotes
-        } else {
-            &mut self.doc.footnotes
-        };
-        if let Some(s) = list.get_mut(at) {
-            s.content = content;
-        }
+        self.doc.set_note(endnote, id, content);
         Ok(())
     }
 

@@ -2,26 +2,31 @@
 
 use super::text::write_text_body;
 use super::xml::{esc, hex};
+use crate::formats::office::common::key::Key;
 use crate::formats::office::slides::model::*;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 pub const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 /// A part's relationships: (type, target, external), deduplicated.
 #[derive(Default)]
-pub struct Rels(pub Vec<(&'static str, String, bool)>);
+pub struct Rels {
+    items: Vec<(&'static str, String, bool)>,
+    /// Where each one is in `items`. Keys, so that tests count what a lookup
+    /// compares.
+    at: HashMap<Key<(&'static str, String, bool)>, usize>,
+}
 
 impl Rels {
     pub fn add(&mut self, kind: &'static str, target: String, external: bool) -> String {
-        if let Some(i) = self
-            .0
-            .iter()
-            .position(|r| r.0 == kind && r.1 == target && r.2 == external)
-        {
+        let key = Key::new((kind, target, external));
+        if let Some(&i) = self.at.get(&key) {
             return format!("rId{}", i + 1);
         }
-        self.0.push((kind, target, external));
-        format!("rId{}", self.0.len())
+        self.items.push(key.get().clone());
+        self.at.insert(key, self.items.len() - 1);
+        format!("rId{}", self.items.len())
     }
 
     pub fn xml(&self) -> String {
@@ -29,7 +34,7 @@ impl Rels {
             "{}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
             super::xml::XML_HEAD
         );
-        for (i, (kind, target, ext)) in self.0.iter().enumerate() {
+        for (i, (kind, target, ext)) in self.items.iter().enumerate() {
             // A full type, or one of the office document's.
             let ty = if kind.starts_with("http") {
                 kind.to_string()
@@ -63,8 +68,11 @@ pub struct Ctx<'a> {
     pub scales: &'a [(u32, u32)],
     /// Each slide's part name, in ppt/slides.
     pub slides: &'a [String],
-    /// The pictures this part uses.
+    /// The pictures this part uses, in the order they were first used.
     pub used: Vec<usize>,
+    /// The same pictures, to tell a new one. Keys, so that tests count what a
+    /// lookup compares.
+    used_set: HashSet<Key<usize>>,
     /// The number of the last chart part, and the charts this part adds.
     pub chart_no: usize,
     pub charts: Vec<(usize, String)>,
@@ -88,6 +96,7 @@ impl<'a> Ctx<'a> {
             scales,
             slides,
             used: vec![],
+            used_set: HashSet::new(),
             chart_no,
             charts: vec![],
             limit: usize::MAX,
@@ -97,7 +106,7 @@ impl<'a> Ctx<'a> {
 
     pub fn image(&mut self, media: usize) -> Option<String> {
         let name = self.media.get(media)?;
-        if !self.used.contains(&media) {
+        if self.used_set.insert(Key::new(media)) {
             self.used.push(media);
         }
         Some(self.rels.add("image", format!("../media/{name}"), false))
@@ -711,5 +720,60 @@ mod tests {
             ("rId1", "rId1", "rId2")
         );
         assert!(r.xml().contains("TargetMode=\"External\""));
+    }
+
+    /// A relationship is found by a hash map: one met again compares its key
+    /// once, and a new one compares none (now and then one that meets another
+    /// key's tag); never one for each relationship made before it.
+    #[test]
+    fn many_relationships_are_found_without_a_scan() {
+        use crate::formats::office::common::key::COMPARED;
+        const LINKS: usize = 20_000;
+        let mut r = Rels::default();
+        COMPARED.with(|c| c.set(0));
+        // The second half of the links repeat the first.
+        for i in 0..LINKS {
+            let id = r.add(
+                "hyperlink",
+                format!("https://example.org/{}", i % (LINKS / 2)),
+                true,
+            );
+            assert_eq!(id, format!("rId{}", i % (LINKS / 2) + 1));
+        }
+        let compared = COMPARED.with(|c| c.get());
+        assert!(
+            compared >= (LINKS / 2) as u64,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 2 * LINKS as u64,
+            "{compared} comparisons for {LINKS} links"
+        );
+    }
+
+    /// The pictures a part uses are told apart by a hash set, not by a search
+    /// of the pictures used so far.
+    #[test]
+    fn many_pictures_of_a_part_are_found_without_a_scan() {
+        use crate::formats::office::common::key::COMPARED;
+        const PICTURES: usize = 20_000;
+        let names: Vec<String> = (0..PICTURES).map(|i| format!("image{i}.png")).collect();
+        let scales = vec![(100_000, 100_000); PICTURES];
+        let mut ctx = Ctx::new(&names, &scales, &[], 0);
+        COMPARED.with(|c| c.set(0));
+        // Each picture is used twice, the second time after all the others.
+        for i in 0..2 * PICTURES {
+            assert!(ctx.image(i % PICTURES).is_some());
+        }
+        let compared = COMPARED.with(|c| c.get());
+        assert_eq!(ctx.used.len(), PICTURES);
+        assert!(
+            compared >= PICTURES as u64,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 4 * PICTURES as u64,
+            "{compared} comparisons for {PICTURES} pictures"
+        );
     }
 }

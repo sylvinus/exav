@@ -215,7 +215,7 @@ least as much) rules most objects out first.
 <div class="diagram">
 <svg viewBox="0 0 790 310" role="img" aria-labelledby="lkn lkd" style="width:100%;height:auto;max-width:790px">
   <title id="lkn">How far a check reads around an anchor hit</title>
-  <desc id="lkd">An object drawn as a strip of 64 KiB blocks. The sweep reads
+  <desc id="lkd">An object drawn as a strip of blocks. The sweep reads
   it in order, a chunk at a time, looking up the anchors that straddle a chunk
   seam from the bytes on each side. At an anchor hit, verification reads the body's prefix backward from
   the anchor and its suffix forward, as far as the body needs; a gap with no
@@ -227,7 +227,7 @@ least as much) rules most objects out first.
     </marker>
   </defs>
   <g fill="currentColor" font-family="system-ui, sans-serif" font-size="11" font-weight="600" letter-spacing=".08em" opacity="0.6">
-    <text x="8" y="16">THE OBJECT, IN 64 KIB BLOCKS</text>
+    <text x="8" y="16">THE OBJECT, IN BLOCKS</text>
   </g>
   <g fill="none" stroke="currentColor" stroke-width="1.5">
     <rect x="8" y="96" width="774" height="40" rx="4"/>
@@ -259,7 +259,7 @@ least as much) rules most objects out first.
     <text x="110" y="84">not in the cache: read again</text>
     <text x="8" y="250">Offsets are checked against where the match starts: EOF-n everywhere, EP+n and Sn+n</text>
     <text x="8" y="268">only on an object held in memory. A ::f body is checked against the byte on each side.</text>
-    <text x="8" y="292">Held: 8 MiB of 64 KiB blocks (the sweep reads 1 MiB chunks), least recently used dropped first.</text>
+    <text x="8" y="292">Held: 32 MiB of 1 MiB blocks by default (the sweep reads 1 MiB chunks), least recently used dropped first.</text>
   </g>
 </svg>
 </div>

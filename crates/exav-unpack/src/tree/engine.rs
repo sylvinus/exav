@@ -6,14 +6,17 @@
 //! see every node (a search, a listing) hands a [`Visitor`] to [`Walker::run`],
 //! which types each node and opens the containers.
 
+use super::intake::{intake_with, prefix_body};
+use super::redecode::{Plan, Redecoded, Redo, Rereader};
 use super::{
-    Body, Content, Declined, DeriveKind, End, Hold, Intake, Name, NameKind, Origin, Path, Reason,
-    ReasonKind, Reasons, SecondReading, Sets, StreamCell, derive, intake,
+    Body, Content, Declined, DeriveKind, End, Hold, Intake, Large, Name, NameKind, Origin, Path,
+    Reason, ReasonKind, Reasons, SecondReading, Sets, StreamCell, StreamEnd, derive, intake,
 };
 use crate::source::ByteSource;
 use crate::stream::Visit;
-use crate::{Budget, Format, LimitHit, LimitKind, MemberMeta};
+use crate::{Budget, Counted, Format, LimitHit, LimitKind, Member, MemberMeta, Settled};
 use std::cell::OnceCell;
+use std::io::Read;
 
 /// How a walk is set up.
 pub struct Walk<'a> {
@@ -48,8 +51,8 @@ pub struct Node<'a> {
     /// Its size for a rule on sizes: the length it decoded to, or its size in
     /// its container when it was not decoded.
     pub size: u64,
-    /// When the content is the first bytes of a member too large to hold and
-    /// nowhere to write, why the rest was not taken.
+    /// When the content is the first bytes of a member too large to hold that
+    /// could be neither written nor decoded again, why the rest was not taken.
     pub capped: Option<&'a str>,
     /// The format of the container it is a member of.
     pub container: Option<Format>,
@@ -114,6 +117,8 @@ impl<'a> Node<'a> {
         self.typed.get_or_init(|| match (&self.origin, self.typer) {
             // The same bytes, read as the format they were found to be.
             (Origin::Second(SecondReading::AlsoReadsAs(format)), _) => Typed::Container(*format),
+            // Lines of a message, which look like one: never opened as one.
+            (_, _) if self.meta.is_some_and(|m| m.unheld_lines) => Typed::Plain,
             (_, Some(typer)) if self.source().is_some() => typer.type_of(self),
             _ => Typed::Plain,
         })
@@ -200,6 +205,69 @@ fn note<T>(v: &mut dyn Visitor<T>, reasons: &mut Reasons, at: &Path<'_>, reason:
     reasons.add_at(reason, at);
 }
 
+/// A member that was not opened, for the reason `text`.
+fn not_opened(text: &str) -> Reason {
+    Reason {
+        kind: ReasonKind::NotExtracted,
+        text: text.to_string(),
+        at: String::new(),
+    }
+}
+
+/// The bytes of a body that was written to a spill or held.
+fn source_of<'b>(body: &'b Body<'_>) -> Option<&'b dyn ByteSource> {
+    match body {
+        Body::Mem(data) => Some(data),
+        Body::Spilled(spilled) => Some(spilled),
+        _ => None,
+    }
+}
+
+/// The member the reader handed over `handed`th, decoded again into the
+/// spill, by a second reading of its container.
+fn decode_again<'a>(
+    again: &Rereader<'_>,
+    budget: &mut Budget,
+    walk: &Walk<'_>,
+    src: &'a dyn ByteSource,
+    meta: &MemberMeta,
+    handed: u64,
+) -> Result<Body<'a>, Reason> {
+    let hold = Hold {
+        limit: walk.hold.limit,
+        spill: walk.hold.spill,
+        cache: walk.hold.cache,
+        large: Large::Source,
+    };
+    let (mut seen, mut taken) = (0u64, None);
+    let ended = again(budget, &mut |again_meta, content, budget| {
+        seen += 1;
+        if seen != handed {
+            return None;
+        }
+        if again_meta.name == meta.name {
+            taken = intake(again_meta, content, &hold, budget, src)
+                .ok()
+                .map(|taken| taken.body);
+        }
+        Some(())
+    });
+    if let Err(hit) = ended {
+        return Err(Reason {
+            kind: ReasonKind::from_limit(hit.kind),
+            text: hit.reason,
+            at: String::new(),
+        });
+    }
+    match taken {
+        Some(body @ (Body::Spilled(_) | Body::Mem(_))) => Ok(body),
+        _ => Err(not_opened(
+            "a member that is a container by its end was not opened: it could not be \
+             decoded again to a spill",
+        )),
+    }
+}
+
 /// [`note`] for each reason of `found` that is kept.
 fn note_all<T>(v: &mut dyn Visitor<T>, reasons: &mut Reasons, at: &Path<'_>, found: Reasons) {
     for reason in found.kept() {
@@ -253,6 +321,27 @@ impl<'c> Cx<'c> {
         })
     }
 
+    /// [`Self::depth_hit`] for the container `src` of `format`. A picture at
+    /// the limit is stopped only when its reader finds a member: the header
+    /// walk is cheap and charged to the budget, and a picture that holds no
+    /// picture has nothing left unread. A bound the walk meets is the hit.
+    pub fn depth_hit_of(
+        &mut self,
+        depth: u32,
+        format: Format,
+        src: &dyn ByteSource,
+    ) -> Option<LimitHit> {
+        let hit = self.depth_hit(depth)?;
+        if !format.is_picture() {
+            return Some(hit);
+        }
+        match crate::walk(format, src, self.budget, &mut |_, _, _| Some(())) {
+            Ok(None) => None,
+            Ok(Some(())) => Some(hit),
+            Err(met) => Some(met),
+        }
+    }
+
     /// Visit the members of the container `src`, of format `format`, which is
     /// at `at` and `depth`. Each member is taken as [`intake`] says, and its
     /// parts of a split set held, before its visitor sees it; the container
@@ -265,14 +354,17 @@ impl<'c> Cx<'c> {
         format: Format,
         v: &mut dyn Visitor<T>,
     ) -> Descent<T> {
-        self.members_with(at, depth, src, Some(format), v, |budget, visit| {
-            crate::walk(format, src, budget, visit)
-        })
+        let again =
+            |budget: &mut Budget, visit: Visit<'_, ()>| crate::walk(format, src, budget, visit);
+        let read =
+            |budget: &mut Budget, visit: Visit<'_, ()>| crate::walk(format, src, budget, visit);
+        self.members_again(at, depth, src, Some(format), v, read, Some(&again))
     }
 
     /// [`Self::members`] with the reader given: it hands each member to the
     /// function it is called with. A reader stops with `()`, and the visitor's
     /// own value is kept by the walk.
+    #[cfg(test)]
     fn members_with<T>(
         &mut self,
         at: &Path<'_>,
@@ -282,137 +374,66 @@ impl<'c> Cx<'c> {
         v: &mut dyn Visitor<T>,
         read: impl FnOnce(&mut Budget, Visit<'_, ()>) -> Result<Option<()>, LimitHit>,
     ) -> Descent<T> {
+        self.members_again(at, depth, src, format, v, read, None)
+    }
+
+    /// [`Self::members_with`], with `again` to read the container once more:
+    /// a member decoded as it is read, which is found to be a container by its
+    /// end, is decoded a second time into a spill to be opened.
+    #[allow(clippy::too_many_arguments)]
+    fn members_again<T>(
+        &mut self,
+        at: &Path<'_>,
+        depth: u32,
+        src: &dyn ByteSource,
+        format: Option<Format>,
+        v: &mut dyn Visitor<T>,
+        read: impl FnOnce(&mut Budget, Visit<'_, ()>) -> Result<Option<()>, LimitHit>,
+        again: Option<&Rereader<'_>>,
+    ) -> Descent<T> {
         if let Some(hit) = self.depth_hit(depth) {
+            // A picture with no picture in it is not opened and has no limit.
+            let hit = match format {
+                Some(format) => self.depth_hit_of(depth, format, src),
+                None => Some(hit),
+            };
             return Descent {
-                ended: Ended::Limit(hit),
+                ended: hit.map_or(Ended::Complete, Ended::Limit),
                 reasons: Reasons::default(),
                 members: 0,
             };
         }
         let walk = self.walk;
-        let typer = self.typer;
-        let mut reasons = Reasons::default();
-        let mut sets = Sets::new(walk.sets, self.budget.limits().max_buffer_bytes);
-        let mut index = 0u64;
-        let mut stopped_with = None;
-        let walked = read(&mut *self.budget, &mut |meta, content, budget| {
-            let kind = match meta.stream_member {
-                true => NameKind::Stream,
-                false => NameKind::Stored,
-            };
-            let path = at.child(Name::new(&meta.name, kind));
-            // What takes the member and what visits it is not the reader: a
-            // panic there is a reason at this member, and the reader goes on.
-            let flow = guarded(|| {
-                let Intake {
-                    mut body,
-                    rest,
-                    end,
-                    reasons: found,
-                } = match intake(meta, content, &walk.hold, budget, src) {
-                    Ok(taken) => taken,
-                    // Nothing was unwrapped: these bytes are scanned as the container.
-                    Err(Declined::Same) => return Flow::Leaf,
-                    // The reader reports the limit once this returns. A part
-                    // of a split set left out is missing from its set.
-                    Err(Declined::Stopped) => {
-                        sets.lose(&meta.name, &Body::None, &End::Complete, true);
-                        return Flow::Leaf;
-                    }
-                };
-                index += 1;
-                // How the bytes were taken is on the node: not told.
-                reasons.merge_at(found, &path);
-                let size = match &body {
-                    Body::Mem(data) => data.len() as u64,
-                    Body::Spilled(spilled) => spilled.len() as u64,
-                    Body::Range(sub) => sub.len() as u64,
-                    Body::None | Body::Prefix { .. } | Body::Stream { .. } => meta.comp_size,
-                };
-                // Nothing decoded: the metadata is all this member has.
-                let nothing = matches!(&body, Body::Mem(data) if data.is_empty())
-                    && meta.unsupported.is_some();
-                // A part of a split set too large to hold, cut short or with
-                // nothing decoded is scanned where it lies, and its set is
-                // missing it.
-                let cut = sets.lose(&meta.name, &body, &end, nothing);
-                // A part held for its set is not scanned on its own.
-                if !cut
-                    && !nothing
-                    && matches!(body, Body::Mem(_))
-                    && let Body::Mem(data) = std::mem::replace(&mut body, Body::None)
-                    && let Some(data) = sets.offer(&meta.name, data)
-                {
-                    body = Body::Mem(data);
-                }
-                // What a stream member is, when its start has said so.
-                let typed = match &body {
-                    Body::Stream {
-                        unchecked: Some(reason),
-                        ..
-                    } => Some(Typed::Unchecked(reason.clone())),
-                    Body::Stream { .. } => Some(Typed::Plain),
-                    _ => None,
-                };
-                let (content, capped) = match (&body, rest) {
-                    (Body::None, _) => (Content::None, None),
-                    (Body::Mem(_), _) if nothing => (Content::None, None),
-                    (Body::Mem(data), _) => (Content::Source(data), None),
-                    (Body::Spilled(spilled), _) => (Content::Source(spilled), None),
-                    (Body::Prefix { data, reason }, _) => {
-                        (Content::Source(data), Some(reason.as_str()))
-                    }
-                    (Body::Range(sub), _) => (Content::Source(sub), None),
-                    (Body::Stream { head, .. }, Some(rest)) => {
-                        (Content::Stream(StreamCell::new(head, rest)), None)
-                    }
-                    // A stream was taken with nothing left of it: no content.
-                    (Body::Stream { .. }, None) => (Content::None, None),
-                };
-                let node = Node {
-                    path,
-                    depth: depth + 1,
-                    origin: Origin::Member,
-                    meta: Some(meta),
-                    content,
-                    end,
-                    index,
-                    size,
-                    capped,
-                    container: format,
-                    typer: None,
-                    hold: 0,
-                    typed: OnceCell::new(),
-                }
-                .typed_by(typer, walk.hold.limit)
-                .typed_as(typed);
-                let flow = v.visit(
-                    &node,
-                    &mut Cx {
-                        budget,
-                        walk,
-                        typer,
-                    },
-                    &mut reasons,
-                );
-                // A read error of a body shows only once it was read.
-                let at = node.path;
-                drop(node);
-                note_all(v, &mut reasons, &at, body.unread());
-                flow
-            });
-            match flow {
-                Ok(Flow::Stop(stopped)) => {
-                    stopped_with = Some(stopped);
-                    Some(())
-                }
-                Ok(Flow::Descend | Flow::Leaf) => None,
-                Err(reason) => {
-                    note(v, &mut reasons, &path, reason);
-                    None
-                }
-            }
+        let mut taking = Taking {
+            walk,
+            typer: self.typer,
+            v,
+            at,
+            depth,
+            src,
+            format,
+            again,
+            reasons: Reasons::default(),
+            sets: Sets::new(walk.sets, self.budget.limits().max_buffer_bytes),
+            index: 0,
+            handed: 0,
+            stopped_with: None,
+            resume: None,
+        };
+        let mut walked = read(&mut *self.budget, &mut |meta, content, budget| {
+            taking.member(meta, content, budget)
         });
+        if taking.resume.is_some() {
+            walked = taking.read_again(&mut *self.budget, walked);
+        }
+        let Taking {
+            v,
+            mut reasons,
+            sets,
+            index,
+            stopped_with,
+            ..
+        } = taking;
         let mut ended = match (walked, stopped_with) {
             // A limit of the reader replaces the visitor's stop.
             (Err(hit), _) => Ended::Limit(hit),
@@ -425,55 +446,78 @@ impl<'c> Cx<'c> {
         // the scan and then dropped would be a silent clean. A walk a limit
         // ended keeps its limit unless the visitor stops on a set.
         if !matches!(ended, Ended::Stopped(_)) {
-            for part in sets.rejoined() {
-                let path = at.child(Name::stored(&part.name));
-                if let Some(reason) = part.incomplete {
-                    note(v, &mut reasons, &path, reason);
-                }
-                // The parts were charged as they were read; this is a buffer
-                // the sets made.
-                if let Err(hit) = self.budget.charge_scan(part.data.len() as u64) {
-                    if matches!(ended, Ended::Complete) {
-                        ended = Ended::Limit(hit);
-                    }
-                    break;
-                }
-                let node = Node {
-                    path,
-                    depth: depth + 1,
-                    origin: Origin::Joined { parts: part.parts },
-                    meta: None,
-                    content: Content::Source(&part.data),
-                    end: End::Complete,
-                    index: 0,
-                    size: part.data.len() as u64,
-                    capped: None,
-                    container: format,
-                    typer: None,
-                    hold: 0,
-                    typed: OnceCell::new(),
-                }
-                .typed_by(typer, walk.hold.limit);
-                let cx = &mut Cx {
-                    budget: &mut *self.budget,
-                    walk,
-                    typer,
-                };
-                match guarded(|| v.visit(&node, cx, &mut reasons)) {
-                    Ok(Flow::Stop(stopped)) => {
-                        ended = Ended::Stopped(stopped);
-                        break;
-                    }
-                    Ok(Flow::Descend | Flow::Leaf) => {}
-                    Err(reason) => note(v, &mut reasons, &node.path, reason),
-                }
-            }
+            ended = self.visit_rejoined(at, depth, format, v, sets, &mut reasons, ended);
         }
         Descent {
             ended,
             reasons,
             members: index,
         }
+    }
+
+    /// Visit each set the parts of the container at `at` make, and each part
+    /// that could not be joined. Gives how the walk ended: `ended`, or the stop
+    /// or limit met here. Out of line, so that the nodes it makes are not in the
+    /// frame of [`Self::members_again`], on the stack for each level of nesting.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn visit_rejoined<T>(
+        &mut self,
+        at: &Path<'_>,
+        depth: u32,
+        format: Option<Format>,
+        v: &mut dyn Visitor<T>,
+        sets: Sets,
+        reasons: &mut Reasons,
+        mut ended: Ended<T>,
+    ) -> Ended<T> {
+        let (walk, typer) = (self.walk, self.typer);
+        for part in sets.rejoined() {
+            let path = at.child(Name::stored(&part.name));
+            if let Some(reason) = part.incomplete {
+                note(v, reasons, &path, reason);
+            }
+            // The parts were charged as they were read; a set's buffer is
+            // new bytes, a part that did not join is not.
+            if part.joined
+                && let Err(hit) = self.budget.charge_scan(part.data.len() as u64)
+            {
+                if matches!(ended, Ended::Complete) {
+                    ended = Ended::Limit(hit);
+                }
+                break;
+            }
+            let node = Node {
+                path,
+                depth: depth + 1,
+                origin: Origin::Joined { parts: part.parts },
+                meta: None,
+                content: Content::Source(&part.data),
+                end: End::Complete,
+                index: 0,
+                size: part.data.len() as u64,
+                capped: None,
+                container: format,
+                typer: None,
+                hold: 0,
+                typed: OnceCell::new(),
+            }
+            .typed_by(typer, walk.hold.limit);
+            let cx = &mut Cx {
+                budget: &mut *self.budget,
+                walk,
+                typer,
+            };
+            match guarded(|| v.visit(&node, cx, reasons)) {
+                Ok(Flow::Stop(stopped)) => {
+                    ended = Ended::Stopped(stopped);
+                    break;
+                }
+                Ok(Flow::Descend | Flow::Leaf) => {}
+                Err(reason) => note(v, reasons, &node.path, reason),
+            }
+        }
+        ended
     }
 
     /// Visit what [`derive()`] finds of `kind` in the object `src`, which is at
@@ -494,7 +538,8 @@ impl<'c> Cx<'c> {
     ) -> Descent<T> {
         let found = derive(src, kind, self.budget.limits());
         let mut reasons = Reasons::default();
-        if found.children.is_empty() {
+        // A kind cut short before it found anything goes on, to say so.
+        if found.children.is_empty() && !found.capped {
             return Descent {
                 ended: Ended::Complete,
                 reasons,
@@ -577,6 +622,561 @@ impl<'c> Cx<'c> {
             Ok(()) => Ok(visit(self, path)),
             Err(hit) => Err(Refused { hit, at: path }),
         }
+    }
+}
+
+/// The walk of one container as it goes from member to member.
+struct Taking<'t, T> {
+    walk: &'t Walk<'t>,
+    typer: Option<&'t dyn Typer>,
+    v: &'t mut (dyn Visitor<T> + 't),
+    at: &'t Path<'t>,
+    depth: u32,
+    src: &'t dyn ByteSource,
+    format: Option<Format>,
+    /// Reads the container again.
+    again: Option<&'t Rereader<'t>>,
+    reasons: Reasons,
+    sets: Sets,
+    /// The members the visitor was told of.
+    index: u64,
+    /// Members the reader has handed over, those not taken included.
+    handed: u64,
+    stopped_with: Option<T>,
+    /// The member the reading stopped at, to be read again. Boxed: it is a
+    /// value of hundreds of bytes in the frame of every level of nesting.
+    resume: Option<Box<Resume>>,
+}
+
+/// A member that is decoded again, left for a second reading of its container
+/// so that the decoder that counted it is let go.
+struct Resume {
+    /// Its place among the members the reader hands over.
+    handed: u64,
+    meta: MemberMeta,
+    plan: Plan,
+    then: Then,
+    /// What the first reading had counted when it reached it.
+    counted: Counted,
+}
+
+/// What is done with the member the container read again gives.
+enum Then {
+    /// It is visited, as the member its intake found it to be.
+    Visit(End),
+    /// It is visited as the container its end told it is: the first reading
+    /// visited it as a stream.
+    Second(Format),
+}
+
+/// How a member found to be a container by its end is read the second time.
+enum Second<'a> {
+    /// It was decoded again into a spill, or held.
+    Body(Body<'a>),
+    /// It is decoded again where a read needs it.
+    Plan(Plan),
+}
+
+impl<'t, T> Taking<'t, T> {
+    /// A member the reader hands over: taken, and told to the visitor.
+    fn member(
+        &mut self,
+        meta: &MemberMeta,
+        content: Option<Member<'_>>,
+        budget: &mut Budget,
+    ) -> Option<()> {
+        self.handed += 1;
+        let kind = match meta.stream_member {
+            true => NameKind::Stream,
+            false => NameKind::Stored,
+        };
+        let at = self.at;
+        let path = at.child(Name::new(&meta.name, kind));
+        // What takes the member and what visits it is not the reader: a
+        // panic there is a reason at this member, and the reader goes on.
+        let flow = guarded(|| self.take(meta, content, path, budget));
+        self.settle(flow, &path)
+    }
+
+    /// Take the member's bytes as [`intake_with`] says, and visit them.
+    fn take(
+        &mut self,
+        meta: &MemberMeta,
+        content: Option<Member<'_>>,
+        path: Path<'_>,
+        budget: &mut Budget,
+    ) -> Flow<T> {
+        let (walk, src, again) = (self.walk, self.src, self.again);
+        let Intake {
+            body,
+            rest,
+            end,
+            reasons: found,
+        } = match intake_with(meta, content, &walk.hold, budget, src, again.is_some()) {
+            Ok(taken) => taken,
+            // Nothing was unwrapped: these bytes are scanned as the container.
+            Err(Declined::Same) => return Flow::Leaf,
+            // The reader reports the limit once this returns. A part
+            // of a split set left out is missing from its set.
+            Err(Declined::Stopped) => {
+                self.sets
+                    .lose(&meta.name, &Body::None, &End::Complete, true);
+                return Flow::Leaf;
+            }
+        };
+        self.index += 1;
+        // How the bytes were taken is on the node: not told.
+        self.reasons.merge_at(found, &path);
+        match (body, again) {
+            // The decoder that counted it is let go before it is visited: the
+            // reading is stopped here (`settle`), and the container read again.
+            (Body::Redecode(plan), Some(_)) => {
+                self.hold_to_resume(meta, plan, Then::Visit(end), budget);
+                Flow::Leaf
+            }
+            (body, _) => self.visit_body(meta, path, body, rest, end, budget),
+        }
+    }
+
+    /// Leave `meta` to be read again, as `then` says. Out of line, so that the
+    /// value it makes is not in the frame of its callers, which are on the
+    /// stack for each level of nesting.
+    #[inline(never)]
+    fn hold_to_resume(&mut self, meta: &MemberMeta, plan: Plan, then: Then, budget: &Budget) {
+        self.resume = Some(Box::new(Resume {
+            handed: self.handed,
+            meta: meta.clone(),
+            plan,
+            then,
+            counted: budget.counted(),
+        }));
+    }
+
+    /// Read the container again for each member that was left to be: after
+    /// the reading that stopped at it gave `walked`, which is what the
+    /// reading again replaces.
+    ///
+    /// A member over the hold limit that is decoded again is not visited in
+    /// the reading that counted it: that walk is stopped there, so that the
+    /// decoder it holds is let go, and the container is read again. The
+    /// members before it are left to the reader, it is visited with the
+    /// decoder of that reading, and the walk goes on after it.
+    #[inline(never)]
+    fn read_again(
+        &mut self,
+        budget: &mut Budget,
+        mut walked: Result<Option<()>, LimitHit>,
+    ) -> Result<Option<()>, LimitHit> {
+        while let Some(due) = self.resume.take() {
+            let Some(again) = self.again else { break };
+            let (mut left, mut seen) = (Some(*due), 0u64);
+            walked = again(&mut *budget, &mut |meta, content, budget| {
+                self.resumed(&mut left, &mut seen, meta, content, budget)
+            });
+            if let Some(lost) = left {
+                // The container read again did not give the member.
+                if walked.is_ok() {
+                    walked = Err(LimitHit::corrupt(
+                        "the container read again does not give a member it gave".to_string(),
+                    ));
+                }
+                self.visit_lost(lost, budget);
+                break;
+            }
+        }
+        walked
+    }
+
+    /// A member of the container read again to reach `left`, the member the
+    /// first reading stopped at: those before it were visited and are left to
+    /// the reader, it is visited decoded again with the decoder of this
+    /// reading, and those after it go on as they did in the first.
+    fn resumed(
+        &mut self,
+        left: &mut Option<Resume>,
+        seen: &mut u64,
+        meta: &MemberMeta,
+        content: Option<Member<'_>>,
+        budget: &mut Budget,
+    ) -> Option<()> {
+        *seen += 1;
+        let Some(due) = left.as_ref().map(|due| due.handed) else {
+            return self.member(meta, content, budget);
+        };
+        if *seen < due {
+            return None;
+        }
+        let Resume {
+            handed,
+            meta: first,
+            plan,
+            then,
+            counted,
+        } = left.take()?;
+        // The reader counted the members before it a second time.
+        budget.recount(counted);
+        self.handed = handed;
+        let kind = match meta.stream_member {
+            true => NameKind::Stream,
+            false => NameKind::Stored,
+        };
+        let at = self.at;
+        let path = at.child(Name::new(&meta.name, kind));
+        let flow = guarded(|| self.visit_again(meta, path, &first, plan, then, content, budget));
+        self.settle(flow, &path)
+    }
+
+    /// Visit the member `first` the container read again gives as `meta`,
+    /// decoded again with the decoder it hands over.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_again(
+        &mut self,
+        meta: &MemberMeta,
+        path: Path<'_>,
+        first: &MemberMeta,
+        mut plan: Plan,
+        then: Then,
+        content: Option<Member<'_>>,
+        budget: &mut Budget,
+    ) -> Flow<T> {
+        let again = self.again.expect("a container is read again with it");
+        let held;
+        let mut bytes: &[u8];
+        let live: Option<&mut dyn Read> = match content {
+            Some(Member::Stream(r)) if meta.name == first.name => Some(r),
+            Some(Member::Bytes(data)) if meta.name == first.name => {
+                held = data;
+                bytes = &held;
+                Some(&mut bytes)
+            }
+            _ => None,
+        };
+        if let Some(live) = live
+            && usize::try_from(plan.len()).is_ok()
+        {
+            plan.let_go_of_the_prefix();
+            let redo = Redo::of(budget);
+            if let Ok(src) = Redecoded::new(&plan, live, again, self.handed, &first.name, redo) {
+                let flow = match then {
+                    Then::Visit(end) => {
+                        self.visit_body(meta, path, Body::Redecoded(&src), None, end, budget)
+                    }
+                    Then::Second(fmt) => self.visit_source(meta, path, fmt, &src, budget),
+                };
+                // The walk charges what the decoder was read for as it ends
+                // the member: what it gave in order is not charged, so it is
+                // given back; what it passed over was charged as it was.
+                budget.scanned.give_back(src.live_bytes());
+                return flow;
+            }
+        }
+        // The container read again does not give the member: its first bytes
+        // are all there is.
+        match then {
+            Then::Visit(end) => {
+                let cannot = "decoded again (the container read again does not give the member)";
+                let body = prefix_body(&self.walk.hold, plan.into_prefix(), cannot);
+                self.visit_body(meta, path, body, None, end, budget)
+            }
+            Then::Second(_) => {
+                let why = "a member that is a container by its end was not \
+                           opened: the container read again does not give it";
+                note(&mut *self.v, &mut self.reasons, &path, not_opened(why));
+                Flow::Leaf
+            }
+        }
+    }
+
+    /// The member a second reading of its container did not give: what the
+    /// first reading read of it is visited, with why the rest is not.
+    fn visit_lost(&mut self, lost: Resume, budget: &mut Budget) {
+        let Resume {
+            meta, plan, then, ..
+        } = lost;
+        let kind = match meta.stream_member {
+            true => NameKind::Stream,
+            false => NameKind::Stored,
+        };
+        let at = self.at;
+        let path = at.child(Name::new(&meta.name, kind));
+        let end = match then {
+            Then::Visit(end) => end,
+            Then::Second(_) => {
+                let why = "a member that is a container by its end was not \
+                           opened: the container could not be read again";
+                note(&mut *self.v, &mut self.reasons, &path, not_opened(why));
+                return;
+            }
+        };
+        let cannot = "decoded again (the container could not be read again)";
+        let body = prefix_body(&self.walk.hold, plan.into_prefix(), cannot);
+        let flow = guarded(|| self.visit_body(&meta, path, body, None, end, budget));
+        self.settle(flow, &path);
+    }
+
+    /// What became of a member's visit: a stop of the visitor ends the walk,
+    /// a panic is a reason, and a member left to be read again ends it too,
+    /// to be resumed. `Some` ends the walk of the reader.
+    fn settle(&mut self, flow: Result<Flow<T>, Reason>, path: &Path<'_>) -> Option<()> {
+        match flow {
+            Ok(Flow::Stop(stopped)) => {
+                self.stopped_with = Some(stopped);
+                Some(())
+            }
+            Ok(Flow::Descend | Flow::Leaf) => self.resume.is_some().then_some(()),
+            Err(reason) => {
+                note(&mut *self.v, &mut self.reasons, path, reason);
+                None
+            }
+        }
+    }
+
+    /// Visit a member whose bytes were taken as `body`.
+    fn visit_body(
+        &mut self,
+        meta: &MemberMeta,
+        path: Path<'_>,
+        mut body: Body<'_>,
+        rest: Option<&mut dyn Read>,
+        end: End,
+        budget: &mut Budget,
+    ) -> Flow<T> {
+        let (walk, typer, format) = (self.walk, self.typer, self.format);
+        let size = match &body {
+            Body::Mem(data) => data.len() as u64,
+            Body::Spilled(spilled) => spilled.len() as u64,
+            Body::Redecoded(src) => src.len() as u64,
+            Body::Range(sub) => sub.len() as u64,
+            Body::None | Body::Prefix { .. } | Body::Redecode(_) | Body::Stream { .. } => {
+                meta.comp_size
+            }
+        };
+        // Nothing decoded: the metadata is all this member has.
+        let nothing =
+            matches!(&body, Body::Mem(data) if data.is_empty()) && meta.unsupported.is_some();
+        // A part of a split set too large to hold, cut short or with
+        // nothing decoded is scanned where it lies, and its set is
+        // missing it.
+        let cut = self.sets.lose(&meta.name, &body, &end, nothing);
+        // A part held for its set is not scanned on its own.
+        if !cut
+            && !nothing
+            && matches!(body, Body::Mem(_))
+            && let Body::Mem(data) = std::mem::replace(&mut body, Body::None)
+            && let Some(data) = self.sets.offer(&meta.name, data)
+        {
+            body = Body::Mem(data);
+        }
+        // What a stream member is, when its start has said so.
+        let typed = match &body {
+            Body::Stream {
+                unchecked: Some(reason),
+                ..
+            } => Some(Typed::Unchecked(reason.clone())),
+            Body::Stream { .. } => Some(Typed::Plain),
+            _ => None,
+        };
+        let (content, capped) = match (&body, rest) {
+            (Body::None, _) => (Content::None, None),
+            (Body::Mem(_), _) if nothing => (Content::None, None),
+            (Body::Mem(data), _) => (Content::Source(data), None),
+            (Body::Spilled(spilled), _) => (Content::Source(spilled), None),
+            (Body::Redecoded(src), _) => (Content::Source(*src), None),
+            (Body::Prefix { data, reason }, _) => (Content::Source(data), Some(reason.as_str())),
+            (Body::Range(sub), _) => (Content::Source(sub), None),
+            (Body::Stream { head, by_end, .. }, Some(rest)) => {
+                let cell = StreamCell::new(head, rest);
+                let cell = match by_end {
+                    true => cell.told_by_its_end(crate::DETECT_HEAD),
+                    false => cell,
+                };
+                (Content::Stream(cell), None)
+            }
+            // A stream was taken with nothing left of it: no content.
+            (Body::Stream { .. }, None) => (Content::None, None),
+            // Only the walk makes it, and visits it as `Body::Redecoded`.
+            (Body::Redecode(_), _) => (Content::None, None),
+        };
+        let node = Node {
+            path,
+            depth: self.depth + 1,
+            origin: Origin::Member,
+            meta: Some(meta),
+            content,
+            end,
+            index: self.index,
+            size,
+            capped,
+            container: format,
+            typer: None,
+            hold: 0,
+            typed: OnceCell::new(),
+        }
+        .typed_by(typer, walk.hold.limit)
+        .typed_as(typed);
+        let mut flow = self.v.visit(
+            &node,
+            &mut Cx {
+                budget,
+                walk,
+                typer,
+            },
+            &mut self.reasons,
+        );
+        // A stream the visitor read to its end is told by its end now: a
+        // container is decoded again, and visited.
+        if let (Flow::Descend, Content::Stream(cell)) = (&flow, &node.content)
+            && cell.is_told_by_its_end()
+            && let Some(visited) = self.visit_told_by_its_end(meta, path, cell, &body, budget)
+        {
+            flow = visited;
+        }
+        // A read error of a body shows only once it was read.
+        let at = node.path;
+        drop(node);
+        note_all(&mut *self.v, &mut self.reasons, &at, body.unread());
+        flow
+    }
+
+    /// The member `body` is a stream whose end is known now that the visitor
+    /// read it: what the end says it is, and the member visited as that. `None`
+    /// when it is not a container or cannot be read again. Out of line, as the
+    /// visit of every member goes through the function that calls it.
+    #[inline(never)]
+    fn visit_told_by_its_end(
+        &mut self,
+        meta: &MemberMeta,
+        path: Path<'_>,
+        cell: &StreamCell<'_>,
+        body: &Body<'_>,
+        budget: &mut Budget,
+    ) -> Option<Flow<T>> {
+        let ended = cell.ended();
+        let settled = match &ended {
+            Some(end) => crate::head_tail::detect_stream(cell.head(), &end.tail, end.rest_len),
+            None => Settled::Unsettled,
+        };
+        let len = cell.head().len() as u64 + ended.as_ref().map_or(0, |end| end.rest_len);
+        let second = match settled {
+            Settled::Not => None,
+            Settled::Unsettled => {
+                // Why a stream that its end would tell is not known.
+                if let Body::Stream {
+                    unchecked: Some(reason),
+                    by_end: true,
+                    ..
+                } = body
+                {
+                    note(&mut *self.v, &mut self.reasons, &path, reason.clone());
+                }
+                None
+            }
+            Settled::Is(fmt) => self.second_reading(meta, ended, len, budget, fmt, path),
+        };
+        let (fmt, second) = second?;
+        self.visit_second(meta, path, fmt, second, budget)
+    }
+
+    /// How a member found to be a container by its end is read the second
+    /// time: decoded again into a spill when there is one, else where a read
+    /// needs it. `None` when it cannot be, and why is told. Out of line, so that
+    /// its locals are not on the stack while the member is visited as the
+    /// container it is.
+    #[inline(never)]
+    fn second_reading(
+        &mut self,
+        meta: &MemberMeta,
+        ended: Option<StreamEnd>,
+        len: u64,
+        budget: &mut Budget,
+        fmt: Format,
+        path: Path<'_>,
+    ) -> Option<(Format, Second<'t>)> {
+        let walk = self.walk;
+        let Some(again) = self.again else {
+            let why = "a member that is a container by its end was not \
+                       opened: the container cannot be read again";
+            note(&mut *self.v, &mut self.reasons, &path, not_opened(why));
+            return None;
+        };
+        let spilled = match walk.hold.spill {
+            Some(_) => decode_again(again, budget, walk, self.src, meta, self.handed),
+            None => Err(not_opened("spilling to disk is off")),
+        };
+        match (spilled, ended) {
+            (Ok(body), _) => Some((fmt, Second::Body(body))),
+            (Err(_), Some(end)) => {
+                let plan = Plan::new(Vec::new(), len, end.tail, walk.hold.cache);
+                Some((fmt, Second::Plan(plan)))
+            }
+            (Err(reason), None) => {
+                note(&mut *self.v, &mut self.reasons, &path, reason);
+                None
+            }
+        }
+    }
+
+    /// Visit a member read a second time as the format it is found to be.
+    /// `None` when it has no bytes to visit: why is told.
+    fn visit_second(
+        &mut self,
+        meta: &MemberMeta,
+        path: Path<'_>,
+        fmt: Format,
+        second: Second<'_>,
+        budget: &mut Budget,
+    ) -> Option<Flow<T>> {
+        match second {
+            Second::Body(body) => {
+                let src2 = source_of(&body)?;
+                Some(self.visit_source(meta, path, fmt, src2, budget))
+            }
+            // The decoder that read the member to its end is let go before it
+            // is visited as a container: the reading is stopped here
+            // (`settle`), and the container read again.
+            Second::Plan(plan) => {
+                self.hold_to_resume(meta, plan, Then::Second(fmt), budget);
+                Some(Flow::Descend)
+            }
+        }
+    }
+
+    /// Visit the bytes `src2` of a member, which is the format `fmt` as a
+    /// container.
+    fn visit_source(
+        &mut self,
+        meta: &MemberMeta,
+        path: Path<'_>,
+        fmt: Format,
+        src2: &dyn ByteSource,
+        budget: &mut Budget,
+    ) -> Flow<T> {
+        let (walk, typer) = (self.walk, self.typer);
+        let node = Node {
+            path,
+            depth: self.depth + 1,
+            origin: Origin::Second(SecondReading::AlsoReadsAs(fmt)),
+            meta: Some(meta),
+            content: Content::Source(src2),
+            end: End::Complete,
+            index: self.index,
+            size: src2.len() as u64,
+            capped: None,
+            container: self.format,
+            typer: None,
+            hold: 0,
+            typed: OnceCell::new(),
+        }
+        .typed_by(typer, walk.hold.limit);
+        self.v.visit(
+            &node,
+            &mut Cx {
+                budget,
+                walk,
+                typer,
+            },
+            &mut self.reasons,
+        )
     }
 }
 
@@ -684,6 +1284,11 @@ impl<T> Visitor<T> for Down<'_, T> {
             Typed::Container(format) => *format,
             Typed::Plain => return Flow::Leaf,
             Typed::Unchecked(reason) => {
+                // A stream that its end tells is checked when it was read,
+                // which the walk of its container sees to.
+                if matches!(&node.content, Content::Stream(cell) if cell.is_told_by_its_end()) {
+                    return Flow::Descend;
+                }
                 note(&mut *self.visitor, reasons, &node.path, reason.clone());
                 return Flow::Leaf;
             }
@@ -693,12 +1298,14 @@ impl<T> Visitor<T> for Down<'_, T> {
         };
         let below = cx.members(&node.path, node.depth, src, format, self);
         let members = below.members;
+        let stopped_at_depth =
+            matches!(below.ended, Ended::Limit(_)) && cx.depth_hit(node.depth).is_some();
         if let Some(done) = self.settle(below, node, reasons) {
             return done;
         }
         // A container that was not opened for its depth has nothing more said
         // of it, and a second reading is not read a second way again.
-        if cx.depth_hit(node.depth).is_some() {
+        if stopped_at_depth {
             return Flow::Leaf;
         }
         if let Flow::Stop(stopped) = self.visitor.leave(node, members, cx, reasons) {
@@ -1383,6 +1990,9 @@ mod tests {
             (why.kind, why.text.as_str(), why.at.as_str()),
             (ReasonKind::SetIncomplete, LOST, "x.7z.001")
         );
+        // A part that did not join is its bytes as its reader handed them
+        // over, and charged them (`emit_bytes`): not charged again.
+        assert_eq!(b.scanned.get(), 0);
     }
 
     #[test]
@@ -1463,7 +2073,7 @@ mod tests {
         assert_eq!(script.seen[3].size, 4);
         // The joined buffer is charged to the scan budget, as the parts were
         // not: they were not read through a stream.
-        assert_eq!(b.scanned, 4);
+        assert_eq!(b.scanned.get(), 4);
         assert!(got.reasons.is_empty());
     }
 
@@ -1620,7 +2230,10 @@ mod tests {
         match got.ended {
             Ended::Limit(hit) => {
                 assert_eq!(hit.kind, LimitKind::MaxScanSize);
-                assert_eq!(hit.reason, "scanned bytes > 3");
+                assert_eq!(
+                    hit.reason,
+                    "scanned bytes > 3 (--max-matcher-bytes sets it)"
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -1672,9 +2285,12 @@ mod tests {
             .child(&at, Some(Name::stored("late")), 1, |_, _| panic!("visited"))
             .unwrap_err();
         assert_eq!(refused.hit.kind, LimitKind::MaxScanSize);
-        assert_eq!(refused.hit.reason, "scanned bytes > 10");
+        assert_eq!(
+            refused.hit.reason,
+            "scanned bytes > 10 (--max-matcher-bytes sets it)"
+        );
         assert_eq!(refused.at.render(PathStyle::Located), "mid/late");
-        assert_eq!(cx.budget().scanned, 11);
+        assert_eq!(cx.budget().scanned.get(), 11);
     }
 
     /// A tar of `entries`.
@@ -2281,6 +2897,31 @@ mod tests {
         assert!(got.reasons.is_empty());
     }
 
+    /// A kind cut short before it found anything still says so.
+    #[cfg(feature = "base64scan")]
+    #[test]
+    fn a_kind_cut_short_with_nothing_found_is_a_reason() {
+        use super::super::derive::pe_carrier;
+        let w = walk(100, None, true);
+        let top = Path::root(Name::stored("top"));
+        let mut script = Script::default();
+        let mut b = Budget::new(Limits {
+            max_base64_runs: 0,
+            ..Limits::default()
+        });
+        let got = Cx::new(&w, &mut b).derived(
+            &top,
+            0,
+            &pe_carrier(&[1]).as_slice(),
+            DeriveKind::Base64Runs,
+            &mut script,
+        );
+        assert!(script.seen.is_empty());
+        assert!(matches!(got.ended, Ended::Complete));
+        let why = got.reasons.limits.expect("the cut is a reason");
+        assert_eq!(why.kind, ReasonKind::Limit(LimitKind::MaxFiles));
+    }
+
     #[cfg(feature = "base64scan")]
     #[test]
     fn derived_children_are_charged_to_the_scan_budget_and_a_refusal_ends_the_kind() {
@@ -2307,7 +2948,7 @@ mod tests {
             Ended::Limit(hit) => assert_eq!(hit.kind, LimitKind::MaxScanSize),
             other => panic!("{other:?}"),
         }
-        assert_eq!(b.scanned, 2400);
+        assert_eq!(b.scanned.get(), 2400);
     }
 
     #[cfg(feature = "base64scan")]
@@ -2383,7 +3024,7 @@ mod tests {
             )]
         );
         assert_eq!(script.seen[0].content.as_deref(), Some(&data[..]));
-        assert_eq!(b.scanned, 0);
+        assert_eq!(b.scanned.get(), 0);
     }
 
     #[test]
@@ -2747,6 +3388,541 @@ mod tests {
         assert_eq!(v.seen[1].2.len(), 100);
         assert_eq!(v.seen[1].3, "unchecked NotChecked");
         assert_eq!(got.members, 3);
+    }
+
+    /// What a visitor is shown of a stream, and of what is read again from it.
+    #[derive(Default)]
+    struct Told {
+        /// The path and kind of each node, the bytes it has as a source.
+        seen: Vec<(String, String, Option<Vec<u8>>)>,
+    }
+
+    impl Visitor<String> for Told {
+        fn visit(&mut self, node: &Node<'_>, _: &mut Cx<'_>, _: &mut Reasons) -> Flow<String> {
+            let mut bytes = None;
+            if let Content::Stream(cell) = &node.content {
+                cell.take().unwrap().read_to_end(&mut Vec::new()).unwrap();
+            }
+            if let Some(src) = node.source() {
+                bytes = Some(src.window(0, src.len()).into_owned());
+            }
+            let kind = match node.format() {
+                Typed::Container(f) => format!("{f:?}"),
+                Typed::Plain => "plain".to_string(),
+                Typed::Unchecked(_) => "unchecked".to_string(),
+            };
+            self.seen
+                .push((node.path.render(PathStyle::Last), kind, bytes));
+            Flow::Descend
+        }
+    }
+
+    /// A stream is told a container by its end once it has been read: it is
+    /// decoded again into the spill and visited, as a second reading of the
+    /// member, whether its middle was kept or not.
+    #[test]
+    fn a_stream_that_its_end_tells_is_a_container_is_decoded_again_and_visited() {
+        let spill = MemSpill::new();
+        let mut w = walk(8, Some(&spill), true);
+        w.hold.large = Large::StreamLeaves;
+        let root = Path::root(Name::stored("root"));
+        // The footer of a fixed VHD, with the middle of the member more than
+        // the tail kept.
+        for (fill, footer) in [
+            (crate::DETECT_HEAD * 2 + 100, true),
+            (crate::DETECT_HEAD + 100, true),
+            (crate::DETECT_HEAD * 2 + 100, false),
+        ] {
+            let mut data = vec![b'.'; fill];
+            if footer {
+                data.extend_from_slice(b"conectix");
+                data.extend_from_slice(&[0; 504]);
+            }
+            let mut v = Told::default();
+            let again = |budget: &mut Budget, visit: Visit<'_, ()>| {
+                let mut rdr = Cursor::new(data.clone());
+                visit(&meta("disk"), Some(Member::Stream(&mut rdr)), budget);
+                Ok(None)
+            };
+            let got = Cx::new(&w, &mut budget(16)).members_again(
+                &root,
+                0,
+                &b"container".as_slice(),
+                None,
+                &mut v,
+                again,
+                Some(&again),
+            );
+            assert!(matches!(got.ended, Ended::Complete));
+            let kinds: Vec<_> = v
+                .seen
+                .iter()
+                .map(|s| (s.0.as_str(), s.1.as_str()))
+                .collect();
+            match footer {
+                true => {
+                    assert_eq!(kinds, [("disk", "unchecked"), ("disk", "Vhd")], "{fill}");
+                    assert!(v.seen[1].2.as_deref() == Some(&data[..]), "{fill}");
+                }
+                false => assert_eq!(kinds, [("disk", "unchecked")], "{fill}"),
+            }
+        }
+    }
+
+    /// With no spill, a stream that its end tells is a container is decoded
+    /// again where a read needs it, and visited as a second reading of the
+    /// member, whole.
+    #[test]
+    fn a_stream_that_its_end_tells_is_a_container_is_decoded_again_with_no_spill() {
+        let mut w = walk(8, None, true);
+        w.hold.large = Large::StreamLeaves;
+        let root = Path::root(Name::stored("root"));
+        let mut data = vec![b'.'; crate::DETECT_HEAD * 2 + 100];
+        data.extend_from_slice(b"conectix");
+        data.extend_from_slice(&[0; 504]);
+        let mut v = Told::default();
+        let again = |budget: &mut Budget, visit: Visit<'_, ()>| {
+            let mut rdr = Cursor::new(data.clone());
+            visit(&meta("disk"), Some(Member::Stream(&mut rdr)), budget);
+            Ok(None)
+        };
+        let got = Cx::new(&w, &mut budget(16)).members_again(
+            &root,
+            0,
+            &b"container".as_slice(),
+            None,
+            &mut v,
+            again,
+            Some(&again),
+        );
+        assert!(matches!(got.ended, Ended::Complete));
+        assert!(got.reasons.is_empty(), "{:?}", got.reasons);
+        let kinds: Vec<_> = v
+            .seen
+            .iter()
+            .map(|s| (s.0.as_str(), s.1.as_str()))
+            .collect();
+        assert_eq!(kinds, [("disk", "unchecked"), ("disk", "Vhd")]);
+        assert!(v.seen[1].2.as_deref() == Some(&data[..]));
+    }
+
+    /// A visitor that reads a stream to its end and, of the source it is then
+    /// given, 100 bytes at each offset.
+    struct EndsThenReadsAt(Vec<usize>, Vec<Vec<u8>>);
+
+    impl Visitor<String> for EndsThenReadsAt {
+        fn visit(&mut self, node: &Node<'_>, _: &mut Cx<'_>, _: &mut Reasons) -> Flow<String> {
+            if let Content::Stream(cell) = &node.content {
+                cell.take().unwrap().read_to_end(&mut Vec::new()).unwrap();
+            }
+            if let Some(src) = node.source() {
+                for at in self.0.clone() {
+                    self.1.push(src.window(at, 100).into_owned());
+                }
+            }
+            Flow::Descend
+        }
+    }
+
+    /// A stream that its end tells is a container, with no spill, is read to
+    /// its end, its decoder is let go, and it is visited decoded again: the
+    /// decoders alive are the one of the second reading and the one that a
+    /// read going back makes, never the first reading's with them.
+    #[test]
+    fn a_stream_that_its_end_tells_is_a_container_is_decoded_again_by_two_decoders_at_most() {
+        let mut w = walk(8, None, true);
+        w.hold.large = Large::StreamLeaves;
+        let root = Path::root(Name::stored("root"));
+        let mut data = vec![b'.'; crate::DETECT_HEAD * 2 + 100];
+        for (i, b) in data.iter_mut().enumerate().skip(64) {
+            *b = (i % 251) as u8;
+        }
+        data.extend_from_slice(b"conectix");
+        data.extend_from_slice(&[0; 504]);
+        let (reads, alive, most) = (Cell::new(0u32), Cell::new(0u32), Cell::new(0u32));
+        let again = |budget: &mut Budget, visit: Visit<'_, ()>| {
+            reads.set(reads.get() + 1);
+            let mut rdr = Alive::new(&data, &alive, &most);
+            visit(&meta("disk"), Some(Member::Stream(&mut rdr)), budget);
+            Ok(None)
+        };
+        let at = [4_000_000, 0, 40_000];
+        let mut v = EndsThenReadsAt(at.to_vec(), Vec::new());
+        let got = Cx::new(&w, &mut budget(16)).members_again(
+            &root,
+            0,
+            &b"container".as_slice(),
+            None,
+            &mut v,
+            again,
+            Some(&again),
+        );
+        assert!(matches!(got.ended, Ended::Complete));
+        assert!(got.reasons.is_empty(), "{:?}", got.reasons);
+        let want = at.map(|at| data[at..at + 100].to_vec());
+        assert_eq!(v.1, want);
+        // Read to count it, read again for the visit, and once more for the
+        // read that went back.
+        assert_eq!(reads.get(), 3);
+        assert_eq!(most.get(), 2);
+        assert_eq!(alive.get(), 0);
+    }
+
+    /// A visitor that notes each node it is told of and, of a member over 1000
+    /// bytes, reads 100 bytes of its source at each offset it is given, in
+    /// that order.
+    struct ReadsAt(Vec<usize>, Vec<String>, Vec<Vec<u8>>);
+
+    impl Visitor<String> for ReadsAt {
+        fn visit(&mut self, node: &Node<'_>, _: &mut Cx<'_>, _: &mut Reasons) -> Flow<String> {
+            self.1.push(node.path.render(PathStyle::Nested));
+            if let Some(src) = node.source()
+                && src.len() > 1000
+            {
+                for at in self.0.clone() {
+                    self.2.push(src.window(at, 100).into_owned());
+                }
+            }
+            Flow::Leaf
+        }
+    }
+
+    /// A decoder that counts how many are alive, and the most there were.
+    struct Alive<'a> {
+        data: Cursor<&'a [u8]>,
+        alive: &'a Cell<u32>,
+    }
+
+    impl<'a> Alive<'a> {
+        fn new(data: &'a [u8], alive: &'a Cell<u32>, most: &'a Cell<u32>) -> Self {
+            alive.set(alive.get() + 1);
+            most.set(most.get().max(alive.get()));
+            Alive {
+                data: Cursor::new(data),
+                alive,
+            }
+        }
+    }
+
+    impl Read for Alive<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.data.read(out)
+        }
+    }
+
+    impl Drop for Alive<'_> {
+        fn drop(&mut self) {
+            self.alive.set(self.alive.get() - 1);
+        }
+    }
+
+    /// A container of three members, "head", "big" and "tail", as a reader of
+    /// it walks them: it counts each entry, holds a decoder for each while it
+    /// is given, and gives it as a stream under the budget.
+    struct Three<'a> {
+        big: &'a [u8],
+        reads: Cell<u32>,
+        alive: Cell<u32>,
+        most: Cell<u32>,
+    }
+
+    impl Three<'_> {
+        fn new(big: &[u8]) -> Three<'_> {
+            Three {
+                big,
+                reads: Cell::new(0),
+                alive: Cell::new(0),
+                most: Cell::new(0),
+            }
+        }
+
+        fn walk(&self, budget: &mut Budget, visit: Visit<'_, ()>) -> Result<Option<()>, LimitHit> {
+            self.reads.set(self.reads.get() + 1);
+            for (name, bytes) in [
+                ("head", &b"first"[..]),
+                ("big", self.big),
+                ("tail", b"last"),
+            ] {
+                budget.count_entry()?;
+                let mut decoder = Alive::new(bytes, &self.alive, &self.most);
+                let got =
+                    crate::stream::emit_stream(&meta(name), &mut decoder, budget, &mut *visit);
+                if let Some(stopped) = got? {
+                    return Ok(Some(stopped));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    /// A member over the hold limit that no spill takes is not cut: it is
+    /// visited decoded again, in a second reading of its container that begins
+    /// when the first, which counted it, is over, so that the decoders alive
+    /// are the member's and the one a read that goes back makes. The members
+    /// before it are not visited again and those after it still are, once; what
+    /// the member's decoder gives in order is not charged, what it skips and
+    /// what goes back is.
+    #[test]
+    fn a_member_over_the_limit_with_no_spill_is_visited_decoded_again() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let w = walk(8, None, true);
+        let three = Three::new(&data);
+        let again = |budget: &mut Budget, visit: Visit<'_, ()>| three.walk(budget, visit);
+        let root = Path::root(Name::stored("root"));
+        let mut b = budget(16);
+        let mut v = ReadsAt(vec![90_000, 0, 40_000], Vec::new(), Vec::new());
+        let got = Cx::new(&w, &mut b).members_again(
+            &root,
+            0,
+            &b"container".as_slice(),
+            None,
+            &mut v,
+            again,
+            Some(&again),
+        );
+        assert!(matches!(got.ended, Ended::Complete));
+        assert!(got.reasons.is_empty(), "{:?}", got.reasons);
+        assert_eq!(v.1, ["root!head", "root!big", "root!tail"]);
+        let want = [90_000, 0, 40_000].map(|at| data[at..at + 100].to_vec());
+        assert_eq!(v.2, want);
+        // The container was read to count the member, once for the visit, and
+        // once for the read of the start behind the decoder, which kept the rest.
+        assert_eq!(three.reads.get(), 3);
+        // Counted once for each member, though read three times.
+        assert_eq!(b.files, 3);
+        // Never more than two decoders: the member's, and the one that went back.
+        assert_eq!(three.most.get(), 2);
+        assert_eq!(three.alive.get(), 0);
+        // Counted by the first reading: 5 + 100000, and 4 of the last member.
+        // Then the decoder skipped 86016 bytes to the block of 90000 (4 KiB
+        // blocks) and gave 4096 in order, and the read behind it decoded 100000
+        // again.
+        assert_eq!(b.scanned.get(), 5 + 100_000 + 4 + 86_016 + 100_000);
+        // The same member visited whole, as a node of the walk.
+        let mut seen = Script::default();
+        Cx::new(&w, &mut budget(16)).members_again(
+            &root,
+            0,
+            &b"container".as_slice(),
+            None,
+            &mut seen,
+            again,
+            Some(&again),
+        );
+        assert_eq!(seen.seen[1].content.as_deref(), Some(&data[..]));
+        assert_eq!(seen.seen[1].size, 100_000);
+        assert!(seen.seen[1].capped.is_none());
+        assert_eq!(seen.seen.len(), 3);
+    }
+
+    /// A solid 7z folder of two files, stored, so that the second starts
+    /// `a.len()` bytes into it.
+    #[cfg(feature = "sevenz")]
+    fn solid_pair(a: &[u8], b: &[u8]) -> Vec<u8> {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod, SourceReader};
+        let mut sink = Cursor::new(Vec::new());
+        {
+            let mut w = ArchiveWriter::new(&mut sink).unwrap();
+            w.set_content_methods(vec![EncoderMethod::COPY.into()]);
+            let entries = ["a", "b"]
+                .iter()
+                .map(|n| ArchiveEntry::new_file(n))
+                .collect();
+            let readers = [a, b]
+                .iter()
+                .map(|f| SourceReader::new(Cursor::new(f.to_vec())))
+                .collect();
+            w.push_archive_entries(entries, readers).unwrap();
+            w.finish().unwrap();
+        }
+        sink.into_inner()
+    }
+
+    /// An archive of archives whose members are small and whose headers decode
+    /// large: the headers are charged to the scan as they are decoded, so the
+    /// walk ends as the limit where it did not see one.
+    #[cfg(all(feature = "sevenz", feature = "zip", feature = "zip-write"))]
+    #[test]
+    fn an_archive_of_small_archives_with_large_headers_ends_at_the_scan_limit() {
+        use crate::zip_write::{FileOptions, Method, ZipWriter};
+        use std::io::Write;
+        let sevenz = crate::formats::sevenz::archive_of_empty_files(20_000);
+        let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..4 {
+            let stored = FileOptions::default().method(Method::Stored);
+            z.start_file(&format!("in{i}.7z"), stored).unwrap();
+            z.write_all(&sevenz).unwrap();
+        }
+        let zip = z.finish().unwrap().into_inner();
+        let run = |bytes: &[u8], max: u64| {
+            let w = walk(1 << 20, None, true);
+            let walker = Walker::new(w, &Typing::WALK);
+            let mut budget = Budget::new(Limits {
+                max_recursion: 16,
+                max_scanned_bytes: max,
+                scanned_bytes_flag: "--flag",
+                ..Limits::default()
+            });
+            let mut script = Script {
+                descend: true,
+                ..Script::default()
+            };
+            let got = walker.run(
+                Root {
+                    name: "top",
+                    source: &bytes,
+                },
+                &mut budget,
+                &mut script,
+            );
+            (got, budget.scanned.get(), script)
+        };
+        // What one header costs: the archive alone has no member to charge.
+        let (got, header, _) = run(&sevenz, u64::MAX);
+        assert!(matches!(got.ended, Ended::Complete));
+        assert!(header > 20_000 * 20, "{header}");
+        let member = sevenz.len() as u64;
+        let (got, all, script) = run(&zip, u64::MAX);
+        assert!(matches!(got.ended, Ended::Complete));
+        assert_eq!(all, 4 * (member + header));
+        assert_eq!(script.seen.len(), 1 + 4);
+        // Four members of 60 KB or so: a scan of more than their sizes and two
+        // headers and a half has room for two headers, and not the third.
+        let (got, _, _) = run(&zip, 4 * member + 2 * header + header / 2);
+        // The bound is told at the archive it was met in, and the walk goes on.
+        let limit = got.reasons.limits.expect("a limit");
+        assert_eq!(limit.kind, ReasonKind::Limit(LimitKind::MaxScanSize));
+        assert!(limit.text.contains("--flag"), "{}", limit.text);
+    }
+
+    /// A cabinet of one MSZIP folder of two files, so that the second starts
+    /// `a.len()` bytes into it.
+    #[cfg(feature = "cab")]
+    fn cabinet_pair(a: &[u8], b: &[u8]) -> Vec<u8> {
+        let mut builder = ::cab::CabinetBuilder::new();
+        let folder = builder.add_folder(::cab::CompressionType::MsZip);
+        folder.add_file("a");
+        folder.add_file("b");
+        let mut w = builder.build(Cursor::new(Vec::new())).unwrap();
+        for data in [a, b] {
+            let mut f = w.next_file().unwrap().expect("a file");
+            std::io::Write::write_all(&mut f, data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    /// What every reading again of a container decodes to reach the member
+    /// goes to the meter: the first member of a solid block, which the reader
+    /// decodes and drops to reach the second, each time the second is read
+    /// from its start. A meter with room for the going back and not for that
+    /// ends the scan as a limit that names the flag.
+    #[cfg(feature = "sevenz")]
+    #[test]
+    fn what_a_reading_decodes_to_reach_a_member_in_a_solid_block_is_charged_each_time() {
+        let a: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let b: Vec<u8> = (0..600_000u32).map(|i| (i * 13 % 241) as u8).collect();
+        charged_for_each_reading(Format::SevenZip, &solid_pair(&a, &b), &a, &b);
+    }
+
+    /// The same for the folder of a cabinet, which decodes the first file and
+    /// drops it to reach the second, and the bytes of a file a visitor left
+    /// unread.
+    #[cfg(feature = "cab")]
+    #[test]
+    fn what_a_reading_decodes_to_reach_a_file_in_a_cabinet_folder_is_charged_each_time() {
+        let a: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let b: Vec<u8> = (0..600_000u32).map(|i| (i * 13 % 241) as u8).collect();
+        charged_for_each_reading(Format::Cab, &cabinet_pair(&a, &b), &a, &b);
+    }
+
+    /// The walk of `blob`, a container of `a` and `b` in one block of which a
+    /// reader decodes the first to reach the second, charges each reading.
+    #[cfg(any(feature = "sevenz", feature = "cab"))]
+    fn charged_for_each_reading(format: Format, blob: &[u8], a: &[u8], b: &[u8]) {
+        // `a` is held, `b` is over the limit and has no spill: a cache of 8
+        // blocks has a read-ahead of two.
+        let mut w = walk(400_000, None, true);
+        w.hold.cache = (4096, 32 * 1024);
+        let root = Path::root(Name::stored("root"));
+        let run_in = |w: &Walk<'_>, reads: Vec<usize>, max: u64| {
+            let mut budget = Budget::new(Limits {
+                max_recursion: 16,
+                max_scanned_bytes: max,
+                scanned_bytes_flag: "--flag",
+                ..Limits::default()
+            });
+            let mut v = ReadsAt(reads, Vec::new(), Vec::new());
+            let got = Cx::new(w, &mut budget).members(&root, 0, &blob, format, &mut v);
+            (got, budget.scanned.get(), v)
+        };
+        let run = |reads: Vec<usize>, max: u64| run_in(&w, reads, max);
+        // The second is read forward from the decoder of the second reading,
+        // which skips to where it is wanted; then from its start again.
+        let (got, forward, v) = run(vec![250_000], u64::MAX);
+        assert!(got.reasons.is_empty(), "{:?}", got.reasons);
+        assert_eq!(v.1, ["root!a", "root!b"]);
+        // Counted by the first reading (`a` read, `b` counted), then `a`
+        // decoded and dropped by the reading `b` is visited in, and the 61
+        // blocks that decoder skips to the read at 250000.
+        assert_eq!(forward, 300_000 + 600_000 + 300_000 + 61 * 4096);
+        let (got, back, v) = run(vec![250_000, 0], u64::MAX);
+        assert!(got.reasons.is_empty(), "{:?}", got.reasons);
+        // Two reads of `a`, which is held, and two of `b`.
+        assert_eq!(v.2.len(), 4);
+        assert_eq!(v.2[2], b[250_000..250_100]);
+        assert_eq!(v.2[3], b[..100]);
+        // The reading that goes back skips `a` (the reader charges it) and
+        // gives the read-ahead of two blocks of `b`.
+        assert_eq!(back - forward, a.len() as u64 + 2 * 4096);
+        // With room for that going back only up to what `a` takes, it stops.
+        let (got, _, _) = run(vec![250_000, 0], forward + 100_000);
+        let limit = got.reasons.limits.expect("a limit");
+        assert_eq!(limit.kind, ReasonKind::Limit(LimitKind::MaxScanSize));
+        assert!(limit.text.contains("--flag"), "{}", limit.text);
+        // With both over the limit, each is visited in a reading of its own
+        // and the second's skips the first again: counted, then decoded and
+        // dropped by the third reading, as many readings as members over it.
+        let mut both = walk(100_000, None, true);
+        both.hold.cache = (4096, 32 * 1024);
+        let (got, twice, v) = run_in(&both, vec![250_000], u64::MAX);
+        assert!(got.reasons.is_empty(), "{:?}", got.reasons);
+        assert_eq!(v.1, ["root!a", "root!b"]);
+        // `a` counted, the skip to 250000 in its visit, and the rest of it
+        // that the visit left unread, which the reader decodes and drops to
+        // reach `b`; `b` counted, `a` skipped by the reading `b` is visited
+        // in, and the skip to 250000 in its visit.
+        let rest = 300_000 - 62 * 4096;
+        let skips = 61 * 4096;
+        assert_eq!(twice, 300_000 + skips + rest + 600_000 + 300_000 + skips);
+    }
+
+    /// With the container unable to give the member again, the first bytes
+    /// are what there is, and why the rest is not.
+    #[test]
+    fn a_member_that_cannot_be_decoded_again_has_its_first_bytes_and_says_why() {
+        let data = vec![b'x'; 5000];
+        let w = walk(8, None, true);
+        let again = |_: &mut Budget, _: Visit<'_, ()>| Ok(None);
+        let read = |budget: &mut Budget, visit: Visit<'_, ()>| {
+            let mut rdr = Cursor::new(data.clone());
+            visit(&meta("big"), Some(Member::Stream(&mut rdr)), budget);
+            Ok(None)
+        };
+        let mut seen = Script::default();
+        let root = Path::root(Name::stored("root"));
+        Cx::new(&w, &mut budget(16)).members_again(
+            &root,
+            0,
+            &b"container".as_slice(),
+            None,
+            &mut seen,
+            read,
+            Some(&again),
+        );
+        assert_eq!(seen.seen[0].content.as_deref(), Some(&data[..8]));
+        let why = seen.seen[0].capped.as_deref().expect("said why");
+        assert!(why.contains("could not be decoded again"), "{why}");
+        assert!(why.contains("only its first 8 bytes"), "{why}");
     }
 
     #[test]

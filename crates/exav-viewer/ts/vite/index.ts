@@ -117,7 +117,7 @@ export function exavViewer(options: ExavViewerPluginOptions = {}): Plugin {
     },
     generateBundle() {
       const { assets, manifest } = collectAssets(root, { externalConverter: options.externalConverter });
-      for (const a of assets) this.emitFile({ type: "asset", fileName: `${dir}${a.path}`, source: fs.readFileSync(a.source) });
+      for (const a of assets) this.emitFile({ type: "asset", fileName: `${dir}${a.path}`, source: a.bytes ?? fs.readFileSync(a.source) });
       this.emitFile({ type: "asset", fileName: `${dir}manifest.json`, source: JSON.stringify(manifest) });
       if (frameDir) for (const f of frameFiles(root, options.externalConverter, frameFormats)) this.emitFile({ type: "asset", fileName: `${frameDir}${f.path}`, source: frameFileBytes(f, options.frameOrigin, origins) });
     },
@@ -152,7 +152,7 @@ export function exavViewer(options: ExavViewerPluginOptions = {}): Plugin {
           return;
         }
         res.setHeader("Content-Type", contentType(file.source));
-        res.end(frameBase && decoded.startsWith(frameBase) ? frameFileBytes(file, options.frameOrigin, origins) : fs.readFileSync(file.source));
+        res.end(frameBase && decoded.startsWith(frameBase) ? frameFileBytes(file, options.frameOrigin, origins) : (file.bytes ?? fs.readFileSync(file.source)));
       });
     },
   };

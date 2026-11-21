@@ -1,6 +1,45 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { derived, onDemand, writable } from "./store.js";
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("writable", () => {
+  it("reports a listener that throws, and still calls the ones after it and returns from set", () => {
+    // jsdom has no `reportError`.
+    const report = vi.fn();
+    vi.stubGlobal("reportError", report);
+    const store = writable(0);
+    const broke = new Error("a listener broke");
+    const seen: number[] = [];
+    store.subscribe(() => {
+      throw broke;
+    });
+    store.subscribe((v) => seen.push(v));
+    expect(() => store.set(1)).not.toThrow();
+    expect(seen).toEqual([1]);
+    expect(store.get()).toBe(1);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(broke);
+  });
+
+  it("throws it from a microtask where there is no reportError, and still calls the ones after it", () => {
+    vi.stubGlobal("reportError", undefined);
+    const later: (() => void)[] = [];
+    vi.stubGlobal("queueMicrotask", (task: () => void) => later.push(task));
+    const store = writable(0);
+    const broke = new Error("a listener broke");
+    const seen: number[] = [];
+    store.subscribe(() => {
+      throw broke;
+    });
+    store.subscribe((v) => seen.push(v));
+    expect(() => store.set(1)).not.toThrow();
+    expect(seen).toEqual([1]);
+    expect(later).toHaveLength(1);
+    expect(later[0]).toThrow(broke);
+  });
+});
 
 describe("onDemand", () => {
   function make() {

@@ -8,9 +8,10 @@
 //! binary, started from a command line, so the flag parsing, the database load
 //! and the listener are the ones an operator gets.
 
-use std::io::{BufReader, Read, Write};
+use std::cell::RefCell;
+use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 // The binary's own temp-directory type, so the test suite needs no temp-file
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 #[path = "../src/tmpfile.rs"]
 mod tmpfile;
 use tmpfile::TempDir;
+
+mod server_support;
 
 /// The EICAR test file: the industry-standard string every scanner detects.
 fn eicar() -> &'static [u8] {
@@ -102,7 +105,7 @@ fn exav_bin() -> &'static str {
 
 /// A running `exav --listen icap://…`, stopped when the test drops it.
 struct Server {
-    child: Child,
+    child: RefCell<Child>,
     /// The address the process reported binding.
     addr: String,
     _db: TempDir,
@@ -111,8 +114,9 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self.child.get_mut();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -148,7 +152,8 @@ impl Server {
             ))
             .spawn()
             .expect("start exav --listen icap://…");
-        let addr = announced_addr(&log);
+        let child = RefCell::new(child);
+        let addr = announced_addr(&log, ICAP_MARKER, &|| child.borrow_mut().try_wait());
         Server {
             child,
             addr,
@@ -160,6 +165,24 @@ impl Server {
     /// What the server has written to its stderr so far.
     fn log(&self) -> String {
         std::fs::read_to_string(self._dir.path().join("stderr.log")).unwrap_or_default()
+    }
+
+    /// Panic with `what` and how the process stands once it has exited or
+    /// `deadline` has passed: waiting on gets neither better.
+    fn still_waiting(&self, deadline: Instant, what: &str) {
+        let status = self.child.borrow_mut().try_wait();
+        if matches!(status, Ok(Some(_))) || Instant::now() >= deadline {
+            panic!("{what}: {}", server_support::standing(status, &self.log()));
+        }
+    }
+
+    /// The port of the clamd listener the server was asked to bind as port 0.
+    fn clamd(&self) -> u16 {
+        let log = self._dir.path().join("stderr.log");
+        let addr = announced_addr(&log, "daemon listening on tcp:", &|| {
+            self.child.borrow_mut().try_wait()
+        });
+        server_support::port_of(&addr)
     }
 
     fn connect(&self) -> Conn {
@@ -174,32 +197,38 @@ impl Server {
     }
 }
 
-/// Wait for the server to announce its listener, and return the address it
-/// named.
+const ICAP_MARKER: &str = "serving ICAP on tcp:";
+
+/// Wait for the server to announce a listener after `marker`, and return the
+/// address it named. `status` is how the process stands: one that exits first
+/// ends the wait at once.
 ///
 /// Only a whole line counts: stderr is unbuffered, so the line reaches the log
 /// in several writes and a read can land between them.
-fn announced_addr(log: &std::path::Path) -> String {
-    const MARKER: &str = "serving ICAP on tcp:";
+fn announced_addr(
+    log: &std::path::Path,
+    marker: &str,
+    status: &dyn Fn() -> io::Result<Option<ExitStatus>>,
+) -> String {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline {
+    loop {
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        if let Some((line, _)) = text
-            .split_once(MARKER)
-            .and_then(|(_, rest)| rest.split_once('\n'))
-        {
-            let addr = line
+        if let Some(rest) = server_support::announced(&text, marker).first() {
+            let addr = rest
                 .split_whitespace()
                 .next()
                 .expect("the announcement names an address");
             return addr.to_string();
         }
+        let status = status();
+        if matches!(status, Ok(Some(_))) || Instant::now() >= deadline {
+            panic!(
+                "the server never announced {marker:?}: {}",
+                server_support::standing(status, &text)
+            );
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!(
-        "the server never announced its listener:\n{}",
-        std::fs::read_to_string(log).unwrap_or_default()
-    );
 }
 
 /// The helper above, on a log read between two writes of the announcement.
@@ -219,7 +248,10 @@ fn a_half_written_announcement_is_waited_for() {
             .unwrap();
         })
     };
-    assert_eq!(announced_addr(&log), "127.0.0.1:1344");
+    assert_eq!(
+        announced_addr(&log, ICAP_MARKER, &|| Ok(None)),
+        "127.0.0.1:1344"
+    );
     writer.join().unwrap();
 }
 
@@ -228,32 +260,24 @@ fn start_default() -> Server {
     Server::start(TempDir::new().unwrap(), &[])
 }
 
-/// A port nothing is listening on, for the tests that need the clamd listener
-/// alongside the ICAP one. Racy in principle, free of coordination in practice,
-/// and the ICAP side already asks the kernel for its own.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a localhost port")
-        .local_addr()
-        .expect("its address")
-        .port()
+/// Connect to the clamd listener of `server` on `port`, retrying until it
+/// answers or the server exits.
+fn dial_clamd(server: &Server, port: u16) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            return s;
+        }
+        server.still_waiting(deadline, &format!("nothing answered on clamd {port}"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Send one clamd `INSTREAM` and return the verdict line, so a test can ask the
 /// two listeners the same question and compare their answers.
-fn clamd_instream(port: u16, body: &[u8]) -> String {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut s = loop {
-        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-            break s;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "nothing answered on clamd {port}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+fn clamd_instream(server: &Server, port: u16, body: &[u8]) -> String {
+    let mut s = dial_clamd(server, port);
     s.write_all(b"zINSTREAM\0").unwrap();
     s.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
     s.write_all(body).unwrap();
@@ -1186,16 +1210,16 @@ fn an_object_too_big_to_scan_is_the_same_object_on_either_listener() {
     // Both listeners in one process, so the comparison is between two surfaces
     // over one database and one configuration and cannot drift.
     let sigs = TempDir::new().unwrap();
-    let clamd = free_port();
     let s = Server::start(
         sigs,
         &[
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--max-input-bytes",
             "1024",
         ],
     );
+    let clamd = s.clamd();
     let body = vec![b'A'; 64 * 1024];
 
     let mut c = s.connect();
@@ -1208,7 +1232,7 @@ fn an_object_too_big_to_scan_is_the_same_object_on_either_listener() {
         &["Allow: 204"],
     ));
     let icap = c.recv();
-    let clamd_reply = clamd_instream(clamd, &body);
+    let clamd_reply = clamd_instream(&s, clamd, &body);
 
     assert_eq!(icap.header("X-Exav-Category"), Some("LIMITS-EXCEEDED"));
     assert!(
@@ -1235,7 +1259,7 @@ fn an_object_too_big_to_scan_is_the_same_object_on_either_listener() {
         &["Allow: 204"],
     ));
     assert_eq!(c.recv().code, 204);
-    assert!(clamd_instream(clamd, small).contains(": OK"));
+    assert!(clamd_instream(&s, clamd, small).contains(": OK"));
 }
 
 #[test]
@@ -1397,7 +1421,6 @@ fn icap_scans_are_counted_and_reported_through_stats() {
     // CPU" is all an operator gets unless the process counts for itself. Both
     // listeners in one process, so ICAP's work is visible on the channel a clamd
     // client already knows how to ask on.
-    let clamd = free_port();
     let s = Server::start(
         TempDir::new().unwrap(),
         &[
@@ -1407,12 +1430,13 @@ fn icap_scans_are_counted_and_reported_through_stats() {
             "--workers",
             "threads",
             "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
+            "clamd://127.0.0.1:0",
             "--profile",
         ],
     );
+    let clamd = s.clamd();
 
-    let before = clamd_stats(clamd);
+    let before = clamd_stats(&s, clamd);
     assert!(before.contains("SCANSTATS: scans "), "{before}");
 
     for _ in 0..3 {
@@ -1428,7 +1452,7 @@ fn icap_scans_are_counted_and_reported_through_stats() {
         assert!(c.recv().has_header("X-Infection-Found"));
     }
 
-    let after = clamd_stats(clamd);
+    let after = clamd_stats(&s, clamd);
     assert!(
         scans_in(&after) >= scans_in(&before) + 3,
         "ICAP scans must reach the counters:\nbefore {before}\nafter {after}"
@@ -1445,16 +1469,11 @@ fn without_profiling_the_totals_are_still_kept() {
     // Timing every scan costs one clock read; timing every matcher inside it
     // does not. The cheap half is always on, so a listener can always say how
     // busy it is.
-    let clamd = free_port();
     let s = Server::start(
         TempDir::new().unwrap(),
-        &[
-            "--workers",
-            "threads",
-            "--listen",
-            &format!("clamd://127.0.0.1:{clamd}"),
-        ],
+        &["--workers", "threads", "--listen", "clamd://127.0.0.1:0"],
     );
+    let clamd = s.clamd();
     let mut c = s.connect();
     c.send(&request(
         "RESPMOD",
@@ -1466,7 +1485,7 @@ fn without_profiling_the_totals_are_still_kept() {
     ));
     assert!(c.recv().has_header("X-Infection-Found"));
 
-    let stats = clamd_stats(clamd);
+    let stats = clamd_stats(&s, clamd);
     assert!(scans_in(&stats) >= 1, "{stats}");
     assert!(stats.contains("throughput-MBps"), "{stats}");
     assert!(
@@ -1476,19 +1495,8 @@ fn without_profiling_the_totals_are_still_kept() {
 }
 
 /// Send `STATS` to the clamd listener and return the reply.
-fn clamd_stats(port: u16) -> String {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut s = loop {
-        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-            break s;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "nothing answered on clamd {port}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+fn clamd_stats(server: &Server, port: u16) -> String {
+    let mut s = dial_clamd(server, port);
     s.write_all(b"zSTATS\0").unwrap();
     let mut out = Vec::new();
     s.read_to_end(&mut out).unwrap();
@@ -1740,7 +1748,10 @@ fn a_client_that_never_reads_its_answer_is_cut_and_logged() {
         ));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !s.log().contains("did not read its reply") {
-            assert!(Instant::now() < deadline, "{listen}: {}", s.log());
+            s.still_waiting(
+                deadline,
+                &format!("{listen}: no cut for a client that does not read"),
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }

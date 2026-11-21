@@ -4,6 +4,7 @@
 //! a limit stopped is not reported clean.
 
 use exav_core::{ScanOptions, Scanner, Verdict, analyze, loader};
+use exav_unpack::zip_write::{FileOptions, ZipWriter};
 use image::{DynamicImage, GrayImage, ImageFormat};
 
 /// A code for `payload`, four pixels to a module, with its quiet zone; drawn
@@ -71,15 +72,52 @@ fn a_codes_payload_is_matched_only_when_asked_for() {
 #[test]
 fn a_code_in_an_image_inside_an_archive_is_read() {
     use std::io::Write;
-    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    w.start_file("scan-me.png", zip::write::SimpleFileOptions::default())
-        .unwrap();
+    let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.start_file("scan-me.png", FileOptions::default()).unwrap();
     w.write_all(&qr_png(URL)).unwrap();
     let zip = w.finish().unwrap().into_inner();
     assert!(matches!(
         verdict(&scanner("evil.example/pay"), &zip, |o| o.qr_codes = true),
         Verdict::Infected { .. }
     ));
+}
+
+/// The same three files as `exav-qr`'s test of the images in the text of a page
+/// and in the parts of a message: what one reads the other reads.
+#[test]
+fn a_code_in_the_text_of_a_page_or_a_flat_word_file_or_in_a_message_part_is_read() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(qr_png(URL));
+    let page = format!(r#"<html><body><img src="data:image/png;base64,{b64}"></body></html>"#);
+    let word = format!(
+        r#"<?xml version="1.0"?><?mso-application progid="Word.Document"?><w:wordDocument xmlns:w="urn:w"><w:binData w:name="wordml://1.png">{b64}</w:binData></w:wordDocument>"#
+    );
+    let wrapped: Vec<&str> = (0..b64.len())
+        .step_by(76)
+        .map(|at| &b64[at..b64.len().min(at + 76)])
+        .collect();
+    let mail = format!(
+        "From: billing@example.invalid\r\nTo: victim@example.invalid\r\nSubject: Invoice\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nSee the attached code.\r\n\
+         --b\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"code.png\"\r\n\r\n{}\r\n--b--\r\n",
+        wrapped.join("\r\n")
+    );
+    let db = scanner("evil.example/pay");
+    for (name, file) in [("page", page), ("flat Word", word), ("message", mail)] {
+        assert!(
+            matches!(
+                verdict(&db, file.as_bytes(), |o| o.qr_codes = true),
+                Verdict::Infected { .. }
+            ),
+            "{name}"
+        );
+        assert!(
+            matches!(verdict(&db, file.as_bytes(), |_| {}), Verdict::Clean),
+            "{name} without --qr"
+        );
+    }
 }
 
 #[test]
@@ -367,7 +405,9 @@ fn pdf_with_plain_image(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 /// An image whose dictionary lacks the size, the depth or the color space is
-/// one no reader can build: said, not silent.
+/// one no reader can build: said, not silent. (These PDFs have no pages: where
+/// the pages are read, the scan says first that it cannot open them.)
+#[cfg(not(feature = "visible-text-pdf"))]
 #[test]
 fn a_pdf_image_whose_dictionary_does_not_describe_it_is_not_reported_clean() {
     let db = scanner("never present");
@@ -403,7 +443,8 @@ fn a_pdf_image_whose_dictionary_does_not_describe_it_is_not_reported_clean() {
 
 /// The pixel limit bounds the regions a JBIG2 stream declares as well as the
 /// size of the image: the stream of `qr_jbig2.pdf` has a 132 by 132 region,
-/// and its dictionary is changed here to say 8 by 8.
+/// and its dictionary is changed here to say 8 by 8. (No pages: see above.)
+#[cfg(not(feature = "visible-text-pdf"))]
 #[test]
 fn the_regions_of_a_jbig2_image_are_held_to_the_pixel_limit() {
     let mut pdf = include_bytes!("../testdata/qr_jbig2.pdf").to_vec();
@@ -433,7 +474,8 @@ fn the_regions_of_a_jbig2_image_are_held_to_the_pixel_limit() {
 /// The page a JBIG2 stream declares in its page information segment is held
 /// to the pixel limit too, whatever size the image dictionary gives: the
 /// stream here is that segment alone, for a page of 1000 by 1000, in an image
-/// the dictionary says is 8 by 8.
+/// the dictionary says is 8 by 8. (No pages: see above.)
+#[cfg(not(feature = "visible-text-pdf"))]
 #[test]
 fn the_page_of_a_jbig2_stream_is_held_to_the_pixel_limit() {
     let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /XObject /Subtype /Image /Width 8 /Height 8 \
@@ -460,4 +502,360 @@ fn the_page_of_a_jbig2_stream_is_held_to_the_pixel_limit() {
         o.max_qr_pixels = Some(2_000_000);
     });
     assert!(matches!(v, Verdict::Clean), "{v:?}");
+}
+
+/// A PDF whose one object is the content stream `content`.
+fn pdf_with_content(content: &str) -> Vec<u8> {
+    format!(
+        "%PDF-1.4\n1 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n\
+         trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+        content.len()
+    )
+    .into_bytes()
+}
+
+/// A picture drawn inline in a content stream is no member of the file: in a
+/// build that does not read the pages of a PDF, the scan says it did not read
+/// it, with `--qr`.
+#[cfg(not(feature = "visible-text-pdf"))]
+#[test]
+fn an_inline_image_of_a_pdf_is_not_reported_clean() {
+    let db = scanner("never present");
+    let inline = "q 20 0 0 20 0 0 cm\nBI /W 2 /H 2 /BPC 8 /CS /G ID \x01\x02\x03\x04 EI\nQ";
+    let pdf = pdf_with_content(inline);
+    let v = verdict(&db, &pdf, |o| o.qr_codes = true);
+    let Verdict::Unscannable { reason } = &v else {
+        panic!("{v:?}");
+    };
+    assert!(reason.contains("inline image"), "{reason}");
+    // Only with `--qr`, which is what reads the pictures.
+    assert!(matches!(verdict(&db, &pdf, |_| {}), Verdict::Clean));
+    let v = verdict(&db, &pdf, |o| {
+        o.qr_codes = true;
+        o.clamav_compat = true;
+    });
+    assert!(matches!(v, Verdict::Clean), "{v:?}");
+    // What only looks like the operator is not one: the letters in a string,
+    // a name, a comment, a longer word, or an operator with no dictionary.
+    for text in [
+        "(BI /W 2) Tj",
+        "/BI /W 2 /H 2 ID",
+        "% BI /W 2 /H 2\n",
+        "BIT /W 2",
+        "BI 5 Tj",
+        "(a \\) BI /W) Tj",
+    ] {
+        let v = verdict(&db, &pdf_with_content(text), |o| o.qr_codes = true);
+        assert!(matches!(v, Verdict::Clean), "{text}: {v:?}");
+    }
+}
+
+/// An animated WebP of `frames`, all of one size, each lossless.
+fn webp_of(frames: &[GrayImage]) -> Vec<u8> {
+    let (w, h) = frames[0].dimensions();
+    let le24 = |v: u32| v.to_le_bytes()[..3].to_vec();
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let mut c = kind.to_vec();
+        c.extend((data.len() as u32).to_le_bytes());
+        c.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    };
+    let mut body = b"WEBP".to_vec();
+    let mut vp8x = vec![0x12, 0, 0, 0];
+    vp8x.extend(le24(w - 1));
+    vp8x.extend(le24(h - 1));
+    body.extend(chunk(b"VP8X", &vp8x));
+    body.extend(chunk(b"ANIM", &[0; 6]));
+    for f in frames {
+        let mut single = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut single)
+            .encode(
+                DynamicImage::ImageLuma8(f.clone()).to_rgba8().as_raw(),
+                w,
+                h,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        let mut anmf = [le24(0), le24(0), le24(w - 1), le24(h - 1), le24(100)].concat();
+        anmf.push(0);
+        anmf.extend_from_slice(&single[12..]);
+        body.extend(chunk(b"ANMF", &anmf));
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend((body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+/// By default an animation of 64 frames is read, and one of 65 is said to be
+/// cut short, not passed.
+#[test]
+fn the_default_reads_64_frames_of_an_animation() {
+    let code = qr_grey(URL);
+    let blank = GrayImage::from_pixel(code.width(), code.height(), image::Luma([255]));
+    let db = scanner("evil.example/pay");
+    let verdict_of = |frames: usize| {
+        verdict(&db, &webp_of(&vec![blank.clone(); frames]), |o| {
+            o.qr_codes = true
+        })
+    };
+    assert!(matches!(verdict_of(64), Verdict::Clean));
+    let v = verdict_of(65);
+    let Verdict::LimitsExceeded { reason } = &v else {
+        panic!("{v:?}");
+    };
+    assert!(reason.contains("more than 64 frames"), "{reason}");
+}
+
+/// A code in a frame past the first is read, and an animation with more
+/// frames than the limit is not reported clean.
+#[test]
+fn the_frames_of_an_animation_are_read_up_to_the_limit() {
+    let code = qr_grey(URL);
+    let blank = GrayImage::from_pixel(code.width(), code.height(), image::Luma([255]));
+    let animation = webp_of(&[blank.clone(), blank, code]);
+    let db = scanner("evil.example/pay");
+    let v = verdict(&db, &animation, |o| o.qr_codes = true);
+    assert!(matches!(v, Verdict::Infected { .. }), "{v:?}");
+    assert!(matches!(verdict(&db, &animation, |_| {}), Verdict::Clean));
+    // Two of the three: what is left is said, not passed.
+    let v = verdict(&db, &animation, |o| {
+        o.qr_codes = true;
+        o.max_qr_frames = Some(2);
+    });
+    let Verdict::LimitsExceeded { reason } = &v else {
+        panic!("{v:?}");
+    };
+    assert!(reason.contains("more than 2 frames"), "{reason}");
+    for max in [Some(3), None] {
+        let v = verdict(&db, &animation, |o| {
+            o.qr_codes = true;
+            o.max_qr_frames = max;
+        });
+        assert!(matches!(v, Verdict::Infected { .. }), "{max:?}: {v:?}");
+    }
+    // The default is the library's.
+    assert_eq!(
+        ScanOptions::default().max_qr_frames,
+        Some(exav_core::DEFAULT_MAX_QR_FRAMES)
+    );
+}
+
+/// What the pages of a PDF draw, read in a build that has the PDF text reader.
+#[cfg(feature = "visible-text-pdf")]
+mod drawn {
+    use super::*;
+
+    /// A PDF whose object `n` is `objects[n - 1]`, the first being the catalog.
+    fn pdf(objects: &[String]) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut at = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            at.push(out.len());
+            out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in at {
+            out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn stream(dict: &str, data: &str) -> String {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    }
+
+    /// A PDF of pages of 300 by 300 points, each drawing its own content, with
+    /// `resources` (the body of every page's resources dictionary) and `catalog`
+    /// (more entries of the catalog).
+    fn pages_pdf(contents: &[String], resources: &str, catalog: &str, extra: &[String]) -> Vec<u8> {
+        let kids: String = (0..contents.len())
+            .map(|i| format!("{} 0 R ", 3 + 2 * i))
+            .collect();
+        let mut objects = vec![
+            format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>"),
+            format!(
+                "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+                contents.len()
+            ),
+        ];
+        for (i, content) in contents.iter().enumerate() {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents {} 0 R \
+                 /Resources << {resources} >> >>",
+                4 + 2 * i
+            ));
+            objects.push(stream("", content));
+        }
+        objects.extend(extra.iter().cloned());
+        pdf(&objects)
+    }
+
+    fn page_pdf(content: &str, resources: &str, catalog: &str, extra: &[String]) -> Vec<u8> {
+        pages_pdf(&[content.to_string()], resources, catalog, extra)
+    }
+
+    /// The code for `URL` as one `re f` square of four points to a dark
+    /// module, 60 points from the page's edges.
+    fn squares() -> String {
+        let code = qrcode::QrCode::new(URL.as_bytes()).unwrap();
+        let n = code.width();
+        let mut out = String::from("0 g\n");
+        for (i, c) in code.to_colors().into_iter().enumerate() {
+            if c == qrcode::Color::Dark {
+                let (column, row) = (i % n, i / n);
+                out += &format!("{} {} 4 4 re f\n", 60 + 4 * column, 60 + 4 * (n - 1 - row));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_code_drawn_on_a_page_is_matched_only_when_asked_for() {
+        let file = page_pdf(&squares(), "", "", &[]);
+        let db = scanner("evil.example/pay");
+        assert!(matches!(
+            verdict(&db, &file, |o| o.qr_codes = true),
+            Verdict::Infected { .. }
+        ));
+        assert!(matches!(verdict(&db, &file, |_| {}), Verdict::Clean));
+        assert!(matches!(
+            verdict(&db, &file, |o| {
+                o.qr_codes = true;
+                o.clamav_compat = true;
+            }),
+            Verdict::Clean
+        ));
+    }
+
+    /// The words of the page are still matched, read by the interpretation
+    /// that reads the code (they are written in hex, so that the bytes of the
+    /// file do not hold them).
+    #[test]
+    fn the_words_of_a_page_are_matched_with_its_code_read() {
+        let content = format!(
+            "{}BT /F1 12 Tf 20 20 Td <496e766f69636520647565> Tj ET\n",
+            squares()
+        );
+        let font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+        let file = page_pdf(&content, font, "", &[]);
+        let db = scanner("invoice due");
+        for qr in [false, true] {
+            let v = verdict(&db, &file, |o| o.qr_codes = qr);
+            assert!(matches!(v, Verdict::Infected { .. }), "qr {qr}: {v:?}");
+        }
+    }
+
+    /// A picture drawn inline in the content of a page is read as a picture,
+    /// so the scan does not say it was not read.
+    #[test]
+    fn a_picture_drawn_inline_on_a_page_is_read_and_not_said_unread() {
+        let picture = qr_grey(URL);
+        let (w, h) = picture.dimensions();
+        let hex: String = picture
+            .as_raw()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let content = format!(
+            "q 132 0 0 132 60 60 cm\nBI /W {w} /H {h} /BPC 8 /CS /G /F /AHx ID {hex}> EI Q\n"
+        );
+        let file = page_pdf(&content, "", "", &[]);
+        let v = verdict(&scanner("evil.example/pay"), &file, |o| o.qr_codes = true);
+        assert!(matches!(v, Verdict::Infected { .. }), "{v:?}");
+        let v = verdict(&scanner("never present"), &file, |o| o.qr_codes = true);
+        assert!(matches!(v, Verdict::Clean), "{v:?}");
+    }
+
+    /// A page with paint that is not drawn over the code, and a file that is
+    /// not opened, are not reported clean.
+    #[test]
+    fn a_page_that_is_not_examined_is_not_reported_clean() {
+        let db = scanner("never present");
+        let mask = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 300] \
+             /Group << /S /Transparency /CS /DeviceGray >>",
+            "1 g 0 0 300 300 re f",
+        );
+        let masked = page_pdf(
+            &format!("/G1 gs\n{}", squares()),
+            "/ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G 5 0 R >> >> >>",
+            "",
+            &[mask],
+        );
+        let v = verdict(&db, &masked, |o| o.qr_codes = true);
+        let Verdict::Unscannable { reason } = &v else {
+            panic!("{v:?}");
+        };
+        assert!(reason.contains("a soft mask"), "{reason}");
+        // Encrypted with a version of the standard handler (`/V 3`) that the
+        // scanner opens with the empty password and the PDF reader does not.
+        let mut encrypted = std::fs::read(format!(
+            "{}/../exav-unpack/tests/fixtures/pdf/page_rc4_128.pdf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let at = encrypted.windows(5).position(|w| w == b"/V 2 ").unwrap();
+        encrypted[at + 3] = b'3';
+        let v = verdict(&db, &encrypted, |o| o.qr_codes = true);
+        let Verdict::Unscannable { reason } = &v else {
+            panic!("{v:?}");
+        };
+        assert!(reason.contains("an encrypted PDF"), "{reason}");
+        // Without --qr nothing of the kind is said of the page.
+        assert!(matches!(verdict(&db, &masked, |_| {}), Verdict::Clean));
+    }
+
+    /// Each limit of the drawing is an option of the scan, and past it the
+    /// scan is not clean.
+    #[test]
+    fn the_limits_on_what_a_pdf_draws_are_options_of_the_scan() {
+        let db = scanner("never present");
+        let blank = "0 g\n".to_string();
+        let three = pages_pdf(&[blank.clone(), blank, squares()], "", "", &[]);
+        let one = page_pdf(&squares(), "", "", &[]);
+        type Set = fn(&mut ScanOptions);
+        let past: [(&[u8], &str, Set); 3] = [
+            (&three, "--max-qr-pages", |o| o.max_qr_pages = Some(2)),
+            (&one, "--max-qr-draw-ops", |o| o.max_qr_draw_ops = Some(100)),
+            (&one, "--max-qr-grid-cells", |o| {
+                o.max_qr_grid_cells = Some(1000)
+            }),
+        ];
+        for (file, flag, set) in past {
+            let v = verdict(&db, file, |o| {
+                o.qr_codes = true;
+                set(o);
+            });
+            let Verdict::LimitsExceeded { reason } = &v else {
+                panic!("{flag}: {v:?}");
+            };
+            assert!(reason.contains(flag), "{flag}: {reason}");
+            let v = verdict(&db, file, |o| o.qr_codes = true);
+            assert!(matches!(v, Verdict::Clean), "{flag}: {v:?}");
+        }
+        let defaults = ScanOptions::default();
+        assert_eq!(
+            (
+                defaults.max_qr_draw_ops,
+                defaults.max_qr_pages,
+                defaults.max_qr_grid_cells
+            ),
+            (Some(2_000_000), Some(32), Some(4_000_000))
+        );
+    }
 }

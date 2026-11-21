@@ -5,6 +5,8 @@ import type { CameraRegion } from "../core/types.js";
 import {
   cameraRegion,
   depthRange,
+  FIT_MARGIN,
+  fitDistance,
   groundCircle,
   MAX_TILE,
   modelUp,
@@ -176,5 +178,33 @@ describe("the ground", () => {
     const c = groundCircle([0.5, 0.3], 200, 100);
     expect([c.x, c.y]).toEqual([100, 30]);
     expect(c.radius).toBeCloseTo(Math.hypot(100, 70), 9);
+  });
+});
+
+describe("fitDistance", () => {
+  const sin = (degrees: number) => Math.sin((degrees * Math.PI) / 180);
+  it("is the distance at which the sphere touches the vertical field of a view as wide as it is tall, with the margin on top", () => {
+    expect(fitDistance(1, 45, 1, 1)).toBeCloseTo(1 / sin(22.5), 9);
+    expect(fitDistance(1, 45, 1)).toBeCloseTo(FIT_MARGIN / sin(22.5), 9);
+    // A wide view has the same vertical field.
+    expect(fitDistance(1, 45, 2.5)).toBeCloseTo(fitDistance(1, 45, 1), 9);
+  });
+  it("goes by the horizontal field when the view is narrower than it is tall", () => {
+    for (const aspect of [0.9, 0.5, 0.1]) {
+      const d = fitDistance(2, 45, aspect, 1);
+      // The sphere touches the horizontal field: its half angle's tangent is the vertical one's times the aspect.
+      expect(Math.tan(Math.asin(2 / d))).toBeCloseTo(Math.tan((22.5 * Math.PI) / 180) * aspect, 9);
+    }
+    expect(fitDistance(1, 45, 0.5)).toBeGreaterThan(fitDistance(1, 45, 1));
+  });
+  it("holds the cube of the 0.0.3 report, which the old fixed distance cut", () => {
+    // A 100 mm cube: its sphere is 86.6 mm, the old camera was 1.69 times the side away.
+    const radius = Math.hypot(100, 100, 100) / 2;
+    expect(fitDistance(radius, 45, 1166 / 630, 1)).toBeGreaterThan(169);
+    expect(fitDistance(radius, 45, 1166 / 630)).toBeCloseTo((radius * FIT_MARGIN) / sin(22.5), 9);
+  });
+  it("takes a view with no shape as the vertical field alone, and no negative radius", () => {
+    for (const aspect of [0, -1, NaN]) expect(fitDistance(1, 45, aspect)).toBeCloseTo(fitDistance(1, 45, 1), 9);
+    expect(fitDistance(-3, 45, 1)).toBe(0);
   });
 });

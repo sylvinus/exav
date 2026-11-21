@@ -2,7 +2,8 @@
 //! its name: a compound file by its directory, a ZIP by the parts its
 //! directory lists, PowerPoint 2 to 4 by its magic number or its BinHex
 //! header. The text and XML forms (flat ODF, SYLK, Word 2003 XML) are not
-//! here.
+//! here. A ZIP with a 3MF model part is told as `3mf`, which no Office
+//! converter reads: the detection of the viewer takes it for that format.
 
 use exav_unpack::binhex;
 use exav_unpack::cfb::{self, Kind};
@@ -11,7 +12,7 @@ use exav_unpack::old_ppt;
 use exav_unpack::{CONTENT_TYPES, TailDirectory, directory_in_tail, has_parts, package_kinds};
 
 /// The formats `bytes` may be, by the id of the converter that reads each
-/// (`doc`, `xls`, `ppt`, `docx`, `ods`, `key`, `vsdx`). A file can be several:
+/// (`doc`, `xls`, `ppt`, `docx`, `ods`, `key`, `vsdx`, and `3mf`). A file can be several:
 /// a compound file with a Word and a workbook stream, an iWork package whose
 /// members do not tell the three apart. `bytes` is the whole file when it is a
 /// compound file, whose directory can be anywhere; else its first kilobyte
@@ -34,6 +35,31 @@ pub fn office_kinds(bytes: &[u8], names: &[String]) -> Vec<&'static str> {
         return vec!["ppt"];
     }
     Vec::new()
+}
+
+/// What the file `bytes` is to the converter `converter` (`sheets`, `slides` or
+/// `docs`), its container read as [`office_kinds`] reads it: the id of the
+/// format it is converted from, or of the package shown as it is (`xlsx`,
+/// `pptx`, `docx`). `None` for neither, and for another converter's name.
+pub fn office_format(converter: &str, bytes: &[u8], names: &[String]) -> Option<&'static str> {
+    use exav_render::{docs, sheets, slides};
+    let kinds = office_kinds(bytes, names);
+    let head = &bytes[..bytes.len().min(docs::HEAD)];
+    Some(match converter {
+        "sheets" => match sheets::detect(head, Some(&kinds))? {
+            sheets::Detected::Convert(f) => f.name(),
+            sheets::Detected::Package => "xlsx",
+        },
+        "slides" => match slides::detect(head, Some(&kinds))? {
+            slides::Detected::Convert(f) => f.name(),
+            slides::Detected::Package => "pptx",
+        },
+        "docs" => match docs::detect(head, Some(&kinds))? {
+            docs::Detected::Convert(f) => f.name(),
+            docs::Detected::Package => "docx",
+        },
+        _ => return None,
+    })
 }
 
 /// What [`zip_kinds_in_tail`] makes of the last bytes of a ZIP.
@@ -99,11 +125,22 @@ fn zip_kinds(head: &[u8], names: &[String]) -> Vec<&'static str> {
     if has_parts(&names, &[CONTENT_TYPES, &["visio/document.xml"]]) {
         kinds.push("vsdx");
     }
+    // 3MF: the 3D model part by its usual name, which part names write in
+    // any case.
+    if names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("3D/3dmodel.model"))
+    {
+        kinds.push("3mf");
+    }
     // iWork: IWA archives or an Index.zip, which the member names tell
     // apart by Slide and Tables (an Index.zip not at all), and the XML
-    // packages of Numbers '08 and '09 and Keynote 1 to 5.
+    // packages of Numbers '08 and '09, Pages '09 and Keynote 1 to 5. An
+    // `index.xml` is Numbers' or Pages' alike, so both kinds are given.
     let iwa = has(".iwa") || has("Index.zip");
-    if (has("Index/Document.iwa") || has("Index.zip")) && !(has("Index/Tables/") || has("Slide")) {
+    if (has("Index/Document.iwa") || has("Index.zip") || has("index.xml"))
+        && !(has("Index/Tables/") || has("Slide"))
+    {
         kinds.push("pages");
     }
     if iwa || has("index.xml") {
@@ -199,6 +236,17 @@ mod tests {
     }
 
     #[test]
+    fn a_zip_with_the_3d_model_part_is_a_3mf_whatever_the_case_of_its_name() {
+        assert_eq!(
+            of_zip("[Content_Types].xml _rels/.rels 3D/3dmodel.model"),
+            ["3mf"]
+        );
+        assert_eq!(of_zip("3D/3dModel.model"), ["3mf"]);
+        assert!(of_zip("3D/other.model").is_empty());
+        assert!(of_zip("backup/3D/3dmodel.model").is_empty());
+    }
+
+    #[test]
     fn opendocument_is_told_by_its_mimetype_then_by_its_members() {
         let odf = "mimetype=application/vnd.oasis.opendocument";
         assert_eq!(of_zip(&format!("{odf}.text")), ["odt"]);
@@ -273,7 +321,7 @@ mod tests {
             ["numbers", "key"]
         );
         assert_eq!(of_zip("Doc.key/Index.zip"), ["pages", "numbers", "key"]);
-        assert_eq!(of_zip("index.xml"), ["numbers"]);
+        assert_eq!(of_zip("index.xml"), ["pages", "numbers"]);
         assert_eq!(of_zip("Contents/PkgInfo index.apxl"), ["key"]);
         assert!(of_zip("backup.zip").is_empty());
     }
@@ -318,5 +366,48 @@ mod tests {
         assert!(office_kinds(&binhex(b"TEXT", b"ttxt"), &[]).is_empty());
         assert!(office_kinds(b"(not binhex)", &[]).is_empty());
         assert!(office_kinds(b"", &[]).is_empty());
+    }
+
+    /// A file is what each converter says it is, by its container or its
+    /// start, through the one `detect` of each.
+    #[test]
+    fn each_converter_says_what_a_file_is_to_it() {
+        let both = compound(&["Workbook", "WordDocument"]);
+        let to = |converter: &str, bytes: &[u8]| office_format(converter, bytes, &[]);
+        assert_eq!(to("docs", &both), Some("doc"));
+        assert_eq!(to("sheets", &both), Some("xls"));
+        assert_eq!(to("slides", &both), None);
+        assert_eq!(
+            to("slides", &[0xed, 0xde, 0xad, 0x0b, 2, 0, 0, 0]),
+            Some("ppt")
+        );
+        assert_eq!(to("docs", b"{\\rtf1\\ansi"), Some("rtf"));
+        assert_eq!(to("sheets", b"ID;PWXL;N;E\r\n"), Some("slk"));
+        assert_eq!(to("docs", b"a,b\n1,2\n"), None);
+        assert_eq!(to("other", b"{\\rtf1"), None);
+        let in_zip = |converter: &str, words: &str| {
+            let members: Vec<(&str, &[u8])> =
+                words.split_whitespace().map(|w| (w, &b""[..])).collect();
+            let z = zip(&members, b"", 0, false);
+            let names: Vec<String> = members.iter().map(|(n, _)| n.to_string()).collect();
+            office_format(converter, &z, &names)
+        };
+        assert_eq!(
+            in_zip("docs", "[Content_Types].xml word/document.xml"),
+            Some("docx")
+        );
+        assert_eq!(
+            in_zip("sheets", "[Content_Types].xml xl/workbook.xml"),
+            Some("xlsx")
+        );
+        assert_eq!(
+            in_zip("slides", "[Content_Types].xml ppt/presentation.xml"),
+            Some("pptx")
+        );
+        assert_eq!(
+            in_zip("slides", "Index/Document.iwa Index/Slide-1.iwa"),
+            Some("key")
+        );
+        assert_eq!(in_zip("docs", "Index/Document.iwa Index/Slide-1.iwa"), None);
     }
 }

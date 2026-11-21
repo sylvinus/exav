@@ -23,7 +23,7 @@ const out = path.join(root, "dist", "frame", "app");
 const nodeModules = path.join(root, "node_modules");
 const pkg = (name) => path.dirname(fs.realpathSync(path.join(nodeModules, name, "package.json")));
 
-const { collectAssets } = await import(path.join(root, "dist", "vite", "assets.js"));
+const { collectAssets, writeAssets } = await import(path.join(root, "dist", "vite", "assets.js"));
 const { FRAME_CSP, OFFICE_STYLE_HASH } = await import(path.join(root, "dist", "frame", "policy.js"));
 const { ENGINES, FRAME_FORMATS_META } = await import(path.join(root, "dist", "frame", "engines.js"));
 
@@ -116,6 +116,7 @@ const WORKERS = [
   ["decode.worker.js", path.join(root, "ts", "image", "decode.worker.ts")],
   ["text.worker.js", path.join(root, "ts", "text", "text.worker.ts")],
   ["model.worker.js", path.join(root, "ts", "model", "model.worker.ts")],
+  ["threemf.worker.js", path.join(root, "ts", "model", "threemf.worker.ts")],
   ["pdfjs.worker.js", path.join(root, "ts", "pdf", "pdfjs.worker.ts")],
   ["ranges.worker.js", path.join(root, "ts", "archive", "ranges.worker.ts")],
   ["sheets.worker.js", path.join(root, "ts", "office", "sheets.worker.ts")],
@@ -157,7 +158,9 @@ for (const f of fs.readdirSync(path.join(ooxml, "dist")).filter((f) => f.endsWit
 
 // pdf.js's assets and the manifest.
 const pdfjsDir = pkg("pdfjs-dist");
-for (const a of assets) copy(a.source, `exav-viewer/${a.path}`, a.source.startsWith(`${pdfjsDir}${path.sep}`) ? "pdfjs-dist" : undefined);
+writeAssets(out, assets, (a, file, size) => {
+  if (a.source.startsWith(`${pdfjsDir}${path.sep}`)) credit("pdfjs-dist", file, size);
+});
 fs.writeFileSync(path.join(out, "exav-viewer", "manifest.json"), JSON.stringify(manifest));
 
 for (const f of fs.readdirSync(path.join(root, "assets", "fonts")).filter((f) => f.endsWith(".woff2"))) copy(path.join(root, "assets", "fonts", f), `fonts/${f}`);

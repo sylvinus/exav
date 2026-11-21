@@ -12,10 +12,11 @@ use std::rc::Rc;
 use memchr::memchr_iter;
 
 use super::FuncId;
+use super::ranges::Ranges;
 use crate::byte_source::ByteSource;
 use crate::yara::ir::Value;
 
-type ByteDistribution = [u64; 256];
+pub(super) type ByteDistribution = [u64; 256];
 
 /// The `math` module has no data fields (only the `MEAN_BYTES` constant, folded
 /// at compile time, and functions), so its root is an empty struct.
@@ -23,7 +24,12 @@ pub(crate) fn root() -> Value {
     Value::Struct(Rc::new(HashMap::new()))
 }
 
-pub(crate) fn call(func: FuncId, data: &dyn ByteSource, args: &[Value]) -> Option<Value> {
+pub(crate) fn call(
+    func: FuncId,
+    data: &dyn ByteSource,
+    args: &[Value],
+    ranges: &Ranges,
+) -> Option<Value> {
     use FuncId::*;
     match func {
         MathMin => Some(Value::Int(i64::min(args[0].to_i64()?, args[1].to_i64()?))),
@@ -56,7 +62,7 @@ pub(crate) fn call(func: FuncId, data: &dyn ByteSource, args: &[Value]) -> Optio
             // identical to the yara-x port that lived here (same 0..=255 count
             // iteration order, same `p * log2(p)` accumulation, same empty→0.0),
             // so the difftest against yara-x stays at 0 disagreements.
-            let dist = range_distribution(data, start, end);
+            let dist = ranges.distribution(data, start, end);
             Some(Value::Float(crate::pe::entropy_of_counts(
                 &dist,
                 end - start,
@@ -68,7 +74,7 @@ pub(crate) fn call(func: FuncId, data: &dyn ByteSource, args: &[Value]) -> Optio
 
         MathMeanData => {
             let (start, end) = data_range(data, args[0].to_i64()?, args[1].to_i64()?)?;
-            let dist = range_distribution(data, start, end);
+            let dist = ranges.distribution(data, start, end);
             Some(Value::Float(mean_from_distribution(&dist, end - start)?))
         }
         MathMeanStr => Some(Value::Float(mean(args[0].as_bytes()?)?)),
@@ -76,7 +82,7 @@ pub(crate) fn call(func: FuncId, data: &dyn ByteSource, args: &[Value]) -> Optio
         MathDeviationData => {
             let (start, end) = data_range(data, args[0].to_i64()?, args[1].to_i64()?)?;
             let mean = args[2].to_f64()?;
-            let dist = range_distribution(data, start, end);
+            let dist = ranges.distribution(data, start, end);
             Some(Value::Float(deviation_from_distribution(
                 &dist,
                 end - start,
@@ -90,34 +96,42 @@ pub(crate) fn call(func: FuncId, data: &dyn ByteSource, args: &[Value]) -> Optio
 
         MathSerialCorrelationData => {
             let (start, end) = data_range(data, args[0].to_i64()?, args[1].to_i64()?)?;
-            let mut sc = SerialCorrelation::default();
-            data.chunks(start, end, &mut |_, c| {
-                sc.feed(c);
-                true
-            });
-            Some(Value::Float(sc.finish()))
+            ranges.kept((func, start, end, 0), || {
+                let mut sc = SerialCorrelation::default();
+                data.chunks(start, end, &mut |_, c| {
+                    sc.feed(c);
+                    true
+                });
+                Some(Value::Float(sc.finish()))
+            })
         }
         MathSerialCorrelationStr => Some(Value::Float(serial_correlation(args[0].as_bytes()?))),
 
         MathMonteCarloPiData => {
             let (start, end) = data_range(data, args[0].to_i64()?, args[1].to_i64()?)?;
-            let mut mc = MonteCarloPi::default();
-            data.chunks(start, end, &mut |_, c| {
-                mc.feed(c);
-                true
-            });
-            Some(Value::Float(mc.finish()?))
+            ranges.kept((func, start, end, 0), || {
+                let mut mc = MonteCarloPi::default();
+                data.chunks(start, end, &mut |_, c| {
+                    mc.feed(c);
+                    true
+                });
+                Some(Value::Float(mc.finish()?))
+            })
         }
         MathMonteCarloPiStr => Some(Value::Float(monte_carlo_pi(args[0].as_bytes()?)?)),
 
         MathCountRange => {
             let byte: u8 = args[0].to_i64()?.try_into().ok()?;
             let (start, end) = data_range(data, args[1].to_i64()?, args[2].to_i64()?)?;
-            Some(Value::Int(count_in(data, byte, start, end) as i64))
+            ranges.kept((func, start, end, byte.into()), || {
+                Some(Value::Int(ranges.count(data, byte, start, end) as i64))
+            })
         }
         MathCountGlobal => {
             let byte: u8 = args[0].to_i64()?.try_into().ok()?;
-            Some(Value::Int(count_in(data, byte, 0, data.len()) as i64))
+            ranges.kept((func, 0, data.len(), byte.into()), || {
+                Some(Value::Int(ranges.count(data, byte, 0, data.len()) as i64))
+            })
         }
 
         MathPercentageRange => {
@@ -126,27 +140,31 @@ pub(crate) fn call(func: FuncId, data: &dyn ByteSource, args: &[Value]) -> Optio
             if start == end {
                 return None;
             }
-            Some(Value::Float(
-                count_in(data, byte, start, end) as f64 / (end - start) as f64,
-            ))
+            ranges.kept((func, start, end, byte.into()), || {
+                Some(Value::Float(
+                    ranges.count(data, byte, start, end) as f64 / (end - start) as f64,
+                ))
+            })
         }
         MathPercentageGlobal => {
             let byte: u8 = args[0].to_i64()?.try_into().ok()?;
             if data.is_empty() {
                 return None;
             }
-            Some(Value::Float(
-                count_in(data, byte, 0, data.len()) as f64 / data.len() as f64,
-            ))
+            ranges.kept((func, 0, data.len(), byte.into()), || {
+                Some(Value::Float(
+                    ranges.count(data, byte, 0, data.len()) as f64 / data.len() as f64,
+                ))
+            })
         }
 
         MathModeGlobal => {
-            let dist = range_distribution(data, 0, data.len());
+            let dist = ranges.distribution(data, 0, data.len());
             mode_from_distribution(&dist, data.len()).map(Value::Int)
         }
         MathModeRange => {
             let (start, end) = data_range(data, args[0].to_i64()?, args[1].to_i64()?)?;
-            let dist = range_distribution(data, start, end);
+            let dist = ranges.distribution(data, start, end);
             mode_from_distribution(&dist, end - start).map(Value::Int)
         }
 
@@ -179,7 +197,11 @@ fn add_to_distribution(distribution: &mut ByteDistribution, data: &[u8]) {
     }
 }
 
-fn range_distribution(data: &dyn ByteSource, start: usize, end: usize) -> ByteDistribution {
+pub(super) fn range_distribution(
+    data: &dyn ByteSource,
+    start: usize,
+    end: usize,
+) -> ByteDistribution {
     let mut distribution = [0u64; 256];
     data.chunks(start, end, &mut |_, c| {
         add_to_distribution(&mut distribution, c);
@@ -189,7 +211,7 @@ fn range_distribution(data: &dyn ByteSource, start: usize, end: usize) -> ByteDi
 }
 
 /// Occurrences of `byte` in `[start, end)` of the data.
-fn count_in(data: &dyn ByteSource, byte: u8, start: usize, end: usize) -> usize {
+pub(super) fn count_in(data: &dyn ByteSource, byte: u8, start: usize, end: usize) -> usize {
     let mut n = 0;
     data.chunks(start, end, &mut |_, c| {
         n += memchr_iter(byte, c).count();
@@ -601,7 +623,7 @@ mod tests {
     #[test]
     fn a_range_read_in_chunks_computes_what_the_slice_does() {
         use super::super::FuncId::*;
-        use super::{Value, call};
+        use super::{Ranges, Value, call};
         use crate::byte_source::{BlockCache, CHUNK};
 
         let h: Vec<u8> = (0..3 * CHUNK + 5).map(|i| (i * 31 % 251) as u8).collect();
@@ -631,8 +653,8 @@ mod tests {
                 (MathPercentageGlobal, vec![int(0x1f)]),
                 (MathModeGlobal, vec![]),
             ] {
-                let want = format!("{:?}", call(func, &h, &args));
-                let got = format!("{:?}", call(func, &cache, &args));
+                let want = format!("{:?}", call(func, &h, &args, &Ranges::default()));
+                let got = format!("{:?}", call(func, &cache, &args, &Ranges::default()));
                 assert_eq!(want, got, "{func:?} over {off}+{len}");
             }
         }

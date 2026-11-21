@@ -13,14 +13,36 @@
  * the warning `text_truncated` says so); a file that is not text is refused
  * (`text_binary`).
  */
-import { MATCHERS } from "../core/formats.js";
+import { textMatcher, type TextKind } from "../core/formats.js";
 import type { FormatPlugin } from "../core/types.js";
 
-export const text = (): FormatPlugin<Record<string, never>> => ({
+export type { TextKind };
+
+export interface TextOptions {
+  /**
+   * The kinds of text the plugin claims, by the names of `TEXT_KINDS`:
+   * "plain" (notes, logs, YAML, TOML, INI, subtitles and source code),
+   * "markdown", "json", "xml", "html" and "diff". Default: all. A file of
+   * another kind is left to the other plugins, or is a download, in an
+   * archive too.
+   */
+  kinds?: readonly TextKind[];
+  /**
+   * Only the files with these extensions (".txt", with the dot), which must be
+   * among those of `kinds`: for a host that wants `.txt` of the "plain" kind
+   * and not its `.log`, `.yaml` or `.py`. The name alone decides then, as a
+   * file's type does not say its extension. Default: every extension of
+   * `kinds`, and its types.
+   */
+  extensions?: readonly string[];
+}
+
+/** Throws a `RangeError` for a kind or an extension that is not valid. */
+export const text = (options: TextOptions = {}): FormatPlugin<TextOptions> => ({
   id: "text",
-  match: MATCHERS.text,
+  match: textMatcher(options),
   capabilities: ["highlights"],
-  options: {},
+  options,
   load: () => import("./renderer.js").then((m) => m.renderer),
 });
 

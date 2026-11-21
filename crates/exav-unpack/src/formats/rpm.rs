@@ -21,9 +21,6 @@ const HEADER_MAGIC: [u8; 4] = [0x8E, 0xAD, 0xE8, 0x01];
 const HEADER_SIGNATURE: u16 = 5;
 /// The most entries a header may have (rpm's own bound).
 const MAX_ENTRIES: u32 = 0xFFFF;
-/// The most data a header is read with. Real packages have a few megabytes at
-/// most (a kernel's file list).
-const MAX_DATA: u32 = 64 << 20;
 /// The most strings of one script array taken (triggers).
 const MAX_STRINGS: u32 = 4096;
 /// The most script members of a package.
@@ -78,7 +75,14 @@ fn read_at<R: Read + Seek>(r: &mut R, at: u64, n: usize) -> Result<Vec<u8>, Limi
     Ok(out)
 }
 
-fn read_header<R: Read + Seek>(r: &mut R, at: u64, total: u64) -> Result<Header, LimitHit> {
+/// The header at `at`, whose data may be `max_data` bytes at most. Real
+/// packages have a few megabytes at most (a kernel's file list).
+fn read_header<R: Read + Seek>(
+    r: &mut R,
+    at: u64,
+    total: u64,
+    max_data: u64,
+) -> Result<Header, LimitHit> {
     let h = read_at(r, at, 16)?;
     if h[..4] != HEADER_MAGIC {
         return Err(LimitHit::corrupt(
@@ -86,10 +90,15 @@ fn read_header<R: Read + Seek>(r: &mut R, at: u64, total: u64) -> Result<Header,
         ));
     }
     let (count, size) = (be32(&h, 8), be32(&h, 12));
-    if count > MAX_ENTRIES || size > MAX_DATA {
+    if count > MAX_ENTRIES {
         return Err(LimitHit::corrupt(
             "rpm: header counts past the limits".to_string(),
         ));
+    }
+    if u64::from(size) > max_data {
+        return Err(LimitHit::new(format!(
+            "rpm: header data is {size} bytes, over the {max_data} read (--max-object-bytes)"
+        )));
     }
     // Nothing is allocated for a count the file is too short to hold.
     let data_at = at + 16 + u64::from(count) * 16;
@@ -157,12 +166,13 @@ pub(crate) fn walk(
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let mut source = crate::source::Reader::new(src);
-    let members = stream_offsets(&mut source)?;
+    let members = stream_offsets(&mut source, budget.limits().max_buffer_bytes)?;
     crate::stream::stream_stored_ranges(src, budget, visit, members)
 }
 
 pub(crate) fn stream_offsets<R: Read + Seek>(
     source: &mut R,
+    max_data: u64,
 ) -> Result<Vec<crate::stream::Region>, LimitHit> {
     use crate::stream::Region;
     let total = source
@@ -176,9 +186,9 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
             "an RPM of the old kind, with no signature header",
         )]);
     }
-    let signature = read_header(source, LEAD, total)?;
+    let signature = read_header(source, LEAD, total, max_data)?;
     // The package header follows the signature header, from the next multiple of 8.
-    let header = read_header(source, signature.end.next_multiple_of(8), total)?;
+    let header = read_header(source, signature.end.next_multiple_of(8), total, max_data)?;
 
     let mut regions = Vec::new();
     'scripts: for &(tag, name) in SCRIPTS {

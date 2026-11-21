@@ -221,5 +221,7 @@ fn cab_restarts_are_charged_to_the_scan_budget() {
     let r = extract_each::<()>(Format::Cab, &blob, &mut budget, &mut |_, _| None);
     // Uncharged, the walk would read 200 × 10 bytes and succeed.
     let err = r.expect_err("200 restarts at offset 990 exceed a 50,000-byte budget");
-    assert!(err.reason.contains("scan budget"), "{err:?}");
+    // The skip to the first member is charged too, so the 51st restart is the
+    // one that crosses the limit, as the skip decodes.
+    assert!(err.reason.contains("scanned bytes > 50000"), "{err:?}");
 }

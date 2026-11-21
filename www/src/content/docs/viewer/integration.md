@@ -21,17 +21,18 @@ from the current source:
 <!-- sizes:wasm -->
 | Module | Opens | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- |
-| `exav_viewer_image` | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW | 2,073,734 | 598,898 | 768,083 |
-| `exav_viewer_dwg` | DWG, DXF | 928,993 | 372,242 | 463,779 |
-| `exav_viewer_model` | IFC, STL, OBJ, PLY, glTF | 429,005 | 160,582 | 194,763 |
-| `exav_viewer_text` | Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs | 219,621 | 79,748 | 96,917 |
-| `exav_viewer_sheets` | XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX | 1,222,089 | 489,133 | 598,777 |
-| `exav_viewer_slides` | PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX | 1,021,841 | 437,345 | 526,948 |
-| `exav_viewer_docs` | DOC, ODT, FODT, RTF, to DOCX | 1,028,254 | 419,879 | 515,186 |
-| `exav_viewer_table` | CSV, TSV, to XLSX | 253,488 | 104,787 | 120,814 |
-| `exav_viewer_sniff` | What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is | 161,752 | 77,053 | 86,567 |
-| `openjpeg_nowasm_fallback.js` | JPEG 2000 images in PDFs (pdf.js's JPXDecode), the module in base64 | 269,813 | 83,250 | 100,297 |
-| `jbig2_nowasm_fallback.js` | JBIG2 and CCITT fax images in PDFs, the module in base64 | 317,903 | 69,655 | 87,924 |
+| `exav_viewer_image` | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW | 2,209,664 | 635,155 | 812,840 |
+| `exav_viewer_dwg` | DWG, DXF | 931,844 | 373,527 | 465,327 |
+| `exav_viewer_model` | IFC, STL, OBJ, PLY, glTF | 544,758 | 197,718 | 243,993 |
+| `exav_viewer_threemf` | 3MF | 266,518 | 116,123 | 132,928 |
+| `exav_viewer_text` | Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs | 218,797 | 79,534 | 96,541 |
+| `exav_viewer_sheets` | XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX | 1,315,721 | 504,368 | 620,685 |
+| `exav_viewer_slides` | PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX | 1,046,960 | 441,743 | 532,368 |
+| `exav_viewer_docs` | DOC, ODT, FODT, RTF, Pages, to DOCX | 1,112,036 | 434,362 | 533,157 |
+| `exav_viewer_table` | CSV, TSV, to XLSX | 237,869 | 100,385 | 115,209 |
+| `exav_viewer_sniff` | What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is | 165,266 | 78,466 | 87,978 |
+| `openjpeg_nowasm_fallback.js` | JPEG 2000 images in PDFs (pdf.js's JPXDecode), the module in base64 | 292,051 | 89,996 | 108,315 |
+| `jbig2_nowasm_fallback.js` | JBIG2 and CCITT fax images in PDFs, the module in base64 | 393,597 | 77,638 | 97,810 |
 <!-- /sizes:wasm -->
 
 Sizes are in bytes, of the files in the package's `wasm/`; a server that
@@ -69,6 +70,17 @@ pdf.js imports when its own `.wasm` does not load. Its `openjpeg.wasm` and
 warns once per decoder) rather than be requested and answered 404. The
 directory is named after this package's decoders too.
 
+The two modules are not copied as the package has them. pdf.js calls them
+with no argument up to 6.4, and from 6.5 with the imports of its Emscripten
+glue, whose names for the modules' exports change with each pdf.js build:
+the copy step writes the names of the host's own pdf.js into them, so that
+one package serves the whole peer range. Where pdf.js shows no such names,
+or loads the modules in a way this package does not know, the copy fails
+with a message that gives the pdf.js version and what was not found, rather
+than give pdf.js decoders it would drop every such image for. The modules
+of the package's own `wasm/` directory are not to be copied by hand: they
+answer pdf.js 6.5 and later only once the copy step has written the names.
+
 Only the engines installed are copied. A host without `pdfjs-dist` gets no
 `pdfjs/` directory.
 
@@ -87,11 +99,16 @@ format. The table is written from the build (`npm run sizes`):
 | Peer | Range | Tested with | Needed for | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- | --- | --- |
 | `pdfjs-dist` | `>=6.4.299 <7` | 6.4.299 | PDF | 3,699,311 | 1,786,847 | 2,083,188 |
-| `@silurus/ooxml` | `>=0.87.0 <1` | 0.89.3 | Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF | 15,566,588 | 3,980,378 | 5,180,287 |
-| `three` | `>=0.170.0 <1` | 0.186.1 | IFC, STL, OBJ, PLY, glTF | 754,038 | 157,011 | 193,026 |
-| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.3 | Archives | 2,287,940 | 800,266 | 1,024,226 |
+| `@silurus/ooxml` | `>=0.87.0 <1` | 0.89.3 | Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF, Pages | 15,566,588 | 3,980,131 | 5,180,287 |
+| `three` | `>=0.170.0 <1` | 0.186.1 | IFC, STL, OBJ, PLY, glTF, 3MF | 754,038 | 157,011 | 193,026 |
+| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.4 | Archives | 2,321,657 | 816,318 | 1,041,919 |
 | `react`, `react-dom` | `^19.0.0` |  | The React components (`@exav/viewer/react`); the host's own React, not measured |  |  |  |
 <!-- /sizes:peers -->
+
+`pdfjs-dist` is tested with the oldest and the newest release of its range
+(the table lists the oldest), each installed beside the package as a host
+would, with the page of each image decoder compared with the one pdf.js
+draws with its own.
 
 ## Vite
 
@@ -129,8 +146,9 @@ npx exav-viewer-assets public/exav-viewer            # from the current project
 npx exav-viewer-assets dist/exav-viewer --root ../app
 ```
 
-Run it at build time, so the copy follows the engines' versions, and serve
-the directory at `assetBase`.
+Run it at build time, so the copy follows the engines' versions (pdf.js's
+image decoders are written for the installed pdf.js), and serve the
+directory at `assetBase`.
 
 The package's own files: webpack 5 follows `new URL("...", import.meta.url)`
 and `new Worker(new URL(...))` as they are, with no configuration (the
@@ -211,22 +229,23 @@ they share, the Office viewers' common code above all):
 <!-- sizes:frame -->
 | A frame for | `formats` | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- |
-| The frame itself, in every one |  | 171,161 | 51,124 | 58,676 |
-| PDF | `pdf` | 4,654,436 | 2,078,683 | 2,429,158 |
-| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 2,431,001 | 735,697 | 922,905 |
-| DWG, DXF | `dwg` | 3,082,665 | 2,254,960 | 2,363,719 |
-| IFC | `ifc` | 1,568,412 | 462,937 | 552,808 |
-| STL, OBJ, PLY, glTF | `stl` | 1,566,439 | 462,292 | 552,138 |
-| Word | `docx` | 7,685,062 | 1,968,473 | 2,517,067 |
-| Excel, CSV | `xlsx` | 5,995,811 | 1,588,141 | 2,006,626 |
-| PowerPoint | `pptx` | 5,938,278 | 1,501,873 | 1,935,361 |
-| XLS, ODS, Numbers | `xls` | 7,226,629 | 2,080,536 | 2,609,026 |
-| PPT, ODP, Keynote, ODG, Visio | `ppt` | 6,969,037 | 1,942,509 | 2,465,976 |
-| DOC, ODT, RTF | `rtf` | 8,722,155 | 2,391,645 | 3,035,904 |
-| Markdown, text | `text` | 575,506 | 215,546 | 250,625 |
-| Archives | `archive` | 2,664,596 | 941,379 | 1,184,729 |
-| Video, audio | `video` | 340,757 | 130,495 | 147,817 |
-| Every format |  | 32,457,899 | 11,499,936 | 13,943,385 |
+| The frame itself, in every one |  | 186,795 | 55,592 | 63,765 |
+| PDF | `pdf` | 4,771,684 | 2,099,335 | 2,453,617 |
+| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 2,586,137 | 777,854 | 974,192 |
+| DWG, DXF | `dwg` | 3,110,786 | 2,264,349 | 2,374,213 |
+| IFC | `ifc` | 1,715,856 | 509,418 | 612,447 |
+| STL, OBJ, PLY, glTF | `stl` | 1,716,682 | 510,046 | 613,030 |
+| 3MF | `3mf` | 1,433,079 | 427,338 | 500,751 |
+| Word | `docx` | 7,705,344 | 1,974,690 | 2,524,043 |
+| Excel, CSV | `xlsx` | 6,000,474 | 1,589,932 | 2,007,999 |
+| PowerPoint | `pptx` | 5,958,560 | 1,508,219 | 1,942,340 |
+| XLS, ODS, Numbers | `xls` | 7,325,442 | 2,097,703 | 2,632,470 |
+| PPT, ODP, Keynote, ODG, Visio | `ppt` | 7,014,956 | 1,953,394 | 2,478,538 |
+| DOC, ODT, RTF, Pages | `rtf` | 8,826,737 | 2,412,486 | 3,061,014 |
+| Markdown, text | `text` | 593,814 | 221,195 | 256,728 |
+| Archives | `archive` | 2,717,145 | 963,195 | 1,208,844 |
+| Video, audio | `video` | 359,905 | 136,365 | 154,317 |
+| Every format |  | 33,350,040 | 11,767,492 | 14,265,286 |
 <!-- /sizes:frame -->
 
 The core is the page, its policy and the code that decides which engine
@@ -277,8 +296,8 @@ const sandbox = {
 };
 ```
 
-Video, audio and images on that origin then go by URL; a URL elsewhere, or
-one with `init`, still goes whole. `delivery: { media: "url" }` makes it a
+Video, audio and images on that origin then go by URL; a URL elsewhere, one
+with `init`, or one longer than 2,048 characters, still goes whole. `delivery: { media: "url" }` makes it a
 requirement: any other address is an error. The frame's elements request it
 without CORS and, from an opaque origin, without cookies the browser would
 count on: use public or signed URLs.
@@ -362,18 +381,18 @@ says: a PDF named `.png` is a PDF.
 
 `@exav/viewer/all` imports every plugin, so every peer dependency must be
 installed. It leaves out the converted Office formats, which a host names to
-open them: `rtf()`, `doc()`, `odt()`, `ppt()`, `odp()`, `keynote()`,
-`xls()`, `ods()`, `numbers()`, `odg()` and `visio()` from
+open them: `rtf()`, `doc()`, `odt()`, `pages()`, `ppt()`, `odp()`,
+`keynote()`, `xls()`, `ods()`, `numbers()`, `odg()` and `visio()` from
 `@exav/viewer/office`, with the plugin that shows the result beside them:
 `docx()` for text documents, `xlsx()` for spreadsheets, `pptx()` for
 presentations and drawings.
 
 ```ts
 import {
-  doc, docx, keynote, numbers, odg, odp, ods, odt, ppt, pptx, rtf, visio, xls, xlsx,
+  doc, docx, keynote, numbers, odg, odp, ods, odt, pages, ppt, pptx, rtf, visio, xls, xlsx,
 } from "@exav/viewer/office";
 
-const plugins = [docx(), xlsx(), pptx(), rtf(), doc(), odt(), ppt(), odp(), keynote(), xls(), ods(), numbers(), odg(), visio()];
+const plugins = [docx(), xlsx(), pptx(), rtf(), doc(), odt(), pages(), ppt(), odp(), keynote(), xls(), ods(), numbers(), odg(), visio()];
 ```
 
 The converters are the package's own wasm modules ([above](#two-kinds-of-files)):
@@ -396,18 +415,21 @@ These go to an external converter, a module the host installs and names:
   `xls()`.
 
 With none set, such a file ends in the `needs_converter` error, with the
-format's name. A file one of the package's converters recognises and cannot
-convert (encrypted, too large, damaged) is not handed over: it fails with the
-converter's reason.
+format's name.
 
-`converter` chooses the order. `"exav"`, the default, tries the package's
-converters first for spreadsheets, presentations and drawings, and the
-external one for what they do not read. Text documents (DOC, ODT, RTF) are the
-exception: the external converter takes them first when there is one, since
-the package's `docs` converter is a prototype, and the package's converter
-reads them when there is none. `converter: "exav"` set on a plugin asks for
-the package's converter for text documents even where an external one is
-set. `"external"` sends every format to the external converter alone.
+`converter` chooses the order, and whichever goes first, a file it cannot
+read goes on to the other when both are there. By default the package's
+converters go first for spreadsheets, presentations and drawings, and the
+external converter for text documents (DOC, ODT, RTF, Pages) when there is one,
+since the package's `docs` converter is a prototype; the package's converter
+reads them when there is none. `"exav"` puts the package's converter first,
+`"external"` the external one, for every format, or for each format named:
+`converter: { doc: "exav", odt: "external" }` (a format not named keeps the
+default). A file the package's converter recognises and cannot convert
+(encrypted, too large, damaged, a version it does not read) goes on to the
+external converter; where that one fails too, or there is none, it fails with
+the package's converter's reason. A file the external converter fails on
+goes on to the package's converter for its format.
 
 ### Naming it
 
@@ -445,7 +467,7 @@ The module exports `convert`, and may export `prefetch`:
 
 ```ts
 export function convert(bytes: Uint8Array, options: {
-  hint: string;          // what the viewer took the file for: "rtf", "doc", "odt", "ppt", "odp",
+  hint: string;          // what the viewer took the file for: "rtf", "doc", "odt", "pages", "ppt", "odp",
                          // "keynote", "xls", "ods", "numbers", "odg", "visio", "coreldraw",
                          // "publisher", "pagemaker", "freehand", "quarkxpress", "zonerdraw" or "wpg".
                          // A hint: the bytes decide.
@@ -481,8 +503,8 @@ the contract is `e2e/fixtures/fake-converter.js` in the repository.
 ### In the sandboxed frame
 
 The conversion options are plain data: `sandbox.options.conversion` takes
-`timeoutMs`, `maxMemory`, `converter` and `externalConverter`, and the frame
-checks each. `externalConverter` there is a package name that the frame's
+`timeoutMs`, `maxMemory`, `converter` (one word, or one per format, as for
+the plugins) and `externalConverter`, and the frame checks each. `externalConverter` there is a package name that the frame's
 manifest lists, or a path or an `http(s)` URL; anything else is dropped. The
 module is imported inside the frame, under the frame's policy, which loads
 scripts from the frame's own origin: copy the package beside the frame app
@@ -571,8 +593,9 @@ failed is tried again on the next call.
 In the sandboxed mode, the host page runs no engine: its policy needs
 `frame-src` and `child-src` naming the frame's origin alone, which is also
 what keeps the frame from sending anything elsewhere, and the frame has its
-own ([Security](/viewer/security/#serving-the-frame)). In the
-page, every format needs:
+own ([Security](/viewer/security/#serving-the-frame)). A page whose
+policy refuses the frame fails the session at once, naming the origin to
+add. In the page, every format needs:
 
 ```
 default-src 'self';
@@ -633,7 +656,7 @@ a drawing's layout stops at eight million strokes and fill vertices
 (`maxPrimitives`; lower it for devices with little memory) and a DWG's
 compressed sections at 512 MiB expanded (`maxDecompressedBytes`) and the
 entities read at a million (`maxEntities`), archives
-stop at 512 MiB extracted, 5000 members and a ratio of 200 (the `archive()`
+stop at 512 MiB extracted, 20000 members and a ratio of 200 (the `archive()`
 options), a document's ZIP at 20000 entries (`maxArchiveEntries`), and a
 conversion at 120 seconds (`timeoutMs`) and 1 GiB of memory (`maxMemory`;
 exav-render's converters count it themselves, up to 1.5 GiB). exav's own

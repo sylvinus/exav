@@ -1,6 +1,6 @@
 # @exav/viewer
 
-A file viewer for the browser: <!-- formats:viewer-summary -->PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint and CSV, text (Markdown, JSON, XML, source code), IFC, STL, OBJ, PLY and glTF models, video, audio, and what is inside an archive<!-- /formats:viewer-summary -->; and, converted in the browser, RTF, the 1997 Office
+A file viewer for the browser: <!-- formats:viewer-summary -->PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint and CSV, text (Markdown, JSON, XML, source code), IFC, STL, OBJ, PLY, glTF and 3MF models, video, audio, and what is inside an archive<!-- /formats:viewer-summary -->; and, converted in the browser, RTF, the 1997 Office
 formats and OpenDocument. One package; each format's engine is
 loaded only when a file of that format is opened, and only the engines a
 host lists are ever bundled.
@@ -16,7 +16,7 @@ host lists are ever bundled.
   [Security](https://exav.org/viewer/security/).
 - Formats browsers do not draw (TIFF, BMP variants, ICO, PNM, QOI, DDS,
   farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW files, shown by the
-  preview they embed), DWG/DXF drawings and IFC, STL, OBJ, PLY and glTF
+  preview they embed or developed from their sensor data), DWG/DXF drawings and IFC, STL, OBJ, PLY, glTF and 3MF
   models are decoded by exav's own Rust decoders, compiled to WebAssembly and run in workers. So are the
   JPEG 2000, JBIG2 and fax images of PDFs: pdf.js is given them in place of
   its OpenJPEG and PDFium decoders (C and C++), which are not copied. The
@@ -57,16 +57,16 @@ then the engines of the formats you open (all optional peer dependencies):
 | Format | Plugin | Install beside it |
 |---|---|---|
 | PDF | `pdf()` from `@exav/viewer/pdf` | `pdfjs-dist` (6.4.299 or later 6) |
-| Images, SVG, camera RAW (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW, 3FR, IIQ, X3F and more: the largest embedded preview) | `image({ wasmDecoders: true })` from `@exav/viewer/image` | nothing |
+| Images, SVG, camera RAW (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW, 3FR, IIQ, X3F and more: the largest embedded preview, or the sensor data developed at half size when the preview is a thumbnail) | `image({ wasmDecoders: true })` from `@exav/viewer/image` | nothing |
 | DWG, DXF | `dwg()`, `dxf()` from `@exav/viewer/cad` | nothing |
 | Word, Excel, PowerPoint, CSV | `docx()`, `xlsx()`, `pptx()`, `csv()` from `@exav/viewer/office` | `@silurus/ooxml` (a ZIP's central directory is read first by exav-unpack's ZIP reader, and a CSV or TSV is read into an XLSX by exav-render, in a small wasm module of the package) |
-| RTF, DOC, ODT | `rtf()`, `doc()`, `odt()` from `@exav/viewer/office`, beside `docx()` | `@silurus/ooxml` (read by exav-render's `docs`, a prototype; an external converter and `pdf()` do better) |
+| RTF, DOC, ODT, Pages | `rtf()`, `doc()`, `odt()`, `pages()` from `@exav/viewer/office`, beside `docx()` | `@silurus/ooxml` (read by exav-render's `docs`, a prototype; an external converter and `pdf()` do better) |
 | XLS, ODS, Numbers | `xls()`, `ods()`, `numbers()` from `@exav/viewer/office`, beside `xlsx()` | `@silurus/ooxml` (an external converter for the files exav-render's `sheets` does not recognise) |
 | PPT, ODP, Keynote, ODG, Visio (VSDX) | `ppt()`, `odp()`, `keynote()`, `odg()`, `visio()` from `@exav/viewer/office`, beside `pptx()` | `@silurus/ooxml` (an external converter and `pdf()` for the files exav-render's `slides` does not recognise, such as the binary .vsd) |
 | Binary Visio (VSD), CorelDRAW, Publisher, PageMaker, FreeHand, QuarkXPress, Zoner Draw, WPG | `visio()`, `coreldraw()`, `publisher()`, `pagemaker()`, `freehand()`, `quarkxpress()`, `zonerdraw()`, `wpg()` from `@exav/viewer/office`, beside `pdf()` | an external converter (see below) |
 | Text, Markdown, JSON, XML, source code | `text()` from `@exav/viewer/text` | nothing (a small wasm module, loaded when a text file is opened, says with the scanner's rule how it is read, and reads Markdown, JSON, XML and diffs) |
 | IFC | `ifc()` from `@exav/viewer/ifc` | `three` |
-| STL, OBJ, PLY, glTF | `stl()`, `obj()`, `ply()`, `gltf()` from `@exav/viewer/model` | `three` |
+| STL, OBJ, PLY, glTF, 3MF | `stl()`, `obj()`, `ply()`, `gltf()`, `threemf()` from `@exav/viewer/model` | `three` |
 | Video, audio | `video()`, `audio()` from `@exav/viewer/media` | nothing |
 | Archives | `archive()` from `@exav/viewer/archive` | `@exav/unpack-wasm` |
 | Default UI | `@exav/viewer/react` | `react`, `react-dom` (19) |
@@ -81,7 +81,7 @@ IFC models (IFC2X3, IFC4, IFC4X3) are read and meshed by exav's own engine
 
 XLS, ODS and Numbers are converted to XLSX, shown by `xlsx()` as a
 workbook; PPT, ODP, Keynote, ODG and VSDX (a page to a slide) to PPTX, shown
-by `pptx()`; RTF, DOC and ODT to DOCX, shown by `docx()`. All by exav-render,
+by `pptx()`; RTF, DOC, ODT and Pages to DOCX, shown by `docx()`. All by exav-render,
 which the package ships as WebAssembly modules
 (`wasm/exav_viewer_sheets_bg.wasm`, `..._slides_...`, `..._docs_...`): no
 install is needed, and nothing is fetched besides the module. What no
@@ -106,8 +106,9 @@ and 97 to 2003 (2 to 4 are recognised and reported as unsupported), Excel 2
 to 2003, the text formats Excel opens from a .xls file (XML Spreadsheet
 2003, HTML tables, SYLK), OpenDocument drawings (a page to a slide, in the
 largest page's size) and Keynote and Numbers of every version. Text
-documents (DOC, ODT, RTF) are read by `docs`, a prototype, where no external
-converter is set; with one, text documents go to it.
+documents (DOC, ODT, RTF, Pages) are read by `docs`, a prototype, where no
+external converter is set; with one, text documents go to it. `docs` reads
+Pages 5 (2013) and later and reports Pages '09 as unsupported.
 
 ### The external converter
 
@@ -130,8 +131,8 @@ The module exports `convert`, and may export `prefetch`:
 
 ```ts
 export function convert(bytes: Uint8Array, options: {
-  hint: string;          // what the viewer took the file for: "rtf", "doc", "odt", "ppt",
-                         // "odp", "keynote", "xls", "ods", "numbers", "odg", "visio",
+  hint: string;          // what the viewer took the file for: "rtf", "doc", "odt", "pages",
+                         // "ppt", "odp", "keynote", "xls", "ods", "numbers", "odg", "visio",
                          // "coreldraw", "publisher", "pagemaker", "freehand", "quarkxpress",
                          // "zonerdraw" or "wpg": a hint, the bytes decide
   maxMemory?: number;    // bytes, when the host set the `maxMemory` option
@@ -183,7 +184,21 @@ export function Preview({ file }: { file: File }) {
 ```
 
 `ViewerDialog` shows a list of files in a modal with previous and next,
-download and "open in a new tab".
+download and "open in a new tab". Left and Right go to the previous and next
+file, except while a model or drawing has the focus, where they move its
+view; `arrows="dialog"` makes the dialog take them always (the canvases'
+`arrowKeys: "vertical"` option does the same from their side, and is the one
+a sandboxed frame needs). See
+[`ViewerDialog`](https://exav.org/viewer/react/#viewerdialog).
+
+The models and drawings leave their input to the host when asked, in the
+plugin's options and in `sandbox.options` (`cad`, `ifc`, `model`):
+`keyboard: false` takes no key (and no focus), so the host keeps its own `+`,
+`-` and `0`; `wheel: "page"` leaves a plain wheel to the page, which scrolls,
+and `"pan"` moves the view with it (images take the same `wheel`, in
+`image()` and `sandbox.options.image`). A pinch still zooms. See
+[Keyboard](https://exav.org/viewer/api/#keyboard) and
+[Wheel](https://exav.org/viewer/api/#wheel).
 
 Passages can be shown highlighted, in a PDF and in text, Markdown, JSON or
 XML: boxes on a page, or a quote the viewer finds in the text (case, accents,

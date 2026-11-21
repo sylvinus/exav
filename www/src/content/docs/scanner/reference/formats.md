@@ -24,7 +24,7 @@ rules. On top of that:
 
 | Type | What the scanner does with it | Signatures that apply to it alone |
 |---|---|---|
-| PE (Windows executables and DLLs) | Reads the entry point, sections, imports, icons, version information and Authenticode signer; unpacks a packed file ([below](#packed-executables)) | `Target:1`; `EP`, section and `VI` offsets; section hashes (`.mdb`, `.msb`), import hashes (`.imp`), icons (`.idb`), signer block list (`.crb`); YARA `pe` and `dotnet` |
+| PE (Windows executables and DLLs) | Reads the entry point, sections, imports, icons, version information and Authenticode signer (for block entries only; signatures are not verified); unpacks a packed file ([below](#packed-executables)) | `Target:1`; `EP`, section and `VI` offsets; section hashes (`.mdb`, `.msb`), import hashes (`.imp`), icons (`.idb`), signer block list (`.crb`); YARA `pe` and `dotnet` |
 | ELF | Scanned as it is; a UPX-packed one is unpacked | `Target:6`, with `EP` and section offsets ([how](/scanner/reference/comparison-with-clamav/#targets)); YARA `elf` |
 | Mach-O | A universal binary is split per architecture; each is scanned as it is, and a UPX-packed one unpacked | `Target:9`, with section offsets (`EP` does not resolve, as in clamscan) |
 | OLE2 (legacy Office, MSI) | Every stream; VBA macros decompressed, Excel 4.0 (XLM) macros, `Ole10Native` payloads; encrypted Excel decrypted | `Target:2` |
@@ -34,7 +34,7 @@ rules. On top of that:
 | RTF | Both an HTML and a text view; embedded objects extracted | `Target:3` and `Target:7` |
 | Email (MIME), MHTML | Every part decoded and scanned, the last part of a multipart nothing closed included, a base64 part read as far as it decodes, and a file uuencoded into a text part; a file is a message when it starts with `From `, `From: `, `Received: `, `Return-Path: `, `To: `, `Subject: `, `Message-ID: `, `Date: `, `Delivered-To: ` or one of a few more, as ClamAV types it (no MIME header needed), or by a header block with a MIME header (any first field, in any case), and it is typed before HTML; a MIME document with no mail envelope is a saved web page (MHTML); a multipart whose parts cannot be found is scanned as one part and reported | `Target:4`, on the raw message |
 | Text, scripts | A normalised text view, and JavaScript views when the content looks like script; Script Encoder (`#@~^`) decoded; base64-encoded executables decoded ([below](#found-inside-other-files)) | `Target:7`, on the normalised view |
-| Images | PNG, GIF, JPEG, TIFF, BMP; with the `image-hash` feature (on by default) also WebP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000 and JBIG2. Each is hashed as ClamAV's `sigtool --fuzzy-img` hashes it | `Target:5`; `fuzzy_img#` |
+| Images | PNG, GIF, JPEG, TIFF, BMP; with the `image-hash` feature (on by default) also WebP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000 and JBIG2. Each is hashed as ClamAV's `sigtool --fuzzy-img` hashes it, up to twice `--max-object-bytes` of pixels (512 MiB at the default, as ClamAV; about 179 megapixels of RGB): past that the image has no hash. A JPEG, a TIFF and a camera RAW file are also containers ([below](#containers)): the pictures they store beside their own are members | `Target:5`; `fuzzy_img#` |
 | SWF | Compressed movies (`CWS`, `ZWS`) decompressed and rescanned | `Target:11` |
 | Java class | The constant pool's strings | `Target:12` |
 
@@ -54,31 +54,32 @@ off under `--clamav-compat`.
 
 | Read in the default build | Read with an opt-in feature |
 |---|---|
-| Markdown (`.md`, `.markdown`), HTML, the XML parts of Word, PowerPoint (speaker notes included), Excel and OpenDocument files, the hyperlinks of a DOCX, PPTX or XLSX (each label with the target its `.rels` part gives, Word's `HYPERLINK` fields too), an email's headers (From, Sender, Reply-To, To, Cc, Bcc, Subject, Date, with display names and RFC 2047 words decoded), the targets of a PDF's links and actions, IFC models and other STEP files (names, descriptions, property values), DXF and DWG drawings (a DWG's hyperlinks too) | PDF (`visible-text-pdf`); DOC, XLS, PPT, RTF, Word 2003 XML, SpreadsheetML 2003, SYLK, flat OpenDocument (FODT, FODS, FODP, FODG), Numbers, Pages and Keynote (`visible-text-office`) |
+| Markdown (`.md`, `.markdown`), HTML, the XML parts of Word, PowerPoint (speaker notes included), Excel and OpenDocument files, the hyperlinks of a DOCX, PPTX or XLSX (each label with the target its `.rels` part gives, Word's `HYPERLINK` fields too), an email's headers (From, Sender, Reply-To, To, Cc, Bcc, Subject, Date, with display names and RFC 2047 words decoded), the targets of a PDF's links and actions, IFC models and other STEP files (names, descriptions, property values), DXF and DWG drawings (their hyperlinks too) | PDF, with the text under each link as its label (`visible-text-pdf`); DOC, XLS, PPT (speaker notes included), RTF, Word 2003 XML, SpreadsheetML 2003, SYLK, flat OpenDocument (FODT, FODS, FODP, FODG), Numbers, Pages and Keynote (`visible-text-office`) |
 
 A document whose text is not all read is still scanned as bytes, and the scan
 is `PARTIAL`, never `OK`: a text cut short, a drawing past a limit, and with
 `visible-text-office` an office document whose text cannot be taken out
-(encrypted, past a limit, damaged). Another document that does not parse has
+(encrypted, past a limit that follows `--max-object-bytes`, damaged). Another document that does not parse has
 no text view, and its bytes are scanned as any file's. A compound file
 (`.doc`, `.xls`, `.ppt` and their templates) is read as an office document by
 its extension only, so that an installer is not read whole to find out; one
 that holds several documents (a Word document and a presentation, say) has the
 text of each read.
 
-A PDF's link targets are read from its objects, without their labels, so
-`--detect phishing` judges what a target says by itself (a host hidden behind
-a user name).
+In the default build a PDF's link targets are read from its objects, without
+their labels, so `--detect phishing` judges what a target says by itself (a
+host hidden behind a user name); with `visible-text-pdf` it also judges a link
+by the page text under its rectangle.
 
 ### QR codes
 
-With `--qr` (the `qr` [feature](/scanner/reference/feature-flags/), not a
-default), the QR codes in an image are read: every format the viewer's
+With `--qr` (off unless given; the `qr` [feature](/scanner/reference/feature-flags/)
+is a default), the QR codes in an image are read: every format the viewer's
 decoders read (PNG, JPEG, GIF, BMP, TIFF, WebP, JPEG 2000, JBIG2 and the
 others), an image inside an archive or a document included, and the images
 of a PDF (JPEG, raw pixels, CCITT, JBIG2 with its globals). An image that is
-recognised and does not decode, and a PDF image whose dictionary, color space
-(Lab, Separation, DeviceN) or predictor (TIFF) is not read, is not reported
+recognised and does not decode, and a PDF image whose dictionary or color
+space (Lab, Separation, DeviceN) is not read, is not reported
 clean: the scan is `PARTIAL` (unscannable) with the reason. A file that only
 starts like a BMP, ICO, PNM, DDS, QOI or JPEG XL image, without the rest of
 its header, is not an image. Each
@@ -89,6 +90,58 @@ under `--clamav-compat`.
 An image of more than `--max-qr-pixels`, whose reading takes longer than
 `--max-qr-millis`, or that holds more than `--max-qr-codes` codes, makes the
 scan `PARTIAL`: the codes it may hold were not all read.
+
+Every picture a file holds is read, not the first only. The frames of a GIF,
+of an animated PNG and of an animated WebP (each as it is shown, composed with
+the frames before it) and the entries of an ICO or CUR file are read one after
+the other, each as an image of its own under the limits above, up to
+`--max-qr-frames` of them: a file with more makes the scan `PARTIAL`. The
+pictures a JPEG, a TIFF or a camera RAW file stores beside its own are members
+of it ([Containers](#containers)), and are read as any image is: the Exif
+thumbnail and the pictures of a multi-picture JPEG, every directory of a TIFF
+file, every preview of a camera file. A camera file is read through those
+previews, not through the largest of them as well; its sensor data is not read.
+
+A code may be drawn, not stored as a picture. A build that also has the PDF
+text reader (`visible-text-pdf`) reads the pages of a PDF for what they paint,
+from the interpretation that gives the page's text: filled shapes (rectangles
+and paths with either fill rule, strokes and their dashes), the outlines of
+glyphs and Type 3 glyphs, tiling patterns, the clips they are drawn under,
+the appearance of annotations, and the pictures drawn inline in the content
+(`BI ... ID ... EI`), which are read as the images of the file are: their
+filters (Flate, LZW, ASCII hexadecimal and 85, run length) through the bounded
+decoders of the file's own streams, their samples, CCITT data and JPEG or
+JPEG 2000 files through the picture reader, under `--max-object-bytes`; a colour
+space an inline picture names is taken from the page's resources, unless a
+form, tiling pattern, Type 3 font or annotation appearance of the page defines
+the name otherwise (the picture is then said, not read). An
+encrypted PDF is read when the empty password opens it, as its user password or
+as its owner password. Where a page holds many small
+shapes of one size close together, that place is drawn in grey, four pixels to
+a module (three when four would pass `--max-qr-pixels`), and read as an image
+is; the page is taken as a person sees it, within its crop box. The shapes of a
+page are bounded by `--max-qr-draw-ops`, the pages of a file by `--max-qr-pages`
+and the cells of the grid a code is read in by `--max-qr-grid-cells`, besides
+the pixels, the time and the codes above; past one the scan is `PARTIAL`.
+Paint that is not modelled is said: a shape under a soft mask is drawn in its
+colour, and a shape painted with a shading is not drawn, and the scan is
+`PARTIAL` when either covers small shapes that may make a code; so it is for a
+page that draws a layer hidden by default, whose content the interpreter
+leaves out (a group its marked content enters, or a form or picture whose own
+`/OC` entry is hidden, among the page's resources and those of the forms it
+names), for an encrypted PDF that does not open with the empty password, for
+an inline picture whose filter is not decoded or whose data does not decode,
+for Type 3 glyphs or tiling patterns drawn inside each other more than 16
+deep, and for a PDF that cannot be opened.
+
+What is not read is said, and the scan is `PARTIAL` (unscannable): an inline
+image of a PDF in a build without the PDF text reader, the frames of a JPEG
+XL animation after the first, and the pages of a JBIG2 file after the first.
+Formats with no reader here are not said, and their pictures not read: HEIF,
+HEIC and AVIF (the main image and its thumbnails), PSD, ICNS, the cover
+pictures of MP3, FLAC and MP4 files, the pictures of EMF and WMF files, the
+icons of an executable, and a code drawn rather than stored as a picture in
+anything but a PDF page (SVG, HTML, text, the shapes of an Office file).
 
 ## Containers
 
@@ -109,11 +162,19 @@ scanned in turn:
   Excel 2003 flat XML.
 - **Mail:** MIME, TNEF (`winmail.dat`), BinHex, uuencode.
 - **Installers and self-extractors:** NSIS, SFX archives, AutoIt scripts
-  (compiled ones too), Inno Setup 5.1.5 to 6.4 (other versions, encrypted
+  (compiled ones too), Inno Setup 5.1.5 to 7.1.0 (other versions, encrypted
   files and files in a separate `setup-1.bin` reported), InstallShield
   InstallScript cabinets, and InstallShield setup executables of 2009 and
   later (the MSI and the files beside it; the 2015 layout not under
   `--clamav-compat`).
+- **Pictures:** JPEG (the Exif thumbnail, the pictures of a multi-picture
+  file, any other JPEG stream in its segments or after its end), TIFF (every
+  directory after the first, each as a TIFF file of its own) and camera RAW
+  files (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, X3F, MRW, CRW...: every
+  preview). A file with no picture besides its own has no member. The members,
+  and the directories of a TIFF read to find them, count against
+  `--max-members`, and the headers walked against `--max-matcher-bytes`. Not
+  opened under `--clamav-compat`: ClamAV extracts none of them.
 - **Other carriers:** shortcuts (LNK), Python `.pyc`, AI model files (pickle
   opcodes, never executed, and safetensors headers), DXF and DWG drawings
   (their embedded objects and preview images; a drawing is not rendered). A
@@ -140,7 +201,10 @@ them in every object:
   own type: up to 16 images of each kind and 32 archives per object
   (`--max-carved-executables` and `--max-carved-archives`). An
   object holding more is reported `LIMITS-EXCEEDED` unless something is
-  found, and the other members of its container are still scanned.
+  found, and the other members of its container are still scanned. In a
+  self-extractor, a packed program or an installer, the archive or data its
+  members come from is read as those members, not carved, and does not count
+  toward these limits; what follows its end is carved.
 - **Base64.** A base64-encoded executable or archive (ZIP, gzip, 7z, RAR, xz)
   in a text file (a PE in a PowerShell one-liner, a ZIP in an `atob` string) is
   decoded and scanned, and so are the `data:` URIs and base64 assets of HTML
@@ -163,10 +227,10 @@ them in every object:
 
 | State | Packers |
 |---|---|
-| **Unpacked, per format** | UPX, every method, on PE, ELF and Mach-O; the aPLib family (Petite 2.x, FSG 2.0, NsPack); MPRESS, by running ClamAV's own `.cbc` unpacker on exav's bytecode interpreter, so only with `bytecode.cvd` loaded |
-| **Unpacked by running the stub** | ASPack, MEW, Upack, WWPack, PESpin, Yoda's Cryptor, and anything else that looks packed, under a bounded x86 interpreter that captures the image the stub rebuilds ([PE stub emulation](/scanner/concepts/pe-emulation/)) |
+| **Unpacked, per format** | UPX, every method, on PE, ELF and Mach-O (a UPX-packed DOS executable is typed and reported `UNSCANNABLE`, not unpacked); MPRESS, by running ClamAV's own `.cbc` unpacker on exav's bytecode interpreter, so only with `bytecode.cvd` loaded |
+| **Unpacked by running the stub** | ASPack, Petite, FSG, NsPack, MEW, Upack, WWPack, PESpin, Yoda's Cryptor, and anything else that looks packed, under a bounded x86 interpreter that captures the image the stub rebuilds ([PE stub emulation](/scanner/concepts/pe-emulation/)) |
 | **Reported `UNSCANNABLE`** | A file whose packer exav identified but could not unpack. A file sent to the emulator only because of its shape is scanned as it is if nothing comes out |
-| **Reported, never unpacked** | VMProtect, Themida/WinLicense, Enigma: virtualizers, where no original code exists in memory to recover |
+| **Reported, never unpacked** | VMProtect, Themida/WinLicense, Enigma: virtualizers; the functions they virtualize cannot be recovered, and the rest of the image is not unpacked |
 
 The unpacked image is scanned as a PE of its own, and what the bytecode
 signatures unpack is scanned too.
@@ -180,7 +244,9 @@ stored ZIP member, a tar member, any member that is a range of its container)
 is scanned where it lies, through the container's block cache. Any other
 member or file in a filesystem past it goes to a
 [spill file](/scanner/reference/cli/#buffering-a-stream-spill) and is scanned
-from there, or is reported `LIMITS-EXCEEDED` with spilling off. A file stored
+from there, or, with spilling off, is
+[decoded again](/scanner/concepts/streaming-memory/#decoded-again) where a read
+needs it. A file stored
 compressed in a filesystem is read a unit at a time: a compression unit of
 NTFS, a block of HFS+ and APFS (decmpfs), an extent of EROFS. A decmpfs file
 kept in its attribute is one unit, decoded whole under that limit and reported
@@ -236,7 +302,7 @@ that content is reported `PASSWORD-PROTECTED`.
 
 A container or codec exav recognises but does not decode is reported
 `UNSCANNABLE` rather than scanned as opaque bytes: ACE, StuffIt, Inno Setup
-before 5.1.5 and from 6.5 (and an Inno file kept in a separate `setup-1.bin`),
+before 5.1.5 and from 7.1.1 (and an Inno file kept in a separate `setup-1.bin`),
 the files of an InstallScript cabinet set that lie in
 another cabinet than the one scanned, lrzip, and a few codecs inside formats exav otherwise opens (ZIP methods 10,
 94, 96 and 97, RAR 1.5 and 2.x compression, WIM LZMS, and others). The
@@ -266,6 +332,7 @@ like. It leaves these unopened, scanning the file as it is:
   7z, CAB, RAR and ARJ behind a file, and a PE behind a PE, stay on);
 - UPX on ELF and Mach-O (UPX on PE stays on);
 - base64 payloads;
+- the pictures stored in JPEG, TIFF and camera RAW files ([Containers](#containers));
 - the image formats beyond PNG, GIF, JPEG, TIFF and BMP.
 
 DMG stays on: ClamAV opens it. A format ClamAV opens for some codecs only (ZIP,

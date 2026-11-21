@@ -74,6 +74,10 @@ impl ByteSource for ByteSpan {
         self.parts.iter().find_map(|p| p.read_error())
     }
 
+    fn limit_hit(&self) -> Option<crate::LimitHit> {
+        self.parts.iter().find_map(|p| p.limit_hit())
+    }
+
     fn identity(&self) -> (usize, usize) {
         (self as *const Self as usize, self.len())
     }
@@ -151,6 +155,25 @@ mod tests {
         assert_eq!(&*s.window(2, 10), b"cd");
         assert_eq!(s.read_error().as_deref(), Some("gone"));
         assert_eq!(&*s.window(8, 4), b"wxyz");
+    }
+
+    /// A split archive one of whose parts a limit stopped (a member decoded
+    /// again that ran out of matcher bytes) says so, and a walk of it ends with
+    /// that limit, not with what its reader made of the parts it did not get.
+    #[test]
+    fn a_split_archive_over_a_stopped_part_ends_with_its_limit() {
+        use crate::source::stopped::{Stopped, says_what_the_source_under_it_says};
+        let mut zip = vec![0u8; 300];
+        zip[..4].copy_from_slice(b"PK\x03\x04");
+        let s = ByteSpan::new(vec![Box::new(zip), Box::new(Stopped(1000))]).unwrap();
+        says_what_the_source_under_it_says(&s);
+        let mut budget = crate::Budget::new(crate::Limits::default());
+        let got = crate::walk(crate::Format::Zip, &s, &mut budget, &mut |_, _, _| Some(()));
+        let hit = got.expect_err("the walk ends with a limit");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--the-flag"), "{}", hit.reason);
+        let fine = ByteSpan::new(vec![Box::new(vec![1u8; 4])]).unwrap();
+        assert!(fine.limit_hit().is_none());
     }
 
     #[test]

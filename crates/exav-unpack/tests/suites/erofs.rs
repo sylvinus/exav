@@ -82,7 +82,7 @@ fn files_over_the_buffer_limit_are_read_as_they_go() {
         "erofs_compact_inodes",
         "erofs_chunks",
     ] {
-        assert_streams_alike(Format::Erofs, &image(name), 1000);
+        assert_streams_alike(Format::Erofs, &image(name), 8192);
     }
 }
 
@@ -103,8 +103,7 @@ fn the_tree_comes_out_of_every_compressed_image() {
 
 /// A file past the buffer limit is read as it goes, extent by extent, and is
 /// the same bytes as held. The limit holds what one extent needs: a physical
-/// cluster (64 KiB at most in these images) and, for LZMA, a dictionary as
-/// long as the extent reaches back (`frag.bin` is one extent of 100,000 bytes).
+/// cluster (64 KiB at most in these images).
 #[test]
 fn compressed_files_over_the_buffer_limit_are_read_as_they_go() {
     for name in Z_IMAGES {
@@ -116,11 +115,23 @@ fn compressed_files_over_the_buffer_limit_are_read_as_they_go() {
 /// need it fail or are reported, none comes out short with nothing said.
 #[test]
 fn a_cluster_over_the_buffer_limit_is_reported_not_cut() {
-    for name in ["lz4", "lzma", "deflate", "zstd", "big"] {
+    // The limit is above the directory of these images (7240 bytes), which is
+    // held whole under it, so the images whose clusters are smaller than that
+    // (lz4, lzma, deflate, zstd) cannot be tried.
+    for name in ["big"] {
         let img = image(&format!("erofs_z_{name}"));
         let held = members(Format::Erofs, &img);
-        let (got, end) = came(Format::Erofs, &img, 1000);
-        end.unwrap();
+        // Over a cluster, and over the directory, which is held whole.
+        let (got, end) = came(Format::Erofs, &img, 7300);
+        // A member whose decoder stopped on the limit also ends the walk with
+        // that limit, naming the flag.
+        if let Err(hit) = &end {
+            assert!(
+                hit.reason.contains("over the buffer limit")
+                    && hit.reason.contains("--max-object-bytes"),
+                "{name}: {hit:?}"
+            );
+        }
         assert_eq!(got.len(), held.len(), "{name}");
         let mut failed = 0;
         for (c, h) in got.iter().zip(&held) {
@@ -132,6 +143,11 @@ fn a_cluster_over_the_buffer_limit_is_reported_not_cut() {
                     .unwrap_or_else(|| panic!("{name}: {}", c.name));
                 // The reason is the limit's, not a generic one.
                 assert!(why.contains("over the buffer limit"), "{name}: {why}");
+                // And a limit, not damage: held or as it goes.
+                assert!(
+                    c.limited || c.reason_kind == Some(exav_unpack::tree::ReasonKind::OVER_SIZE),
+                    "{name}: {why}"
+                );
                 failed += 1;
             }
         }
@@ -142,20 +158,49 @@ fn a_cluster_over_the_buffer_limit_is_reported_not_cut() {
     }
 }
 
-/// The dictionary of an LZMA extent is bounded by the buffer limit. An extent
-/// that reaches back further fails where it does: the bytes before are given,
-/// then the read ends with an error.
+/// `img` with the dictionary its superblock says the LZMA streams were made
+/// with changed to `dict`.
+fn with_dictionary(mut img: Vec<u8>, dict: u32) -> Vec<u8> {
+    let sb = 1024;
+    let algs = u16::from_le_bytes([img[sb + 84], img[sb + 85]]);
+    // The configurations follow the superblock and its extension slots.
+    let mut at = sb + 128 + 16 * usize::from(img[sb + 13]);
+    for alg in 0..16 {
+        if algs & (1 << alg) == 0 {
+            continue;
+        }
+        let len = usize::from(u16::from_le_bytes([img[at], img[at + 1]]));
+        if alg == 1 {
+            img[at + 2..at + 6].copy_from_slice(&dict.to_le_bytes());
+        }
+        at += 2 + len;
+    }
+    img
+}
+
+/// The dictionary of an LZMA extent is at least 64 MiB, whatever the buffer
+/// limit, or what the extent can reach back into if that is less: an extent
+/// that reaches back further than the limit is read whole, whatever dictionary
+/// the volume declares.
 #[test]
-fn an_lzma_extent_reaching_back_past_the_buffer_limit_fails_where_it_does() {
+fn an_lzma_extent_reaching_back_past_the_buffer_limit_is_read_whole() {
     let img = image("erofs_z_lzma_big");
     let held = members(Format::Erofs, &img);
-    let (got, end) = came(Format::Erofs, &img, 1 << 16);
-    end.unwrap();
-    let c = got.iter().find(|c| c.name == "frag.bin").unwrap();
     let h = held.iter().find(|h| h.name == "frag.bin").unwrap();
-    assert!(c.read_error.is_some(), "the read went on: {}", c.data.len());
-    assert!(!c.data.is_empty() && c.data.len() < h.data.len());
-    assert!(h.data.starts_with(&c.data));
+    // `frag.bin` is one extent of 100,000 bytes.
+    assert!(h.data.len() > 1 << 16);
+    for img in [img.clone(), with_dictionary(img, 1 << 30)] {
+        let (got, end) = came(Format::Erofs, &img, 1 << 16);
+        end.unwrap();
+        let c = got.iter().find(|c| c.name == "frag.bin").unwrap();
+        assert!(c.read_error.is_none(), "{:?}", c.read_error);
+        assert!(
+            c.data == h.data,
+            "{} of {} bytes",
+            c.data.len(),
+            h.data.len()
+        );
+    }
 }
 
 /// A file whose tail is in the packed inode is reported, and the others come out.

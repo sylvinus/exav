@@ -133,6 +133,12 @@ fn expand_rle(data: &[u8], bytes: usize, count: usize) -> Option<(Vec<u8>, usize
     Some((out, at))
 }
 
+/// Whether a file that starts with `head` (18 bytes are enough) has the
+/// header of a TGA file. [`decode`] says whether the rest fits.
+pub(super) fn may_be(head: &[u8]) -> bool {
+    Header::parse(head).is_some()
+}
+
 /// The pixels of a TGA file, `Unsupported` for a file that is not one.
 pub(super) fn decode(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     let h = Header::parse(data).ok_or(Error::Unsupported)?;
@@ -144,6 +150,17 @@ pub(super) fn decode(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     }
     let bytes = h.pixel_bytes();
     let count = h.width * h.height;
+    // A file too short for its pixels is not a TGA, whatever size it declares:
+    // that is told before the size is held against the budget. A run-length
+    // packet is a header byte and one pixel at least, and holds 128 pixels at
+    // most.
+    let least = match h.rle {
+        true => count.div_ceil(128) as u64 * (bytes as u64 + 1),
+        false => count as u64 * bytes as u64,
+    };
+    if ((data.len() - data_at) as u64) < least {
+        return Err(Error::Unsupported);
+    }
     within((count as u64).saturating_mul(bytes as u64 + 4), max_alloc)?;
     // With a footer, the pixels may run into it, as some writers leave a
     // last packet short and readers go on past the end of the image data.

@@ -31,8 +31,10 @@ use crate::Cli;
 const MIN_UPDATE_INTERVAL_SECS: u64 = 60;
 
 /// Seconds between update checks unless `--update-interval-secs` says otherwise
-/// (once a day, which is how often the signature feeds actually move).
-const DEFAULT_UPDATE_INTERVAL_SECS: u64 = 24 * 3600;
+/// (every two hours, twelve checks a day like freshclam's default). A check is
+/// a conditional request, so against a server that sends an `ETag` or
+/// `Last-Modified` one that finds nothing new transfers no body.
+const DEFAULT_UPDATE_INTERVAL_SECS: u64 = 2 * 3600;
 
 /// Seconds `--auto-update` waits for a sidecar to populate an empty signature
 /// directory when no source of its own is configured.
@@ -44,9 +46,9 @@ const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 1800;
 const PULLED_DB_NAME: &str = "remote.exavdb";
 
 /// Seconds between `--db-url` re-checks unless `--update-interval-secs` says
-/// otherwise. Five minutes, not the day a signature-file fetch gets: the check
-/// is a conditional `HEAD` that transfers nothing when the database has not
-/// moved, so the cost of asking often is close to zero.
+/// otherwise. Five minutes, not the two hours a signature-file fetch gets: the
+/// check is a conditional `HEAD` that transfers nothing when the database has
+/// not moved, so the cost of asking often is close to zero.
 #[cfg(feature = "http-update")]
 const DEFAULT_DB_URL_POLL_SECS: u64 = 300;
 
@@ -349,8 +351,8 @@ fn interval(cli: &Cli) -> Option<Duration> {
 }
 
 /// How often a `--db-url` prebuilt database is re-checked, from the same flag.
-/// A conditional `HEAD`, so the default cadence is minutes rather than the day
-/// a full source fetch gets. The same 60-second floor applies: a short poll
+/// A conditional `HEAD`, so the default cadence is minutes rather than the two
+/// hours a full source fetch gets. The same 60-second floor applies: a short poll
 /// aimed at someone else's server is the same loop whatever it checks.
 #[cfg(feature = "http-update")]
 fn db_poll_interval(cli: &Cli) -> Option<Duration> {
@@ -482,7 +484,7 @@ pub(crate) fn start(cli: &mut Cli, reload: Reload) -> Result<Option<AutoUpdate>,
 /// synchronous so the first load sees a file, and the poll re-checks it every
 /// `--update-interval-secs`, cheap when nothing changed, since a `HEAD`
 /// compares the `ETag` / `Last-Modified` and skips the download. That cheapness
-/// is why its default cadence is minutes where a full source fetch's is a day.
+/// is why its default cadence is minutes where a full source fetch's is hours.
 #[cfg(feature = "http-update")]
 fn start_prebuilt_db(
     cli: &mut Cli,
@@ -511,8 +513,8 @@ fn start_prebuilt_db(
 
     let shown = redact_url(url);
     // A prebuilt database is re-checked with a conditional `HEAD`, which costs
-    // almost nothing, so the default cadence is minutes rather than the day a
-    // full source fetch gets. One flag either way: how often exav re-checks is
+    // almost nothing, so the default cadence is minutes rather than the two
+    // hours a full source fetch gets. One flag either way: how often exav re-checks is
     // one question, and the default answer follows from how expensive the check
     // is rather than from a second setting.
     let poll = db_poll_interval(cli);
@@ -803,7 +805,7 @@ mod tests {
             |args: &[&str]| Cli::parse_from(std::iter::once("exav").chain(args.iter().copied()));
 
         let secs = |args: &[&str]| interval(&cli(args)).map(|d| d.as_secs());
-        assert_eq!(secs(&[]), Some(24 * 3600), "once a day is the default");
+        assert_eq!(secs(&[]), Some(7200), "every two hours is the default");
         assert_eq!(
             secs(&["--update-interval-secs", "3600"]),
             Some(3600),

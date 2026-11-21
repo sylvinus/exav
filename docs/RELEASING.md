@@ -41,20 +41,47 @@ rewritten at the end of this step.
   kept.
 - The MSRV: `rust-version` in `Cargo.toml` is raised only for a reason, and
   `make msrv` builds with it. Check the toolchain pinned in the workflows.
+- Upstreams of the code we carry: for every vendored copy and patch of
+  [dependencies.toml](dependencies.toml), and every module written from
+  another project's code (ported or adapted, each in the register with the
+  upstream and the version or commit it was taken from), read what upstream
+  changed since that version: its changelog, its releases, its commits on the
+  files we took. A fix of a bug the copy has (a panic, an overflow, a wrong
+  output, a security advisory) is backported, with a test that fails without
+  it, and the entry's version or `reviewed` note says how far it was read. An
+  upstream that the clean-room rule of [CONTRIBUTING.md](../CONTRIBUTING.md)
+  forbids reading is not read; its entry says so. What needs
+  more than a backport (a rewrite upstream, a new design) goes to the
+  BACKLOG for the next early pass.
 
 ## 3. Code and format checks
 
-- `make lint` (rustfmt and every clippy pass with `-D warnings`).
+- `make lint` (rustfmt, every clippy pass with `-D warnings`, and a
+  `cargo check` of every fuzz target).
 - `make test`: the native matrix, wasm32, the JS suites, the viewer (vitest,
   package, gates, playwright) and the site. `make test-native` alone is the
   Rust half. Read the output for skipped suites: a test that needs a tool that
-  is missing reports green having checked nothing (`make test-yara-diff` is the
-  one to name).
+  is missing reports green having checked nothing. `make test-yara-diff` fails
+  instead, so run it with yara-x's `yr` and the rule corpus
+  (`EXAV_DEBUG_YARA_CORPUS`).
+- The viewer on every file of its demo: `make test-viewer` runs
+  `e2e/examples.spec.ts`, which opens each example and each sidebar sample in
+  Chromium, Firefox and WebKit, in the sandboxed frame and in the page, and
+  fails on a file that is not shown (an "unsupported" one that is), on an
+  error in the console and on a policy violation. CI runs it on every push,
+  both modes, with every other viewer spec, one job for each browser
+  (`EXAV_BROWSER`, see `scripts/test-viewer.sh`), so the three `viewer` jobs
+  of the commit to release are green, and `make test` runs the three one after
+  the other. Its list is the demo's
+  (`demo/examples/examples.json`, exav-samples' `viewer/samples.json`): a
+  file added there is tested with the next run.
 - `scripts/check-features.sh`: each format feature of `exav-unpack` builds
   alone.
 - `make av-audit` when fixtures changed (no EICAR literal committed unmasked).
-- The release build over the whole tracked tree, with the full database:
-  `git ls-files -z | xargs -0 target/release/exav -d <database>`. Nothing may
+- The release build over the whole tree, with the full database:
+  `git ls-files -z --cached --others --exclude-standard | xargs -0
+  target/release/exav -d <database>` (the new files not committed yet too,
+  which a plain `git ls-files` leaves out). Nothing may
   be `FOUND`: a fixture that holds EICAR or a signature's match, whole or inside
   an archive, is committed masked (`.xor`). `PASSWORD-PROTECTED`,
   `UNSCANNABLE` and `LIMITS-EXCEEDED` lines are the fixtures made for them.
@@ -132,9 +159,33 @@ plugged in (a laptop on battery runs slower) and doing nothing else:
   `rustup target add <arch>-unknown-linux-musl`, what the npm builds need
   (wasm-pack, wasm-bindgen-cli, wasm-opt, and `npm ci` run on this machine in
   both package directories) and what `bench` needs, and takes about three
-  hours. Its sizes are those of this machine's toolchain, not the workflow's.
+  hours. It builds with the rustc the previous release was built with, read
+  from that release's binary (`readelf -p .comment exav`), so that sizes and
+  times compare: the workflow builds with the latest stable, which moves between
+  two releases, and a newer rustc changes both. Install that toolchain first,
+  with the targets of the build: `rustup toolchain install <version> --profile
+  minimal --target <arch>-unknown-linux-musl,wasm32-wasip1,wasm32-unknown-unknown`.
+  Without it the script builds with the default toolchain, prints both rustc
+  versions, marks the sizes and times NOT COMPARABLE and exits with status 1.
+  The start, `--build-db` and `.exavdb` load timings are the median of five
+  rounds (`--rounds`), each round running every engine once in turn, and print
+  user and system CPU time beside wall time; on a loaded machine the user time
+  is the steadiest of the three.
 - Each figure that got worse (slower, more memory, larger, more crates or
-  `unsafe`, fewer tests or formats) is fixed or understood before the gate.
+  `unsafe`, fewer tests or formats) is fixed or understood before the gate:
+  every release improves on the previous one on every figure, and a worse
+  figure needs the maintainer's permission. `candidate` and `compare` end with
+  the list of the figures worse than the latest release's (`--against` for
+  another) and exit with status 1 if there is one. A time or a memory figure
+  is worse only when it is more than 2% worse than the release's
+  (`--tolerance PCT` changes the margin, `--tolerance 0` removes it); sizes
+  and counts are strict, any growth is worse.
+- At any time, on the working tree with its uncommitted changes:
+  `make stats` counts it (lines, `unsafe`, crates, formats, tests: quick) and
+  prints the same comparison; `make stats-full` also builds and sizes what
+  the release publishes and times its `exav` against the last release's and
+  clamscan's. Both write into `target/stats-candidate/`, never the site's
+  files. The project's own lines of Rust are shown and never marked worse.
 
 ## 9. Gate and publish
 
@@ -144,15 +195,47 @@ plugged in (a laptop on battery runs slower) and doing nothing else:
   clippy, the tests, the MSRV, the package contents, that the manifests of the
   packages with a binary carry the workspace's `[profile.release]` and
   `[profile.fast-build]` (the script copies them in, as `cargo install` reads
-  only a package's own), that the published tarballs build on their own, and
-  that no EICAR literal is in a tarball or in the tracked tree. It stops for a
-  human before the first upload.
+  only a package's own), that the published tarballs build on their own, that
+  no crate tarball or the binary built from them holds a path of the machine
+  (see below), and that no EICAR literal is in a tarball or in the tracked
+  tree. It stops for a human before the first upload.
 - Tag `vX.Y.Z` and push the tag: `.github/workflows/release.yml` builds the
-  binaries and the npm tarball, `docker.yml` the image. The npm packages are
-  published from their crate directories, not from `pkg/`.
+  binaries, the WASI module and the two npm tarballs (`@exav/unpack-wasm`,
+  `@exav/viewer`), `docker.yml` the image. The npm packages are published from
+  those tarballs, downloaded from the release page, and never built or packed
+  on another machine, so that npm and the release carry the same bytes:
+  `npm publish exav-unpack-wasm-X.Y.Z.tgz`, then `npm publish
+  exav-viewer-X.Y.Z.tgz` (the workflow ran the `prepublishOnly` checks of both
+  before packing; publishing a tarball does not run them).
 - After: install from the registry in a clean directory (`cargo install exav`,
   `npm install @exav/viewer`), run `exav --version` and scan the EICAR test
-  file; check the release page's assets and the image.
+  file; check the release page's assets and the image. Each npm package is the
+  release's tarball: `npm pack @exav/viewer@X.Y.Z` in a clean directory gives a
+  file `cmp` finds identical to the asset.
+
+No build path in a released file: every build of one maps the checkout, the
+cargo home and the rustup home to `/exav`, `/cargo` and `/rustup`
+(`scripts/build-flags.sh` prints the `RUSTFLAGS`; `release.sh`, the workflows,
+`npm run build` in `crates/exav-unpack-wasm`, `crates/exav-viewer/scripts/build-wasm.sh`
+and `stats.py candidate` use it). Cargo's `trim-paths` is not stable in any
+Cargo up to 1.99, the MSRV is 1.95. `scripts/check-build-paths.py` refuses a
+file that holds `/Users/`, `/home/`, `C:\Users\` or this machine's checkout,
+cargo home, rustup home or home directory, looking inside archives (tarballs,
+zips, a saved image); `--source` is for crate tarballs, whose tests name
+`/home/x` as an example. It runs in `release.sh` (the crates and the binary built
+from them), in the release workflow (the archives of the binaries before the first
+upload, the npm tarballs and the WASI module), in `docker.yml` (the binaries the
+image is made of, in the job that builds them and in the one that pushes) and in
+`helm.yml` (the chart). A build made by hand without the flags fails it. The
+viewer ships three wasm parsers of `@silurus/ooxml` and pdf.js's worker as they
+were published, and the gate lists them by name (`--except`); a new version of
+either that holds a path of its own is a decision, not a gate to loosen.
+`scripts/test-build-paths.sh` tests the script (it is in `make test-native`).
+- Once the site is deployed, the viewer again on every file of the demo, as
+  the deployed server sends them (its headers and compression are not the
+  preview server's): from `crates/exav-viewer`, with the demo's files copied
+  in (`npm run demo:showcase`, `npm run demo:examples`),
+  `E2E_BASE_URL=https://exav.org/viewer/demo/ npx playwright test e2e/examples.spec.ts --project=chromium`.
 
 ## 10. Stats
 

@@ -1,152 +1,80 @@
-//! Camera RAW files, shown by the preview they carry.
+//! Camera RAW files, shown by the preview they carry, or developed.
 //!
 //! A RAW file holds the sensor data and, next to it, JPEG previews of
 //! several sizes, sometimes an uncompressed RGB one. [`decode`] finds them
 //! and gives the largest the budget allows, with the Exif orientation applied.
-//! The sensor data is not decoded.
+//! When that preview is small (under [`SMALL_PREVIEW`] pixels on its longer
+//! side), or the file holds none, and the sensor data is one the developer
+//! reads (`dng`, `families`), the picture is developed from it instead, at
+//! half the sensor's size, and the preview stays where that fails.
 //!
-//! The families it reads, detected from the bytes (never the name):
-//!
-//! - TIFF-structured: Adobe DNG (and the Leica, Ricoh, Pentax, GoPro and
-//!   phone files that are DNG), Canon CR2, Phase One IIQ, Olympus ORF
-//!   (`IIRO`, `IIRS`, `MMOR`), Panasonic RW2, RAW and RWL (`IIU\0`), and
-//!   every other TIFF/EP file that holds a colour filter array or one of the
-//!   makers' own compressions: Nikon NEF and NRW, Sony ARW, SR2 and SRF,
-//!   Pentax PEF, Samsung SRW, Hasselblad 3FR, Kodak, Epson, Mamiya, Leaf.
-//! - Canon CR3 (an ISO base media file with the `crx ` brand), Fujifilm RAF,
-//!   Sigma X3F, Canon CRW, Minolta MRW.
-//!
-//! A plain TIFF is not one of them: [`detect`] says `None`, and the TIFF
-//! decoder reads it.
-//!
-//! The previews of a TIFF-structured file are listed by the tags TIFF 6.0
-//! and the DNG specification define for them (JPEGInterchangeFormat, strips
-//! of JPEG or of uncompressed RGB, in any directory reached through the
-//! chain, SubIFDs and the Exif pointer). Every file is also searched for
-//! the JPEG streams it embeds anywhere else, which is where the makers keep
-//! theirs (inside makernotes, boxes and sections): a stream counts when its
-//! headers are well formed up to its first scan (see `jpeg.rs`). The sensor
-//! data is never taken for a preview: lossless JPEG (what DNG, CR2 and others
-//! compress it with) is not a stream the decoder reads, and the strips of a
-//! directory that holds colour filter array data are skipped.
-//!
-//! Written from the public specifications: TIFF 6.0 and the DNG
-//! specification (Adobe), Exif 2.32 (CIPA DC-008), ITU-T T.81 (JPEG) and
-//! ISO/IEC 14496-12. What the makers' own containers hold (the signatures,
-//! the compression numbers, where the Exif of a CR3 is) was read off CC0
-//! sample files from raw.pixls.us, with tools of our own, not from another
-//! implementation.
+//! The reader that finds the previews, and what families it knows, is
+//! `exav_unpack::raw`: the scanner lists the same previews as members of the
+//! file. This module decodes the one that is shown, within the bounds a
+//! viewer wants on a hostile file ([`MAX_IFDS`] and the others below), which
+//! the scanner puts on its own limits. Developing is bounded by the same
+//! `max_alloc` as any decode.
 //!
 //! This product includes DNG technology under license by Adobe.
 
-use super::{Channels, DECODE_MAX, Error, Pixels, Samples};
+use exav_unpack::raw as reader;
+use exav_unpack::raw::{Candidate, Cost, Evidence, Head, Source};
+
+#[cfg(test)]
+use super::DECODE_MAX;
+use super::{Channels, Error, Pixels, Samples};
 use crate::image_codecs;
 
-mod bmff;
-mod jpeg;
-mod tiff;
+pub use reader::Kind;
 
-/// Previews tried before giving up on a file.
-const MAX_TRIES: usize = 8;
+mod colour;
+mod develop;
+mod dng;
+mod families;
+mod ljpeg;
+mod raster;
 
-/// The family of a RAW file, as far as its bytes say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Kind {
-    /// Adobe DNG, and files that are DNG under another extension.
-    Dng,
-    /// Canon CR2.
-    Cr2,
-    /// Canon CR3.
-    Cr3,
-    /// Canon CRW (CIFF).
-    Crw,
-    /// Olympus ORF (and ORI).
-    Orf,
-    /// Panasonic RW2, RAW and Leica RWL.
-    Rw2,
-    /// Fujifilm RAF.
-    Raf,
-    /// Sigma X3F.
-    X3f,
-    /// Minolta MRW.
-    Mrw,
-    /// Phase One IIQ.
-    Iiq,
-    /// Any other TIFF/EP RAW file: Nikon NEF and NRW, Sony ARW, SR2 and
-    /// SRF, Pentax PEF, Samsung SRW, Hasselblad 3FR, Kodak, Epson, Mamiya.
-    TiffEp,
+/// Why the sensor data of a file is not shown as a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// A layout, compression or variant the developer does not read.
+    Unsupported(&'static str),
+    /// The data contradicts itself or ends too soon.
+    Damaged(&'static str),
+    /// The data does not fit the room allowed.
+    TooLarge,
 }
 
-impl Kind {
-    /// Lower-case name.
-    pub fn name(self) -> &'static str {
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Kind::Dng => "dng",
-            Kind::Cr2 => "cr2",
-            Kind::Cr3 => "cr3",
-            Kind::Crw => "crw",
-            Kind::Orf => "orf",
-            Kind::Rw2 => "rw2",
-            Kind::Raf => "raf",
-            Kind::X3f => "x3f",
-            Kind::Mrw => "mrw",
-            Kind::Iiq => "iiq",
-            Kind::TiffEp => "tiff-ep",
+            Why::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Why::Damaged(s) => write!(f, "damaged: {s}"),
+            Why::TooLarge => f.write_str("too large"),
         }
     }
 }
 
-/// Compressions the makers number for their sensor data (Sony, Epson,
-/// Samsung, Nikon, Adobe's lossy DNG, Kodak, Pentax, Leaf).
-const VENDOR_COMPRESSIONS: [u32; 8] = [99, 32767, 32769, 32772, 34713, 34892, 65000, 65535];
-/// PhotometricInterpretation of colour filter array and linear raw data.
-const CFA: u32 = 32803;
-const LINEAR_RAW: u32 = 34892;
+/// A preview whose longer side is under this many pixels is a thumbnail, and
+/// the developed picture (half the sensor, a few thousand pixels) is shown
+/// instead where there is one. The 1024-pixel previews that converters write
+/// are not.
+pub const SMALL_PREVIEW: u32 = 1024;
 
-/// Holds sensor data, not a picture.
-fn is_sensor(ifd: &tiff::Ifd) -> bool {
-    ifd.cfa
-        || matches!(ifd.photometric, Some(CFA | LINEAR_RAW))
-        || ifd
-            .compression
-            .is_some_and(|c| VENDOR_COMPRESSIONS.contains(&c))
-}
-
-/// Makers of cameras and scanners, as their Make tag begins.
-const MAKES: [&[u8]; 20] = [
-    b"CANON",
-    b"NIKON",
-    b"SONY",
-    b"OLYMPUS",
-    b"PANASONIC",
-    b"LEICA",
-    b"FUJIFILM",
-    b"PENTAX",
-    b"RICOH",
-    b"SAMSUNG",
-    b"KODAK",
-    b"EASTMAN KODAK",
-    b"EPSON",
-    b"MINOLTA",
-    b"MAMIYA",
-    b"LEAF",
-    b"PHASE ONE",
-    b"HASSELBLAD",
-    b"CASIO",
-    b"SIGMA",
-];
-
-/// How sure [`classify`] is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Evidence {
-    /// A signature, or sensor data in the file.
-    Strong,
-    /// A camera maker's name next to the structure of its files (a SubIFD or
-    /// a thumbnail) and nothing else: a TIFF a program saved from a camera's
-    /// could look so.
-    Weak,
-}
+/// Previews tried before giving up on a file.
+const MAX_TRIES: usize = 8;
+/// Directories read from one file.
+const MAX_IFDS: usize = 64;
+/// Marker segments walked in one file, in all the streams tried together, so
+/// that a file made of nothing but start markers costs a bounded time.
+const MAX_SEGMENTS: usize = 1 << 17;
+/// Previews kept from one file.
+const MAX_FOUND: usize = 64;
+/// Bytes of strip and SubIFD tables held for one file.
+const TABLES: usize = 1 << 20;
+/// Boxes read in one CR3 file, at every level together, to find its
+/// orientation.
+const MAX_BOXES: usize = 256;
 
 /// The family of a RAW file, or `None` for anything else, a plain TIFF
 /// included. A TIFF-structured file is a RAW file when it holds sensor
@@ -155,75 +83,94 @@ enum Evidence {
 /// maker writes; [`preview`] refuses that last kind when it has no preview,
 /// as [`Error::Unsupported`], so that the TIFF it may be is read as one.
 pub fn detect(data: &[u8]) -> Option<Kind> {
-    classify(data).map(|(kind, _)| kind)
+    opened(data).map(|o| o.kind)
 }
 
-fn classify(data: &[u8]) -> Option<(Kind, Evidence)> {
-    let strong = |k| Some((k, Evidence::Strong));
-    if data.starts_with(b"FUJIFILMCCD-RAW") {
-        return strong(Kind::Raf);
-    }
-    if data.starts_with(b"FOVb") {
-        return strong(Kind::X3f);
-    }
-    if data.starts_with(b"\0MRM") {
-        return strong(Kind::Mrw);
-    }
-    if bmff::is_cr3(data) {
-        return strong(Kind::Cr3);
-    }
-    // CIFF: a byte order, the offset of the heap (26), "HEAPCCDR".
-    if matches!(data.get(..2), Some(b"II")) && data.get(2..6) == Some(&[0x1A, 0, 0, 0][..]) {
-        return if data.get(6..14) == Some(b"HEAPCCDR") {
-            strong(Kind::Crw)
-        } else {
-            None
-        };
-    }
-    let header = tiff::header(data)?;
-    match header.magic {
-        0x4F52 | 0x5352 => return strong(Kind::Orf),
-        0x0055 => return strong(Kind::Rw2),
-        42 => {}
-        _ => return None,
-    }
-    if data.get(8..11) == Some(b"CR\x02") {
-        return strong(Kind::Cr2);
-    }
-    if data.get(8..12) == Some(b"IIII") {
-        return strong(Kind::Iiq);
-    }
-    let scan = tiff::scan(data, header);
-    if scan.ifds.iter().any(|i| i.dng) {
-        return strong(Kind::Dng);
-    }
-    if scan.ifds.iter().any(|i| is_sensor(i) || i.private_data) {
-        return strong(Kind::TiffEp);
-    }
-    let made_by_camera_maker = scan.ifds.first().is_some_and(|i| {
-        let make = i.make.to_ascii_uppercase();
-        MAKES.iter().any(|m| make.starts_with(m))
-    });
-    let camera_structure = scan.ifds.iter().any(|i| i.sub_ifds || i.jpeg.is_some());
-    (made_by_camera_maker && camera_structure).then_some((Kind::TiffEp, Evidence::Weak))
+/// Whether a file that starts with `head` (16 bytes are enough) may be one
+/// [`decode`] reads: it starts with a family's signature, or with a TIFF header
+/// of a magic number a family uses (42, which a plain TIFF has too).
+pub fn may_be(head: &[u8]) -> bool {
+    reader::may_be(head)
 }
 
-/// Where a preview is.
-#[derive(Clone, Copy, Debug)]
-enum Source {
-    /// A JPEG stream at an offset, of this length.
-    Jpeg { at: usize, len: usize },
-    /// Uncompressed 8-bit samples in the strips of directory `ifd`.
-    Samples { ifd: usize },
+/// Whether a file that starts with `head` (16 bytes are enough) is a camera
+/// RAW file by its signature: the scanner then lists its previews as members of
+/// it, and reads no picture from the file itself.
+pub fn by_signature(head: &[u8]) -> bool {
+    matches!(reader::sniff(head), Head::Family(_))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Candidate {
-    source: Source,
-    width: u32,
-    height: u32,
-    /// 1 to 8; 1 when nothing says.
-    orientation: u8,
+/// Whether the scanner lists the previews of this file as members of it: it is
+/// a RAW file, and one with signs of it other than a camera maker's name has
+/// at least one preview. Such a file is read through them, not as the TIFF it
+/// may also be.
+pub fn lists_previews(data: &[u8]) -> bool {
+    let head = &data[..data.len().min(16)];
+    let tiff = match reader::sniff(head) {
+        Head::Other => return false,
+        Head::Family(kind) if !kind.is_tiff() => return true,
+        _ => &data,
+    };
+    let Some(scan) = reader::scan(tiff, usize::MAX, &mut |_| true) else {
+        return false;
+    };
+    match reader::classify(head, &scan.ifds) {
+        None => false,
+        Some((_, Evidence::Strong)) => true,
+        Some((kind, Evidence::Weak)) => {
+            let mut any = false;
+            reader::pictures(tiff, kind, Some(&scan), &mut |_| true, &mut |_| {
+                any = true;
+                false
+            });
+            any
+        }
+    }
+}
+
+/// What the structure of a file says it is.
+struct Opened {
+    kind: Kind,
+    evidence: Evidence,
+    /// The directories, for a family that is a TIFF structure.
+    scan: Option<reader::Scan>,
+}
+
+/// A meter that lets a viewer read [`MAX_IFDS`] directories and walk
+/// [`MAX_SEGMENTS`] marker segments.
+fn meter() -> impl FnMut(Cost) -> bool {
+    let (mut directories, mut segments) = (0, 0);
+    move |cost| match cost {
+        Cost::Directory => {
+            directories += 1;
+            directories <= MAX_IFDS
+        }
+        Cost::Examined(_) => {
+            segments += 1;
+            segments <= MAX_SEGMENTS
+        }
+    }
+}
+
+fn opened(data: &[u8]) -> Option<Opened> {
+    let head = &data[..data.len().min(16)];
+    let tiff = match reader::sniff(head) {
+        Head::Other => return None,
+        Head::Family(kind) => kind.is_tiff(),
+        Head::Tiff(_) => true,
+    };
+    let scan = if tiff {
+        reader::scan(&data, TABLES, &mut meter())
+    } else {
+        None
+    };
+    let ifds = scan.as_ref().map_or(&[][..], |s| &s.ifds[..]);
+    let (kind, evidence) = reader::classify(head, ifds)?;
+    Some(Opened {
+        kind,
+        evidence,
+        scan,
+    })
 }
 
 /// What [`preview`] chose.
@@ -239,13 +186,19 @@ pub struct Info {
     pub jpeg: bool,
     /// Previews found in the file, whether the budget allows them or not.
     pub found: usize,
+    /// The picture was developed from the sensor data, at half its size
+    /// (`width` and `height` are then the picture's): no preview was shown.
+    pub developed: bool,
 }
 
-/// The largest preview of a RAW file that fits `max_alloc` (at most
-/// [`DECODE_MAX`]) bytes, as 8-bit pixels with the orientation applied. A
-/// preview is budgeted as the RGBA form a display takes (4 bytes a pixel, 6
-/// when it must be turned). [`Error::Unsupported`] when the bytes are not a
-/// RAW file, [`Error::NoPreview`] when it holds none a decoder reads.
+/// The picture of a RAW file as 8-bit pixels with the orientation applied: the
+/// largest preview that fits `max_alloc` bytes, or, for
+/// a small preview or none (see [`SMALL_PREVIEW`]), the picture developed from
+/// the sensor data where the file is of a family that is read. A picture is
+/// budgeted as the RGBA form a display takes (4 bytes a pixel, 6 when it must be
+/// turned), and a developed one with the sensor samples and its working
+/// memory too. [`Error::Unsupported`] when the bytes are not a RAW file,
+/// [`Error::NoPreview`] when it holds none a decoder reads.
 pub fn decode(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     preview(data, max_alloc).map(|(p, _)| p)
 }
@@ -256,27 +209,105 @@ pub fn preview(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
     std::panic::catch_unwind(|| read(data, max_alloc)).unwrap_or(Err(Error::Undecodable))
 }
 
+/// The picture developed from the sensor data, whatever previews the file
+/// holds, with the orientation applied. [`Error::Unsupported`] when the file is
+/// not RAW or its sensor data is not one the developer reads.
+pub fn develop(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
+    std::panic::catch_unwind(|| {
+        let opened = opened(data).ok_or(Error::Unsupported)?;
+        let p = develop_file(data, &opened, max_alloc).map_err(|why| match why {
+            Why::Unsupported(_) => Error::Unsupported,
+            Why::Damaged(_) => Error::Undecodable,
+            Why::TooLarge => Error::TooLarge,
+        })?;
+        let main = main_orientation(data, &opened);
+        let info = Info {
+            kind: opened.kind,
+            width: p.width,
+            height: p.height,
+            orientation: main,
+            jpeg: false,
+            found: 0,
+            developed: true,
+        };
+        Ok((orient(p, main), info))
+    })
+    .unwrap_or(Err(Error::Undecodable))
+}
+
 fn read(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
-    let (kind, evidence) = classify(data).ok_or(Error::Unsupported)?;
-    let limit = max_alloc.min(DECODE_MAX);
-    let tiff = tiff::header(data)
-        .filter(|_| {
-            !matches!(
-                kind,
-                Kind::Crw | Kind::Cr3 | Kind::Raf | Kind::X3f | Kind::Mrw
-            )
-        })
-        .map(|h| tiff::scan(data, h));
-    let mut found = candidates(data, kind, tiff.as_ref());
-    if found.is_empty() && evidence == Evidence::Weak {
+    let opened = opened(data).ok_or(Error::Unsupported)?;
+    let limit = max_alloc;
+    let mut found = candidates(data, &opened);
+    if found.is_empty() && opened.evidence == Evidence::Weak {
         return Err(Error::Unsupported);
     }
+    let main = main_orientation(data, &opened);
     // Largest first; the first listed (the structured ones) among equals.
     found.sort_by_key(|c| std::cmp::Reverse(u64::from(c.width) * u64::from(c.height)));
+    let shown = show_preview(data, &opened, &found, main, limit);
+    // An Olympus file of the first generation keeps its sensor as the grey
+    // picture of its first directory, which is a mosaic, not a picture.
+    let mosaic = opened.kind == Kind::Orf
+        && shown
+            .as_ref()
+            .is_ok_and(|(p, i)| !i.jpeg && p.channels == Channels::Luma);
+    if !mosaic
+        && !shown
+            .as_ref()
+            .map_or(true, |(_, i)| is_small(i.width, i.height))
+    {
+        return shown;
+    }
+    match develop_file(data, &opened, limit) {
+        Ok(p) => {
+            let info = Info {
+                kind: opened.kind,
+                width: p.width,
+                height: p.height,
+                orientation: main,
+                jpeg: false,
+                found: found.len(),
+                developed: true,
+            };
+            Ok((orient(p, main), info))
+        }
+        // A file with no preview and sensor data that does not fit says so; any
+        // other failure leaves what the previews gave.
+        Err(why) => match (shown, why) {
+            (Err(Error::NoPreview), Why::TooLarge) => Err(Error::TooLarge),
+            (shown, _) => shown,
+        },
+    }
+}
+
+/// Whether a preview of this size is a thumbnail (see [`SMALL_PREVIEW`]).
+fn is_small(width: u32, height: u32) -> bool {
+    width.max(height) < SMALL_PREVIEW
+}
+
+/// The picture developed from the sensor data of a file.
+fn develop_file(data: &[u8], opened: &Opened, limit: u64) -> Result<Pixels, Why> {
+    let mosaic = match (opened.kind, &opened.scan) {
+        (Kind::Dng, Some(scan)) => dng::mosaic(data, scan, limit)?,
+        (kind, scan) => families::mosaic(data, kind, scan.as_ref(), limit)?,
+    };
+    develop::develop(&mosaic)
+}
+
+/// The largest of the previews `found` (largest first) that fits `limit`.
+fn show_preview(
+    data: &[u8],
+    opened: &Opened,
+    found: &[Candidate],
+    main: u8,
+    limit: u64,
+) -> Result<(Pixels, Info), Error> {
     let (mut too_large, mut tries) = (false, 0);
-    for c in &found {
+    for c in found {
+        let orientation = c.orientation.unwrap_or(main);
         let pixels = u64::from(c.width) * u64::from(c.height);
-        let per_pixel = if c.orientation > 1 { 6 } else { 4 };
+        let per_pixel = if orientation > 1 { 6 } else { 4 };
         if pixels.saturating_mul(per_pixel) > limit {
             too_large = true;
             continue;
@@ -285,25 +316,22 @@ fn read(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
         if tries > MAX_TRIES {
             break;
         }
-        let Some(decoded) = decode_candidate(data, c, tiff.as_ref(), limit) else {
+        let Some(decoded) = decode_candidate(data, c, limit) else {
             continue;
         };
         let info = Info {
-            kind,
+            kind: opened.kind,
             width: c.width,
             height: c.height,
-            orientation: c.orientation,
+            orientation,
             jpeg: matches!(c.source, Source::Jpeg { .. }),
             found: found.len(),
+            developed: false,
         };
-        return Ok((orient(decoded, c.orientation), info));
+        return Ok((orient(decoded, orientation), info));
     }
     Err(if too_large {
-        if limit < DECODE_MAX {
-            Error::TooLarge
-        } else {
-            Error::Undecodable
-        }
+        Error::TooLarge
     } else if found.is_empty() {
         Error::NoPreview
     } else {
@@ -311,11 +339,27 @@ fn read(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
     })
 }
 
-/// The previews a file holds.
-fn candidates(data: &[u8], kind: Kind, tiff: Option<&tiff::Scan>) -> Vec<Candidate> {
-    let main_orientation = match (kind, tiff) {
-        // The JPEGs of a CR3 hold no Exif of their own.
-        (Kind::Cr3, _) => bmff::orientation(data),
+/// The previews a file holds, [`MAX_FOUND`] at most.
+fn candidates(data: &[u8], opened: &Opened) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    reader::pictures(
+        &data,
+        opened.kind,
+        opened.scan.as_ref(),
+        &mut meter(),
+        &mut |c| {
+            out.push(c);
+            out.len() < MAX_FOUND
+        },
+    );
+    out
+}
+
+/// The orientation of the file itself, for the previews that carry none: the
+/// JPEGs of a CR3 hold no Exif of their own.
+fn main_orientation(data: &[u8], opened: &Opened) -> u8 {
+    let o = match (opened.kind, &opened.scan) {
+        (Kind::Cr3, _) => reader::cr3_orientation(&data, MAX_BOXES),
         (_, Some(scan)) => scan
             .ifds
             .first()
@@ -323,147 +367,16 @@ fn candidates(data: &[u8], kind: Kind, tiff: Option<&tiff::Scan>) -> Vec<Candida
             .and_then(|o| u8::try_from(o).ok())
             .filter(|o| (1..=8).contains(o)),
         _ => None,
-    }
-    .unwrap_or(1);
-    let mut out: Vec<Candidate> = Vec::new();
-    // Where sensor data is, which a stream found by its start marker inside
-    // must not be taken for.
-    let mut sensor: Vec<(usize, usize)> = Vec::new();
-    if let Some(scan) = tiff {
-        for (n, ifd) in scan.ifds.iter().enumerate() {
-            if is_sensor(ifd) {
-                sensor.extend(
-                    ifd.chunks
-                        .iter()
-                        .filter(|c| c.1 > 0)
-                        .map(|&(at, len)| (at as usize, len as usize)),
-                );
-                continue;
-            }
-            if let Some(c) = ifd_jpeg(data, ifd, main_orientation) {
-                out.push(c);
-            } else if let Some(c) = ifd_samples(data, n, ifd, main_orientation) {
-                out.push(c);
-            }
-        }
-    }
-    for (at, info) in jpeg::find(data) {
-        if out
-            .iter()
-            .any(|c| matches!(c.source, Source::Jpeg { at: a, .. } if a == at))
-            || sensor.iter().any(|&(s, len)| at >= s && at - s < len)
-        {
-            continue;
-        }
-        out.push(Candidate {
-            source: Source::Jpeg { at, len: info.len },
-            width: info.width,
-            height: info.height,
-            orientation: info.orientation.unwrap_or(main_orientation),
-        });
-    }
-    out
-}
-
-/// A directory's JPEG preview: JPEGInterchangeFormat, or one strip of JPEG.
-fn ifd_jpeg(data: &[u8], ifd: &tiff::Ifd, main_orientation: u8) -> Option<Candidate> {
-    let (at, len) = match (ifd.jpeg, ifd.compression, ifd.chunks.as_slice()) {
-        (Some(j), _, _) => j,
-        (None, Some(6 | 7), &[one]) if !ifd.tiled => one,
-        _ => return None,
     };
-    let at = at as usize;
-    let end = if len == 0 {
-        data.len()
-    } else {
-        at.saturating_add(len as usize).min(data.len())
-    };
-    let info = jpeg::parse(data.get(at..end)?)?;
-    Some(Candidate {
-        source: Source::Jpeg { at, len: info.len },
-        width: info.width,
-        height: info.height,
-        orientation: info.orientation.unwrap_or(main_orientation),
-    })
+    o.unwrap_or(1)
 }
 
-/// A directory's uncompressed 8-bit grey or RGB preview.
-fn ifd_samples(data: &[u8], n: usize, ifd: &tiff::Ifd, main_orientation: u8) -> Option<Candidate> {
-    let (width, height) = (ifd.width?, ifd.height?);
-    let samples = ifd.samples.unwrap_or(1);
-    let fits = match (ifd.photometric?, samples) {
-        (2, 3) | (1, 1) => {
-            ifd.bits.len() == samples as usize
-                && ifd.bits.iter().all(|&b| b == 8 || b == 16)
-                && ifd.bits.iter().all(|&b| b == ifd.bits[0])
-        }
-        _ => false,
-    };
-    if !fits
-        || ifd.compression.unwrap_or(1) != 1
-        || ifd.planar.unwrap_or(1) != 1
-        || ifd.tiled
-        || ifd.chunks_lost
-        || ifd.chunks.is_empty()
-        || width == 0
-        || height == 0
-    {
-        return None;
-    }
-    // The strips are read when the preview is chosen; here they must be there.
-    strips(data, ifd, sample_bytes(ifd, width, height)?)?;
-    Some(Candidate {
-        source: Source::Samples { ifd: n },
-        width,
-        height,
-        orientation: main_orientation,
-    })
-}
-
-/// Bytes of a `width` by `height` image of a directory's samples.
-fn sample_bytes(ifd: &tiff::Ifd, width: u32, height: u32) -> Option<u64> {
-    let per_sample = u64::from(ifd.bits.first()? / 8);
-    Some(
-        (u64::from(width) * u64::from(height))
-            .saturating_mul(u64::from(ifd.samples.unwrap_or(1)))
-            .saturating_mul(per_sample),
-    )
-}
-
-/// The `need` bytes of a directory's strips, laid end to end, as ranges.
-fn strips(data: &[u8], ifd: &tiff::Ifd, need: u64) -> Option<Vec<std::ops::Range<usize>>> {
-    let mut left = usize::try_from(need).ok()?;
-    let mut ranges = Vec::new();
-    for &(at, len) in &ifd.chunks {
-        if left == 0 {
-            break;
-        }
-        let at = at as usize;
-        // A strip with no stated length is the rest of what is needed.
-        let take = if len == 0 {
-            left
-        } else {
-            (len as usize).min(left)
-        };
-        let end = at.checked_add(take)?;
-        data.get(at..end)?;
-        ranges.push(at..end);
-        left -= take;
-    }
-    (left == 0).then_some(ranges)
-}
-
-fn decode_candidate(
-    data: &[u8],
-    c: &Candidate,
-    tiff: Option<&tiff::Scan>,
-    limit: u64,
-) -> Option<Pixels> {
-    match c.source {
+fn decode_candidate(data: &[u8], c: &Candidate, limit: u64) -> Option<Pixels> {
+    match &c.source {
         Source::Jpeg { at, len } => {
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(limit);
-            let slice = data.get(at..at.checked_add(len)?)?;
+            let slice = data.get(*at..at.checked_add(*len)?)?;
             let img = image_codecs::jpeg::JpegDecoder::new(slice)
                 .and_then(|d| image_codecs::decode(d, limits))
                 .ok()?;
@@ -471,26 +384,22 @@ fn decode_candidate(
             // The SOF the candidate was ranked by is what the decoder reads.
             (p.width == c.width && p.height == c.height).then_some(p)
         }
-        Source::Samples { ifd } => {
-            let scan = tiff?;
-            let ifd = scan.ifds.get(ifd)?;
-            let channels = if ifd.samples == Some(3) {
+        Source::Samples(strips) => {
+            let channels = if strips.channels == 3 {
                 Channels::Rgb
             } else {
                 Channels::Luma
             };
             // 16-bit samples are shown by their high byte.
-            let wide = ifd.bits.first() == Some(&16);
-            let total = sample_bytes(ifd, c.width, c.height)?;
+            let wide = strips.wide;
+            let total: usize = strips.ranges.iter().map(|&(a, b)| b - a).sum();
             // The strips hold all of it, so the allocation is no larger than
             // the data it is read from.
-            let ranges = strips(data, ifd, total)?;
-            let mut out =
-                Vec::with_capacity(usize::try_from(total / if wide { 2 } else { 1 }).ok()?);
+            let mut out = Vec::with_capacity(total / if wide { 2 } else { 1 });
             let mut k = 0usize;
-            for r in ranges {
-                for &b in &data[r] {
-                    if !wide || k.is_multiple_of(2) != scan.le {
+            for &(from, to) in &strips.ranges {
+                for &b in data.get(from..to)? {
+                    if !wide || k.is_multiple_of(2) != strips.le {
                         out.push(b);
                     }
                     k += 1;
@@ -543,5 +452,9 @@ fn orient(pixels: Pixels, orientation: u8) -> Pixels {
     }
 }
 
+#[cfg(test)]
+mod build;
+#[cfg(test)]
+mod develop_tests;
 #[cfg(test)]
 mod tests;

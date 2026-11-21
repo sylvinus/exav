@@ -12,8 +12,16 @@ use crate::{Predictor, Raster, RasterCodec, RasterSpace};
 
 type Dict = HashMap<String, Primitive>;
 
+/// What bytes of an object are: the document encrypts strings and streams
+/// with the filters its `/StrF` and `/StmF` name.
+#[derive(Clone, Copy)]
+pub(crate) enum Content {
+    String,
+    Stream,
+}
+
 /// Decrypts, in place, a string or a stream of the object `(number, generation)`.
-pub(super) type Decrypt<'a> = &'a dyn Fn(u32, u32, &mut Vec<u8>);
+pub(crate) type Decrypt<'a> = &'a dyn Fn(Content, u32, u32, &mut Vec<u8>);
 
 /// Filters that only undo a coding of the bytes: what they leave is still the
 /// image's samples, or the stream of its codec.
@@ -32,6 +40,95 @@ const DECODERS: &[&str] = &[
 
 /// The decoders that take a `/Predictor`.
 const PREDICTING: &[&str] = &["FlateDecode", "Fl", "LZWDecode", "LZW"];
+
+/// Why a content stream is not read for the pictures it draws.
+pub(super) const INLINE_IMAGE: &str =
+    "PDF content stream holds an inline image, which is not read as a picture";
+
+/// Whether the stream whose dictionary is `info` and whose decoded bytes are
+/// `data` is a content stream (a page, a form, a pattern, a Type 3 glyph) that
+/// holds an inline image: `BI`, the entries of its dictionary, `ID`. A stream
+/// that says it is something else (an image, a font program, a profile, an
+/// embedded file, a stream of objects) is not one.
+pub(super) fn holds_inline_image(info: &Dict, data: &[u8]) -> bool {
+    let named = |key: &str, values: &[&str]| match info.get(key) {
+        None => true,
+        Some(Primitive::Name(n)) => values.contains(&n.as_str()),
+        Some(_) => false,
+    };
+    // A page's content stream has a length and filters; a form says
+    // `/XObject` `/Form`, a pattern `/Pattern`.
+    let plain = named("Type", &["XObject", "Pattern"])
+        && named("Subtype", &["Form"])
+        && !["N", "Alternate", "Length1", "Length2", "Length3"]
+            .iter()
+            .any(|k| info.contains_key(*k));
+    plain && has_inline_image(data)
+}
+
+/// Whether the operators of a content stream have `BI` followed by a name,
+/// as an inline image's dictionary starts. Strings, names and comments are
+/// passed over, so that their text is not taken for an operator.
+fn has_inline_image(data: &[u8]) -> bool {
+    let blank = |b: u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
+    let delimiter = |b: u8| {
+        matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+    };
+    let mut i = 0;
+    while let Some(&b) = data.get(i) {
+        match b {
+            b if blank(b) => i += 1,
+            b'%' => {
+                while data.get(i).is_some_and(|&c| c != b'\n' && c != b'\r') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                let mut depth = 0usize;
+                while let Some(&c) = data.get(i) {
+                    i += 1;
+                    match c {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b'/' => {
+                i += 1;
+                while data.get(i).is_some_and(|&c| !blank(c) && !delimiter(c)) {
+                    i += 1;
+                }
+            }
+            b if delimiter(b) => i += 1,
+            _ => {
+                let start = i;
+                while data.get(i).is_some_and(|&c| !blank(c) && !delimiter(c)) {
+                    i += 1;
+                }
+                if &data[start..i] == b"BI" {
+                    let mut j = i;
+                    while data.get(j).is_some_and(|&c| blank(c)) {
+                        j += 1;
+                    }
+                    if data.get(j) == Some(&b'/') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 /// The raster of the stream `this` whose dictionary is `info` (its references
 /// to filters resolved), when it is an image whose bytes are samples or a
@@ -59,6 +156,58 @@ pub(super) fn raster_of(
             ..Raster::default()
         }),
     )
+}
+
+/// What an inline image makes: see [`inline_picture`].
+#[cfg(feature = "text-pdf")]
+pub(crate) enum Inlined {
+    /// The data with the filters before its codec undone, and how to read it
+    /// (`None` for a JPEG or JPEG 2000 file).
+    Picture(Vec<u8>, Option<Raster>),
+    /// The data decodes to more than the room it was given.
+    TooBig,
+    /// A filter that is not decoded here, or data that does not decode.
+    Unread,
+}
+
+/// The picture of an inline image, read as an image object of the file is
+/// ([`raster_of`] and the filters of the walk). `info` is its dictionary with
+/// the keys and filter names spelled out and `/Subtype /Image` added, `data`
+/// what lies between `ID` and `EI`, and `room` the most it may decode to.
+#[cfg(feature = "text-pdf")]
+pub(crate) fn inline_picture(info: &Dict, data: &[u8], room: u64) -> Inlined {
+    let Ok(outcome) = apply_filters(data, info, room) else {
+        return Inlined::TooBig;
+    };
+    if outcome.truncated {
+        return Inlined::TooBig;
+    }
+    if outcome.unknown_filter || (outcome.decode_error && outcome.buf.is_empty()) {
+        return Inlined::Unread;
+    }
+    // An inline image names no other object: nothing is followed or decrypted.
+    let nothing = |_: Content, _: u32, _: u32, _: &mut Vec<u8>| {};
+    let mut objects = Objects::new(&[], &nothing, 0);
+    match raster_of(info, &mut objects, (0, 0), &nothing, room) {
+        Some(raster) => Inlined::Picture(outcome.buf, Some(raster)),
+        None if filter_names(info)
+            .last()
+            .is_some_and(|f| matches!(f.as_str(), "DCTDecode" | "JPXDecode")) =>
+        {
+            Inlined::Picture(outcome.buf, None)
+        }
+        None => Inlined::Unread,
+    }
+}
+
+/// The space of the colour space `cs`, read as an image object's is. `cs` holds
+/// what it names (its lookup string, its profile's dictionary): nothing is
+/// followed.
+#[cfg(feature = "text-pdf")]
+pub(crate) fn colour_space(cs: &Primitive) -> Option<RasterSpace> {
+    let nothing = |_: Content, _: u32, _: u32, _: &mut Vec<u8>| {};
+    let mut objects = Objects::new(&[], &nothing, 0);
+    space(cs, &mut objects, Source::Held, &nothing, true)
 }
 
 /// The raster of an image whose bytes are coded as `predictor` and `codec`
@@ -210,7 +359,7 @@ fn read_globals(
     else {
         return None;
     };
-    decrypt(number, generation, &mut data);
+    decrypt(Content::Stream, number, generation, &mut data);
     let info = resolve_filter_references(info, objects);
     let outcome = apply_filters(&data, &info, room).ok()?;
     if outcome.truncated || outcome.decode_error || outcome.part_way || outcome.unknown_filter {
@@ -339,11 +488,11 @@ fn indexed(
     let at = from.or(at);
     let mut palette = match lookup {
         Primitive::String(mut s) => {
-            at.decrypt(decrypt, &mut s);
+            at.decrypt(decrypt, Content::String, &mut s);
             s
         }
         Primitive::Stream { info, mut data } => {
-            at.decrypt(decrypt, &mut data);
+            at.decrypt(decrypt, Content::Stream, &mut data);
             let info = resolve_filter_references(info, objects);
             apply_filters(&data, &info, want as u64).ok()?.buf
         }

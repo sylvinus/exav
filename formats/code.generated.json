@@ -5,32 +5,28 @@
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "zip-package": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "split-archive": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "comic-book": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "gzip": {
@@ -367,24 +363,21 @@
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "xlsx": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "pptx": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "doc": {
@@ -416,56 +409,49 @@
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "ods": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "odp": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "odg": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "keynote": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "numbers": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "pages": {
       "reader": "crates/exav-unpack/src/formats/zip.rs",
       "crates": [
         "deflate64",
-        "flate2",
-        "zip"
+        "flate2"
       ]
     },
     "publisher": {
@@ -508,6 +494,18 @@
         "base64"
       ]
     },
+    "jpeg-pictures": {
+      "reader": "crates/exav-unpack/src/formats/pictures/",
+      "crates": []
+    },
+    "tiff-pictures": {
+      "reader": "crates/exav-unpack/src/formats/pictures/",
+      "crates": []
+    },
+    "raw-pictures": {
+      "reader": "crates/exav-unpack/src/formats/pictures/",
+      "crates": []
+    },
     "dwg": {
       "reader": "crates/exav-unpack/src/formats/dwg/",
       "crates": [
@@ -518,6 +516,13 @@
       "reader": "crates/exav-unpack/src/formats/dxf/",
       "crates": [
         "encoding_rs"
+      ]
+    },
+    "3mf": {
+      "reader": "crates/exav-unpack/src/formats/zip.rs",
+      "crates": [
+        "deflate64",
+        "flate2"
       ]
     },
     "lnk": {

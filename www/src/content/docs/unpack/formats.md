@@ -68,19 +68,24 @@ a `Member::Stream`: ZIP, tar, CAB, ISO/UDF, LHA, `ar`, cpio, 7z, WIM, xar,
 RAR (volume sets too), CHM, OLE compound files (MSI included), email and
 mailboxes, TNEF, OneNote, SWF, SZDD, CryptFF, partition maps, self-extracting
 executables, universal Mach-O, `.pyc`, and the single-stream compressors above.
-The exceptions: ZIP Shrink, Reduce and Implode members and encrypted ZIP
-members are decoded whole under that bound; a 7z folder with an encrypted coder
-is decrypted and decoded as it is read, its password found by decoding its
+The exception: an encrypted ZIP member is decrypted and decoded whole under
+that bound. A ZIP's Shrink, Reduce and Implode members are decoded as they are
+read, and so is a 7z folder with an encrypted coder, which is decrypted as it
+is read, its password found by decoding its
 first member to the CRC in the header. A CHM is read a chunk of its directory
 and a frame of its LZX stream at a time. A compound file
 is read stream by stream from its sectors; the streams the macro and
 embedded-object passes need are held under the bound, and an encrypted Office
-package past it is reported, not decrypted. A mailbox is split message by
-message, and a message past the bound is read part by part. A RAR is read from where it lies,
+package past it is decrypted as it is read. A mailbox is split message by
+message, whatever its size, at the `From ` lines that a message follows (what
+comes after the line is typed as the scanner types a message; any other `From `
+line belongs to the message before it), and a message past the bound is read
+part by part. A RAR is read from where it lies,
 its members decoded as they are read in the archive's own dictionary, which
 is held and must fit the bound (a member whose dictionary does not is
 reported); a RAR with encrypted headers, encrypted members or RAR5 links is
-read whole under the bound, and a stale member of a solid group (one after a
+read the same way, decrypted as it is read and a link decoded again from the
+member it names, and a stale member of a solid group (one after a
 member that failed) is held under it until its CRC says the bytes are its own. A 7z reads its header and a WIM its
 directory tree whole under it too; the rest of each is read from where it lies
 in the source, so the archive is never held.
@@ -90,7 +95,7 @@ read from where the volume has it, when it is past the bound; a file within it
 is held. That covers a DMG (an encrypted one is decrypted whole under the same
 bound), the virtual disks VHD, VHDX, QCOW2 and VMDK, which are read as a
 seekable disk (a unit is fetched when a read reaches it, and decoded units are
-cached up to 32 MiB), and the partition maps and filesystems on them or on
+cached up to `--object-cache-bytes`, 32 MiB), and the partition maps and filesystems on them or on
 their own: FAT, exFAT, NTFS, ext, SquashFS, cramfs, romfs, EROFS, HFS+ and APFS,
 read in place. A file stored compressed is read a unit at a time: a
 compression unit of NTFS (LZNT1), a block of HFS+ and APFS (decmpfs, in the
@@ -106,6 +111,15 @@ compressed (decmpfs) keeps its bytes in an attribute or its resource fork
 instead, and is unpacked (zlib, LZVN, LZFSE). Any other resource fork is
 reported, not read, and the data fork is read beside it. An encrypted APFS
 volume is reported.
+
+NSIS, AutoIt, UPX and the runtime packers of a PE read the parts of the file
+they decode and hold only what they must under the bound: an installer's
+blocks are decoded as streams (an LZMA dictionary is held), a script is read
+one record at a time, UPX one block of its chain (or the run its pack header
+describes), a packer's stub the image of the PE, which the emulator maps. The
+file can be any size; a part past the bound is a `LimitHit`. An ELF
+or a Mach-O is checked for UPX from its start. The archive after a packed
+program's image is read from where it lies, as a self-extractor's is.
 
 Every other format is read whole: a container larger than the bound is a
 `LimitHit` and its members are not reached. That includes PDF and ARJ, so
@@ -123,18 +137,19 @@ here, it opens it.
 ### Recognised and reported
 
 exav-unpack opens these far enough to know what they are, then reports them
-unsupported (encrypted, for the last two): the caller learns the members went
+unsupported (encrypted, for the last): the caller learns the members went
 unexamined, rather than getting the compressed bytes as if they were content.
 
 | Format / codec | Why it is open |
 |---|---|
 | ACE | No encoder exists to validate a decoder against, and the one sample obtainable is rejected as invalid by both `lsar` and `unace` |
 | StuffIt / StuffIt X | Compression methods undocumented; the only implementations are closed-source or GPL |
-| Inno Setup before 5.1.5 and from 6.5 | The layout changes across setup-data versions; `innoextract` (zlib license) is the reference. 5.1.5 to 6.4 are decoded, files named by their place in the installer; an encrypted file is reported encrypted, one in a separate `setup-1.bin` reported |
+| Inno Setup before 5.1.5 and from 7.1.1 | The layout changes across setup-data versions; `innoextract` (zlib license) is the reference. 5.1.5 to 7.1.0 are decoded, files named by their place in the installer; an encrypted file, or encrypted setup data (6.5's `Encryption=full`), is reported encrypted, one in a separate `setup-1.bin` reported |
+| UPX-packed DOS executables | Told by their PackHeader and its checksum. UPX's 16-bit decompression forms and the rebuild of the EXE header with its relocations are not written; the packed bytes are scanned |
 | ZIP method 10 (DCL Implode) | No tool in print creates one, so a decoder could only be validated against found samples |
 | ZIP methods 94 / 96 / 97 (MP3, JPEG, WavPack) | WinZip-only; no other extractor in the reference set reads them |
 | WIM LZMS resources | Used by `.esd` images and `wimlib --solid` |
-| RAR dictionaries larger than `Limits::max_buffer_bytes`, and RAR5 dictionaries over 64 MiB in an archive read whole (encrypted, or with links) | The window is held, so it must fit the bound; such a member is reported with that reason |
+| RAR dictionaries larger than `Limits::max_buffer_bytes` | The window is held, so it must fit the bound; such a member is reported with that reason |
 | RAR 1.5 / 2.x compression (unpack versions 15, 20, 26) | No permissively licensed decoder to port or check against; stored members of these archives are extracted |
 | KWAJ LZSS, MSZIP and LZH methods | Stored and XOR-obfuscated KWAJ members are decoded |
 | 7z BCJ ARMT / PPC / SPARC / IA64 / RISC-V | Minor architectures |
@@ -165,6 +180,9 @@ cheaper than decoding and removes that hole on its own:
 | EROFS | **Decoded** | `E2 E1 F5 E0` at 1024 |
 | ZOO | **Decoded** | tag `0xFDC4A7DC` at 20 plus a non-zero version byte at 32; the leading `ZOO ?.?? Archive.` text may be anything |
 | AppleSingle / AppleDouble | **Decoded** (the data and resource forks) | `0x00051600` / `0x00051607` |
+| JPEG | **Opened** (the pictures it stores: the Exif thumbnail, the pictures of a multi-picture file, any other stream in its segments or after its end) | `FF D8 FF` at 0, tried after every other format |
+| TIFF, and the camera RAW files built on it (DNG, CR2, NEF, ARW, ORF, RW2, PEF...) | **Opened** (each directory after the first of a plain TIFF, as a TIFF file of its own; every preview of a RAW file) | `II*\0` or `MM\0*` at 0, the Olympus and Panasonic variants |
+| Camera RAW that is not a TIFF (CR3, CRW, RAF, X3F, MRW) | **Opened** (every JPEG preview) | the signature at 0 |
 | lrzip | Recognised, reported | `LRZI` at 0 |
 
 ext is walked as a filesystem rather than carved, for the same reason as FAT: a
@@ -178,6 +196,15 @@ places in another cabinet of the set, or a data cabinet whose header is a file
 of its own, is reported. AppleDouble's `._name` files, which macOS puts in
 `__MACOSX/` in a ZIP, are opened like any other: most hold no fork, only
 Finder information, and pass with nothing to report.
+
+A JPEG, a TIFF and a camera RAW file are listed as containers so that the
+pictures they store beside the one they are can be scanned: a signature, an
+image hash or a QR code reaches a preview or a thumbnail as it reaches a file.
+Nothing is decoded: a member that is a JPEG stream is the range of the file
+that holds it, and a directory of a TIFF file is written as the small TIFF file
+it would be, with the strips it lists read from where they are. A JPEG or TIFF
+with no picture besides its own has no member. A camera file's sensor data is
+not a picture and is not listed. The readers are public as `exav_unpack::raw`.
 
 lrzip and the `ISc(` cabinet stay at recognition for licensing reasons. Neither
 has a published specification: lrzip's long-range match stream is defined only
@@ -265,10 +292,10 @@ encoder cannot produce, so a corrupt stream does not turn into plausible output.
 
 | State | Packers |
 |---|---|
-| **Unpacked, per format** | UPX, all methods: NRV2B/2D/2E (UCL), LZMA and DEFLATE, including the bare-`PackHeader` layout, decoded to the size the header records (a run matching its Adler-32 first), then rebuilt as a PE (a stripped or patched `PackHeader` falls back to running the stub); the aPLib family (Petite 2.x, FSG 2.0, NsPack), round-trip byte-exact |
-| **Unpacked by running the stub** | ASPack, MEW, Upack, WWPack, PESpin, Yoda's Cryptor, and anything else that looks packed, under a bounded x86 interpreter that captures the image the stub rebuilds (the `pe-emu` feature). Measured coverage is on the [PE stub emulation](/scanner/concepts/pe-emulation/#measured-coverage) page |
-| **Reported unsupported** | A file whose packer exav identified but could not unpack. A file sent to the emulator only because of its shape yields nothing if nothing comes out |
-| **Reported, never unpacked** | VMProtect, Themida/WinLicense, Enigma: virtualizers, where no original code exists in memory to recover |
+| **Unpacked, per format** | UPX, all methods: NRV2B/2D/2E (UCL), LZMA and DEFLATE, including the bare-`PackHeader` layout, decoded to the size the header records (a run matching its Adler-32 first), then rebuilt as a PE (a stripped or patched `PackHeader` falls back to running the stub) |
+| **Unpacked by running the stub** | ASPack, Petite, FSG, NsPack, MEW, Upack, WWPack, PESpin, Yoda's Cryptor, and anything else that looks packed, under a bounded x86 interpreter that captures the image the stub rebuilds (the `pe-emu` feature). Measured coverage is on the [PE stub emulation](/scanner/concepts/pe-emulation/#measured-coverage) page |
+| **Reported unsupported** | A file whose packer exav identified but could not unpack, and a DOS executable packed by UPX (told by its PackHeader and its checksum), which is not unpacked. A file sent to the emulator only because of its shape yields nothing if nothing comes out |
+| **Reported, never unpacked** | VMProtect, Themida/WinLicense, Enigma: virtualizers; the functions they virtualize cannot be recovered, and the rest of the image is not unpacked |
 
 A per-packer decoder has to be written against a format the packer's author is
 free to change; what no packer can avoid is that its stub rebuilds the original
@@ -285,7 +312,7 @@ it reads back as a valid PE. See [PE stub emulation](/scanner/concepts/pe-emulat
 | PDF | object streams (FlateDecode, LZW, ASCII85, ASCIIHex, RunLength and filter chains), JavaScript, URI and launch-action harvesting; [decryption](#encryption-support) |
 | HWP3 (Hangul Word Processor 3) | the deflate-compressed body |
 | RTF | embedded hex objects |
-| MIME email | decoded attachments and parts, and those of attached messages (64 deep); past the buffer limit an attached message is handed over as its bytes and reported |
+| MIME email | decoded attachments and parts, named `email-part-N` (in a mailbox, `mbox-K/email-part-N` for message K, counted from 0), and those of attached messages, as deep as the nesting setting (`--max-unpack-depth`; so are the multiparts nested in a message, and past it the scan stops at a limit); past the buffer limit the same, read part by part. A message has no magic bytes: a file is one when it is typed as one by the [scanner](/scanner/reference/formats/) (`From `, `Received: ` or another mail header first, or a header block with a MIME header), and a script with a `From:` line is not. The headers of a message are not a member: `exav-grep` searches them as `file!headers` |
 | TNEF (`winmail.dat`) · OneNote · Adobe XDP | embedded-file carriers |
 
 ## Executables

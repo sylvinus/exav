@@ -41,6 +41,12 @@ describe('neededEm', () => {
     expect(neededEm(records, VIEW)).toBe(neededEm(run({ x: 0, y: 0, height: 30, len: 4 }), VIEW))
   })
 
+  it('does not count a run that is only for the search (stroke text, drawn as lines)', () => {
+    const records = run({ x: 0, y: 0, height: 10, len: 4 })
+    new DataView(records).setUint8(45, 1)
+    expect(neededEm(records, VIEW)).toBe(0)
+  })
+
   it('is zero when every run is empty', () => {
     expect(neededEm(run({ x: 0, y: 0, height: 10, len: 0 }), VIEW)).toBe(0)
   })

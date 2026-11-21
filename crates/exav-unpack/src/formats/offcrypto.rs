@@ -317,23 +317,7 @@ impl Decryptor {
     }
 }
 
-/// The offset of the FILEPASS record of a workbook stream, if it has one: it
-/// follows the opening BOF.
-pub fn filepass_at(stream: &[u8]) -> Option<usize> {
-    let mut p = 0usize;
-    // BOF, then FILEPASS where it is written; a few records are looked at in
-    // case a writer put something between.
-    for _ in 0..8 {
-        if p + 4 > stream.len() {
-            return None;
-        }
-        if u16_at(stream, p) == 0x002F {
-            return Some(p);
-        }
-        p += 4 + usize::from(u16_at(stream, p + 2));
-    }
-    None
-}
+pub use super::biff::filepass_at;
 
 /// A workbook stream decrypted with the first password that opens it:
 /// `Err(Refused::Password)` if none does. A stream with no FILEPASS comes back

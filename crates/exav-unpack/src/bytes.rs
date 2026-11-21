@@ -18,6 +18,30 @@ pub(crate) fn to_usize(v: u64) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
+/// A RAR 5 variable-length integer (base-128, little-endian, high bit =
+/// continuation). Returns `(value, byte_len)`. `None` for one that is cut, goes
+/// on past 10 bytes, or does not fit in 64 bits.
+#[allow(dead_code)]
+pub(crate) fn vint(d: &[u8], o: usize) -> Option<(u64, usize)> {
+    let mut val: u64 = 0;
+    let mut shift = 0u32;
+    let mut i = 0usize;
+    while i < 10 {
+        let b = *d.get(o + i)?;
+        // The tenth byte holds the 64th bit and no more.
+        if i == 9 && b & 0x7e != 0 {
+            return None;
+        }
+        val |= ((b & 0x7f) as u64) << shift;
+        i += 1;
+        if b & 0x80 == 0 {
+            return Some((val, i));
+        }
+        shift += 7;
+    }
+    None
+}
+
 /// A bounds-checked little-endian reader for formats made of short records:
 /// a read past the end gives zeros and sets `short`, so a truncated record
 /// never panics.

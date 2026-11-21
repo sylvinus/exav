@@ -26,8 +26,8 @@ export const ALLOWED = [
   {
     file: "ts/frame/index.ts",
     rule: "postMessage to *",
-    code: 'frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL }, "*", [channel.port2])',
-    why: "an opaque origin cannot be named: this message carries the port and nothing else",
+    code: 'frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL, fields: fieldLimits(frameLimits) } satisfies HelloMessage, "*", [channel.port2])',
+    why: "an opaque origin cannot be named: this message carries the port and the host's per-field limits (numbers), nothing else",
   },
   {
     file: "ts/frame/index.ts",

@@ -72,17 +72,67 @@ impl Out for Vec<u8> {
     }
 }
 
-/// The contents of the `<script>` elements of the HTML view written into it,
+impl<O: Out + ?Sized> Out for &mut O {
+    #[inline]
+    fn push(&mut self, b: u8) {
+        (**self).push(b);
+    }
+    fn last(&self) -> Option<u8> {
+        (**self).last()
+    }
+}
+
+/// A view made as the bytes of the object go by, in pieces of any size: the
+/// same bytes give the same view whatever the pieces.
+pub(crate) enum Normaliser<O> {
+    Html(HtmlView<O>),
+    Text(TextView<O>),
+    Javascript(JavascriptView<O>),
+    Scripts(Scripts<O>),
+}
+
+impl<O: Out> Normaliser<O> {
+    /// The next bytes of the object.
+    pub(crate) fn feed(&mut self, w: &[u8]) {
+        match self {
+            Normaliser::Html(v) => w.iter().for_each(|&b| v.push(b)),
+            Normaliser::Text(v) => w.iter().for_each(|&b| v.push(b)),
+            Normaliser::Javascript(v) => w.iter().for_each(|&b| v.push(b)),
+            Normaliser::Scripts(v) => w.iter().for_each(|&b| v.push(b)),
+        }
+    }
+
+    /// The object has ended: what was written.
+    pub(crate) fn finish(self) -> O {
+        match self {
+            Normaliser::Html(v) => v.finish(),
+            Normaliser::Text(v) => v.out,
+            Normaliser::Javascript(v) => v.finish(),
+            Normaliser::Scripts(v) => v.into_inner(),
+        }
+    }
+}
+
+/// The contents of the `<script>` elements of the page written into it,
 /// whatever their language, each to its `</script>` or to the end, one after
-/// the other with a newline between them: what clamscan 1.4.3 normalises as a
+/// the other with a NUL between them: what clamscan 1.4.3 normalises as a
 /// page's script. Not event handlers, nor a script's `src`.
+///
+/// It takes the bytes of the page as they are: the tags are told whatever
+/// their case, a character reference is not decoded (`&lt;script&gt;` is text),
+/// and a script is written as it is, with its newlines and its case, but for its
+/// NUL bytes, which clamscan drops. After a `<!` in a script, `</script` is not
+/// an end tag until the next `>`.
 pub(crate) struct Scripts<O> {
     inner: O,
     /// The last byte of the view, for the normaliser writing it.
     last: Option<u8>,
     state: ScriptState,
-    /// How much of `<script` or `</script` the bytes just read are.
+    /// The bytes just read that start `</script` in a script, and how many.
+    held: [u8; CLOSE.len()],
     matched: usize,
+    /// In a script, after a `<!` and before the next `>`.
+    decl: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,29 +158,48 @@ impl<O: Out> Scripts<O> {
             inner,
             last: None,
             state: ScriptState::Out,
+            held: [0; CLOSE.len()],
             matched: 0,
+            decl: false,
         }
     }
 
-    /// What was written, with the start of an end tag that the view ended in
+    /// What was written, with the start of an end tag that the page ended in
     /// given back to the script it is part of.
     pub(crate) fn into_inner(mut self) -> O {
         if self.state == ScriptState::In {
-            for &held in &CLOSE[..self.matched] {
-                self.inner.push(held);
+            for k in 0..self.matched {
+                self.put(self.held[k]);
             }
         }
         self.inner
+    }
+
+    /// A byte of a script. NUL is the end of a script in what is written.
+    fn put(&mut self, b: u8) {
+        if b != 0 {
+            self.inner.push(b);
+        }
+    }
+
+    /// The start of a script: a NUL after the one before it.
+    fn begin(&mut self) {
+        self.state = ScriptState::In;
+        self.decl = false;
+        if self.inner.last().is_some() {
+            self.inner.push(0);
+        }
     }
 }
 
 impl<O: Out> Out for Scripts<O> {
     fn push(&mut self, b: u8) {
         self.last = Some(b);
+        let lower = b.to_ascii_lowercase();
         match self.state {
             ScriptState::Out => {
                 self.matched = match b {
-                    _ if b == OPEN[self.matched] => self.matched + 1,
+                    _ if lower == OPEN[self.matched] => self.matched + 1,
                     b'<' => 1,
                     _ => 0,
                 };
@@ -139,30 +208,25 @@ impl<O: Out> Out for Scripts<O> {
                     self.state = ScriptState::Name;
                 }
             }
-            ScriptState::Name => {
-                self.state = match b {
-                    b'>' => ScriptState::In,
-                    b'/' => ScriptState::Tag,
-                    _ if b.is_ascii_whitespace() => ScriptState::Tag,
-                    b'<' => {
-                        self.matched = 1;
-                        ScriptState::Out
-                    }
-                    _ => ScriptState::Out,
-                };
-                if self.state == ScriptState::In && self.inner.last().is_some() {
-                    self.inner.push(b'\n');
+            ScriptState::Name => match b {
+                b'>' => self.begin(),
+                b'/' => self.state = ScriptState::Tag,
+                _ if b.is_ascii_whitespace() => self.state = ScriptState::Tag,
+                b'<' => {
+                    self.matched = 1;
+                    self.state = ScriptState::Out;
                 }
-            }
-            ScriptState::Tag if b == b'>' => {
-                self.state = ScriptState::In;
-                if self.inner.last().is_some() {
-                    self.inner.push(b'\n');
-                }
-            }
+                _ => self.state = ScriptState::Out,
+            },
+            ScriptState::Tag if b == b'>' => self.begin(),
             ScriptState::Tag => {}
+            ScriptState::In if self.decl => {
+                self.decl = b != b'>';
+                self.put(b);
+            }
             ScriptState::In => {
-                if b == CLOSE[self.matched] {
+                if lower == CLOSE[self.matched] {
+                    self.held[self.matched] = b;
                     self.matched += 1;
                     if self.matched == CLOSE.len() {
                         self.matched = 0;
@@ -170,15 +234,17 @@ impl<O: Out> Out for Scripts<O> {
                     }
                     return;
                 }
+                self.decl = self.matched == 1 && b == b'!';
                 // What looked like the end tag is the script's.
-                for &held in &CLOSE[..self.matched] {
-                    self.inner.push(held);
+                for k in 0..self.matched {
+                    self.put(self.held[k]);
                 }
                 self.matched = 0;
                 if b == b'<' {
+                    self.held[0] = b;
                     self.matched = 1;
                 } else {
-                    self.inner.push(b);
+                    self.put(b);
                 }
             }
             ScriptState::End if b == b'>' => self.state = ScriptState::Out,
@@ -205,11 +271,18 @@ fn push_collapsed<O: Out>(out: &mut O, b: u8, prev_ws: &mut bool) {
     }
 }
 
-/// The [`Scripts`] of the [`html`] view of `data`.
+/// The [`Scripts`] of the page `data`.
 pub(crate) fn scripts(data: &[u8]) -> Vec<u8> {
     let mut s = Scripts::new(Vec::new());
-    html_into(&mut Indexed(data), &mut s);
+    scripts_into(&mut Indexed(data), &mut s);
     s.into_inner()
+}
+
+/// [`scripts`] from any object into any [`Scripts`].
+pub(crate) fn scripts_into<B: Bytes, O: Out>(data: &mut B, out: &mut Scripts<O>) {
+    for i in 0..data.len() {
+        out.push(data.at(i));
+    }
 }
 
 /// Normalise HTML: decode entities, lowercase, collapse whitespace. Tags are
@@ -222,13 +295,79 @@ pub fn html(data: &[u8]) -> Vec<u8> {
 
 /// [`html`] from any object into any [`Out`].
 pub(crate) fn html_into<B: Bytes, O: Out>(data: &mut B, out: &mut O) {
-    let mut prev_ws = false;
-    let mut i = 0usize;
-    let n = data.len();
-    while i < n {
-        let (b, next) = decode_entity_at(data, i);
-        push_collapsed(out, lower(b), &mut prev_ws);
-        i = next;
+    let mut view = HtmlView::new(out);
+    for i in 0..data.len() {
+        view.push(data.at(i));
+    }
+    view.finish();
+}
+
+/// The HTML view, written as the bytes arrive. A reference (`&…;`) is
+/// decoded when it is whole, within eleven bytes after its `&`; the bytes
+/// since an `&` are held until then.
+pub(crate) struct HtmlView<O> {
+    out: O,
+    prev_ws: bool,
+    /// The bytes from an `&` on, and how many.
+    held: [u8; 12],
+    len: usize,
+}
+
+impl<O: Out> HtmlView<O> {
+    pub(crate) fn new(out: O) -> Self {
+        HtmlView {
+            out,
+            prev_ws: false,
+            held: [0; 12],
+            len: 0,
+        }
+    }
+
+    fn put(&mut self, b: u8) {
+        push_collapsed(&mut self.out, lower(b), &mut self.prev_ws);
+    }
+
+    pub(crate) fn push(&mut self, b: u8) {
+        if self.len == 0 {
+            match b {
+                b'&' => {
+                    self.held[0] = b;
+                    self.len = 1;
+                }
+                _ => self.put(b),
+            }
+            return;
+        }
+        self.held[self.len] = b;
+        self.len += 1;
+        if b == b';' || self.len == self.held.len() {
+            let body = &self.held[1..self.len - 1];
+            match decode_reference(body).filter(|_| b == b';') {
+                Some(decoded) => {
+                    self.len = 0;
+                    self.put(decoded);
+                }
+                None => self.unwind(),
+            }
+        }
+    }
+
+    /// The held `&` is not a reference: it is itself, and the bytes after it
+    /// are read again, as they may start one.
+    fn unwind(&mut self) {
+        let (held, len) = (self.held, self.len);
+        self.len = 0;
+        self.put(b'&');
+        for &b in &held[1..len] {
+            self.push(b);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> O {
+        while self.len > 0 {
+            self.unwind();
+        }
+        self.out
     }
 }
 
@@ -241,14 +380,29 @@ pub fn text(data: &[u8]) -> Vec<u8> {
 
 /// [`text`] from any object into any [`Out`].
 pub(crate) fn text_into<B: Bytes, O: Out>(data: &mut B, out: &mut O) {
-    let mut prev_ws = false;
+    let mut view = TextView::new(out);
     for i in 0..data.len() {
-        let b = data.at(i);
+        view.push(data.at(i));
+    }
+}
+
+/// The text view, written as the bytes arrive.
+pub(crate) struct TextView<O> {
+    out: O,
+    prev_ws: bool,
+}
+
+impl<O: Out> TextView<O> {
+    pub(crate) fn new(out: O) -> Self {
+        TextView { out, prev_ws: false }
+    }
+
+    pub(crate) fn push(&mut self, b: u8) {
         if b.is_ascii_whitespace() {
-            push_collapsed(out, b, &mut prev_ws);
+            push_collapsed(&mut self.out, b, &mut self.prev_ws);
         } else if b >= 0x20 {
-            out.push(lower(b));
-            prev_ws = false;
+            self.out.push(lower(b));
+            self.prev_ws = false;
         }
     }
 }
@@ -272,47 +426,136 @@ pub fn javascript(data: &[u8]) -> Vec<u8> {
 
 /// [`javascript`] from any object into any [`Out`].
 pub(crate) fn javascript_into<B: Bytes, O: Out>(data: &mut B, out: &mut O) {
-    let mut pending_ws = false;
-    strip_comments(data, &mut |b| {
+    let mut view = JavascriptView::new(out);
+    for i in 0..data.len() {
+        view.push(data.at(i));
+    }
+    view.finish();
+}
+
+/// Where [`JavascriptView`] is in the script.
+#[derive(Clone, Copy)]
+enum Code {
+    /// Outside a string and a comment.
+    Plain,
+    /// After a `/`, which a comment may start with.
+    Slash,
+    /// In a `/* … */` comment, after a `*` if `star`.
+    Block { star: bool },
+    /// In a `// …` comment, to the end of the line.
+    Line,
+    /// In a string literal closed by `quote`, after a `\` if `escaped`.
+    Quote { quote: u8, escaped: bool },
+}
+
+/// The JavaScript view, written as the bytes arrive: comments (`/* … */` and
+/// `// …`) are removed, and their markers are inert inside a string literal
+/// (`'…'`, `"…"` or `` `…` ``), where a `\` keeps the byte after it. A block
+/// comment leaves a space, and the rest goes through whitespace removal.
+pub(crate) struct JavascriptView<O> {
+    out: O,
+    pending_ws: bool,
+    code: Code,
+}
+
+impl<O: Out> JavascriptView<O> {
+    pub(crate) fn new(out: O) -> Self {
+        JavascriptView {
+            out,
+            pending_ws: false,
+            code: Code::Plain,
+        }
+    }
+
+    /// A byte that stays, before whitespace removal.
+    fn put(&mut self, b: u8) {
         if b.is_ascii_whitespace() {
-            pending_ws = true;
+            self.pending_ws = true;
             return;
         }
         let c = lower(b);
-        if pending_ws {
-            pending_ws = false;
-            if let Some(last) = out.last()
-                && is_word(last) && is_word(c) {
-                    out.push(b' ');
-                }
+        if self.pending_ws {
+            self.pending_ws = false;
+            if let Some(last) = self.out.last()
+                && is_word(last)
+                && is_word(c)
+            {
+                self.out.push(b' ');
+            }
         }
-        out.push(c);
-    });
-}
-
-/// The byte an HTML character reference at `i` decodes to, and where the text
-/// after it starts: numeric decimal (`&#105;`), numeric hex (`&#x69;`/`&#X69;`)
-/// and the handful of named entities. Only well-formed, terminated references
-/// decode; anything else is the byte at `i` itself.
-#[inline]
-fn decode_entity_at<B: Bytes>(data: &mut B, i: usize) -> (u8, usize) {
-    let b = data.at(i);
-    if b != b'&' {
-        return (b, i + 1);
+        self.out.push(c);
     }
-    // Find the terminating ';' within a short window (entities are short).
-    let limit = (i + 12).min(data.len());
-    let window = data.range(i + 1, limit);
-    let Some(p) = window.iter().position(|&b| b == b';') else {
-        return (b'&', i + 1);
-    };
-    match decode_reference(&window[..p]) {
-        Some(decoded) => (decoded, i + 1 + p + 1),
-        None => (b'&', i + 1),
+
+    /// A byte outside a string and a comment.
+    fn plain(&mut self, b: u8) {
+        match b {
+            b'\'' | b'"' | b'`' => {
+                self.code = Code::Quote {
+                    quote: b,
+                    escaped: false,
+                };
+                self.put(b);
+            }
+            b'/' => self.code = Code::Slash,
+            _ => self.put(b),
+        }
+    }
+
+    pub(crate) fn push(&mut self, b: u8) {
+        match self.code {
+            Code::Plain => self.plain(b),
+            Code::Slash => match b {
+                b'*' => self.code = Code::Block { star: false },
+                b'/' => self.code = Code::Line,
+                _ => {
+                    self.code = Code::Plain;
+                    self.put(b'/');
+                    self.plain(b);
+                }
+            },
+            Code::Block { star } => {
+                if star && b == b'/' {
+                    self.code = Code::Plain;
+                    self.put(b' ');
+                } else {
+                    self.code = Code::Block { star: b == b'*' };
+                }
+            }
+            Code::Line => {
+                if b == b'\n' {
+                    self.code = Code::Plain;
+                    self.plain(b);
+                }
+            }
+            Code::Quote { quote, escaped } => {
+                self.put(b);
+                self.code = Code::Quote {
+                    quote,
+                    escaped: !escaped && b == b'\\',
+                };
+                if !escaped && b == quote {
+                    self.code = Code::Plain;
+                }
+            }
+        }
+    }
+
+    /// The script has ended: a `/` it ended with is kept, and a block comment
+    /// it ended in leaves its space.
+    pub(crate) fn finish(mut self) -> O {
+        match self.code {
+            Code::Slash => self.put(b'/'),
+            Code::Block { .. } => self.put(b' '),
+            _ => {}
+        }
+        self.out
     }
 }
 
 /// Decode the inside of one `&…;` reference to a single byte, if recognised.
+/// Only well-formed, terminated references decode: numeric decimal
+/// (`&#105;`), numeric hex (`&#x69;`/`&#X69;`) and the handful of named
+/// entities.
 fn decode_reference(body: &[u8]) -> Option<u8> {
     if body.is_empty() {
         return None;
@@ -344,56 +587,6 @@ fn decode_reference(body: &[u8]) -> Option<u8> {
         b"apos" => Some(b'\''),
         b"nbsp" => Some(b' '),
         _ => None,
-    }
-}
-
-/// Remove `/* … */` and `// …` comments, treating them as inert inside string
-/// literals (`'…'`, `"…"`, `` `…` ``) so a comment marker in a string survives.
-/// Each byte kept goes to `out`.
-fn strip_comments<B: Bytes, F: FnMut(u8)>(data: &mut B, out: &mut F) {
-    let n = data.len();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < n {
-        let b = data.at(i);
-        if let Some(q) = quote {
-            out(b);
-            if b == b'\\' && i + 1 < n {
-                out(data.at(i + 1)); // keep the escaped char intact
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quote = Some(b);
-                out(b);
-                i += 1;
-            }
-            b'/' if i + 1 < n && data.at(i + 1) == b'*' => {
-                i += 2;
-                while i + 1 < n && !(data.at(i) == b'*' && data.at(i + 1) == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(n);
-                out(b' '); // comment becomes a token separator
-            }
-            b'/' if i + 1 < n && data.at(i + 1) == b'/' => {
-                i += 2;
-                while i < n && data.at(i) != b'\n' {
-                    i += 1;
-                }
-            }
-            _ => {
-                out(b);
-                i += 1;
-            }
-        }
     }
 }
 
@@ -605,22 +798,58 @@ mod tests {
 
     /// The scripts of a page are the contents of its `<script>` elements, as
     /// clamscan 1.4.3 normalises them: each to its end tag or to the end of
-    /// the file, whatever its language, lowercased, and nothing else of it.
+    /// the file, whatever its language, as they are, and nothing else of it.
     #[test]
     fn the_scripts_of_a_page_are_its_script_elements() {
         let s = |page: &str| String::from_utf8(scripts(page.as_bytes())).unwrap();
-        assert_eq!(s("<p>x</p><SCRIPT>var A=1;</SCRIPT><p>y</p>"), "var a=1;");
+        assert_eq!(s("<p>x</p><SCRIPT>var A=1;</SCRIPT><p>y</p>"), "var A=1;");
         assert_eq!(
             s("<script>a()</script><p>mid</p><script type=\"text/template\">b</script>"),
-            "a()\nb"
+            "a()\0b"
         );
-        assert_eq!(s("<script language=vbscript>x = \"Z\"</script>"), "x = \"z\"");
+        assert_eq!(
+            s("<script language=vbscript>x = \"Z\"</script>"),
+            "x = \"Z\""
+        );
         assert_eq!(s("<body><script>var x=1;</scr ipt> and on"), "var x=1;</scr ipt> and on");
         assert_eq!(s("<script>if (a<b) c()</script>"), "if (a<b) c()");
         assert_eq!(s("<script>ends at the end </scri"), "ends at the end </scri");
         assert_eq!(s("<script src=\"http://x/a.js\"></script>"), "");
         assert_eq!(s("<a onclick=\"evil()\">x</a><scripts>no</scripts>"), "");
         assert_eq!(s("<<script>a</script>"), "a");
+    }
+
+    /// What is text in a page is not read as a tag, and what is in a script is
+    /// not changed: as clamscan 1.4.3 normalises it.
+    #[test]
+    fn a_script_is_taken_from_the_page_as_it_is() {
+        let s = |page: &str| String::from_utf8(scripts(page.as_bytes())).unwrap();
+        assert_eq!(
+            s("<p>&lt;script&gt;var a=1;&lt;/script&gt;</p><script>var b=2;</script>"),
+            "var b=2;"
+        );
+        assert_eq!(s("<scr&#105;pt>var q=1;</script>"), "");
+        assert_eq!(
+            s("<SCRIPT>var A=1; alert(A);</SCRIPT><Script>VAR B=2</Script>"),
+            "var A=1; alert(A);\0VAR B=2"
+        );
+        assert_eq!(
+            s("<script>var a=\"&lt;b&gt; &amp; &#65;\";\r\n// c d\r\n</script>"),
+            "var a=\"&lt;b&gt; &amp; &#65;\";\r\n// c d\r\n"
+        );
+        // NUL is dropped, as it ends a script in what is written.
+        assert_eq!(s("<script>a\0b</script>"), "ab");
+    }
+
+    /// After a `<!` in a script, `</script` is text until the next `>`.
+    #[test]
+    fn a_declaration_in_a_script_hides_its_end_tag_until_it_closes() {
+        let s = |page: &str| String::from_utf8(scripts(page.as_bytes())).unwrap();
+        assert_eq!(s("<script>a;<!x;</script>d;"), "a;<!x;</script>d;");
+        assert_eq!(s("<script>a;<!--b;--></script>d;"), "a;<!--b;-->");
+        assert_eq!(s("<script>a;<!--b;>c;</script>d;"), "a;<!--b;>c;");
+        assert_eq!(s("<script>a;<!</script>d;"), "a;<!</script>d;");
+        assert_eq!(s("<script>a;<b;</script>d;"), "a;<b;");
     }
 
     #[test]
@@ -651,6 +880,69 @@ mod tests {
             got.clear();
             javascript_into(&mut Stepper::new(&cache), &mut got);
             assert_eq!(got, javascript(&data), "javascript read in blocks, {what:?}");
+        }
+    }
+
+    /// A view written as the bytes arrive is the view of the whole, whatever
+    /// the pieces they come in: references, comment markers and escapes cut
+    /// by the end of a piece included.
+    #[test]
+    fn a_view_is_the_same_whatever_the_pieces_its_bytes_come_in() {
+        let alphabet = b"&#;x6aA9lgt amp;\t\n/*'\"`\\\x01Zq_$<script>";
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // A reference that starts inside what looked like one that failed.
+        let mut samples: Vec<Vec<u8>> = [
+            &b"a&b&lt;c"[..],
+            b"&&amp;",
+            b"&#&#x41;",
+            b"&a&#65;z",
+            b"&amp&amp;",
+            b"&abcdefghij&gt;",
+            b"&abcdefghijk&gt;",
+            b"x&",
+            b"x&#12",
+            b"&a&b&c&lt",
+            b"s/ /*a*/ // b\n'x\\'/*'/ \"q\" /",
+            b"/",
+            b"/*",
+            b"/**/ /*/ */ //",
+        ]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect();
+        for _ in 0..300 {
+            let len = (next() % 90) as usize;
+            samples.push(
+                (0..len)
+                    .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                    .collect(),
+            );
+        }
+        for data in samples {
+            let what = String::from_utf8_lossy(&data).into_owned();
+            type Make = fn(Vec<u8>) -> Normaliser<Vec<u8>>;
+            let whole: [(Make, Vec<u8>); 4] = [
+                (|o| Normaliser::Html(HtmlView::new(o)), before::html(&data)),
+                (|o| Normaliser::Text(TextView::new(o)), before::text(&data)),
+                (
+                    |o| Normaliser::Javascript(JavascriptView::new(o)),
+                    before::javascript(&data),
+                ),
+                (|o| Normaliser::Scripts(Scripts::new(o)), scripts(&data)),
+            ];
+            for (make, want) in whole {
+                for piece in [1, 2, 3, 5, 8, 13, 64] {
+                    let mut view = make(Vec::new());
+                    data.chunks(piece).for_each(|w| view.feed(w));
+                    assert_eq!(view.finish(), want, "pieces of {piece}, {what:?}");
+                }
+            }
         }
     }
 }

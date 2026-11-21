@@ -387,6 +387,7 @@ impl<'a> Reader<'a> {
             shapes,
             hidden: s.attr("hidden") == Some("true"),
             show_master_shapes: true,
+            notes: Vec::new(),
         })
     }
 

@@ -354,6 +354,11 @@ pub(crate) enum Cond {
     OffsetVar(usize, Option<Box<Cond>>),
     /// Anonymous `!`/`![i]` inside a `for … of` body: match length.
     LengthVar(usize, Option<Box<Cond>>),
+    /// `<array or map>.len()`; the operand is a `ModAccess`, `VarAccess` or
+    /// `Var` the compiler checked to be an array or map. Last, so that the
+    /// variants of a compiled rule set stored by an earlier build keep their
+    /// numbers.
+    Len(Box<Cond>),
 }
 
 /// Per pattern of the `n` there are, the offset it is anchored at: the one
@@ -375,6 +380,102 @@ pub(crate) fn anchors<'a>(
             Use::Unseen | Use::Other => None,
         })
         .collect()
+}
+
+impl Cond {
+    /// This condition and every one below it, each once, the outer first.
+    /// Every variant is named, so that a new one that holds conditions cannot
+    /// be passed over.
+    pub(crate) fn nodes(&self) -> Vec<&Cond> {
+        let mut out = vec![self];
+        let mut next = 0;
+        while next < out.len() {
+            let cond = out[next];
+            next += 1;
+            cond.push_children(&mut out);
+        }
+        out
+    }
+
+    fn push_children<'a>(&'a self, out: &mut Vec<&'a Cond>) {
+        fn anchor<'a>(a: &'a Option<Anchor>, out: &mut Vec<&'a Cond>) {
+            match a {
+                None => {}
+                Some(Anchor::At(e)) => out.push(e),
+                Some(Anchor::In(a, b)) => out.extend([&**a, &**b]),
+            }
+        }
+        fn range<'a>(r: &'a Option<(Box<Cond>, Box<Cond>)>, out: &mut Vec<&'a Cond>) {
+            if let Some((a, b)) = r {
+                out.extend([&**a, &**b]);
+            }
+        }
+        fn quant<'a>(q: &'a Quant, out: &mut Vec<&'a Cond>) {
+            if let Quant::Count(c) | Quant::Percent(c) = q {
+                out.push(c);
+            }
+        }
+        fn access<'a>(chain: &'a [Access], out: &mut Vec<&'a Cond>) {
+            for step in chain {
+                if let Access::Index(c) = step {
+                    out.push(c);
+                }
+            }
+        }
+        match self {
+            Cond::Bool(_)
+            | Cond::Int(_)
+            | Cond::Float(_)
+            | Cond::Str(_)
+            | Cond::Filesize
+            | Cond::RuleRef(_)
+            | Cond::Entrypoint
+            | Cond::External(..)
+            | Cond::Var(_) => {}
+            Cond::Pattern(_, a) | Cond::PatternVar(_, a) => anchor(a, out),
+            Cond::Count(_, r) | Cond::CountVar(_, r) => range(r, out),
+            Cond::Offset(_, i)
+            | Cond::Length(_, i)
+            | Cond::OffsetVar(_, i)
+            | Cond::LengthVar(_, i) => out.extend(i.as_deref()),
+            Cond::Defined(c)
+            | Cond::Not(c)
+            | Cond::Neg(c)
+            | Cond::BitNot(c)
+            | Cond::Len(c)
+            | Cond::IntRead(_, c)
+            | Cond::Matches(c, _) => out.push(c),
+            Cond::And(cs) | Cond::Or(cs) | Cond::ModCall(_, cs) => out.extend(cs),
+            Cond::Arith(_, a, b) | Cond::Cmp(_, a, b) | Cond::StrCmp(_, a, b) => {
+                out.extend([&**a, &**b])
+            }
+            Cond::Of(q, items, a) => {
+                quant(q, out);
+                if let OfItems::Exprs(cs) = items {
+                    out.extend(cs);
+                }
+                anchor(a, out);
+            }
+            Cond::ModAccess(_, chain) | Cond::VarAccess(_, chain) => access(chain, out),
+            Cond::ForIn(f) => {
+                quant(&f.quant, out);
+                match &f.iter {
+                    Iter::Range(a, b) => out.extend([&**a, &**b]),
+                    Iter::Tuple(cs) => out.extend(cs),
+                    Iter::Collection(c) => out.push(c),
+                }
+                out.push(&f.body);
+            }
+            Cond::ForOf(f) => {
+                quant(&f.quant, out);
+                out.push(&f.body);
+            }
+            Cond::With(w) => {
+                out.extend(&w.decls);
+                out.push(&w.body);
+            }
+        }
+    }
 }
 
 /// What the conditions do with a pattern, so far.
@@ -440,7 +541,9 @@ impl Cond {
                     i.uses(u);
                 }
             }
-            Cond::Defined(c) | Cond::Not(c) | Cond::Neg(c) | Cond::BitNot(c) => c.uses(u),
+            Cond::Defined(c) | Cond::Not(c) | Cond::Neg(c) | Cond::BitNot(c) | Cond::Len(c) => {
+                c.uses(u)
+            }
             Cond::IntRead(_, c) | Cond::Matches(c, _) => c.uses(u),
             Cond::And(cs) | Cond::Or(cs) | Cond::ModCall(_, cs) => {
                 cs.iter().for_each(|c| c.uses(u));
@@ -544,25 +647,29 @@ pub(crate) struct EvalCtx<'a> {
     /// through shared references.
     pub env: RefCell<Vec<Binding>>,
     /// Condition-evaluation steps left for this scan, shared by every rule in
-    /// it. See [`crate::yara::ir::EVAL_STEP_BUDGET`].
+    /// it (`--max-yara-steps`).
+    ///
+    /// A YARA range loop takes its bounds from the rule, not from the file, so
+    /// `for any i in (0..200000000) : ( … )` is a well-formed rule that runs
+    /// two hundred million iterations on every buffer it is offered. Nothing
+    /// in the language caps that, and the scan has no other clock. The default
+    /// is far above what real rulesets reach (large community feeds evaluate
+    /// in the low millions of steps for a whole scan). It counts nodes, and a
+    /// `math` or `hash` call that reads the object costs one more step for
+    /// each [`READ_STEP_BYTES`] it reads (a result already kept costs none).
     pub steps: &'a Cell<u64>,
 }
 
-/// Condition-evaluation steps one scan may spend across all of its rules.
-///
-/// A YARA range loop takes its bounds from the rule, not from the file, so
-/// `for any i in (0..200000000) : ( … )` is a well-formed rule that runs two
-/// hundred million iterations on every buffer it is offered. Nothing in the
-/// language caps that, and the scan has no other clock: without a step budget a
-/// single such rule stalls every scan for as long as it takes.
-///
-/// The ceiling is far above what real rulesets reach (large community feeds
-/// evaluate in the low millions of steps for a whole scan), so it costs
-/// legitimate rules nothing. It counts nodes: one that reads a range of the
-/// object (a `math` or `hash` call, a string operator) costs by its range.
-pub(crate) const EVAL_STEP_BUDGET: u64 = 20_000_000;
+/// Bytes of the object a `math` or `hash` call reads for one step of the budget.
+pub(crate) const READ_STEP_BYTES: u64 = 1024;
 
 impl EvalCtx<'_> {
+    /// Spend the steps of `bytes` read from the object by one call.
+    pub(crate) fn charge_read(&self, bytes: u64) {
+        self.steps
+            .set(self.steps.get().saturating_sub(bytes / READ_STEP_BYTES));
+    }
+
     /// Spend one step. Returns `false` once the scan's budget is gone, which the
     /// evaluator turns into *undefined* — the same value any other unanswerable
     /// sub-expression yields, so it propagates through every operator without a
@@ -720,6 +827,8 @@ impl Cond {
                 walk_access(base, path, ctx)
             }
 
+            Cond::Len(operand) => eval_len(operand, ctx),
+
             Cond::ForIn(f) => eval_for_in(f, ctx),
             Cond::ForOf(f) => eval_for_of(f, ctx),
             Cond::With(w) => eval_with(w, ctx),
@@ -746,9 +855,28 @@ impl Cond {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The matches looked at by the searches over a pattern's matches on this
+    /// thread, for the tests that count them.
+    pub(crate) static MATCHES_LOOKED_AT: Cell<u64> = const { Cell::new(0) };
+    /// The iterations of quantified loops run on this thread, for the tests
+    /// that count them.
+    pub(crate) static LOOP_ITERATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many of `ms`, sorted by offset, start at an offset `before` holds for.
+fn search(ms: &[Match], before: impl Fn(i64) -> bool) -> usize {
+    ms.partition_point(|m| {
+        #[cfg(test)]
+        MATCHES_LOOKED_AT.with(|c| c.set(c.get() + 1));
+        before(m.offset as i64)
+    })
+}
+
 /// How many of `ms`, sorted by offset, start before `bound`.
 fn starting_before(ms: &[Match], bound: i64) -> usize {
-    ms.partition_point(|m| (m.offset as i64) < bound)
+    search(ms, |offset| offset < bound)
 }
 
 /// Counts a pattern's matches, optionally restricted to an offset range. The
@@ -764,7 +892,7 @@ fn count_in_range(id: usize, range: &Option<(Box<Cond>, Box<Cond>)>, ctx: &EvalC
             if hi < lo {
                 0
             } else {
-                let upto = ms.partition_point(|m| (m.offset as i64) <= hi);
+                let upto = search(ms, |offset| offset <= hi);
                 upto.saturating_sub(starting_before(ms, lo)) as i64
             }
         }
@@ -836,6 +964,43 @@ fn walk_access(base: Value, path: &[Access], ctx: &EvalCtx) -> Option<Value> {
         };
     }
     Some(cur)
+}
+
+/// `<array or map>.len()`. As in yara-x, an array the module did not fill (the
+/// module is absent, or the field is not in its struct) is empty, not
+/// undefined; a failed index step on the way to it is undefined.
+fn eval_len(operand: &Cond, ctx: &EvalCtx) -> Option<Value> {
+    fn count(v: &Value) -> Option<Value> {
+        let n = match v {
+            Value::Array(items) => items.len(),
+            Value::Map(map) => match map.as_ref() {
+                MapVal::Str(m) => m.len(),
+                MapVal::Int(m) => m.len(),
+            },
+            _ => return None,
+        };
+        Some(Value::Int(n as i64))
+    }
+    let (base, path, module_chain) = match operand {
+        Cond::ModAccess(module, path) => (ctx.modules.root(*module).cloned(), path, true),
+        Cond::VarAccess(slot, path) => (ctx.env_val(*slot), path, false),
+        Cond::Var(slot) => return count(&ctx.env_val(*slot)?),
+        _ => return None,
+    };
+    let (last, prefix) = path.split_last()?;
+    let parent = if prefix.is_empty() {
+        base
+    } else {
+        walk_access(base?, prefix, ctx)
+    };
+    match last {
+        Access::Field(name) => match parent {
+            Some(Value::Struct(fields)) => fields.get(name).map_or(Some(Value::Int(0)), count),
+            None if module_chain && prefix.is_empty() => Some(Value::Int(0)),
+            _ => None,
+        },
+        Access::Index(_) => count(&walk_access(parent?, std::slice::from_ref(last), ctx)?),
+    }
 }
 
 fn eval_int(c: &Cond, ctx: &EvalCtx) -> Option<i64> {
@@ -1105,6 +1270,8 @@ where
         if ctx.steps.get() == 0 {
             return None;
         }
+        #[cfg(test)]
+        LOOP_ITERATIONS.with(|c| c.set(c.get() + 1));
         let b = eval_item(k, ctx);
         if b {
             count_true += 1;

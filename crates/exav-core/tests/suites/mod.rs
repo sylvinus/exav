@@ -18,6 +18,10 @@ mod bytecode_gating;
 // forwards to `exav-unpack/all-formats`), so `#[cfg(feature = "zip")]` here is
 // off in a default build and silently skips the suite.
 #[cfg(feature = "all-formats")]
+mod carve_after_archive;
+#[cfg(feature = "all-formats")]
+mod carve_after_installer;
+#[cfg(feature = "all-formats")]
 mod cdb_stream;
 #[cfg(feature = "all-formats")]
 mod checksum_mismatch;
@@ -36,6 +40,8 @@ mod email_multipart;
 mod embedded_carve;
 #[cfg(feature = "all-formats")]
 mod encrypted_archives;
+#[cfg(all(feature = "all-formats", feature = "decrypt"))]
+mod encrypted_package_past_limit;
 mod exec_offsets;
 #[cfg(feature = "all-formats")]
 mod format_registry;
@@ -58,6 +64,8 @@ mod matcher_steps;
 #[cfg(feature = "all-formats")]
 mod matryoshka;
 #[cfg(feature = "all-formats")]
+mod mhtml;
+#[cfg(feature = "all-formats")]
 mod multi_volume;
 mod nesting;
 #[cfg(feature = "all-formats")]
@@ -66,11 +74,20 @@ mod one_scan;
 mod ooxml_container;
 #[cfg(feature = "all-formats")]
 mod oversize_container;
+#[cfg(feature = "all-formats")]
+mod packed_chance_magic;
+#[cfg(feature = "all-formats")]
+mod packed_overlay_once;
+mod pe_anchors;
 mod pe_past_limit;
+#[cfg(feature = "all-formats")]
+mod pictures;
 #[cfg(feature = "qr")]
 mod qr;
 #[cfg(feature = "all-formats")]
 mod rar_damaged_header;
+#[cfg(feature = "all-formats")]
+mod rar_past_limit;
 #[cfg(feature = "all-formats")]
 mod ratio_skip;
 mod regex_steps;
@@ -97,7 +114,13 @@ mod visible_text_office;
 #[cfg(feature = "all-formats")]
 mod walk_edges;
 #[cfg(feature = "yara")]
+mod yara_batched_patterns;
+#[cfg(feature = "yara")]
 mod yara_dotnet;
+#[cfg(feature = "yara")]
+mod yara_late_atoms;
+#[cfg(feature = "yara")]
+mod yara_literal_skip;
 #[cfg(feature = "all-formats")]
 mod zip_dual_index;
 #[cfg(feature = "all-formats")]

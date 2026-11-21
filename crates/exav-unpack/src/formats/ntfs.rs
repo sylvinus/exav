@@ -423,6 +423,7 @@ impl Mft {
 
     /// Record `n`, as stored (the fix-ups not undone).
     fn record(&self, v: &mut Vol, geo: &Geometry, n: u64) -> Option<Vec<u8>> {
+        crate::work::note(crate::work::Work::MftRecords, 1);
         let size = geo.record_size as u64;
         let at = n.checked_mul(size)?;
         if at.checked_add(size)? > self.size {
@@ -502,7 +503,8 @@ fn data_extents(
         }
         // Each record can hold thousands of runs, and a list names thousands
         // of records: the runs of one file are bounded in all.
-        if runs.len().saturating_add(extent.len()) > MAX_FILE_RUNS {
+        let most = v.max.checked_div(std::mem::size_of::<Run>()).unwrap_or(0);
+        if runs.len().saturating_add(extent.len()) > most {
             return Err(TooManyExtents);
         }
         runs.extend(extent.iter().cloned());
@@ -517,12 +519,9 @@ fn data_extents(
 /// with its runs in this many records has more than any volume this reads holds.
 const MAX_LIST_REFS: usize = 1 << 16;
 
-/// The most data runs of one file followed, over all its extents: a million is
-/// a file in a million fragments, and 24 MB of runs.
-const MAX_FILE_RUNS: usize = 1 << 20;
-
 /// An attribute list that names more extents than [`MAX_LIST_REFS`], or more
-/// runs than [`MAX_FILE_RUNS`].
+/// runs of one file than the buffer limit holds (`--max-object-bytes`, 24
+/// bytes a run).
 struct TooManyExtents;
 
 /// The unnamed non-resident `$DATA` attributes of an MFT record by the VCN each
@@ -717,7 +716,8 @@ fn parse_record(
                         data: Some(part),
                         unreadable: Some(if refused {
                             "NTFS file whose attribute list names more extents than exav \
-                             follows; the extent that could be read was scanned"
+                             follows, or whose runs are more than the buffer limit holds \
+                             (--max-object-bytes); the extent that could be read was scanned"
                         } else {
                             "NTFS file whose data runs span MFT records exav could not follow; \
                              the extent that could be read was scanned"
@@ -1512,6 +1512,7 @@ mod tests {
         };
         match read_file(&mut v, Compressed::new(runs, 16, 4, size), size, cap) {
             Got::Whole(d) => (d, 0, false, true),
+            Got::Sparse(d, holes, why) => (d, holes, false, why.is_none()),
             Got::Partial(d, _) => (d, 0, false, false),
             Got::Stream(mut r, _, holes) => {
                 let mut d = Vec::new();
@@ -1624,7 +1625,8 @@ mod tests {
             assert_eq!((n, unit), (size, Some(4)), "cap {cap}");
             let fill = Compressed::new(stream_runs, 16, 4, n);
             let got = match read_file(&mut v, fill, n, u64::MAX) {
-                crate::formats::vol::Got::Whole(d) => d,
+                crate::formats::vol::Got::Whole(d)
+                | crate::formats::vol::Got::Sparse(d, _, None) => d,
                 _ => panic!("cap {cap}: not held"),
             };
             assert!(got == file, "cap {cap}");
@@ -1869,7 +1871,7 @@ mod tests {
                     size,
                     cap,
                 ) {
-                    Got::Partial(_, why) => why.to_string(),
+                    Got::Partial(_, why) | Got::Sparse(_, _, Some(why)) => why.to_string(),
                     Got::Stream(mut r, ..) => r
                         .read_to_end(&mut Vec::new())
                         .err()

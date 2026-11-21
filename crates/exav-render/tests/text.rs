@@ -50,6 +50,21 @@ fn markdown_html_and_package_parts_by_what_they_are() {
     );
 }
 
+/// A SpreadsheetML file whose `<Table>` is in its first kilobyte is read as
+/// the workbook it says it is, not as a page of HTML.
+#[cfg(feature = "text-office")]
+#[test]
+fn a_spreadsheet_with_a_table_near_its_start_is_a_spreadsheet() {
+    let xml: &[u8] = b"<?xml version=\"1.0\"?>\
+        <Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" \
+        xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\
+        <Worksheet ss:Name=\"Prices\"><Table><Row><Cell><Data ss:Type=\"String\">tea</Data></Cell>\
+        </Row></Table></Worksheet></Workbook>";
+    let v = visible_text("book.xml", xml, 1 << 20, &Limits::default()).unwrap();
+    assert_eq!(v.text, "Prices\ntea\n");
+    assert_eq!(v.sections.len(), 1, "{:?}", v.sections);
+}
+
 /// Found by the `visible_text` fuzz target: the reader took a binary file with
 /// a SpreadsheetML marker among its first bytes for that document, where
 /// `wants`, which the scanner asks first, wants text to begin with.
@@ -128,8 +143,9 @@ fn a_compound_file_holding_several_documents_gives_the_text_of_each() {
 
 #[test]
 fn an_ooxml_packages_links_join_their_labels_to_their_targets() {
+    use exav_unpack::zip_write::{FileOptions, ZipWriter};
     use std::io::Write;
-    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, data) in [
         (
             "word/document.xml",
@@ -140,8 +156,7 @@ fn an_ooxml_packages_links_join_their_labels_to_their_targets() {
             r#"<Relationships><Relationship Id="rId1" Type="x/hyperlink" Target="http://evil.example/" TargetMode="External"/></Relationships>"#,
         ),
     ] {
-        w.start_file(name, zip::write::SimpleFileOptions::default())
-            .unwrap();
+        w.start_file(name, FileOptions::default()).unwrap();
         w.write_all(data.as_bytes()).unwrap();
     }
     let docx = w.finish().unwrap().into_inner();
@@ -373,13 +388,146 @@ fn a_drawing_is_read_within_the_memory_the_caller_allows() {
     limits.max_buffer_bytes = 100 * exav_render::cad::ENTITY_BYTES;
     let v = visible_text("a.dxf", dxf.as_bytes(), 1 << 20, &limits).unwrap();
     assert!(!v.text.contains("after the lines") && v.truncated);
+    assert_eq!(
+        v.cut.as_deref(),
+        Some(
+            "the drawing reader reached a limit and left data out (entities past the first 100 \
+             were dropped); its limits follow --max-object-bytes"
+        )
+    );
 
     // A DWG whose sections expand past it is unreadable, not empty.
     let dwg = common::fixture("dwg/R2018/all.dwg").expect("fixture");
     limits.max_buffer_bytes = 1 << 10;
     let v = visible_text("a.dwg", &dwg, 1 << 20, &limits).unwrap();
     assert!(v.text.is_empty());
-    assert!(v.unreadable.is_some_and(|w| w.starts_with("too-large")));
+    assert!(v.unreadable.is_some_and(
+        |w| w.starts_with("too-large") && w.ends_with("(the size follows --max-object-bytes)")
+    ));
+}
+
+/// The entities of a drawing are one for 512 bytes of the object limit, as
+/// they were below 4 GiB, and are no longer clamped to the 8,000,000 of the
+/// default `Limits`: a larger limit gives more, and none gives no bound.
+#[test]
+fn the_entities_of_a_drawing_follow_the_object_limit_without_a_clamp() {
+    use exav_render::cad::limits_within;
+    assert_eq!(limits_within(256 << 20).max_entities, 524_288);
+    assert_eq!(limits_within(1 << 20).max_entities, 2048);
+    assert_eq!(limits_within(4 << 30).max_entities, 8_388_608);
+    assert_eq!(limits_within(8 << 30).max_entities, 16_777_216);
+    assert_eq!(limits_within(u64::MAX).max_entities, usize::MAX);
+    assert_eq!(
+        exav_render::cad::Limits::default().max_entities,
+        8_000_000,
+        "the default of a reader that is given no limit"
+    );
+}
+
+/// The items of one entity, one string and the warnings kept are shares of
+/// the object limit: their value at the default, in proportion to it, and
+/// none when it is lifted.
+#[test]
+fn the_items_strings_and_warnings_of_a_drawing_follow_the_object_limit() {
+    use exav_render::cad::{Limits as Drawn, limits_within};
+    let of = |l: &Drawn| (l.max_items, l.max_string_bytes, l.max_warnings);
+    let default = Drawn::default();
+    assert_eq!(of(&limits_within(256 << 20)), of(&default));
+    assert_eq!(of(&default), (4_000_000, 1 << 20, 1000));
+    assert_eq!(of(&limits_within(64 << 20)), (1_000_000, 256 << 10, 250));
+    assert_eq!(of(&limits_within(1 << 30)), (16_000_000, 4 << 20, 4000));
+    assert_eq!(
+        of(&limits_within(u64::MAX)),
+        (usize::MAX, usize::MAX, usize::MAX)
+    );
+
+    // A polyline of 3000 vertices and a text of 600 bytes, in a drawing
+    // read at an object limit that allows 1000 items and 262 bytes.
+    let mut dxf = String::from("  0\nSECTION\n  2\nENTITIES\n  0\nLWPOLYLINE\n  8\n0\n");
+    dxf.push_str(&" 10\n1\n 20\n2\n".repeat(3000));
+    dxf.push_str("  0\nENDSEC\n  0\nEOF\n");
+    let mut text = String::from("  0\nSECTION\n  2\nENTITIES\n  0\nTEXT\n  1\n");
+    text.push_str(&"x".repeat(600));
+    text.push_str("\n 10\n0\n 20\n0\n  0\nENDSEC\n  0\nEOF\n");
+    let read = |dxf: &str, max_buffer_bytes: u64| {
+        let mut limits = Limits::default();
+        limits.max_buffer_bytes = max_buffer_bytes;
+        visible_text("a.dxf", dxf.as_bytes(), 1 << 20, &limits).unwrap()
+    };
+    for (dxf, reached) in [
+        (&dxf, "an entity or object had more than 1000 items"),
+        (&text, "a string of 600 bytes was cut to 262"),
+    ] {
+        for whole in [Limits::default().max_buffer_bytes, u64::MAX] {
+            let v = read(dxf, whole);
+            assert!(!v.truncated && v.cut.is_none(), "{whole}: {v:?}");
+        }
+        let v = read(dxf, 67_109);
+        assert!(v.truncated, "{v:?}");
+        assert_eq!(
+            v.cut.as_deref(),
+            Some(
+                format!(
+                    "the drawing reader reached a limit and left data out ({reached}); its \
+                     limits follow --max-object-bytes"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    // Half the default keeps 500 warnings of 700.
+    let strays = format!(
+        "  0\nSECTION\n  2\nENTITIES\n{}  0\nENDSEC\n  0\nEOF\n",
+        "  0\nSEQEND\n".repeat(700)
+    );
+    let d = exav_render::cad::read_dxf_with(strays.as_bytes(), &limits_within(128 << 20)).unwrap();
+    assert_eq!((d.warnings.len(), d.warnings_dropped), (500, 200));
+}
+
+/// A drawing cut after the list of its warnings is full is cut all the same:
+/// the reader keeps the first limit it reached, which the list cannot drop.
+#[test]
+fn a_drawing_cut_after_its_warnings_are_full_says_so() {
+    let mut dxf = String::from("  0\nSECTION\n  2\nENTITIES\n");
+    // A warning each, past the 1000 the reader keeps.
+    dxf.push_str(&"  0\nSEQEND\n".repeat(1500));
+    for _ in 0..50 {
+        dxf.push_str("  0\nLINE\n 10\n0\n 20\n0\n 11\n1\n 21\n1\n");
+    }
+    dxf.push_str("  0\nENDSEC\n  0\nEOF\n");
+    let mut limits = Limits::default();
+    limits.max_buffer_bytes = 10 * exav_render::cad::ENTITY_BYTES;
+    let d = exav_render::cad::read_dxf_with(
+        dxf.as_bytes(),
+        &exav_render::cad::Limits {
+            max_entities: 10,
+            ..exav_render::cad::Limits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(d.warnings.len(), 1000);
+    assert!(d.warnings_dropped > 0);
+    assert!(
+        d.warnings
+            .iter()
+            .all(|w| w.kind != exav_render::cad::WarningKind::LimitReached),
+        "the list had no room for it"
+    );
+    assert_eq!(
+        d.limit_reached.as_deref(),
+        Some("entities past the first 10 were dropped")
+    );
+
+    let v = visible_text("a.dxf", dxf.as_bytes(), 1 << 20, &limits).unwrap();
+    assert!(v.truncated);
+    assert_eq!(
+        v.cut.as_deref(),
+        Some(
+            "the drawing reader reached a limit and left data out (entities past the first 10 \
+             were dropped); its limits follow --max-object-bytes"
+        )
+    );
 }
 
 #[test]

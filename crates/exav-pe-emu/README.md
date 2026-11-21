@@ -8,6 +8,25 @@ packer, per version.
 Part of [exav](https://github.com/sylvinus/exav), used by `exav-unpack`, and
 usable on its own.
 
+The crate also holds the **PE reader** the scanner, the unpacker and the
+emulator share, as `exav_pe_emu::pe`: the headers, where an address in memory
+is in the file (by the loader's rule, clamscan's or yara-x's), and the import,
+export and resource tables. It is always built, has no dependency and no
+`unsafe`. The emulator is behind the `emu` feature, on by default; a crate that
+wants the reader alone depends on this one with `default-features = false`, and
+compiles no emulator, no `exav-x86` and no `rustc-hash`.
+
+```rust
+use exav_pe_emu::pe::{Pe, Reading, RvaMap};
+
+let file = std::fs::read("program.exe")?;
+if let Some(pe) = Pe::parse(&file) {
+    let map = RvaMap::new(&pe, Reading::Loader);
+    let entry = pe.optional.as_ref().and_then(|o| map.offset(o.entry_point));
+    println!("{} sections, entry point at file offset {entry:?}", pe.sections.len());
+}
+```
+
 ```rust
 let file = std::fs::read("packed.exe")?;
 let report = exav_pe_emu::unpack(&file, &exav_pe_emu::EmuLimits::default());
@@ -20,6 +39,27 @@ if let Some(u) = report.unpacked {
     eprintln!("{}", report.stop);
 }
 ```
+
+## Command line
+
+`cargo install exav-pe-emu` gives `exav-pe-emu`, which runs the stub of each
+file it is given, says what happened and writes the image the stub rebuilt:
+
+```text
+exav-pe-emu packed.exe
+exav-pe-emu --max-pe-stub-steps 2000000000 --max-pe-idle-steps off big.exe
+```
+
+Two flags set the bounds, with the names and defaults of the scanner's:
+`--max-pe-stub-steps` (1,000,000,000 instructions per file) and
+`--max-pe-idle-steps` (64,000,000 instructions without writing a page the stub
+has not written before). Each takes a number or `off`, in any case; `0` is `off`
+too. The scanner's variables, `EXAV_MAX_PE_STUB_STEPS` and
+`EXAV_MAX_PE_IDLE_STEPS`, set them as well, and a flag wins over its variable.
+With both `off`, a stub that never ends is never stopped.
+
+The library's `EmuLimits::default()` has the same two defaults
+(`DEFAULT_MAX_STUB_STEPS` and `DEFAULT_MAX_IDLE_STEPS`).
 
 ## What it does
 
@@ -42,8 +82,9 @@ original program in memory and jump to it. This emulator follows that:
   handling with `CONTEXT` resume, on-demand stack growth, and a read-only view
   of *the file being emulated* so a self-extracting stub can read its own
   overlay.
-* **Bounds on everything**: instruction budget, resident-page cap, dump size,
-  and a progress check that ends a stub spinning in an anti-emulation loop.
+* **Bounds on everything**: instruction budget (`EmuLimits::max_ticks`),
+  resident-page cap, dump size, and an idle window (`EmuLimits::max_idle_ticks`)
+  that ends a stub spinning in an anti-emulation loop.
 
 ## What it does not do
 
@@ -51,8 +92,11 @@ original program in memory and jump to it. This emulator follows that:
   process or thread creation. The only file that resolves is the one you passed
   in, read-only. Malware here is *interpreted*, never executed.
 * **No virtualizing protectors.** VMProtect, Themida and Enigma translate the
-  protected code to a private bytecode at build time; there is no original code
-  in memory at any point, so there is nothing for an emulator to capture.
+  functions they protect to a private bytecode at build time; those never
+  exist as native code in memory, so there is nothing for an emulator to
+  capture. For Themida's whole-program protection without virtualized
+  functions, public unpackers recover the entry point and the imports; exav
+  does not run such a stub.
 * **No `unsafe`.** `#![forbid(unsafe_code)]`: every access is bounds-checked and
   every stop is a value, not a panic.
 

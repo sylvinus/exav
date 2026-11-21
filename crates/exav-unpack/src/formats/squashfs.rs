@@ -49,9 +49,6 @@ const META: usize = 8192;
 /// How many metadata blocks are kept.
 const CACHED: usize = 64;
 
-/// The most a directory's listing is, bytes.
-const MAX_LISTING: u64 = 64 << 20;
-
 /// The most data blocks of a file are read from a list.
 const MAX_BLOCKS: u64 = 1 << 24;
 
@@ -128,7 +125,10 @@ impl Squash {
     }
 
     /// `src` decompressed with the image's compression, to at most `max` bytes.
-    fn unpack(&self, src: &[u8], max: usize) -> Option<Vec<u8>> {
+    /// `index` is the buffer limit: the most the index of an XZ block may take
+    /// (at least the image's block size), and what the dictionary of an LZMA
+    /// block may reach past 64 MiB.
+    fn unpack(&self, src: &[u8], max: usize, index: u64) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let limit = u64::try_from(max).ok()?.checked_add(1)?;
         match self.compression {
@@ -139,15 +139,14 @@ impl Squash {
                     .ok()?;
             }
             2 => {
-                let stream = lzma_rust2::LzmaStream::new_mem_limit(128 * 1024, None);
-                super::lzma::SansIo::new(src, stream)
+                super::lzma::alone_reader(src, index)?
                     .take(limit)
                     .read_to_end(&mut out)
                     .ok()?;
             }
             3 => out = super::lzo::decompress(src, max).ok()?,
             4 => {
-                super::xz::XzReader::new(src)
+                super::xz::XzReader::new(src, index.max(self.block_size))
                     .take(limit)
                     .read_to_end(&mut out)
                     .ok()?;
@@ -179,7 +178,7 @@ impl Squash {
         let data = if header & 0x8000 != 0 {
             raw
         } else {
-            self.unpack(&raw, META)?
+            self.unpack(&raw, META, v.max as u64)?
         };
         let next = at.checked_add(2)?.checked_add(size as u64)?;
         if self.cache.len() >= CACHED {
@@ -305,7 +304,7 @@ impl Squash {
         let mut out = Vec::new();
         // The listing is three bytes longer than what is in it.
         let want = size.saturating_sub(3);
-        if want > MAX_LISTING || want > *left {
+        if want > *left {
             return (out, false);
         }
         *left = left.saturating_sub(want);
@@ -389,7 +388,7 @@ impl Squash {
         if field & 0x0100_0000 != 0 {
             return Some(raw);
         }
-        self.unpack(&raw, crate::bytes::to_usize(self.block_size))
+        self.unpack(&raw, crate::bytes::to_usize(self.block_size), v.max as u64)
     }
 
     /// The bytes of a file: held when they are at most `cap`, else read as
@@ -618,6 +617,14 @@ pub(crate) fn walk_volume(
         stack.push((block, offset, size, String::new(), 0usize));
     }
     while let Some((block, offset, size, prefix, depth)) = stack.pop() {
+        // The listing is held whole.
+        if size > v.max as u64 {
+            budget.skip(format_args!(
+                "squashfs: a directory listing of {size} bytes is over the buffer limit \
+                 (--max-object-bytes), its entries are not read"
+            ));
+            continue;
+        }
         let (list, intact) = fs.entries(&mut v, block, offset, size, &mut left, limit);
         damaged |= !intact;
         let mut below = Vec::new();
@@ -946,6 +953,28 @@ mod tests {
         e.into_iter().map(|m| (m.0, m.1)).collect()
     }
 
+    /// A directory listing is held whole, up to the buffer limit
+    /// (`--max-object-bytes`); past it the walk ends with a limit naming it,
+    /// not with damage.
+    #[test]
+    fn a_listing_over_the_buffer_limit_is_a_limit() {
+        let img = Img::build(false, &tree(), false);
+        let limits = Limits {
+            max_buffer_bytes: 10,
+            ..Limits::default()
+        };
+        let mut budget = Budget::new(limits);
+        let end = crate::walk::<()>(
+            crate::Format::Squashfs,
+            &img.as_slice(),
+            &mut budget,
+            &mut |_, _, _| None,
+        );
+        let hit = end.unwrap_err();
+        assert!(!hit.is_corrupt(), "{}", hit.reason);
+        assert!(hit.reason.contains("--max-object-bytes"), "{}", hit.reason);
+    }
+
     #[test]
     fn the_files_come_out_of_an_image_of_either_byte_order_with_tails_and_holes() {
         for be in [false, true] {
@@ -1079,7 +1108,7 @@ mod tests {
                 let img = Img::build(be, &tree(), tails);
                 let len = img.len() as u64;
                 let mut budget = Budget::new(Limits {
-                    max_buffer_bytes: 100,
+                    max_buffer_bytes: 300,
                     ..Limits::default()
                 });
                 let (e, end) = collected(|emit| {
@@ -1094,7 +1123,7 @@ mod tests {
                 assert_eq!(got, want(), "be {be} tails {tails}");
                 for (m, streamed) in &e {
                     assert_eq!(m.unsupported, None, "{}", m.name);
-                    assert_eq!(*streamed, m.data.len() > 100, "{}", m.name);
+                    assert_eq!(*streamed, m.data.len() > 300, "{}", m.name);
                 }
                 assert!(e.iter().any(|(_, streamed)| *streamed));
             }

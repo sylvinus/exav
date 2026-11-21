@@ -21,9 +21,6 @@
 use crate::bytes::at;
 use crate::{Budget, Entry, Sink};
 
-/// Bound on the member walk; hitting it is reported, never a quiet stop.
-const MAX_ENTRIES: usize = 20_000;
-
 /// Where the first member's data begins, the end of the header.
 const FILE_OFFSET: usize = 255;
 
@@ -49,7 +46,7 @@ struct Member {
 
 enum Toc {
     Members(Vec<Member>),
-    /// More members declared than [`MAX_ENTRIES`].
+    /// More members declared than `--max-members` allows.
     TooMany,
 }
 
@@ -59,7 +56,7 @@ enum Toc {
 /// member records, directory by directory. A record's `chunk` is its length:
 /// a zero one makes every record read the same bytes again, so the member
 /// count is summed and bounded before any member record is read.
-fn read_toc(data: &[u8]) -> Option<Toc> {
+fn read_toc(data: &[u8], max_entries: u64) -> Option<Toc> {
     let u16at = |d: &[u8], o: usize| -> Option<usize> {
         Some(u16::from_le_bytes(at(d, o, 2)?.try_into().ok()?) as usize)
     };
@@ -82,10 +79,11 @@ fn read_toc(data: &[u8]) -> Option<Toc> {
         declared += files;
         next = next.checked_add(chunk)?;
     }
-    if declared > MAX_ENTRIES {
+    if declared as u64 > max_entries {
         return Some(Toc::TooMany);
     }
-    let mut members = Vec::with_capacity(declared);
+    // The count is the file's, and the limit may be off.
+    let mut members = Vec::with_capacity(declared.min(4096));
     let mut offset = FILE_OFFSET;
     for (files, dir) in dirs {
         for _ in 0..files {
@@ -109,16 +107,17 @@ pub(crate) fn extract_ishield_z(data: &[u8], budget: &mut Budget, visit: Sink) -
     if !is_ishield_z(data) {
         return Ok(None);
     }
-    let members = match read_toc(data) {
+    let max_entries = budget.limits().max_members;
+    let members = match read_toc(data, max_entries) {
         Some(Toc::Members(m)) => m,
         Some(Toc::TooMany) => {
             budget.count_entry()?;
             return Ok(visit(
                 Entry::unsupported(
-                    format!("<installshield-z-entries-beyond-{MAX_ENTRIES}>"),
+                    format!("<installshield-z-entries-beyond-{max_entries}>"),
                     0,
                     false,
-                    "too many InstallShield Z members to walk them all",
+                    "too many InstallShield Z members to walk them all (--max-members)",
                 ),
                 budget,
             ));

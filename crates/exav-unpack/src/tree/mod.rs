@@ -17,18 +17,24 @@ mod intake;
 mod name;
 mod node;
 mod reason;
+mod redecode;
 mod sets;
 mod typing;
 
+#[cfg(feature = "base64scan")]
+pub use derive::from_found;
 pub use derive::{DeriveKind, Derived, DerivedBody, DerivedChild, derive};
 pub use engine::{
     Cx, Descent, Ended, Flow, Node, Refused, Root, Typed, Typer, Visitor, Walk, Walker, type_object,
 };
 pub use intake::{Body, Declined, Hold, Intake, Large, intake, range_cut};
 pub(crate) use name::quoted;
-pub use name::{Name, NameKind, Path, PathStyle, shown_text, unsafe_to_show};
-pub use node::{Content, EncodedKind, End, Origin, SecondReading, StreamCell};
+pub use name::{Name, NameKind, Path, PathStyle, path_bytes, shown_text, unsafe_to_show};
+pub use node::{
+    Content, EncodedKind, End, Origin, Recording, SecondReading, StreamCell, StreamEnd,
+};
 pub use reason::{Reason, ReasonClass, ReasonKind, Reasons};
+pub use redecode::{Plan, ReadAgain};
 pub use sets::{Rejoined, Sets};
 pub use typing::{
     Declared, EXECUTABLE_CONTAINERS, MAGIC_DISPATCH_ONLY, NOT_OPENED_BY_CLAMAV, Observed, Typing,

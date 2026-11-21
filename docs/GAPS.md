@@ -12,7 +12,7 @@ and that is what this list exists to prevent quietly happening.
 exav does not ship a hand-written unpacker per packer family. Anything whose
 shape says a packer built it has its stub run under a bounded x86 interpreter,
 and the image the stub rebuilds is captured. Coverage is therefore not a list of
-families, but three packers in `corpus/packers` (23 packers, 276 samples)
+families, but two packers in `corpus/packers` (23 packers, 276 samples)
 still defend themselves on most samples, and little or nothing is recovered from
 them:
 
@@ -20,7 +20,12 @@ them:
 |---|---|
 | **Yoda's Protector** | An `int3` + SEH + `call`/`ret` maze that never writes past a few stack pages. Verified instruction-for-instruction against a reference x86 (unicorn): the emulation is faithful, and even billions of instructions make no progress, so the maze's exit depends on exception-dispatch or timing state the synthetic environment does not reproduce. Nothing to fix in the interpreter. |
 | **TELock** (11 of 12 samples) | After the rotate-flag fix below, TELock runs its whole loader and then CRC32s the image it rebuilt (`esi` over the unpacked `.text` at the image base, CRC poly `edb88320`) and `jne`-aborts to `MessageBox` + `ExitProcess` when the sum does not match the value it stored at pack time. The sum mismatches because a value this environment feeds the decryptor differs from a real machine's, so the decompressed bytes differ. The check reads the **image**, not `kernel32`/`user32` code, so presenting realistic system-DLL bytes does not satisfy it (and a packer could not embed a CRC of version-specific system code anyway). Pinning the divergent input needs a real-Windows reference trace, which is why it is recorded. The twelfth sample (`telock_ComIntRep`) has a payload large enough that the entry-point heuristic captures it before the self-check runs. |
-| **Alienyze** (5 of 12 samples) | Resolves its imports by hashing export names, over `kernel32` and then `ntdll`. The synthetic DLLs advertise the real DLLs' documented export names (from Microsoft's API documentation, plus `ntdll!RtlDecompressBuffer`, added explicitly in `scripts/gen-exports.py` because the documentation lists it only under `NtosKrnl.exe`); an unimplemented one resolves to a trap that reports itself and returns failure. `GetFileAttributesExW` reports the program present with its size. With that, 7 of 12 samples unpack to real code. The other 5 are large inputs whose long read-heavy decompression pass writes few distinct pages, so the progress watchdog ends them before the payload is complete. |
+
+Partly recovered, on the same corpus: Eronana (6 of 12 whole images, none
+reaches the program's start: a write fault), Amber (a .NET packer whose native
+stub runs the program from memory it allocated, so the image comes back as an
+allocation member), MEW and RLPack (a whole image on every sample, but the
+program's start is not recognised).
 
 **The TELock rotate-flag fix.** TELock's stack-resident routine used to decode
 to `EB FE` (a jump to itself) because a 1-bit `rol`/`ror`/`rcl`/`rcr` set the
@@ -49,11 +54,13 @@ instructions before the stop.
 
 ## Virtualizing protectors
 
-VMProtect, Themida/WinLicense and Enigma translate the protected functions into
-a private bytecode when the file is *built*. There is no moment at runtime when
-the original instructions exist in memory, so no emulator recovers them: there
-is nothing to recover. exav does not spend the budget trying, and reports them
-in wording that says what is true about them.
+VMProtect, Themida/WinLicense and Enigma translate the functions they protect
+into a private bytecode when the file is *built*. Those functions never exist as
+native code in memory, so no emulator recovers them. What lies outside the
+virtualized functions is not unpacked by exav either: for Themida's
+whole-program protection without virtualized functions, public unpackers
+recover the entry point and the imports. exav does not run these stubs, and
+reports the file `UNSCANNABLE` in wording that says what is true about it.
 
 ## Family-specific ClamAV heuristics
 

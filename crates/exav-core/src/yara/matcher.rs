@@ -18,9 +18,10 @@ use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{self, Hir, HirKind};
 use serde::{Deserialize, Serialize};
 
-use crate::byte_source::{ByteSource, CHUNK};
+use crate::byte_source::{ByteSource, CHUNK, Window, windows};
 use crate::fancy_regex::STEP_BYTES;
-use crate::stream_regex::{Enumerator, GaveUp, StreamRegex};
+use crate::stream_regex::{Begin, Enumerator, GaveUp, StreamRegex};
+use crate::yara::atoms;
 use crate::yara::error::{Error, Result};
 
 /// A single match: byte offset and length within the scanned buffer.
@@ -273,8 +274,17 @@ fn full_word_in(src: &dyn ByteSource, start: usize, end: usize, wide: bool) -> b
     full_word_between(&before, &after, wide, 0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The needles tried against a position on this thread, for the tests that
+    /// count them.
+    static NEEDLES_TRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 fn needle_hit(data: &[u8], pos: usize, n: &Needle, key: u8) -> bool {
+    #[cfg(test)]
+    NEEDLES_TRIED.with(|c| c.set(c.get() + 1));
     let bytes = &n.bytes;
     if pos + bytes.len() > data.len() {
         return false;
@@ -308,6 +318,20 @@ pub(crate) struct Found {
     /// searched through the whole object (at its offset, if it is anchored
     /// there), and its regexp searches did not reach the limit of their work.
     pub complete: bool,
+    /// The pattern has more than [`MAX_MATCHES`] matches. Implies `!complete`.
+    pub capped: bool,
+    /// Why a regexp or hex pattern's search stopped short, when it did.
+    pub regex_cut: Option<RegexCut>,
+}
+
+/// Why the search of a regexp or hex pattern did not finish.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RegexCut {
+    /// Its searches made the steps they may (`--max-regex-steps`).
+    Steps,
+    /// It needed the object whole, past the size read whole
+    /// (`--max-object-bytes`).
+    Whole,
 }
 
 /// Matches as they are found, up to [`MAX_MATCHES`], and the work left to the
@@ -397,12 +421,16 @@ const NFA_SIZE_LIMIT: usize = 64 << 20;
 impl PatternDef {
     /// The regexes of a regexp or hex pattern for a search over a source,
     /// matching what [`PatternDef::compile`]'s `meta` regexes match. `None`
-    /// for other patterns, or where one cannot be built.
-    pub(crate) fn stream_regexes(&self) -> Option<StreamRegexes> {
+    /// for other patterns, or where one cannot be built. The state tables of
+    /// a regex's DFAs take `cache_bytes` at most each way.
+    pub(crate) fn stream_regexes(&self, cache_bytes: usize) -> Option<StreamRegexes> {
         let build = |src: &str, ci: bool, dotall: bool, wide: bool| {
             let hir = parse_hir(src, ci, dotall).ok()?;
             let hir = if wide { widen_hir(hir) } else { hir };
-            Some((StreamRegex::from_hir(&hir, Some(NFA_SIZE_LIMIT))?, wide))
+            // The gate's atoms, which the read finds, are cut from this HIR.
+            let lead = atoms::regex_lead(&hir);
+            let sr = StreamRegex::from_hir(&hir, Some(NFA_SIZE_LIMIT), cache_bytes)?;
+            Some((sr.with_lead(lead), wide))
         };
         match self {
             PatternDef::Regex {
@@ -436,26 +464,20 @@ pub(crate) fn find_all_windowed(pats: &[&PatternMatcher], src: &dyn ByteSource) 
     // No regexp among them: nothing to limit, nothing to measure.
     let no_regexes = || None;
     let mut outs: Vec<Collector> = pats.iter().map(|_| Collector::new(usize::MAX)).collect();
-    let mut complete = true;
-    let mut base = 0;
-    while base < len && outs.iter().any(|o| !o.full) {
-        let end = (base + CHUNK).min(len);
-        let from = base.saturating_sub(before);
-        let to = end.saturating_add(after).min(len);
-        let w = src.window(from, to - from);
-        if w.len() != to - from {
-            complete = false;
-            break;
-        }
+    // One pass over the object, so that a source that decodes again to go back
+    // does it once and not for each window.
+    let mut search = |w: Window<'_>| {
         for (p, out) in pats.iter().zip(&mut outs) {
             if !out.full {
-                p.search(&w, base - from..end - from, from, &no_regexes, out);
+                let keep = w.base - w.from..w.end - w.from;
+                p.search(w.bytes, keep, w.from, &no_regexes, out);
             }
         }
-        base = end;
-    }
+        outs.iter().any(|o| !o.full)
+    };
+    let complete = pats.is_empty() || windows(src, 0..len, CHUNK, (before, after), &mut search);
     outs.into_iter()
-        .map(|out| sorted(out.out, complete && !out.full))
+        .map(|out| sorted(out.out, complete && !out.full, out.full))
         .collect()
 }
 
@@ -490,15 +512,20 @@ impl WindowedTap {
     /// The matches, unless the pattern has more than it keeps: then it is
     /// searched again, as [`PatternMatcher::find_all`] does.
     pub(crate) fn found(self) -> Option<Found> {
-        (!self.out.full).then(|| sorted(self.out.out, true))
+        (!self.out.full).then(|| sorted(self.out.out, true, false))
     }
 }
 
 /// `matches` sorted by offset then length, without duplicates.
-fn sorted(mut matches: Vec<Match>, complete: bool) -> Found {
+fn sorted(mut matches: Vec<Match>, complete: bool, capped: bool) -> Found {
     matches.sort_unstable_by(|a, b| a.offset.cmp(&b.offset).then(a.len.cmp(&b.len)));
     matches.dedup();
-    Found { matches, complete }
+    Found {
+        matches,
+        complete,
+        capped,
+        regex_cut: None,
+    }
 }
 
 /// The matches of a regexp pattern, found as a read of the object goes by:
@@ -516,25 +543,43 @@ pub(crate) struct RegexTap<'r> {
 }
 
 impl<'r> RegexTap<'r> {
-    /// The tap of a pattern's `regexes`, which may use `steps` steps. `hit` is
-    /// where an atom every match holds was first found, or `None` for a
-    /// pattern with no such atom, searched from the start of the object.
+    /// Where the searches of a pattern's `regexes` begin, one per regexp.
+    /// `hit` is where an atom every match holds was first found, or `None`
+    /// for a pattern with no such atom, searched from the start of the
+    /// object. Made once for a pattern, so that the byte before each begin
+    /// is read once however many times the pattern is followed.
+    pub(crate) fn begins(
+        regexes: &StreamRegexes,
+        src: &dyn ByteSource,
+        hit: Option<usize>,
+    ) -> Vec<Begin> {
+        regexes
+            .iter()
+            .map(|(sr, _)| {
+                // No match starts before its atom less how far back from it
+                // a match can start, less the few bytes by which the sweep
+                // reports atoms out of order.
+                let first = match (hit, sr.reach()) {
+                    (Some(hit), Some(reach)) => hit.saturating_sub(reach.saturating_add(ATOM_SKEW)),
+                    _ => 0,
+                };
+                Begin::at(src, first)
+            })
+            .collect()
+    }
+
+    /// The tap of a pattern's `regexes`, which may use `steps` steps, over an
+    /// object of `len` bytes, beginning at `begins`.
     pub(crate) fn new(
         regexes: &'r StreamRegexes,
         fullword: bool,
         steps: usize,
-        src: &dyn ByteSource,
-        hit: Option<usize>,
+        len: usize,
+        begins: &[Begin],
     ) -> Option<Self> {
         let mut runs = Vec::new();
-        for (sr, wide) in regexes {
-            // No match starts before its atom less the longest a match is,
-            // less the few bytes by which the sweep reports atoms out of order.
-            let first = match (hit, sr.max_len()) {
-                (Some(hit), Some(longest)) => hit.saturating_sub(longest.saturating_add(ATOM_SKEW)),
-                _ => 0,
-            };
-            runs.push((Enumerator::new(sr, src, first).ok()?, *wide));
+        for ((sr, wide), begin) in regexes.iter().zip(begins) {
+            runs.push((Enumerator::new(sr, len, *begin).ok()?, *wide));
         }
         Some(RegexTap {
             runs,
@@ -542,6 +587,25 @@ impl<'r> RegexTap<'r> {
             out: Collector::new(steps),
             gave_up: false,
         })
+    }
+
+    /// Whether a tap of `regexes` made at an atom follows the object from its
+    /// start: some regexp has no longest match, and no literal known to lie
+    /// near the start of its matches.
+    pub(crate) fn from_start(regexes: &StreamRegexes) -> bool {
+        regexes.iter().any(|(sr, _)| sr.reach().is_none())
+    }
+
+    /// Whether the searches of `regexes` all skip to the next occurrence of
+    /// the literals their matches begin with.
+    pub(crate) fn skips(regexes: &StreamRegexes) -> bool {
+        regexes.iter().all(|(sr, _)| sr.skips())
+    }
+
+    /// The first byte of the object the searches still have to be given, unless
+    /// no more matches can come.
+    pub(crate) fn next_at(&self) -> Option<usize> {
+        self.runs.iter().filter_map(|(en, _)| en.next_at()).min()
     }
 
     /// Whether the matches found so far are not the pattern's: it gave up,
@@ -588,8 +652,38 @@ impl<'r> RegexTap<'r> {
 
     /// The matches, unless the tap is spoiled.
     pub(crate) fn found(self) -> Option<Found> {
-        (!self.spoiled()).then(|| sorted(self.out.out, true))
+        (!self.spoiled()).then(|| sorted(self.out.out, true, false))
     }
+}
+
+/// The matches of a regexp or hex pattern in `data`, held in memory, found as
+/// the read of an object not held finds them: its searches skip to the
+/// literals its matches begin with, and begin where its first atom was found
+/// (`hit`) less how far back from an atom a match can start. A search of the
+/// whole object, one after another, does neither, and runs the forward DFA
+/// again over each match to count what it is charged.
+///
+/// `None` where the searches do not skip, or the tap is spoiled (a limit, too
+/// many matches, a construct the DFAs cannot follow): the pattern is then
+/// searched as it always was.
+pub(crate) fn find_all_held(
+    regexes: &StreamRegexes,
+    fullword: bool,
+    steps: usize,
+    data: &[u8],
+    hit: Option<usize>,
+) -> Option<Found> {
+    if !RegexTap::skips(regexes) {
+        return None;
+    }
+    let src: &dyn ByteSource = &data;
+    let begins = RegexTap::begins(regexes, src, hit);
+    let mut tap = RegexTap::new(regexes, fullword, steps, data.len(), &begins)?;
+    if let Some(from) = tap.next_at() {
+        tap.feed(src, from, &data[from.min(data.len())..]);
+    }
+    tap.finish(src);
+    tap.found()
 }
 
 /// A margin on where the searches of a regexp pattern begin. The sweep
@@ -674,8 +768,21 @@ impl PatternMatcher {
             Some(data) => self.search(data, 0..data.len(), 0, stream, &mut out),
             None => complete = self.search_source(src, stream, materialize, &mut out),
         }
+        let regexp = self.regex_fullword().is_some();
+        let regex_cut = if !regexp || out.full {
+            None
+        } else if out.spent {
+            Some(RegexCut::Steps)
+        } else if !complete && src.len() > materialize {
+            Some(RegexCut::Whole)
+        } else {
+            None
+        };
         let complete = complete && !out.full && !out.spent;
-        sorted(out.out, complete)
+        Found {
+            regex_cut,
+            ..sorted(out.out, complete, out.full)
+        }
     }
 
     /// The matches starting at a position in `keep` of `data`, reported at
@@ -862,13 +969,19 @@ impl PatternMatcher {
         let len = src.len();
         match self {
             PatternMatcher::Literal { .. } | PatternMatcher::Base64 { .. } => {
-                // Chunks, each read with the bytes its matches need around them.
-                // Anchored at an offset, the one chunk from there.
+                // Chunks, each read with the bytes its matches need around them,
+                // in one pass over the object. Anchored at an offset, the one
+                // chunk from there.
                 let (before, after) = self.reach();
-                let (mut base, stop) = match out.only {
-                    Some(at) => (at.min(len), at.saturating_add(1).min(len)),
-                    None => (0, len),
+                let Some(at) = out.only else {
+                    let mut search = |w: Window<'_>| {
+                        let keep = w.base - w.from..w.end - w.from;
+                        self.search(w.bytes, keep, w.from, stream, out);
+                        !out.full
+                    };
+                    return windows(src, 0..len, CHUNK, (before, after), &mut search);
                 };
+                let (mut base, stop) = (at.min(len), at.saturating_add(1).min(len));
                 while base < stop && !out.full {
                     let end = (base + CHUNK).min(stop);
                     let from = base.saturating_sub(before);
@@ -943,11 +1056,14 @@ impl PatternMatcher {
 /// that start at every offset (`/[a-z]{40,}/` over a long run of letters) reads
 /// the run once per match. What the searches read is charged to `out`, and
 /// the sweep stops when that is more than it has room for. A search reads
-/// forward to where its match ends and the lookahead after it, and back over
-/// the match to find where it starts. `meta::Regex` does not say how far a
-/// search reads, so the forward read is counted by the lazy DFAs of `stream`'s
-/// `i`th regex, built when the first match is found; where they cannot count,
-/// a search is charged all the object that follows its start.
+/// forward to where its match ends and the lookahead after it, and is charged
+/// the length of its match besides, for the run back that finds where it
+/// starts (which reads no more than the forward read did; a search over a
+/// source is charged the same, wherever it stops that run). `meta::Regex`
+/// does not say how far a search reads, so the forward read is counted by the
+/// lazy DFAs of `stream`'s `i`th regex, built when the first match is found;
+/// where they cannot count, a search is charged all the object that follows
+/// its start.
 fn anchored_matches(
     re: &Regex,
     (stream, i): (RegexSource<'_>, usize),
@@ -1081,6 +1197,13 @@ fn verify_base64(
         match_len *= 2;
     }
 
+    // The match must lie in `data`: in wide mode the data can end after the
+    // last base64 character, before the zero byte that completes it.
+    let match_end = match_start.checked_add(match_len)?;
+    if match_end > data.len() {
+        return None;
+    }
+
     let decode_start = match_start.checked_sub(decode_start_delta)?;
     let mut end = decode_start + decode_len;
     if end > data.len() {
@@ -1116,7 +1239,7 @@ fn verify_base64(
 
     let decoded_pattern = crate::bytes::at(&decoded, padding, pattern.len())?;
     if pattern == decoded_pattern {
-        Some((match_start, match_start + match_len))
+        Some((match_start, match_end))
     } else {
         None
     }
@@ -1341,6 +1464,45 @@ mod tests {
         out.out
     }
 
+    /// Windowed patterns over an object not held are searched in one pass
+    /// over it, with the matches the same as in memory, across the seams of
+    /// its chunks too.
+    #[test]
+    fn windowed_patterns_over_an_object_not_held_are_searched_in_one_pass() {
+        use crate::byte_source::spied::Spy;
+        let needle = |b: &[u8]| Needle {
+            bytes: b.to_vec(),
+            nocase: false,
+            wide: false,
+        };
+        let literal = |b: &[u8]| PatternDef::Literal {
+            needles: vec![needle(b)],
+            xor: None,
+            fullword: false,
+        };
+        let defs = [literal(b"needle"), literal(b"hay")];
+        let mut data = vec![b'.'; 3 * CHUNK + 100];
+        for at in [5, CHUNK - 3, 2 * CHUNK - 1, 3 * CHUNK + 50] {
+            data[at..at + 6].copy_from_slice(b"needle");
+        }
+        data[CHUNK + 10..CHUNK + 13].copy_from_slice(b"hay");
+        let matchers: Vec<_> = defs.iter().map(|d| d.compile().unwrap()).collect();
+        let pats: Vec<&PatternMatcher> = matchers.iter().collect();
+        let spy = Spy::new(&data);
+        let got = find_all_windowed(&pats, &spy);
+        for (def, got) in defs.iter().zip(&got) {
+            assert!(got.complete);
+            assert_eq!(got.matches, found(def, &data));
+        }
+        assert_eq!(got[0].matches.len(), 4);
+        assert_eq!(spy.reads(), (0, 1));
+        // A pattern searched alone is searched the same way.
+        let spy = Spy::new(&data);
+        let alone = matchers[0].find_all(&spy, &|| None, 0, usize::MAX, None);
+        assert_eq!(alone.matches, found(&defs[0], &data));
+        assert_eq!(spy.reads(), (0, 1));
+    }
+
     /// The rules of a database are not trusted: an alphabet that is not 64
     /// distinct characters is an error, not a panic.
     #[test]
@@ -1393,15 +1555,45 @@ mod tests {
         let rules =
             crate::yara::compile(r#"rule x { strings: $a = "secret" xor(1-255) condition: $a }"#)
                 .unwrap();
-        let data = vec![0u8; 16 << 20];
-        let start = std::time::Instant::now();
+        let data = vec![0u8; 1 << 20];
+        NEEDLES_TRIED.with(|c| c.set(0));
         let results = crate::yara::Scanner::new(&rules).scan(&data).unwrap();
-        let took = start.elapsed();
         assert_eq!(results.matching_rules().len(), 0);
+        let tried = NEEDLES_TRIED.with(|c| c.get());
+        // One for each position, the key its first byte allows.
+        assert!(tried > 0, "the count reaches the matcher");
         assert!(
-            took < std::time::Duration::from_secs(2),
-            "16 MiB took {took:?}"
+            tried <= data.len() as u64,
+            "{tried} tries for {} bytes",
+            data.len()
         );
+    }
+
+    /// A stored pattern whose needle is shorter than the match it decodes has
+    /// no match that ends past the data: with the zero byte of the last
+    /// character of a wide match missing, it ended one byte past it, and
+    /// `PatternMatch::data` panics on such a match. The needle of the patterns
+    /// exav compiles is as long as the match, so only a stored one can be so.
+    #[test]
+    fn a_stored_base64wide_pattern_has_no_match_past_the_data() {
+        let def = PatternDef::Base64 {
+            entries: vec![Base64SubDef {
+                searched: b"Z\0m\0".to_vec(),
+                pattern: b"foobar".to_vec(),
+                padding: 0,
+                wide: true,
+                alphabet: None,
+            }],
+        };
+        let whole = b"Z\0m\09\0v\0Y\0m\0F\0y\0";
+        let found_in_whole = found(&def, whole);
+        assert_eq!(found_in_whole.len(), 1);
+        assert_eq!(
+            found_in_whole[0].offset + found_in_whole[0].len,
+            whole.len()
+        );
+        // The data ends before the zero byte of the last character.
+        assert!(found(&def, &whole[..whole.len() - 1]).is_empty());
     }
 
     /// A stored pattern with nothing to decode to has no match to report: it

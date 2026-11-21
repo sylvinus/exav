@@ -2,7 +2,7 @@
 //! fill and not from a PPTX written and read back.
 
 use exav_render::slides::{Error, Format, Limits, convert, text};
-use std::io::Read;
+use exav_unpack::package::Package;
 
 fn fixture(dir: &str, name: &str) -> Vec<u8> {
     let p = format!(
@@ -144,6 +144,121 @@ fn a_hidden_slide_is_read_and_says_it_is_hidden() {
 }
 
 #[test]
+fn the_speaker_notes_of_a_flat_presentation_follow_their_slide() {
+    let notes = r#"<presentation:notes><draw:page-thumbnail/><draw:frame presentation:class="notes" svg:x="0cm" svg:y="0cm" svg:width="8cm" svg:height="3cm"><draw:text-box><text:p>Say hello</text:p><text:p>then <text:span>pause</text:span><text:s/>here</text:p></draw:text-box></draw:frame></presentation:notes>"#;
+    let pages = format!(
+        "<draw:page>{}{notes}</draw:page><draw:page>{}</draw:page>",
+        rect("<text:p>first</text:p>"),
+        rect("<text:p>second</text:p>")
+    );
+    let t = of(&fodp(&pages));
+    assert_eq!(t.text, "first\nSay hello\nthen pause here\nsecond\n");
+    let labels: Vec<_> = t.sections.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(labels, ["slide 1", "notes of slide 1", "slide 2"]);
+}
+
+/// A record of the PowerPoint stream: version and instance, type, body.
+fn ppt_rec(ver: u16, inst: u16, typ: u16, body: &[u8]) -> Vec<u8> {
+    let mut v = (inst << 4 | ver).to_le_bytes().to_vec();
+    v.extend(typ.to_le_bytes());
+    v.extend((body.len() as u32).to_le_bytes());
+    v.extend(body);
+    v
+}
+
+fn ppt_container(inst: u16, typ: u16, kids: &[Vec<u8>]) -> Vec<u8> {
+    ppt_rec(0xF, inst, typ, &kids.concat())
+}
+
+/// A drawing whose one shape holds `text`.
+fn ppt_drawing(text: &str) -> Vec<u8> {
+    let sp = |kids: &[Vec<u8>]| ppt_container(0, 0xF004, kids);
+    let group = sp(&[ppt_rec(2, 0, 0xF00A, &[0; 8])]);
+    let anchor = [0i16, 0, 100, 100]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
+    let chars: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let shape = sp(&[
+        ppt_rec(2, 202, 0xF00A, &[0; 8]),
+        ppt_rec(0, 0, 0xF010, &anchor),
+        ppt_container(
+            0,
+            0xF00D,
+            &[
+                ppt_rec(0, 0, 0x0F9F, &1u32.to_le_bytes()),
+                ppt_rec(0, 0, 0x0FA0, &chars),
+            ],
+        ),
+    ]);
+    ppt_container(
+        0,
+        0x040C,
+        &[ppt_container(
+            0,
+            0xF002,
+            &[ppt_container(0, 0xF003, &[group, shape])],
+        )],
+    )
+}
+
+/// A PowerPoint 97 file of one slide with `body`, and notes with `notes`
+/// when there are some.
+fn ppt(body: &str, notes: Option<&str>) -> Vec<u8> {
+    let persist_atom = |pid: u32, id: u32| {
+        let mut b = vec![];
+        for x in [pid, 0, 0, id, 0] {
+            b.extend(x.to_le_bytes());
+        }
+        ppt_rec(0, 0, 0x03F3, &b)
+    };
+    let mut lists = vec![ppt_container(0, 0x0FF0, &[persist_atom(2, 256)])];
+    if notes.is_some() {
+        lists.push(ppt_container(2, 0x0FF0, &[persist_atom(3, 257)]));
+    }
+    let mut kids = vec![ppt_rec(1, 0, 0x03E9, &[0; 40])];
+    kids.extend(lists);
+    let doc = ppt_container(0, 0x03E8, &kids);
+    // A SlideAtom: geometry, placeholders, master, notes, flags.
+    let mut atom = vec![0u8; 24];
+    atom[16..20].copy_from_slice(&(if notes.is_some() { 257u32 } else { 0 }).to_le_bytes());
+    let slide = ppt_container(
+        0,
+        0x03EE,
+        &[ppt_rec(2, 0, 0x03EF, &atom), ppt_drawing(body)],
+    );
+    let mut stream = doc;
+    let slide_at = stream.len();
+    stream.extend(&slide);
+    let mut at = vec![0, slide_at as u32];
+    if let Some(n) = notes {
+        at.push(stream.len() as u32);
+        stream.extend(ppt_container(
+            0,
+            0x03F0,
+            &[ppt_rec(1, 0, 0x03F1, &[0; 8]), ppt_drawing(n)],
+        ));
+    }
+    // One run of identifiers from 1: the document, the slide, the notes.
+    let mut dir = (((at.len() as u32) << 20) | 1).to_le_bytes().to_vec();
+    for off in &at {
+        dir.extend(off.to_le_bytes());
+    }
+    stream.extend(ppt_rec(0, 0, 0x1772, &dir));
+    exav_render::formats::office::test_util::build_cfb(&[("PowerPoint Document", &stream)])
+}
+
+#[test]
+fn the_speaker_notes_of_a_ppt_follow_their_slide() {
+    let t = |b: Vec<u8>| text(&b, Format::Ppt, &Limits::default(), 1 << 20).unwrap();
+    let with = t(ppt("slide words", Some("remember the demo")));
+    assert_eq!(with.text, "slide words\nremember the demo\n");
+    let labels: Vec<_> = with.sections.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(labels, ["slide 1", "notes of slide 1"]);
+    assert_eq!(t(ppt("slide words", None)).text, "slide words\n");
+}
+
+#[test]
 fn text_a_master_draws_on_every_slide_is_read_apart_from_the_placeholders() {
     let doc = format!(
         r#"<office:document {NS} office:mimetype="application/vnd.oasis.opendocument.presentation"><office:master-styles><style:master-page style:name="M" style:display-name="Corporate">{}{}</style:master-page></office:master-styles><office:body><office:presentation><draw:page draw:master-page-name="M">{}</draw:page></office:presentation></office:body></office:document>"#,
@@ -204,10 +319,10 @@ fn it_refuses_what_the_converter_refuses() {
 
 /// The words of the PPTX the converter writes for a fixture, in order.
 fn pptx_words(pptx: &[u8]) -> Vec<String> {
-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(pptx)).unwrap();
+    let mut z = Package::from_bytes(pptx).unwrap();
     let mut names: Vec<String> = z
-        .file_names()
-        .filter_map(|n| n.ok().map(|n| n.to_string()))
+        .names(usize::MAX)
+        .into_iter()
         .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
         .collect();
     names.sort_by_key(|n| {
@@ -218,8 +333,7 @@ fn pptx_words(pptx: &[u8]) -> Vec<String> {
     });
     let mut out = vec![];
     for n in names {
-        let mut xml = String::new();
-        z.by_name(&n).unwrap().read_to_string(&mut xml).unwrap();
+        let xml = String::from_utf8(z.read(&n, u64::MAX).unwrap().unwrap()).unwrap();
         let mut rest = xml.as_str();
         while let Some(i) = rest.find("<a:t>") {
             let from = i + 5;

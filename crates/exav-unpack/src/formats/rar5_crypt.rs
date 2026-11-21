@@ -6,14 +6,10 @@
 //! key that tweaks the member's checksum, and the password check, the last
 //! folded to 8 bytes by XOR.
 
-use std::sync::atomic::AtomicU64;
+use crate::kdf::Kdf;
 
-use aes::cipher::{BlockModeDecrypt, KeyIvInit};
-use hmac::{Hmac, KeyInit, Mac};
+use crate::hmac::{Hmac, ct_eq, pbkdf2_block};
 use sha2::{Digest, Sha256};
-
-type HmacSha256 = Hmac<Sha256>;
-type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
 /// The largest KDF count RAR writes: 2^24 iterations. A larger one costs more
 /// than any archive is worth and is refused.
@@ -83,7 +79,7 @@ impl CryptRecord {
         if Sha256::digest(&c[..8])[..4] != c[8..] {
             return true;
         }
-        c[..8] == keys.check
+        ct_eq(&c[..8], &keys.check)
     }
 }
 
@@ -92,31 +88,18 @@ pub(crate) fn derive(password: &[u8], salt: &[u8; 16], kdf_count: u8) -> Option<
     if kdf_count > MAX_KDF_COUNT {
         return None;
     }
-    let mac = HmacSha256::new_from_slice(password).ok()?;
+    let mac = Hmac::<Sha256>::new(password);
     let rounds = 1u32 << kdf_count;
-    let mut m = mac.clone();
-    m.update(salt);
-    m.update(&1u32.to_be_bytes());
-    let mut u: [u8; 32] = m.finalize().into_bytes().into();
-    let mut f = u;
     let mut got = [[0u8; 32]; 3];
-    for i in 1..=rounds + 32 {
-        if i > 1 {
-            let mut m = mac.clone();
-            m.update(&u);
-            u = m.finalize().into_bytes().into();
-            for (a, b) in f.iter_mut().zip(u) {
-                *a ^= b;
-            }
-        }
+    pbkdf2_block(&mac, salt, 1, rounds + 32, |i, t| {
         if i == rounds {
-            got[0] = f;
+            got[0].copy_from_slice(t);
         } else if i == rounds + 16 {
-            got[1] = f;
+            got[1].copy_from_slice(t);
         } else if i == rounds + 32 {
-            got[2] = f;
+            got[2].copy_from_slice(t);
         }
-    }
+    });
     let mut check = [0u8; 8];
     for (i, b) in got[2].iter().enumerate() {
         check[i % 8] ^= b;
@@ -132,33 +115,17 @@ pub(crate) fn derive(password: &[u8], salt: &[u8; 16], kdf_count: u8) -> Option<
 /// then those tried on an encrypted ZIP. `cache` keeps what each salt derived, since
 /// every member of an archive usually shares one and each derivation costs
 /// tens of thousands of HMACs.
+///
+/// `kdf` counts the iterations derived so far in the scan, however many
+/// archives it opens (every member may carry a salt of its own, every password
+/// is tried over each, and an archive may hold another), `cache` only the ones
+/// of this archive. A derivation past `--max-kdf-rounds` is not made, and the
+/// member is reported as encrypted, with a reason that names the flag.
 pub(crate) fn find_keys(
     record: &CryptRecord,
     passwords: &[String],
     cache: &mut Vec<([u8; 16], u8, Vec<u8>, Keys)>,
-    spent: &AtomicU64,
-) -> Option<Keys> {
-    find_keys_within(record, passwords, cache, spent, MAX_KDF_ROUNDS)
-}
-
-/// The PBKDF2 iterations all the derivations of one scan may add up to, however
-/// many archives it opens: every member may carry a salt of its own, every
-/// password is tried over each, and an archive may hold another. About 0.7 s of
-/// HMACs: 128 derivations at the count RAR writes (15), or one at 22. A
-/// header asking for 2^24 took 2.6 s a scan, and a member with a larger count
-/// than this is reported as encrypted, like one no password opens.
-const MAX_KDF_ROUNDS: u64 = crate::kdf::PBKDF2_MAX_ROUNDS;
-
-use crate::kdf::charge;
-
-/// `spent` counts the iterations derived so far in the scan, `cache` only the
-/// ones of this archive.
-fn find_keys_within(
-    record: &CryptRecord,
-    passwords: &[String],
-    cache: &mut Vec<([u8; 16], u8, Vec<u8>, Keys)>,
-    spent: &AtomicU64,
-    max_rounds: u64,
+    kdf: &Kdf,
 ) -> Option<Keys> {
     let candidates = passwords
         .iter()
@@ -175,7 +142,7 @@ fn find_keys_within(
             Some(k) => k,
             None => {
                 let rounds = rounds_of(record.kdf_count);
-                if !charge(spent, rounds, max_rounds) {
+                if !kdf.charge_pbkdf2(rounds) {
                     return None;
                 }
                 let k = derive(pw, &record.salt, record.kdf_count)?;
@@ -192,28 +159,12 @@ fn find_keys_within(
     None
 }
 
-/// Decrypt `data` in place under `key` and `iv`, the tail short of a block
-/// dropped.
-pub(crate) fn decrypt(key: &[u8; 32], iv: &[u8; 16], data: &mut Vec<u8>) {
-    use aes::cipher::block_padding::NoPadding;
-    data.truncate(data.len() - data.len() % 16);
-    let ok = Aes256CbcDec::new_from_slices(key, iv)
-        .map(|c| c.decrypt_padded::<NoPadding>(data).is_ok())
-        .unwrap_or(false);
-    if !ok {
-        data.clear();
-    }
-}
-
 /// A CRC-32 as a member under a tweaked checksum stores it: HMAC-SHA256 of its
 /// bytes under the hash key, folded to 32 bits.
 pub(crate) fn tweak_crc(hash_key: &[u8; 32], crc: u32) -> u32 {
-    let Ok(mut m) = HmacSha256::new_from_slice(hash_key) else {
-        return crc;
-    };
+    let mut m = Hmac::<Sha256>::new(hash_key);
     m.update(&crc.to_le_bytes());
     m.finalize()
-        .into_bytes()
         .iter()
         .enumerate()
         .fold(0u32, |r, (i, &b)| r ^ (u32::from(b) << ((i & 3) * 8)))
@@ -245,19 +196,13 @@ mod tests {
     #[test]
     fn archives_of_one_scan_share_the_derivation_bound() {
         let passwords: Vec<String> = (0..50).map(|i| format!("password {i}")).collect();
-        let spent = AtomicU64::new(0);
+        let kdf = Kdf::new(1 << 13);
         // 2^10 iterations a derivation, 2^13 allowed in all: eight of them,
         // however many archives they are spread over.
         let mut derived = 0;
         for archive in 0..10 {
             let mut cache = Vec::new();
-            let _ = find_keys_within(
-                &record(archive, 10),
-                &passwords,
-                &mut cache,
-                &spent,
-                1 << 13,
-            );
+            let _ = find_keys(&record(archive, 10), &passwords, &mut cache, &kdf);
             derived += cache.len();
         }
         assert_eq!(derived, 8);
@@ -269,14 +214,33 @@ mod tests {
     fn a_count_whose_derivation_exceeds_the_scan_bound_is_not_derived() {
         let passwords = vec!["secret".to_string()];
         let mut cache = Vec::new();
-        let spent = AtomicU64::new(0);
-        let start = std::time::Instant::now();
-        assert!(find_keys(&record(1, 24), &passwords, &mut cache, &spent).is_none());
+        let kdf = Kdf::default();
+        assert!(find_keys(&record(1, 24), &passwords, &mut cache, &kdf).is_none());
         assert!(cache.is_empty());
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(kdf.spent(), 0);
         // Counts RAR writes by default are still derived.
-        let _ = find_keys(&record(1, 15), &passwords, &mut cache, &spent);
+        let _ = find_keys(&record(1, 15), &passwords, &mut cache, &kdf);
         assert!(!cache.is_empty());
+    }
+
+    /// The bound is a setting: a list of passwords longer than it allows is
+    /// cut short, and tried in full under a larger one (2^10 iterations a
+    /// derivation here; 128 of the 2^15 RAR writes under the default bound).
+    #[test]
+    fn a_longer_password_list_is_tried_under_a_larger_bound() {
+        let passwords: Vec<String> = (0..20).map(|i| format!("password {i}")).collect();
+        let tried = |max: u64| {
+            let mut cache = Vec::new();
+            let _ = find_keys(&record(1, 10), &passwords, &mut cache, &Kdf::new(max));
+            cache.len()
+        };
+        assert_eq!(tried(8 << 10), 8);
+        assert_eq!(tried(16 << 10), 16);
+        // The built-in candidates follow the caller's.
+        assert_eq!(
+            tried(u64::MAX),
+            passwords.len() + super::super::DEFAULT_ARCHIVE_PASSWORDS.len()
+        );
     }
 
     /// Salts of a member each, and a password list: the derivations stop at
@@ -285,13 +249,10 @@ mod tests {
     fn key_derivations_over_many_salts_stop_at_the_total() {
         let passwords: Vec<String> = (0..50).map(|i| format!("password {i}")).collect();
         let mut cache = Vec::new();
-        let spent = AtomicU64::new(0);
+        let kdf = Kdf::new(1 << 13);
         // 2^10 iterations a derivation, 2^13 allowed in all: eight of them.
         for salt in 0..40 {
-            assert!(
-                find_keys_within(&record(salt, 10), &passwords, &mut cache, &spent, 1 << 13)
-                    .is_none()
-            );
+            assert!(find_keys(&record(salt, 10), &passwords, &mut cache, &kdf).is_none());
         }
         assert_eq!(cache.len(), 8);
     }

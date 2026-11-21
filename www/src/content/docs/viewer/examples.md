@@ -142,6 +142,7 @@ that states each licence, the words read there, the SHA-256 of the file, and how
 | `scene-pages.tif` | tiff | 83 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `fax-g4.tif` | tiff-fax | 22 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `fax-g4-3pages.tif` | tiff-fax | 66 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `fax-g3-1d.tif` | tiff-fax | 60 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `scene-24.bmp` | bmp | 56 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `scene-8.bmp` | bmp | 20 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `scene-32.bmp` | bmp | 75 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
@@ -196,6 +197,7 @@ that states each licence, the words read there, the SHA-256 of the file, and how
 | `olympus-c5060wz.orf` | raw-orf | 7.3 MB | Uploader to raw.pixls.us (the site gives no name) | [raw.pixls.us](https://raw.pixls.us/#repo) | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `panasonic-dmc-lx7.rw2` | raw-rw2 | 3.2 MB | Uploader to raw.pixls.us (the site gives no name) | [raw.pixls.us](https://raw.pixls.us/#repo) | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `fujifilm-finepix-s5000.raf` | raw-raf | 6.5 MB | Uploader to raw.pixls.us (the site gives no name) | [raw.pixls.us](https://raw.pixls.us/#repo) | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `minolta-dimage-5.mrw` | raw-mrw | 6.1 MB | Uploader to raw.pixls.us (the site gives no name) | [raw.pixls.us](https://raw.pixls.us/#repo) | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `adobe-dng-canon-5d3.dng` | raw-dng | 2.4 MB | Uploader to raw.pixls.us; EXIF artist Simon Harhues | [raw.pixls.us](https://raw.pixls.us/#repo) | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
 ## CAD
@@ -253,6 +255,7 @@ that states each licence, the words read there, the SHA-256 of the file, and how
 | `petri-dish-holder-base.stl` | stl | 148 KB | Kevin A. Adkins, Kaiyu Li, M. N. Blasko, J. L. Cabrera, B. H. Neal, James et al. | [zenodo.org](https://zenodo.org/records/12193898) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `chickpea-mesh.ply` | ply | 198 KB | William T. Salter, Arjina Shrestha, Margaret M. Barbour | [zenodo.org](https://zenodo.org/records/4018242) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `ruthwell-lamb-of-god.ply` | ply | 873 KB | Gurpreet Singh | [zenodo.org](https://zenodo.org/records/3348342) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `chickpea-pointcloud-ascii.ply` | ply | 3.3 MB | William T. Salter, Arjina Shrestha, Margaret M. Barbour | [zenodo.org](https://zenodo.org/records/4018242) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 ## Audio and video
 
@@ -298,9 +301,6 @@ that states each licence, the words read there, the SHA-256 of the file, and how
 
 | File | Format | Size | Author | Source | Licence |
 | --- | --- | ---: | --- | --- | --- |
-| `fax-g3-1d.tif` | tiff-fax | 60 KB | exav project | made for the demo | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `minolta-dimage-5.mrw` | raw-mrw | 6.1 MB | Uploader to raw.pixls.us (the site gives no name) | [raw.pixls.us](https://raw.pixls.us/#repo) | [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| `chickpea-pointcloud-ascii.ply` | ply | 3.3 MB | William T. Salter, Arjina Shrestha, Margaret M. Barbour | [zenodo.org](https://zenodo.org/records/4018242) | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `tika-pages09-layout.pages` | pages | 65 KB | Michael McCandless (Apache Tika) | [github.com](https://github.com/apache/tika/blob/f58e44c022a9952252f3e094dcc40abd931f7ecd/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-apple-module/src/test/resources/test-documents/testPagesLayout.pages) | [Apache-2.0](https://spdx.org/licenses/Apache-2.0.html) |
 
 ## Attributions

@@ -541,9 +541,9 @@ mod tests {
         step.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
         let f = StepFile::parse(step.as_bytes()).unwrap();
         let mut r = Reader::new(&f, 1_000_000);
-        let start = std::time::Instant::now();
         let _ = r.profile(levels + 1, 0);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Walked in full these are 2^30 visits; the budget ends the walk.
+        assert_eq!(r.visits, 0, "the walk was not cut by the visit budget");
     }
 
     #[test]

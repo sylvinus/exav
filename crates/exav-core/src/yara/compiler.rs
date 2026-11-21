@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use yara_x_parser::ast::AST;
+use yara_x_parser::ast::Error as AstError;
 use yara_x_parser::ast::{
     Expr, Ident, Item, MatchAnchor, MetaValue, NAryExpr, Pattern, PatternModifier, PatternSet,
     Quantifier, Range, RuleFlags,
@@ -148,9 +149,9 @@ impl Compiler {
     /// the first parse error or unsupported construct.
     pub fn add_source(&mut self, src: &str) -> Result<&mut Self> {
         check_paren_depth(src)?;
-        let ast = AST::from(src);
+        let ast = parse(src);
         if let Some(err) = ast.errors().first() {
-            return Err(Error::new(format!("parse error: {err:?}")));
+            return Err(parse_error(src, err));
         }
 
         for item in ast.items() {
@@ -195,9 +196,9 @@ impl Compiler {
             rejected.push((String::new(), e));
             return rejected;
         }
-        let ast = AST::from(src);
+        let ast = parse(src);
         if let Some(err) = ast.errors().first() {
-            rejected.push((String::new(), Error::new(format!("parse error: {err:?}"))));
+            rejected.push((String::new(), parse_error(src, err)));
             return rejected;
         }
 
@@ -254,6 +255,7 @@ impl Compiler {
             uses_entrypoint: self.uses_entrypoint,
             gate,
             feed_plan: OnceLock::new(),
+            whole_use: OnceLock::new(),
         }
     }
 
@@ -935,6 +937,16 @@ impl RuleCtx<'_> {
             Some(obj) => {
                 let module = match self.resolve_module_expr(obj)? {
                     Resolved::Module(kind) => kind,
+                    r @ (Resolved::Access(..) | Resolved::VarAccess(..)) if name == "len" => {
+                        if !fc.args.is_empty() {
+                            return Err(Error::new("`len()` takes no arguments"));
+                        }
+                        let (node, cond) = self.typed_access(r)?;
+                        if node.iterable().is_none() {
+                            return Err(Error::new("`len()` applies to an array or a map"));
+                        }
+                        return Ok(Cond::Len(Box::new(cond)));
+                    }
                     _ => {
                         return Err(Error::unsupported(format!(
                             "method call `{name}()` on a non-module value"
@@ -949,6 +961,27 @@ impl RuleCtx<'_> {
                 let func = modules::resolve_func(module, name, &args)?;
                 Ok(Cond::ModCall(func, args))
             }
+        }
+    }
+
+    /// A resolved module or variable chain as its condition and the schema
+    /// node it ends on.
+    fn typed_access(&self, r: Resolved) -> Result<(SchemaNode, Cond)> {
+        match r {
+            Resolved::Access(kind, path) => {
+                let node = module_terminal_node(kind, &path)?;
+                let cond = self.resolved_to_cond(Resolved::Access(kind, path))?;
+                Ok((node, cond))
+            }
+            Resolved::VarAccess(slot, node, path) => {
+                let cond = if path.is_empty() {
+                    Cond::Var(slot)
+                } else {
+                    Cond::VarAccess(slot, path)
+                };
+                Ok((node, cond))
+            }
+            _ => Err(Error::new("expected a module field or a bound variable")),
         }
     }
 
@@ -1273,17 +1306,8 @@ impl RuleCtx<'_> {
             match self.resolve_module_expr(e)? {
                 Resolved::Value(c) => return Ok((c, VarKind::Scalar)),
                 Resolved::VarValue(slot) => return Ok((Cond::Var(slot), VarKind::Scalar)),
-                Resolved::Access(kind, path) => {
-                    let node = module_terminal_node(kind, &path)?;
-                    let cond = self.resolved_to_cond(Resolved::Access(kind, path))?;
-                    return Ok((cond, node_var_kind(node)));
-                }
-                Resolved::VarAccess(slot, node, path) => {
-                    let cond = if path.is_empty() {
-                        Cond::Var(slot)
-                    } else {
-                        Cond::VarAccess(slot, path)
-                    };
+                r @ (Resolved::Access(..) | Resolved::VarAccess(..)) => {
+                    let (node, cond) = self.typed_access(r)?;
                     return Ok((cond, node_var_kind(node)));
                 }
                 Resolved::Module(kind) => {
@@ -1319,19 +1343,7 @@ impl RuleCtx<'_> {
             I::Expr(e) => {
                 // Must be a module array/map value.
                 let (node, cond) = match self.resolve_module_expr(e)? {
-                    Resolved::Access(kind, path) => {
-                        let node = module_terminal_node(kind, &path)?;
-                        let cond = self.resolved_to_cond(Resolved::Access(kind, path))?;
-                        (node, cond)
-                    }
-                    Resolved::VarAccess(slot, node, path) => {
-                        let cond = if path.is_empty() {
-                            Cond::Var(slot)
-                        } else {
-                            Cond::VarAccess(slot, path)
-                        };
-                        (node, cond)
-                    }
+                    r @ (Resolved::Access(..) | Resolved::VarAccess(..)) => self.typed_access(r)?,
                     _ => {
                         return Err(Error::new(
                             "expression is not iterable (expected an array or map)",
@@ -1424,21 +1436,21 @@ fn const_to_cond(v: crate::yara::ir::Value) -> Cond {
     }
 }
 
-/// Maps an integer file-read function name to its [`IntKind`], or `None` for
-/// non-integer reads (e.g. `float32`, which is not implemented). Single-byte
-/// `_be` variants are equivalent to their little-endian forms.
-/// Deepest parenthesis nesting a rule source may have. The parser tries each
-/// `(` twice, as a boolean group and as an arithmetic one, and does not keep
-/// what the first try parsed, so a rule with an error inside `d` open
-/// parentheses costs about 2^d steps (a 3.5 KB rule with 15 took 5.6 s, and
-/// one of 3 KB with 12 took 0.3 s, which is 6 s under a sanitizer).
+/// Deepest parenthesis nesting a rule source may have. Before 1.25 the parser
+/// tried each `(` twice, as a boolean group and as an arithmetic one, and did
+/// not keep what the first try parsed, so a rule with an error inside `d` open
+/// parentheses cost about 2^d steps (a 3.5 KB rule with 15 took 5.6 s, and
+/// one of 3 KB with 12 took 0.3 s, which is 6 s under a sanitizer). 1.25
+/// refuses the first in 0.06 s; the bound stays for the earlier versions.
 const MAX_PAREN_DEPTH: usize = 10;
 
-/// Most operators (characters and keywords) one expression of a condition may
-/// chain, between `and`, `or`, a comma or a parenthesis. The parser and what
-/// is built from it recurse once per operator of a chain (`1 << 1 << 1 ...`,
-/// `not not not ...`, `a contains b contains c ...`): 20,000 of them, a 40 KB
-/// rule, overflowed a 2 MiB stack and aborted the process.
+/// Most operator characters and keywords (`<<` is two) one expression of a
+/// condition may chain, between `and`, `or`, a comma or a parenthesis. The
+/// parser and what is built from it recurse once per operator of a chain
+/// (`1 << 1 << 1 ...`, `not not not ...`, `a contains b contains c ...`):
+/// 20,000 of them, a 40 KB rule, overflowed a 2 MiB stack and aborted the
+/// process. yara-x-parser 1.25 itself refuses a chain nested 100 deep, but
+/// keeps a chain of `+` or of `*` flat.
 const MAX_OP_CHAIN: usize = 256;
 
 /// Words of a condition that are operators.
@@ -1558,6 +1570,67 @@ fn check_paren_depth(src: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes of source handed to the parser on this thread, for the tests
+    /// that count them.
+    static PARSED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `src` parsed.
+fn parse(src: &str) -> AST<'_> {
+    #[cfg(test)]
+    PARSED.with(|c| c.set(c.get() + src.len()));
+    AST::from(src)
+}
+
+/// A parser error of `src` as `parse error at line L, column C: <message>`,
+/// where the line and column (both from 1) are those of the start of the
+/// error's span. The column counts characters, and a tab counts as one.
+fn parse_error(src: &str, err: &AstError) -> Error {
+    let (message, start) = match err {
+        AstError::SyntaxError { message, span }
+        | AstError::InvalidInteger { message, span }
+        | AstError::InvalidFloat { message, span }
+        | AstError::InvalidEscapeSequence { message, span } => (message.clone(), span.start()),
+        // The message is the offending modifier alone.
+        AstError::InvalidRegexpModifier { message, span } => {
+            (format!("invalid regexp modifier `{message}`"), span.start())
+        }
+        AstError::InvalidUTF8(span) => ("invalid UTF-8".to_string(), span.start()),
+        AstError::UnexpectedEscapeSequence(span) => {
+            ("unexpected escape sequence".to_string(), span.start())
+        }
+    };
+    let before = &src.as_bytes()[..start.min(src.len())];
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    let line_start = before
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |n| n + 1);
+    // A UTF-8 continuation byte is not a character of its own.
+    let column = before[line_start..]
+        .iter()
+        .filter(|&&b| b & 0xC0 != 0x80)
+        .count()
+        + 1;
+    // The message can quote the source, which may hold control characters.
+    let mut text = String::new();
+    for c in message.chars() {
+        if c.is_control() {
+            text.extend(c.escape_default());
+        } else {
+            text.push(c);
+        }
+    }
+    Error::new(format!(
+        "parse error at line {line}, column {column}: {text}"
+    ))
+}
+
+/// Maps an integer file-read function name to its [`IntKind`], or `None` for
+/// non-integer reads (e.g. `float32`, which is not implemented). Single-byte
+/// `_be` variants are equivalent to their little-endian forms.
 fn int_kind(name: &str) -> Option<IntKind> {
     Some(match name {
         "uint8" | "uint8be" => IntKind::U8,
@@ -1576,8 +1649,7 @@ fn int_kind(name: &str) -> Option<IntKind> {
 
 #[cfg(test)]
 mod paren_depth_tests {
-    use super::{Compiler, MAX_OP_CHAIN, MAX_PAREN_DEPTH};
-    use std::time::{Duration, Instant};
+    use super::{Compiler, MAX_OP_CHAIN, MAX_PAREN_DEPTH, PARSED};
 
     fn nested(depth: usize) -> String {
         format!(
@@ -1588,41 +1660,30 @@ mod paren_depth_tests {
     }
 
     /// A 3.5 KB rule with an error inside 15 open parentheses (`yara`, fuzz
-    /// timeout): the parser took 5.6 s to refuse it.
+    /// timeout): the parser took 5.6 s to refuse it. It is refused before the
+    /// parser sees a byte of it.
     #[test]
     fn a_rule_with_an_error_deep_in_parentheses_is_refused_fast() {
         let src = include_str!("../../tests/fixtures/fuzz/yara_nested_parens.yar");
-        let start = Instant::now();
+        PARSED.with(|c| c.set(0));
         let err = Compiler::new().add_source(src).err().expect("refused");
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            start.elapsed()
-        );
+        assert_eq!(PARSED.with(|c| c.get()), 0, "parsed");
         assert!(err.to_string().contains("nested"), "{err}");
-        let start = Instant::now();
         let rejected = Compiler::new().add_source_lenient(src);
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            start.elapsed()
-        );
+        assert_eq!(PARSED.with(|c| c.get()), 0, "parsed, leniently");
         assert_eq!(rejected.len(), 1);
     }
 
     /// A 3 KB rule with an error inside 12 open parentheses (`yara`, fuzz run
     /// of the 2026-10-30 campaign): 0.3 s in a release build, 6 s under the
-    /// sanitizer, so it was close to the fuzzer's timeout.
+    /// sanitizer, so it was close to the fuzzer's timeout. It is refused before
+    /// the parser sees a byte of it.
     #[test]
     fn a_rule_with_an_error_in_twelve_parentheses_is_refused_fast() {
         let src = include_str!("../../tests/fixtures/fuzz/yara_nested_parens_12.yar");
-        let start = Instant::now();
+        PARSED.with(|c| c.set(0));
         let err = Compiler::new().add_source(src).err().expect("refused");
-        assert!(
-            start.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            start.elapsed()
-        );
+        assert_eq!(PARSED.with(|c| c.get()), 0, "parsed");
         assert!(err.to_string().contains("nested"), "{err}");
     }
 
@@ -1677,12 +1738,54 @@ mod paren_depth_tests {
 
     #[test]
     fn a_chain_up_to_the_bound_compiles_and_one_more_is_refused() {
-        let chain = |terms: usize| rule(&format!("{} == 1", vec!["1"; terms].join(" << ")));
-        // A term is an operator and its operand, and the `==` is two characters.
-        let ok = (MAX_OP_CHAIN - 2) / 2 + 1;
-        assert!(compile_small_stack(chain(ok)));
+        // A chain of `+` is one node with many operands in the parser's tree,
+        // so the parser does not nest it and only the bound stops it. A term
+        // after the first is a `+`, and the `==` is two characters.
+        let chain = |terms: usize| rule(&format!("{} == 1", vec!["1"; terms].join(" + ")));
+        let ok = MAX_OP_CHAIN - 1;
+        assert!(compile_small_stack(chain(ok)), "{ok} terms");
         let err = Compiler::new().add_source(&chain(ok + 1)).err().unwrap();
         assert!(err.to_string().contains("chained"), "{err}");
+    }
+
+    /// The deepest chain of each form that `yara-x-parser` 1.25 takes (it
+    /// refuses a chain nested 100 deep), compiled on a 1 MiB stack. All
+    /// are under `MAX_OP_CHAIN`, so they check the compile after the parser,
+    /// which recurses once per level too.
+    #[test]
+    fn the_deepest_chain_the_parser_takes_compiles_on_a_small_stack() {
+        let prefix = |op: &str, n: usize, tail: &str| rule(&format!("{}{tail}", op.repeat(n)));
+        let chain =
+            |op: &str, n: usize, tail: &str| rule(&format!("{}{tail}", vec!["1"; n].join(op)));
+        let mut index = String::from("0");
+        for _ in 0..MAX_PAREN_DEPTH {
+            index = format!("pe.sections[{index}].raw_data_size");
+        }
+        let conditions = [
+            ("not", prefix("not ", 99, "true")),
+            ("defined", prefix("defined ", 99, "true")),
+            ("-", prefix("- ", 99, "1 == 1")),
+            ("~", prefix("~ ", 98, "1 == 1")),
+            ("<<", chain(" << ", 99, " == 1")),
+            ("|", chain(" | ", 99, " == 1")),
+            ("&", chain(" & ", 99, " == 1")),
+            ("^", chain(" ^ ", 99, " == 1")),
+            ("==", chain(" == ", 100, "")),
+            ("- and +", chain(" - 1 + ", 50, " == 1")),
+            (
+                "contains",
+                rule(&format!("\"a\"{}", " contains \"a\"".repeat(99))),
+            ),
+            (
+                "matches",
+                rule(&format!("\"a\" matches /x/{}", " matches /x/".repeat(98))),
+            ),
+            // Brackets are bounded by `MAX_PAREN_DEPTH`, not by the parser.
+            ("[", rule(&format!("{index} == 0"))),
+        ];
+        for (form, src) in conditions {
+            assert!(compile_small_stack(src), "{form}");
+        }
     }
 
     #[test]
@@ -1731,5 +1834,38 @@ mod paren_depth_tests {
             many_esc = "\\(".repeat(40)
         );
         Compiler::new().add_source(&src).expect("compiles");
+    }
+}
+
+#[cfg(test)]
+mod parse_error_tests {
+    use super::Compiler;
+
+    /// The `}` that ends the condition early is the 46th character of line 2
+    /// (the 47th byte, after the two bytes of `é`).
+    #[test]
+    fn a_parse_error_names_its_line_and_column() {
+        let src = "rule a { condition: true }\n\
+                   rule b { strings: $a = \"é\" condition: $a and }\n";
+        let err = Compiler::new().add_source(src).err().expect("refused");
+        assert!(
+            err.to_string()
+                .starts_with("parse error at line 2, column 46: "),
+            "{err}"
+        );
+        let rejected = Compiler::new().add_source_lenient(src);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].1.to_string(), err.to_string());
+    }
+
+    #[test]
+    fn control_characters_in_a_parse_error_are_escaped() {
+        let src = "rule a { condition: true \u{1b}[31m }";
+        let err = Compiler::new().add_source(src).err().expect("refused");
+        assert!(
+            err.to_string().starts_with("parse error at line 1"),
+            "{err}"
+        );
+        assert!(!err.to_string().chars().any(char::is_control), "{err:?}");
     }
 }

@@ -47,8 +47,77 @@ async function locate(frame: Locator, test: Test) {
   return { x, y, cx: x + box.width / 2, cy: y + box.height / 2, width: box.width, height: box.height };
 }
 
-/** Two fingers on either side of (cx, cy), spreading from `from` to `to` px apart. */
+/**
+ * Two fingers on either side of (cx, cy), spreading from `from` to `to` px
+ * apart. Chromium's are real, sent through the DevTools protocol; the other
+ * engines have no way to send two fingers, so the same sequence is dispatched
+ * from the page as the events a touch screen makes: the pointer events, then
+ * the touch ones.
+ */
 async function pinch(page: Page, cx: number, cy: number, from: number, to: number) {
+  if (page.context().browser()?.browserType().name() !== "chromium") {
+    await page.evaluate(
+      async ({ cx, cy, from, to }) => {
+        const finger = (d: number) => [
+          { id: 0, x: cx - d / 2, y: cy },
+          { id: 1, x: cx + d / 2, y: cy },
+        ];
+        const targets = finger(from).map((f) => document.elementFromPoint(f.x, f.y)!);
+        const touch = (f: { id: number; x: number; y: number }) => {
+          const target = targets[f.id]!;
+          try {
+            return new Touch({ identifier: f.id, target, clientX: f.x, clientY: f.y, pageX: f.x + scrollX, pageY: f.y + scrollY, screenX: f.x, screenY: f.y });
+          } catch {
+            // WebKit has no constructor for it.
+            return (document as unknown as { createTouch(...a: unknown[]): Touch }).createTouch(window, target, f.id, f.x + scrollX, f.y + scrollY, f.x, f.y);
+          }
+        };
+        // WebKit takes its own list in the event's init, Firefox either.
+        const lists = document as unknown as { createTouchList?(...t: Touch[]): TouchList };
+        const list = (ts: Touch[]) => (lists.createTouchList ? lists.createTouchList(...ts) : ts);
+        const pointer = (type: string, f: { id: number; x: number; y: number }) =>
+          targets[f.id]!.dispatchEvent(new PointerEvent(type, { pointerId: f.id + 1, pointerType: "touch", isPrimary: f.id === 0, clientX: f.x, clientY: f.y, button: 0, buttons: type === "pointerup" ? 0 : 1, bubbles: true, cancelable: true }));
+        // One event for all the fingers that changed, to the target of the first.
+        const touchEvent = (type: string, all: { id: number; x: number; y: number }[], changed: { id: number; x: number; y: number }[]) => {
+          const target = targets[changed[0]!.id]!;
+          target.dispatchEvent(
+            new TouchEvent(type, {
+              touches: list(all.map(touch)) as never,
+              targetTouches: list(all.filter((a) => targets[a.id] === target).map(touch)) as never,
+              changedTouches: list(changed.map(touch)) as never,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        };
+        // A pointer that was never down cannot be captured: the engines under test take it as a no-op.
+        const capture = Element.prototype.setPointerCapture;
+        Element.prototype.setPointerCapture = () => {};
+        try {
+          let now = finger(from);
+          // One finger down, then the other, as a screen reports them.
+          for (const [i, f] of now.entries()) {
+            pointer("pointerdown", f);
+            touchEvent("touchstart", now.slice(0, i + 1), [f]);
+          }
+          for (let i = 1; i <= 10; i++) {
+            now = finger(from + ((to - from) * i) / 10);
+            for (const f of now) pointer("pointermove", f);
+            touchEvent("touchmove", now, now);
+            await new Promise((r) => setTimeout(r, 16));
+          }
+          for (const [i, f] of now.entries()) {
+            pointer("pointerup", f);
+            touchEvent("touchend", now.slice(i + 1), [f]);
+          }
+        } finally {
+          Element.prototype.setPointerCapture = capture;
+        }
+      },
+      { cx, cy, from, to },
+    );
+    return;
+  }
   const cdp = await page.context().newCDPSession(page);
   const fingers = (d: number) => [
     { x: cx - d / 2, y: cy, id: 0 },

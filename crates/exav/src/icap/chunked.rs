@@ -414,6 +414,8 @@ pub(super) fn encode_into<W: Write>(w: &mut W, payload: &StreamPayload) -> io::R
         StreamPayload::Mem(v) => Box::new(io::Cursor::new(v.clone())),
         // A fresh handle positioned at 0; the payload owns the file.
         StreamPayload::Disk(tmp, _) => Box::new(tmp.reopen()?),
+        // Made by a pool worker alone, which answers no ICAP request.
+        StreamPayload::Passed(..) => return Err(io::Error::other("a passed file is not echoed")),
     };
     let mut buf = vec![0u8; BLOCK];
     loop {
@@ -479,6 +481,7 @@ mod tests {
                     .expect("read the spill file");
                 buf
             }
+            StreamPayload::Passed(..) => unreachable!("a body is never a passed file"),
         }
     }
 

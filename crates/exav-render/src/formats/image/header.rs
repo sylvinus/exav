@@ -1,18 +1,13 @@
 //! Whether a file that starts like an image has the rest of a header.
 //!
-//! [`Format::detect`] takes a file by its first bytes, and for BMP, ICO, PNM,
-//! DDS, QOI and a bare JPEG XL codestream those are two to four bytes: a text
+//! [`Format::detect`] takes a file by its first bytes, and for BMP, PNM, DDS,
+//! QOI and a bare JPEG XL codestream those are two to four bytes: a text
 //! or binary file can start with them. A caller that has to tell an image that
 //! does not decode from a file that is not an image asks [`Format::has_header`]
 //! once the decode has failed. The checks are fields the format fixes in its
 //! header; they say nothing of the data after it.
 
 use super::Format;
-
-#[cfg(feature = "ico")]
-fn u16_le(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
-}
 
 fn u32_le(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
@@ -25,8 +20,6 @@ impl Format {
     pub(crate) fn has_header(self, data: &[u8]) -> bool {
         match self {
             Format::Bmp => bmp(data),
-            #[cfg(feature = "ico")]
-            Format::Ico => ico(data),
             #[cfg(feature = "pnm")]
             Format::Pnm => pnm(data),
             #[cfg(feature = "qoi")]
@@ -47,21 +40,6 @@ fn bmp(data: &[u8]) -> bool {
         u32_le(data, 14),
         Some(12 | 16 | 24 | 40 | 48 | 52 | 56 | 64 | 108 | 124)
     )
-}
-
-/// The directory holds an image, and its first entry has no reserved byte, at
-/// most one plane and 32 bits to a pixel, and points past the directory's first
-/// entry.
-#[cfg(feature = "ico")]
-fn ico(data: &[u8]) -> bool {
-    let Some(entry) = data.get(6..22) else {
-        return false;
-    };
-    u16_le(data, 4).is_some_and(|count| count > 0)
-        && entry[3] == 0
-        && u16_le(entry, 4).is_some_and(|planes| planes <= 1)
-        && u16_le(entry, 6).is_some_and(|bits| bits <= 32)
-        && u32_le(entry, 12).is_some_and(|at| at >= 22)
 }
 
 /// P1 to P6: the width and the height, as decimal numbers after white space or

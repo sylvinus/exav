@@ -51,6 +51,9 @@ vi.mock("./export.js", () => {
 });
 
 vi.mock("@silurus/ooxml/docx", () => ({
+  DocxDocument: class {
+    async renderPageToBitmap() {}
+  },
   DocxScrollViewer: class {
     constructor(_root: HTMLElement, options: Options) {
       viewers.push({ engine: "docx", options });

@@ -67,22 +67,26 @@ a test install only, set `signatures.allowNoDb` to `true` instead.
 
 `signatures.sources` is a list of CVD mirror bases or exact feed URLs. A URL
 that ends in `/` is a mirror base; exav expands it to `main.cvd`,
-`daily.cvd`, and `bytecode.cvd`. This is a raw load: it takes about 75
-seconds and uses about 5.6 GiB of RAM per replica. exav re-checks for a new
-file with a full fetch every 86400 seconds by default
-(`signatures.updateIntervalSecs`).
+`daily.cvd`, and `bytecode.cvd`. This is a raw load: it takes about 12 to 16
+seconds and peaks at about 1.2 GiB of RAM per replica, and a reload peaks
+at about 2.3 GiB (see the figures below). exav re-checks the
+sources every 7200 seconds by default (`signatures.updateIntervalSecs`). A
+check of a source that has not changed downloads nothing when the server
+sends an `ETag` or `Last-Modified`.
 
 `signatures.dbUrl` points at a prebuilt `.exavdb` file built elsewhere. This
-load takes about 3.5 seconds and uses about 1.2 GiB of RAM. exav re-checks
+load takes about 1 second and peaks at about 0.9 GiB of RAM, and a reload peaks
+at about 1.9 GiB. exav re-checks
 the URL with a cheap conditional HEAD request every 300 seconds by default
 (`signatures.updateIntervalSecs`).
 
 `signatures.updateIntervalSecs` sets both cadences. exav floors the value at
 60 seconds. Updates cannot be turned off.
 
-The figures 75 s / 5.6 GiB and 3.5 s / 1.2 GiB are approximate measurements
-from the [prebuilt database guide](https://exav.org/scanner/guides/prebuilt-database/).
-The ratio between the two matters more than the exact numbers.
+The figures are measurements from the
+[prebuilt database guide](https://exav.org/scanner/guides/prebuilt-database/),
+made on an arm64 VM with the ClamAV signatures of 19 December 2026 (3.6 million
+of them). Times depend on the hardware.
 
 Both URLs can carry credentials, as `user:pass@host/path` or as a token in
 the path. The chart stores both values in a Secret, never in a ConfigMap or
@@ -196,6 +200,12 @@ The sizes must nest: `spill.thresholdBytes` (default `16M`) inside
 the nesting at render time. A `0` or `off` value for `spill.maxBytes`
 removes the per-scan cap and skips both nesting checks. Otherwise, do not
 set `spill.sizeLimit` below `2Gi` unless you lower `spill.maxBytes` too.
+The chart passes `spill.sizeLimit` as `--max-total-spill-bytes` and as the
+`emptyDir` size limit, but the exav limit is per process, not per pod. Each
+pool worker and the ICAP child count their own spill against it, so with
+several of them spilling at once the volume can fill before any of them
+reaches the limit. Kubernetes then evicts the pod. The chart does not divide
+the limit among them.
 `spill.medium: Memory` makes the spill volume a tmpfs. That tmpfs counts
 against `resources.limits.memory`, so add `spill.sizeLimit` to the limit.
 
@@ -206,13 +216,23 @@ space from it. Without a memory limit, exav sizes workers from the host's
 total RAM instead, and the Kubernetes OOM killer can kill the pod. Set
 `resources.limits.memory` on every install.
 
-| Signature source | Load time | RAM per replica |
-|---|---|---|
-| Raw sources (`signatures.sources`) | ~75 s | ~5.6 GiB |
-| Prebuilt database (`signatures.dbUrl`) | ~3.5 s | ~1.2 GiB |
+On cgroup v2 the kubelet sets `memory.oom.group` on each container. Unless its
+`singleProcessOOMKill` setting is `true`, an OOM kills every process of the
+container: the pod restarts and every scan in flight is lost. The worker's own
+memory cap (`EXAV_MAX_PROCESS_BYTES`) is what keeps the kernel out of it.
 
-Always set `resources.limits.memory`. Set it to about `6Gi` for raw
-sources. Set it to about `3Gi` for a prebuilt database.
+| Signature source | Load time | Peak of the load | Peak of a reload, one worker |
+|---|---|---|---|
+| Raw sources (`signatures.sources`) | ~12 to 16 s | ~1.2 GiB | ~2.3 GiB |
+| Prebuilt database (`signatures.dbUrl`) | ~1 s | ~0.9 GiB | ~1.9 GiB |
+
+A reload loads the new database beside the old one, so the memory limit has to
+cover the reload's peak, not the figure at rest. Each worker adds what its scans
+hold.
+
+Always set `resources.limits.memory`. Set it to the reload's peak plus the
+headroom below: about `4Gi` for raw sources and about `3Gi` for a prebuilt
+database.
 
 exav divides the memory limit among the workers. It keeps one third of the
 limit for the system and subtracts the shared database. It gives each
@@ -228,9 +248,40 @@ hand, on a large node.
 ## Startup and probes
 
 The chart uses an exec probe, `/exav --ping`, for the startup, liveness, and
-readiness probes. This checks a protocol answer, not only a TCP accept. A
-`tcpSocket` probe would also work, because the socket opens only after
-signatures finish loading.
+readiness probes. This checks a protocol answer, not only a TCP accept.
+
+The probe asks a health listener, not the scan port. The chart sets
+`EXAV_LISTEN_HEALTH` to `probes.healthListen` (`clamd://127.0.0.1:3311`), and
+`--ping` probes that address when the environment names one. A scan worker
+answers a `PING` only between jobs, so with every worker in a long scan a ping
+to the scan port waits, times out, and the liveness probe restarts a pod that is
+only busy, losing the scans in progress. The health listener waits for no
+worker. It binds only after the signatures are loaded, so the startup and
+readiness probes fail until the pod is serving, as the scan port did.
+
+The chart keeps an exec probe over an `httpGet` on `/healthz` for three reasons.
+An `httpGet` probe is made by the kubelet to the pod IP, so the health listener
+would have to listen on `0.0.0.0`. An `http://` health listener also serves
+`/metrics`, so the counters would be open to every pod that can reach the port,
+and a `networkPolicy` would need a rule for it. The loopback listener is
+reachable from inside the pod only, and no rule or Service port is involved. And
+the chart's users already configure the clamd and ICAP ports and nothing else, so
+a new port that has to be allowed would be a new thing to get wrong. The cost of
+the exec is one short process started in the container every period (a few
+milliseconds), which is small next to a scan.
+
+If you scrape `/metrics`, set `probes.healthListen` to an `http://` address such
+as `http://0.0.0.0:9090`: `--ping` probes it too, and the probes stay the same.
+Allow that port in your `networkPolicy` for the scraper only. An empty
+`probes.healthListen` turns the health listener off, and the probes go back to
+asking the scan port.
+
+The health listener runs beside the workers, so it answers while they are busy
+and also if they are all stuck. A scan past its time limit is killed by the
+daemon, which is what ends a stuck worker.
+
+A `tcpSocket` probe on the scan port would also work for startup, because the
+socket opens only after signatures finish loading.
 
 `probes.startup.failureThreshold` defaults to a computed value: the ceiling
 of `(wait + 600) / periodSeconds`. With the default 10-second period, this
@@ -299,7 +350,10 @@ that case.
 
 Set `icap.enabled: true` to add an `icap://0.0.0.0:1344` listener next to
 the clamd listener, and to add port 1344 to the Service. One pod then
-serves both protocols over one loaded signature database.
+serves both protocols over one loaded signature database and one pool of
+workers, so ICAP scans run under the same per-scan limits and memory as clamd's.
+A request that finds every worker busy waits up to 30 seconds, then gets a
+`503`.
 
 Set `icap.serviceName` to answer on one ICAP service name only. Leave it
 empty to answer on all three c-icap-compatible names: `avscan`,
@@ -387,7 +441,7 @@ each time.
 | `signatures.dbUrl` | string | `""` | URL of a prebuilt signature database. |
 | `signatures.existingSecret` | string | `""` | Name of an existing Secret with keys `sig-sources` and `db-url`. |
 | `signatures.allowNoDb` | bool | `false` | Allow the pod to start with no signature source. Test use only. The render fails when a source is also set. |
-| `signatures.updateIntervalSecs` | string | `""` | Seconds between update checks, floored at 60 by exav. Empty string uses the exav default: 86400 for `sources`, 300 for `dbUrl`. |
+| `signatures.updateIntervalSecs` | string | `""` | Seconds between update checks, floored at 60 by exav. Empty string uses the exav default: 7200 for `sources`, 300 for `dbUrl`. |
 | `signatures.startupWaitSecs` | string | `""` | Seconds exav waits for a sidecar to fill an empty `/var/lib/exav`. Applies only with no `sources` and no `dbUrl`. Empty string uses 1800, or 0 when `allowNoDb` is true. |
 | `signatures.persistence.enabled` | bool | `false` | Store signatures on a PersistentVolumeClaim instead of an `emptyDir`. |
 | `signatures.persistence.existingClaim` | string | `""` | Name of an existing PVC. Skips creation of a chart-managed PVC. Needs `enabled: true`. |
@@ -397,7 +451,7 @@ each time.
 | `signatures.persistence.annotations` | object | `{}` | Extra annotations for the chart-managed PVC. Values are rendered as strings. |
 | `archivePasswords.existingSecret` | string | `""` | Name of an existing Secret that holds an archive password list file. |
 | `archivePasswords.key` | string | `passwords` | Key inside the existing Secret that holds the password list file. |
-| `spill.sizeLimit` | string | `8Gi` | Maximum total spill size on disk. Only binary suffixes: the chart derives the exav limit by dropping the `i`. |
+| `spill.sizeLimit` | string | `8Gi` | Size limit of the spill `emptyDir`, and the per-process `--max-total-spill-bytes` the chart passes. Only binary suffixes: the chart derives the exav limit by dropping the `i`. See [Spill](#spill). |
 | `spill.medium` | string | `""` | Storage medium for the spill `emptyDir`. Empty string uses node disk. |
 | `spill.thresholdBytes` | string | `""` | Spill threshold size. Empty string uses the exav default. |
 | `spill.maxBytes` | string | `""` | Maximum spill size per scan. Empty string uses the exav default. `0` or `off` removes the per-scan cap. |
@@ -420,6 +474,7 @@ each time.
 | `securityContext.allowPrivilegeEscalation` | bool | `false` | Forbid privilege escalation from the container process. |
 | `securityContext.readOnlyRootFilesystem` | bool | `true` | Mount the root filesystem read-only. |
 | `securityContext.capabilities.drop` | list | `[ALL]` | Linux capabilities to drop. |
+| `probes.healthListen` | string | `clamd://127.0.0.1:3311` | Health listener the probes ask, set as `EXAV_LISTEN_HEALTH`. Keep it on the loopback address. Empty string turns it off and the probes ask the scan listener. The render fails for port 3310, or 1344 with `icap.enabled`. |
 | `probes.startup.periodSeconds` | int | `10` | Seconds between startup probe checks. |
 | `probes.startup.timeoutSeconds` | int | `5` | Seconds before a startup probe check times out. |
 | `probes.startup.failureThreshold` | string | `""` | Positive integer, or empty string to compute a default from the effective `startupWaitSecs`. It also sets `progressDeadlineSeconds`. |

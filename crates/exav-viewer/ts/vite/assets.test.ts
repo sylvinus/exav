@@ -5,11 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { FRAME_CSP, frameCsp } from "../frame/policy.js";
 import { documentOptions } from "../pdf/engine.js";
-import { collectAssets, frameFileBytes, frameFiles, packageDir } from "./assets.js";
+import { collectAssets, frameFileBytes, frameFiles, packageDir, writeAssets } from "./assets.js";
+import { exavViewer } from "./index.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const { assets, manifest } = collectAssets(root);
@@ -78,6 +79,137 @@ describe("collectAssets", () => {
   it("lists every copied file in the manifest, each copied from a file that exists", () => {
     expect([...manifest.all].sort()).toEqual([...copied].sort());
     for (const a of assets) expect(fs.statSync(a.source).isFile()).toBe(true);
+  });
+});
+
+// pdf.js 6.5 calls the decoder fallbacks with the imports of its Emscripten
+// glue, and the glue reads their exports by minified names that change with
+// each pdf.js build: the copy step writes the host's into the fallbacks.
+describe("the decoder fallbacks, for the host's pdf.js", () => {
+  const newest = packageDir("pdfjs-dist-6.5", root)!;
+  const dirs: string[] = [];
+  afterAll(() => dirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
+
+  /** A project whose `pdfjs-dist` is the package at `pdfjs`, or a copy of its workers (and version) edited by `edit`. */
+  function project(pdfjs: string, edit?: (file: string, text: string) => string) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pdfjs-host-"));
+    dirs.push(dir);
+    const to = path.join(dir, "node_modules", "pdfjs-dist");
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    if (!edit) fs.symlinkSync(pdfjs, to, "dir");
+    else {
+      fs.cpSync(path.join(pdfjs, "package.json"), path.join(to, "package.json"));
+      for (const file of ["build/pdf.worker.mjs", "legacy/build/pdf.worker.mjs"]) {
+        fs.mkdirSync(path.dirname(path.join(to, file)), { recursive: true });
+        fs.writeFileSync(path.join(to, file), edit(file, fs.readFileSync(path.join(pdfjs, file), "utf8")));
+      }
+    }
+    return dir;
+  }
+  const fallback = (list: { path: string; bytes?: Buffer }[], name = "openjpeg") => list.find((a) => a.path.endsWith(`/${name}_nowasm_fallback.js`))!;
+  /** The names a fallback was given. */
+  const abiOf = (bytes: Buffer | undefined) => JSON.parse(/^const PDFJS_ABI = (\{.*\});$/m.exec(bytes?.toString("utf8") ?? "")![1]!);
+
+  it("are tried with the two ends of the peer range installed (pdfjs-dist, and pdfjs-dist-6.5 as an alias)", () => {
+    const peer = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).peerDependencies["pdfjs-dist"] as string;
+    const range = /^>=(\d+)\.(\d+)\.(\d+) <(\d+)$/.exec(peer);
+    expect(range, peer).not.toBeNull();
+    const [major, minor, patch, below] = range!.slice(1).map(Number) as [number, number, number, number];
+    expect(version("pdfjs-dist")).toBe(`${major}.${minor}.${patch}`);
+    const [m, n, p] = (JSON.parse(fs.readFileSync(path.join(newest, "package.json"), "utf8")).version as string).split(".").map(Number) as [number, number, number];
+    // Within the range, and after its lower end.
+    expect(m).toBe(below - 1);
+    expect(m > major || n > minor || (n === minor && p > patch)).toBe(true);
+  });
+
+  it("are given the names of pdf.js 6.5's glue, read off its worker", () => {
+    const { assets } = collectAssets(project(newest));
+    const jp2 = abiOf(fallback(assets).bytes);
+    expect(jp2.exports).toMatchObject({ memory: "i", ctors: "j", _malloc: "k", _free: "l", _jp2_decode: "m" });
+    expect(jp2.imports).toMatchObject({ _emscripten_resize_heap: "c", _setImageData: "f", _storeErrorMessage: "a" });
+    const jbig2 = abiOf(fallback(assets, "jbig2").bytes);
+    expect(jbig2.exports).toMatchObject({ memory: "i", ctors: "j", _malloc: "k", _free: "l", _jbig2_decode: "m", _ccitt_decode: "n" });
+    expect(jbig2.imports).toMatchObject({ _emscripten_resize_heap: "b", _setImageData: "h" });
+    // The rest of the file as built, and no other line to fill in.
+    const built = fs.readFileSync(path.join(root, "wasm", "openjpeg_nowasm_fallback.js"), "utf8");
+    expect(fallback(assets).bytes!.toString("utf8").replace(/^const PDFJS_ABI = .*$/m, "const PDFJS_ABI = null;")).toBe(built);
+  });
+
+  it("are left as built for pdf.js 6.4, which calls them with no argument", () => {
+    for (const name of ["openjpeg", "jbig2"]) expect(fallback(assets, name).bytes, name).toBeUndefined();
+  });
+
+  it("are written to the frame app as the copy step gives them", () => {
+    const { assets: given } = collectAssets(project(newest));
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "frame-app-"));
+    dirs.push(out);
+    writeAssets(out, given);
+    const fallbacks = given.filter((a) => a.path.endsWith("_nowasm_fallback.js"));
+    // For pdf.js 6.5 the bytes are not the source file's.
+    expect(fallbacks.length).toBe(2);
+    for (const a of fallbacks) expect(a.bytes, a.path).toBeDefined();
+    for (const a of given) {
+      expect(fs.readFileSync(path.join(out, "exav-viewer", a.path)).equals(a.bytes ?? fs.readFileSync(a.source)), a.path).toBe(true);
+    }
+  });
+
+  it("fail the copy, naming the pdf.js version and the name not found, where pdf.js could not use them", () => {
+    const failing = (edit: (file: string, text: string) => string) => () => collectAssets(project(newest, edit));
+    const only = (file: string, to: string) => (f: string, text: string) => (f === file ? to : text);
+    // A name of the glue gone, from the worker the host runs.
+    const glue = (f: string, text: string) => (f === "legacy/build/pdf.worker.mjs" ? text.replace('Module["_ccitt_decode"] = wasmExports["n"]', "") : text);
+    expect(failing(glue)).toThrow(/pdfjs-dist 6\.5\.438: legacy\/build\/pdf\.worker\.mjs has no export _ccitt_decode in the Emscripten glue of JBig2/);
+    // A way of calling the fallbacks that is not one of the two.
+    const call = (f: string, text: string) => text.replace("exports: instantiate(imports)", "exports: instantiate({ imports })");
+    expect(failing(call)).toThrow(/pdfjs-dist 6\.5\.438: build\/pdf\.worker\.mjs loads the decoder fallbacks in a way this package does not know/);
+    // Two builds of pdf.js that name an export differently.
+    const builds = (f: string, text: string) => (f === "legacy/build/pdf.worker.mjs" ? text.replace('Module["_jp2_decode"] = wasmExports["m"]', 'Module["_jp2_decode"] = wasmExports["z"]') : text);
+    expect(failing(builds)).toThrow(/build\/pdf\.worker\.mjs and legacy\/build\/pdf\.worker\.mjs name the exports and imports of OpenJPEG differently/);
+    expect(failing(only("build/pdf.worker.mjs", "// nothing"))).toThrow(/loads the decoder fallbacks in a way this package does not know/);
+  });
+
+  // The plugin's build, its development server and the command write the
+  // bytes the copy step gives, not the source file's.
+  const names6_5 = () => {
+    const host = project(newest);
+    const { assets } = collectAssets(host);
+    return { host, file: fallback(assets).path };
+  };
+
+  it("are what the Vite plugin emits in a build", () => {
+    const { host, file } = names6_5();
+    const plugin = exavViewer() as unknown as { configResolved(c: object): void; generateBundle(this: object): void };
+    plugin.configResolved({ root: host, base: "/" });
+    const emitted = new Map<string, string | Uint8Array>();
+    plugin.generateBundle.call({ emitFile: (f: { fileName: string; source: string | Uint8Array }) => emitted.set(f.fileName, f.source) });
+    expect(Buffer.from(emitted.get(`exav-viewer/${file}`) as Uint8Array).toString("utf8")).toMatch(/^const PDFJS_ABI = \{/m);
+  });
+
+  it("are what the Vite plugin serves in development", () => {
+    const { host, file } = names6_5();
+    const plugin = exavViewer() as unknown as { configResolved(c: object): void; configureServer(s: object): void };
+    plugin.configResolved({ root: host, base: "/" });
+    const middlewares: ((req: object, res: object, next: () => void) => void)[] = [];
+    plugin.configureServer({ middlewares: { use: (f: (typeof middlewares)[number]) => middlewares.push(f) } });
+    let body: unknown;
+    const res = { setHeader() {}, end: (b: unknown) => (body = b) };
+    for (const use of middlewares) use({ url: `/exav-viewer/${file}` }, res, () => {});
+    expect(Buffer.from(body as Uint8Array).toString("utf8")).toMatch(/^const PDFJS_ABI = \{/m);
+  });
+
+  it("are what the exav-viewer-assets command writes", async () => {
+    const { host, file } = names6_5();
+    const out = path.join(host, "out");
+    const argv = process.argv;
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    process.argv = [argv[0]!, "exav-viewer-assets", out, "--root", host];
+    try {
+      await import("./cli.js");
+    } finally {
+      process.argv = argv;
+      log.mockRestore();
+    }
+    expect(fs.readFileSync(path.join(out, file), "utf8")).toMatch(/^const PDFJS_ABI = \{/m);
   });
 });
 

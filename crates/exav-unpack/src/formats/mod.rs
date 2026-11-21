@@ -41,13 +41,13 @@ mod decmpfs;
 pub(crate) mod dmg;
 #[cfg(feature = "dmg")]
 mod hfsplus;
-// Code pages of AutoCAD drawings, which DXF and DWG strings are in.
+// The strings of AutoCAD drawings, in the code page the drawing names.
 #[cfg(any(feature = "dxf", feature = "dwg"))]
 mod codepage;
-// Text in a Windows code page number.
-#[cfg(feature = "ole")]
+// Text in a code page, by number or by AutoCAD's name.
+#[cfg(any(feature = "ole", feature = "dxf", feature = "dwg"))]
 pub mod charset;
-#[cfg(feature = "ole")]
+#[cfg(any(feature = "ole", feature = "dxf", feature = "dwg"))]
 mod charset_tables;
 #[cfg(feature = "dwg")]
 pub mod dwg;
@@ -57,6 +57,8 @@ pub mod dxf;
 pub(crate) mod egg;
 #[cfg(feature = "email")]
 mod email;
+#[cfg(feature = "email")]
+mod email_lines;
 #[cfg(feature = "email")]
 pub(crate) mod email_stream;
 #[cfg(feature = "gzip")]
@@ -72,10 +74,12 @@ pub(crate) mod lzmaalone;
 #[cfg(feature = "rpm")]
 pub(crate) mod rpm;
 // Every feature that enables `lzma-rust2`.
-#[cfg(feature = "ole")]
+#[cfg(any(feature = "ole", feature = "offcrypto"))]
 pub mod biff;
 #[cfg(feature = "ole")]
 pub mod cfb;
+#[cfg(feature = "ole")]
+pub mod fib;
 #[cfg(any(
     feature = "lzip",
     feature = "lzma",
@@ -92,11 +96,19 @@ pub mod offcrypto;
 #[cfg(feature = "zip")]
 pub(crate) mod office_package;
 #[cfg(feature = "ole")]
+pub mod officeart;
+#[cfg(feature = "ole")]
 pub mod old_ppt;
 #[cfg(feature = "ole")]
 pub(crate) mod ole;
 #[cfg(all(feature = "ole", feature = "decrypt"))]
 mod ole_crypto;
+#[cfg(feature = "ole")]
+pub mod ppt;
+#[cfg(all(feature = "ole", feature = "decrypt", feature = "test-util"))]
+pub use ole_crypto::encrypt_ooxml;
+#[cfg(feature = "zip")]
+pub mod package;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf;
 #[cfg(feature = "pdf")]
@@ -104,7 +116,9 @@ mod pdf_objstm;
 #[cfg(feature = "pdf")]
 pub(crate) mod pdf_parse;
 #[cfg(feature = "pdf")]
-mod pdf_raster;
+pub(crate) mod pdf_raster;
+#[cfg(feature = "pictures")]
+pub mod pictures;
 #[cfg(feature = "ole")]
 mod xlm;
 #[cfg(feature = "zstd")]
@@ -117,7 +131,7 @@ pub(crate) mod alz;
 #[cfg(feature = "arc")]
 pub(crate) mod arc;
 #[cfg(feature = "autoit")]
-mod autoit;
+pub(crate) mod autoit;
 #[cfg(feature = "autoit")]
 mod autoit_data;
 #[cfg(feature = "egg")]
@@ -166,7 +180,7 @@ pub(crate) mod machofat;
 #[doc(hidden)]
 pub mod mediacheck;
 #[cfg(feature = "nsis")]
-mod nsis;
+pub(crate) mod nsis;
 #[cfg(feature = "ntfs")]
 pub(crate) mod ntfs;
 #[cfg(feature = "onenote")]
@@ -198,7 +212,7 @@ pub(crate) mod squashfs;
 /// conventions of malware distribution. A password-protected dropper is a
 /// classic scanner-evasion trick, so opening these with no configuration
 /// matters, as `VelvetSweatshop` does for Office.
-#[cfg(feature = "decrypt")]
+#[cfg(all(feature = "decrypt", any(feature = "zip", feature = "rar")))]
 pub(crate) const DEFAULT_ARCHIVE_PASSWORDS: &[&str] =
     &["infected", "virus", "malware", "password", "123456"];
 // Every container exav recognises but does not open reports through here.
@@ -215,12 +229,12 @@ pub(crate) mod udf;
 #[cfg(feature = "dmg")]
 mod udif;
 #[cfg(feature = "upx")]
-mod upx;
+pub(crate) mod upx;
 #[cfg(feature = "ole")]
 mod vba;
 // Virtual disks read in place, and the partitions and filesystems walked on
 // them: shared by every format that has a disk in it.
-#[cfg(any(feature = "vhd", feature = "diskimage"))]
+#[cfg(any(feature = "vhd", feature = "diskimage", feature = "dmg"))]
 pub(crate) mod vdisk;
 #[cfg(feature = "vhd")]
 pub(crate) mod vhd;
@@ -276,15 +290,15 @@ mod xz_nocheck;
 pub mod zip;
 #[cfg(all(feature = "zip", feature = "decrypt"))]
 mod zip_crypto;
+#[cfg(feature = "zip")]
+mod zip_legacy;
 #[cfg(feature = "zoo")]
 pub(crate) mod zoo;
 #[cfg(feature = "zoo")]
 mod zoo_parse;
-// aPLib codec: the compression used by the Petite/FSG2/NsPack PE packers.
+
 #[cfg(feature = "aimodel")]
 mod aimodel;
-#[cfg(feature = "pepack")]
-mod aplib;
 #[cfg(feature = "javaclass")]
 mod javaclass;
 #[cfg(feature = "pepack")]
@@ -308,13 +322,24 @@ mod uuencode;
 #[cfg(feature = "xdp")]
 mod xdp;
 
+/// How UPX is spelled in the name of a member (`<name>-packed image`, which
+/// `--detect packed` reports as `Heuristics.Packed.<name>`). Both readers that
+/// can name it, the UPX one and the PE packer one, take it from here.
+#[cfg(any(feature = "upx", feature = "pepack"))]
+pub(crate) const UPX_NAME: &str = "UPX";
+
+/// The largest RAR 5 header: the size field is at most 3 bytes long (RAR 5
+/// technote). Read by the RAR reader and by the SFX check.
+#[cfg(any(feature = "rar", feature = "sfx"))]
+pub(crate) const RAR5_MAX_HEADER: u64 = 2 << 20;
+
 // Re-export the extractor entry points used by the dispatch in `lib.rs`.
 #[cfg(feature = "aimodel")]
 pub(crate) use aimodel::{extract_aimodel, is_aimodel};
 #[cfg(feature = "arj")]
 pub(crate) use arj::extract_arj;
 #[cfg(feature = "autoit")]
-pub(crate) use autoit::{extract_autoit, is_autoit, starts_with_marker as autoit_marker_first};
+pub(crate) use autoit::{is_autoit, starts_with_marker as autoit_marker_first};
 #[cfg(feature = "binhex")]
 pub(crate) use binhex::{
     extract_binhex, looks_like_binhex, starts_with_marker as binhex_marker_first,
@@ -332,7 +357,7 @@ pub(crate) use lnk::extract_lnk;
 #[cfg(feature = "machofat")]
 pub(crate) use machofat::looks_like_machofat;
 #[cfg(feature = "nsis")]
-pub(crate) use nsis::{extract_nsis, is_nsis};
+pub(crate) use nsis::is_nsis;
 #[cfg(feature = "ole")]
 pub(crate) use ole::extract_ole;
 #[cfg(feature = "onenote")]
@@ -346,19 +371,31 @@ pub use pdf::has_obfuscated_name_object;
 #[cfg(feature = "pe-emu")]
 pub(crate) use pepack::emulate_pe;
 #[cfg(feature = "pepack")]
-pub(crate) use pepack::{extract_pepack, is_pepack};
+pub(crate) use pepack::is_pepack;
 #[cfg(feature = "rar")]
-pub(crate) use rar::{extract_rar, join_volumes as join_rar_volumes};
+pub(crate) use rar::join_volumes as join_rar_volumes;
 #[cfg(feature = "rtf")]
 pub(crate) use rtf::extract_rtf;
 #[cfg(feature = "screnc")]
-pub(crate) use screnc::{MARKER as SCRENC_MARKER, extract_screnc, looks_like_screnc};
+pub(crate) use screnc::{BlobScan, MARKER as SCRENC_MARKER, extract_screnc, looks_like_screnc};
+#[cfg(all(feature = "sfx", any(feature = "upx", feature = "pepack")))]
+pub(crate) use sfx::emit_payload;
 #[cfg(feature = "sfx")]
 pub(crate) use sfx::looks_like_sfx;
+/// [`sfx::emit_payload`], which finds nothing without the self-extractor reader.
+#[cfg(all(not(feature = "sfx"), any(feature = "upx", feature = "pepack")))]
+pub(crate) fn emit_payload(
+    _: &dyn crate::ByteSource,
+    _: bool,
+    _: &mut crate::Budget,
+    _: crate::stream::Visit<()>,
+) -> Result<Option<()>, crate::LimitHit> {
+    Ok(None)
+}
 #[cfg(feature = "szdd")]
 pub(crate) use szdd::{extract_szdd, is_szdd};
 #[cfg(feature = "upx")]
-pub(crate) use upx::{extract_upx, find_packheader_in, has_packheader_layout_in};
+pub(crate) use upx::{has_dos_packheader, has_upx_header_in};
 #[cfg(feature = "uuencode")]
 pub(crate) use uuencode::{extract_uuencode, looks_like_uuencode};
 #[cfg(feature = "xdp")]

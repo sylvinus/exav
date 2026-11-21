@@ -13,6 +13,7 @@ use crate::formats::office::common::image;
 use crate::formats::office::docs::error::{Error, Result};
 use crate::formats::office::docs::limits::Budget;
 use crate::formats::office::docs::model::*;
+use std::collections::HashMap;
 
 /// Positions of the (fc, lcb) pairs in the FIB.
 mod at {
@@ -183,9 +184,31 @@ fn brc(w: u16) -> [u8; 4] {
 /// The key of an autonumber, for lists.
 const ANLD_LEN: usize = 52;
 
+/// The autonumber descriptors met, each once, in the order they came.
+#[derive(Default)]
+pub(crate) struct Anlds {
+    pub list: Vec<Vec<u8>>,
+    /// Where each is in `list`. Keys, so that tests count what a lookup
+    /// compares.
+    at: HashMap<Key<Vec<u8>>, usize>,
+}
+
+impl Anlds {
+    /// The place of the descriptor `key`, adding it when new.
+    fn place(&mut self, key: &[u8]) -> usize {
+        let key = Key::new(key.to_vec());
+        if let Some(&i) = self.at.get(&key) {
+            return i;
+        }
+        self.list.push(key.get().clone());
+        self.at.insert(key, self.list.len() - 1);
+        self.list.len() - 1
+    }
+}
+
 /// Translates a Word 6 modifier list to Word 97's. Autonumber descriptors
 /// are collected in `anlds`; a paragraph gets the list of its descriptor.
-pub(super) fn translate(g: &[u8], anlds: &mut Vec<Vec<u8>>) -> Vec<u8> {
+pub(super) fn translate(g: &[u8], anlds: &mut Anlds) -> Vec<u8> {
     let mut out = vec![];
     let mut p = 0usize;
     while p < g.len() {
@@ -216,7 +239,7 @@ pub(super) fn translate(g: &[u8], anlds: &mut Vec<Vec<u8>>) -> Vec<u8> {
     out
 }
 
-fn modifier(op: u8, b: &[u8], cb: u8, o: &mut Vec<u8>, anlds: &mut Vec<Vec<u8>>) {
+fn modifier(op: u8, b: &[u8], cb: u8, o: &mut Vec<u8>, anlds: &mut Anlds) {
     let w = || u16_at(b, 0);
     let b0 = b.first().copied().unwrap_or(0);
     match op {
@@ -228,11 +251,7 @@ fn modifier(op: u8, b: &[u8], cb: u8, o: &mut Vec<u8>, anlds: &mut Vec<Vec<u8>>)
         9 => put1(o, 0x2407, b0),
         12 => {
             if b.len() >= ANLD_LEN {
-                let key = b[..ANLD_LEN].to_vec();
-                let at = anlds.iter().position(|a| *a == key).unwrap_or_else(|| {
-                    anlds.push(key);
-                    anlds.len() - 1
-                });
+                let at = anlds.place(&b[..ANLD_LEN]);
                 put2(o, 0x460B, at as u16 + 1);
                 put1(o, 0x260A, 0);
             }
@@ -421,7 +440,7 @@ fn table_definition(b: &[u8], o: &mut Vec<u8>) {
 struct Lists<'a> {
     wd: &'a mut Vec<u8>,
     b: &'a mut Budget,
-    anlds: Vec<Vec<u8>>,
+    anlds: Anlds,
 }
 
 impl Lists<'_> {
@@ -445,7 +464,7 @@ pub(crate) fn read(wd: Vec<u8>, budget: &mut Budget) -> Result<Document> {
         ));
     }
     let flags = u16_at(&wd, 10);
-    if flags & 0x0100 != 0 {
+    if exav_unpack::fib::is_encrypted(&wd) {
         return Err(Error::Encrypted);
     }
     let lw = |o: usize| i64::from(u32_at(&wd, o) as i32).max(0);
@@ -507,7 +526,7 @@ pub(crate) fn read(wd: Vec<u8>, budget: &mut Budget) -> Result<Document> {
     });
     let text = fib::read_text_in(&wd, &clx.pieces, total, table.as_ref());
     // A modifier of a piece, or an index to a list of them, in Word 97's form.
-    let mut anlds = vec![];
+    let mut anlds = Anlds::default();
     let mut prcs: Vec<Vec<u8>> = vec![];
     for g in &clx.prcs {
         prcs.push(translate(g, &mut anlds));
@@ -595,7 +614,7 @@ fn read_clx(wd: &[u8]) -> Result<Clx> {
 }
 
 impl Reader<'_> {
-    pub(crate) fn load6(&mut self, anlds: Vec<Vec<u8>>) -> Result<()> {
+    pub(crate) fn load6(&mut self, anlds: Anlds) -> Result<()> {
         let mut lists = Lists {
             wd: &mut self.wd,
             b: &mut *self.b,
@@ -618,7 +637,7 @@ impl Reader<'_> {
         self.read_notes6();
         self.read_bookmarks6();
         self.hdd = story_table(&self.wd, &ihdt);
-        self.doc.numbering = numbering(&anlds, &self.fonts);
+        self.doc.numbering = numbering(&anlds.list, &self.fonts);
         Ok(())
     }
 
@@ -750,22 +769,12 @@ const TWIP_EMU: i64 = 635;
 
 /// A metafile with the header that says its size, from twips.
 fn placeable(wmf: &[u8], gx: i64, gy: i64) -> Vec<u8> {
-    if wmf.starts_with(&[0xD7, 0xCD, 0xC6, 0x9A]) {
+    use exav_unpack::officeart::{WMF_PLACEABLE, placeable_wmf};
+    if wmf.starts_with(&WMF_PLACEABLE) {
         return wmf.to_vec();
     }
-    let mut h = vec![0xD7, 0xCD, 0xC6, 0x9A, 0, 0];
-    for v in [0i64, 0, gx.clamp(1, 32767), gy.clamp(1, 32767)] {
-        h.extend_from_slice(&(v as i16).to_le_bytes());
-    }
-    h.extend_from_slice(&1440u16.to_le_bytes());
-    h.extend_from_slice(&[0, 0, 0, 0]);
-    let mut sum = 0u16;
-    for k in 0..10 {
-        sum ^= u16::from_le_bytes([h[2 * k], h[2 * k + 1]]);
-    }
-    h.extend_from_slice(&sum.to_le_bytes());
-    h.extend_from_slice(wmf);
-    h
+    let bounds = [0, 0, gx.clamp(1, 32767) as i16, gy.clamp(1, 32767) as i16];
+    placeable_wmf(wmf, bounds)
 }
 
 /// The font names: a size, then FFNs (a length, flags, weight, character
@@ -1103,7 +1112,7 @@ mod tests {
     use super::*;
 
     fn tr(g: &[u8]) -> Vec<u8> {
-        translate(g, &mut vec![])
+        translate(g, &mut Anlds::default())
     }
 
     #[test]
@@ -1188,23 +1197,57 @@ mod tests {
         a[0] = 4;
         let mut b = a.clone();
         b[0] = 0;
-        let mut anlds = vec![];
+        let mut anlds = Anlds::default();
         let mut g = vec![12, ANLD_LEN as u8];
         g.extend_from_slice(&a);
         let first = translate(&g, &mut anlds);
         let again = translate(&g, &mut anlds);
         assert_eq!(first, again);
-        assert_eq!(anlds.len(), 1);
+        assert_eq!(anlds.list.len(), 1);
         // The list number is one-based.
         assert_eq!(&first[..4], [0x0B, 0x46, 1, 0]);
         let mut g = vec![12, ANLD_LEN as u8];
         g.extend_from_slice(&b);
         let other = translate(&g, &mut anlds);
         assert_eq!(&other[..4], [0x0B, 0x46, 2, 0]);
-        let n = numbering(&anlds, &[]);
+        let n = numbering(&anlds.list, &[]);
         assert_eq!(n.nums.len(), 2);
         assert_eq!(n.abstracts[0].levels[0].fmt, "lowerLetter");
         assert_eq!(n.abstracts[1].levels[0].fmt, "decimal");
+    }
+
+    /// A descriptor is found by a hash map: one met again compares its key
+    /// once, and a new one compares none (now and then one that meets another
+    /// descriptor's tag); never one for each descriptor before it.
+    #[test]
+    fn many_autonumber_descriptors_are_found_without_a_scan() {
+        use crate::formats::office::common::key::COMPARED;
+        const ANLDS: usize = 20_000;
+        let mut anlds = Anlds::default();
+        COMPARED.with(|c| c.set(0));
+        // The second half of the descriptors repeat the first.
+        for i in 0..ANLDS {
+            let mut a = vec![0u8; ANLD_LEN];
+            a[..4].copy_from_slice(&((i % (ANLDS / 2)) as u32).to_le_bytes());
+            let mut g = vec![12, ANLD_LEN as u8];
+            g.extend_from_slice(&a);
+            let out = translate(&g, &mut anlds);
+            // The list number is one-based.
+            assert_eq!(
+                u16::from_le_bytes([out[2], out[3]]) as usize,
+                i % (ANLDS / 2) + 1
+            );
+        }
+        let compared = COMPARED.with(|c| c.get());
+        assert_eq!(anlds.list.len(), ANLDS / 2);
+        assert!(
+            compared >= (ANLDS / 2) as u64,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 2 * ANLDS as u64,
+            "{compared} comparisons for {ANLDS} descriptors"
+        );
     }
 
     #[test]
@@ -1309,7 +1352,7 @@ mod tests {
         let mut l = Lists {
             wd: &mut wd,
             b: &mut b,
-            anlds: vec![],
+            anlds: Anlds::default(),
         };
         let runs = read_fkps(&mut l, at::BTE_CHPX, false).unwrap();
         assert_eq!(runs.len(), 3);
@@ -1322,7 +1365,7 @@ mod tests {
         let mut l = Lists {
             wd: &mut wd,
             b: &mut b,
-            anlds: vec![],
+            anlds: Anlds::default(),
         };
         assert!(l.keep(&[], &[85, 1]).is_ok());
         assert!(l.keep(&[], &[85, 1]).is_err());

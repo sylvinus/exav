@@ -65,16 +65,25 @@ async function draw(page: Page, pdf: string, original: boolean) {
   return { pixels, requests, served };
 }
 
+const isBlank = (p: Pixels) => p.data.every((v, i) => i % 4 === 3 || v === p.data[0]);
+
 failOnViolations();
 
 test.describe("pdf.js's image decoders, replaced", () => {
   for (const c of cases) {
-    test(`${c.pdf} is drawn as pdf.js's own decoder draws it`, async ({ page, context }) => {
+    test(`${c.pdf} is drawn as pdf.js's own decoder draws it`, async ({ page, context, browserName }) => {
       const ours = await draw(page, c.pdf, false);
       // pdf.js tried the .wasm it was given, then imported this package's
       // module in its place.
       expect(ours.requests.filter((u) => DECODER.test(u)).length).toBe(1);
-      expect(ours.requests.filter((u) => FALLBACK.test(u)).length).toBe(1);
+      // Playwright's Firefox does not report the `import()` of a worker.
+      if (browserName !== "firefox") expect(ours.requests.filter((u) => FALLBACK.test(u)).length).toBe(1);
+      // WebKit does not compile the relaxed SIMD of pdf.js's own OpenJPEG, so
+      // it has no picture of its own to compare with: ours must draw one.
+      if (browserName === "webkit" && c.filter === "jpx") {
+        expect(isBlank(ours.pixels)).toBe(false);
+        return;
+      }
 
       const other = await context.newPage();
       const theirs = await draw(other, c.pdf, true);
@@ -84,15 +93,15 @@ test.describe("pdf.js's image decoders, replaced", () => {
       await other.close();
 
       // A picture, not a blank page.
-      const blank = theirs.pixels.data.every((v, i) => i % 4 === 3 || v === theirs.pixels.data[0]);
-      expect(blank).toBe(false);
+      expect(isBlank(theirs.pixels)).toBe(false);
       // Lossy JPEG 2000: rounding sets a few samples one level apart (0.0007
       // on average here).
       expect(difference(ours.pixels, theirs.pixels)).toBeLessThanOrEqual(c.pdf === "jpx-lossy.pdf" ? 0.01 : 0);
     });
   }
 
-  test("pdf.js still loads its ICC engine from the same directory", async ({ page }) => {
+  test("pdf.js still loads its ICC engine from the same directory", async ({ page, browserName }) => {
+    test.skip(browserName === "firefox", "Playwright's Firefox does not report the synchronous request a worker makes for it");
     // The status and type: a static server may answer a missing file with
     // its index.html.
     const qcms: string[] = [];

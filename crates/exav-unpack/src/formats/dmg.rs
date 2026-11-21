@@ -176,7 +176,7 @@ fn derive_key_dmg(password: &[u8], salt: &[u8; 32], salt_len: u32, iterations: u
     let iter =
         std::num::NonZeroU32::new(iterations).unwrap_or(std::num::NonZeroU32::new(1000).unwrap());
     let mut key = [0u8; 24];
-    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, &salt[..salt_len as usize], iter.get(), &mut key);
+    crate::hmac::pbkdf2::<sha1::Sha1>(password, &salt[..salt_len as usize], iter.get(), &mut key);
     key
 }
 
@@ -220,12 +220,9 @@ fn decrypt_keyblob(
 /// Compute per-chunk IV using HMAC-SHA1(hmac_key, chunk_no_be32)[0..16].
 #[cfg(feature = "decrypt")]
 fn compute_chunk_iv(hmac_key: &[u8], chunk_no: u32) -> [u8; 16] {
-    use hmac::{Hmac, KeyInit, Mac};
-    type HmacSha1 = Hmac<sha1::Sha1>;
-
-    let mut mac = HmacSha1::new_from_slice(hmac_key).expect("HMAC accepts any key size");
+    let mut mac = crate::hmac::Hmac::<sha1::Sha1>::new(hmac_key);
     mac.update(&chunk_no.to_be_bytes());
-    let result = mac.finalize().into_bytes();
+    let result = mac.finalize();
     let mut iv = [0u8; 16];
     iv.copy_from_slice(&result[..16]);
     iv
@@ -237,7 +234,7 @@ fn compute_chunk_iv(hmac_key: &[u8], chunk_no: u32) -> [u8; 16] {
 fn try_decrypt_dmg(
     data: &[u8],
     password: &str,
-    spent: &std::sync::atomic::AtomicU64,
+    kdf: &crate::kdf::Kdf,
 ) -> Result<Vec<u8>, LimitHit> {
     let header = parse_encrypted_header(data)?;
 
@@ -263,9 +260,9 @@ fn try_decrypt_dmg(
     // what it spends on them, over every password and every image
     // ([`crate::kdf`]). A count of 0 is read as 1000 below.
     let iterations = u64::from(header.kdf_iteration_count).max(1000);
-    if !crate::kdf::charge(spent, iterations, crate::kdf::PBKDF2_MAX_ROUNDS) {
+    if !kdf.charge_pbkdf2(iterations) {
         return Err(LimitHit::new(
-            "encrypted DMG: key derivation past the scan's bound".into(),
+            "encrypted DMG: key derivation past the scan's bound (--max-kdf-rounds)".into(),
         ));
     }
 
@@ -376,13 +373,25 @@ pub(crate) fn walk(
     }
     match decrypt_image(src, budget)? {
         Ok(disk) => walk_disk(Box::new(Cursor::new(disk)), budget, visit),
-        Err(reason) => crate::stream::emit_entry(
-            Entry::unsupported("encrypted.dmg".to_string(), src.len() as u64, true, reason),
-            budget,
-            visit,
-        ),
+        Err(reason) => {
+            let locked =
+                Entry::unsupported("encrypted.dmg".to_string(), src.len() as u64, true, reason);
+            crate::stream::emit_entry(
+                match reason == DMG_KDF_STOPPED {
+                    true => locked.of_kind(crate::tree::ReasonKind::KDF_BOUND),
+                    false => locked,
+                },
+                budget,
+                visit,
+            )
+        }
     }
 }
+
+/// An encrypted image whose passwords were not all tried: the scan reached its
+/// bound on key derivations.
+const DMG_KDF_STOPPED: &str = "encrypted DMG: the passwords were not all tried, the scan's bound \
+                               on key derivations (--max-kdf-rounds) was reached";
 
 /// The decrypted image of an encrypted DMG, or why it was not decrypted.
 /// Decryption takes the whole image.
@@ -401,8 +410,9 @@ fn decrypt_image(
             return Ok(Err("encrypted DMG (no password provided)"));
         }
         let data = crate::stream::read_whole(Format::Dmg, src, budget)?;
+        let tried = budget.kdf.refusals();
         for pw in &budget.passwords {
-            let Ok(decrypted) = try_decrypt_dmg(&data, pw, &budget.kdf_rounds) else {
+            let Ok(decrypted) = try_decrypt_dmg(&data, pw, &budget.kdf) else {
                 continue;
             };
             // A right password gives a koly trailer or a filesystem.
@@ -414,6 +424,9 @@ fn decrypt_image(
             if has_koly || has_fs {
                 return Ok(Ok(decrypted));
             }
+        }
+        if budget.kdf.refusals() > tried {
+            return Ok(Err(DMG_KDF_STOPPED));
         }
         // The reason is `&'static str`, one of a fixed set rather than a
         // formatted string: leaking a fresh allocation per attempt would let
@@ -434,9 +447,29 @@ fn walk_disk(
     budget: &mut Budget,
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
-    let disk = super::udif::disk(disk)?;
+    let sizes = super::udif::Sizes {
+        max_run: crate::bytes::to_usize(budget.limits().max_buffer_bytes),
+        cache_bytes: crate::bytes::to_usize(budget.object_cache_bytes()),
+    };
+    let disk = super::udif::disk(disk, budget.remaining_scan(), sizes)?;
     let damaged = disk.damage();
-    let found = walk_fs(disk, budget, &mut *visit)?;
+    let health = disk.health();
+    let found = walk_fs(disk, budget, &mut *visit);
+    if let Some(health) = health {
+        budget.charge_scan(health.decoded())?;
+        // A run past the buffer limit is not decoded, whatever was reading it.
+        if health.over_unit() {
+            return Err(LimitHit::new(
+                "DMG: a run decompresses to more than the buffer limit (--max-object-bytes)".into(),
+            ));
+        }
+        // A walk that failed because the disk ran out of what it may decode
+        // failed for that, whatever it was reading.
+        if health.over_allowance() {
+            return Err(super::vdisk::over_allowance("DMG"));
+        }
+    }
+    let found = found?;
     if found.is_some() || !damaged.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(found);
     }
@@ -615,7 +648,7 @@ mod tests {
         put32(&mut h, 104, 1); // kdf iterations
         put32(&mut h, 196, 64); // keyblob size
         h.resize(8192, 0);
-        let spent = std::sync::atomic::AtomicU64::new(0);
+        let spent = crate::kdf::Kdf::default();
         let out = try_decrypt_dmg(&h, "any", &spent).expect("the walk ends with nothing decrypted");
         assert!(out.is_empty());
     }
@@ -625,7 +658,7 @@ mod tests {
     #[cfg(feature = "decrypt")]
     #[test]
     fn a_block_size_that_is_zero_is_damage_and_a_huge_one_is_a_limit() {
-        let spent = std::sync::atomic::AtomicU64::new(0);
+        let spent = crate::kdf::Kdf::default();
         for (blocksize, corrupt) in [(0u32, true), (u32::MAX, false)] {
             let mut h = vec![0u8; 264];
             h[..8].copy_from_slice(b"encrcdsa");
@@ -644,12 +677,9 @@ mod tests {
         }
     }
 
-    /// The iteration count is the file's (a `u32`); 264 bytes with u32::MAX took
-    /// 9 minutes of PBKDF2 to refuse every password. A count past what a scan
-    /// may spend is not derived, whatever the passwords.
+    /// The header of an encrypted image asking for `iterations` of PBKDF2.
     #[cfg(feature = "decrypt")]
-    #[test]
-    fn an_iteration_count_past_the_scans_bound_is_not_derived() {
+    fn encrypted_header(iterations: u32) -> Vec<u8> {
         let mut h = vec![0u8; 264];
         h[..8].copy_from_slice(b"encrcdsa");
         let put32 =
@@ -658,19 +688,47 @@ mod tests {
         put32(&mut h, 24, 128);
         put32(&mut h, 32, 160);
         put32(&mut h, 52, 4096);
-        put32(&mut h, 104, u32::MAX);
+        put32(&mut h, 104, iterations);
         put32(&mut h, 196, 64);
-        let spent = std::sync::atomic::AtomicU64::new(0);
-        let start = std::time::Instant::now();
+        h
+    }
+
+    /// An image whose passwords were not all tried, for the scan's bound on
+    /// key derivations, is reported encrypted and as a limit.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn passwords_not_all_tried_for_the_bound_on_derivations_are_a_limit() {
+        let h = encrypted_header(u32::MAX);
+        let mut budget = Budget::with_passwords(Limits::default(), vec!["a".to_string()]);
+        let got = crate::extract(Format::Dmg, &h, &mut budget).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].encrypted && got[0].data.is_empty());
+        assert!(
+            got[0]
+                .unsupported
+                .is_some_and(|w| w.contains("--max-kdf-rounds")),
+            "{:?}",
+            got[0].unsupported
+        );
+        assert_eq!(got[0].reason_kind, Some(crate::tree::ReasonKind::KDF_BOUND));
+    }
+
+    /// The iteration count is the file's (a `u32`); 264 bytes with u32::MAX took
+    /// 9 minutes of PBKDF2 to refuse every password. A count past what a scan
+    /// may spend is not derived, whatever the passwords.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn an_iteration_count_past_the_scans_bound_is_not_derived() {
+        let mut h = encrypted_header(u32::MAX);
+        let spent = crate::kdf::Kdf::default();
         for password in ["a", "b", "c"] {
             assert!(try_decrypt_dmg(&h, password, &spent).is_err());
         }
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
-        assert_eq!(spent.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(spent.spent(), 0);
         // What a header written by Disk Utility asks for is derived, and counted.
-        put32(&mut h, 104, 1000);
+        h[104..108].copy_from_slice(&1000u32.to_be_bytes());
         let _ = try_decrypt_dmg(&h, "a", &spent);
-        assert_eq!(spent.load(std::sync::atomic::Ordering::Relaxed), 1000);
+        assert_eq!(spent.spent(), 1000);
     }
 
     /// Write a well-formed HFS+ volume header at `off`.
@@ -750,15 +808,35 @@ mod tests {
         assert!(!is_dmg(&[0u8; 4]));
     }
 
+    /// What the runs decode counts against the scan budget, as it does for the
+    /// other disks.
+    #[test]
+    fn the_runs_decoded_are_charged_to_the_scan_budget() {
+        let path = format!(
+            "{}/tests/fixtures/dmg/hfs_plus_udzo.dmg",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let blob = std::fs::read(path).unwrap();
+        let mut budget = Budget::new(Limits {
+            max_scanned_bytes: 64 * 1024,
+            ..Limits::default()
+        });
+        let hit = crate::extract(Format::Dmg, &blob, &mut budget).unwrap_err();
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("decoded to read the disk"), "{hit:?}");
+    }
+
     /// The disk is read as the filesystem needs it, so one larger than the
-    /// buffer limit still gives up its files.
+    /// buffer limit still gives up its files. A run is decoded whole, so the
+    /// limit is over the largest run (460 KiB) and under the disks (640 KiB
+    /// and 2 MiB).
     #[test]
     fn a_disk_over_the_buffer_limit_is_walked() {
         for name in ["hfs_plus_udzo.dmg", "apfs_udrw.dmg"] {
             let path = format!("{}/tests/fixtures/dmg/{name}", env!("CARGO_MANIFEST_DIR"));
             let blob = std::fs::read(path).unwrap();
             let mut budget = Budget::new(Limits {
-                max_buffer_bytes: 64 * 1024,
+                max_buffer_bytes: 512 * 1024,
                 ..Limits::default()
             });
             let files: Vec<(String, Vec<u8>)> = crate::extract(Format::Dmg, &blob, &mut budget)

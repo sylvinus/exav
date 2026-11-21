@@ -9,16 +9,19 @@ yanked = "deny"
 # release available; none is reachable in exav's usage. Revisit on every
 # dependency bump (a fixed release should drop the ignore, not keep it).
 ignore = [
-    # The JPEG XL decoder of @exav/viewer's image module (zenjxl-decoder, the
-    # viewer workspace only) uses a proc-macro crate that is marked
-    # unmaintained. It runs at build time only: no code of it is in the wasm
-    # module, and it is not a vulnerability. `simd_function!` of
-    # zenjxl-decoder-simd expands to `paste::paste!` in the decoder, so the
-    # crate stays until that macro is rewritten.
+    # The JPEG XL decoder (zenjxl-decoder, exav-render's `jxl` feature, not a
+    # default) uses a proc-macro crate that is marked unmaintained. It runs at
+    # build time only: no code of it is in a binary or a wasm module, and it is
+    # not a vulnerability. `simd_function!` of zenjxl-decoder-simd expands to
+    # `paste::paste!` in the decoder, so the crate stays until that macro is
+    # rewritten. It is in the lock files of the root workspace, `fuzz` and the
+    # viewer; `crates/exav-unpack-wasm` has no JPEG XL decoder.
     "RUSTSEC-2024-0436", # paste, via zenjxl-decoder and zenjxl-decoder-simd
     # The same decoder's derive macros (zenjxl-decoder-macros) use another
     # proc-macro crate that its author no longer maintains. Build time only,
-    # and not a vulnerability. It goes with the decoder's own fix.
+    # and not a vulnerability. Only the root workspace has it: the viewer and
+    # `fuzz` build the in-tree copy of the macros, which does without it. It
+    # goes with the decoder's own fix.
     "RUSTSEC-2026-0173", # proc-macro-error2, via zenjxl-decoder-macros
     # chrono's maintainer is winding it down; the advisory is informational,
     # not a vulnerability, and names no fixed release. `delharc` (LHA, ARJ
@@ -26,14 +29,21 @@ ignore = [
     # for local times (`cli` feature). It goes when both move to another crate.
     "RUSTSEC-2026-0543", # chrono, via delharc and exav-unpack's CLI
     # NOTE: RUSTSEC-2023-0071 (`rsa` "Marvin") is intentionally NOT listed. `rsa`
-    # is not in the tree: the native YARA engine does `pe` via `goblin`
-    # and needs no Authenticode RSA, so the advisory has nothing to apply to.
+    # is not in the tree: the native YARA engine reads `pe` with exav's own
+    # reader and needs no Authenticode RSA, so the advisory has nothing to apply to.
 ]
 
 [bans]
 # Flag accidental duplicate versions of the same crate.
 multiple-versions = "warn"
 wildcards = "allow"
+# exav's HTTPS stack is rustls with ring (exav-core's `http` feature and
+# exav-update). From ureq 3.6, ureq's `rustls` feature, a default one, takes
+# aws-lc-rs, a C library: a manifest that asks for ureq's defaults brings it in.
+deny = [
+    { crate = "aws-lc-rs" },
+    { crate = "aws-lc-sys" },
+]
 
 [sources]
 # Only crates.io; no unknown registries or git sources.

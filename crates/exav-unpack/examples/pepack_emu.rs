@@ -6,16 +6,40 @@
 //! what turns "this packer does not work" into a specific thing to implement.
 //!
 //! ```text
-//! cargo run --release --example pepack_emu -- [--dump DIR] [--ticks N] [--trace] [--all] FILE...
+//! cargo run --release --example pepack_emu -- [--dump DIR] [--max-pe-stub-steps N|off]
+//!     [--max-pe-idle-steps N|off] [--trace] [--all] FILE...
 //! ```
+//!
+//! The two budgets are the scanner's flags, with its defaults: a number or
+//! `off` in any case, and `0` is no limit as well.
 
+use exav_unpack::Limits;
 use std::path::PathBuf;
+
+/// The value of a step-count flag: a number or `off`, `0` being no limit too.
+fn steps(flag: &str, value: Option<String>) -> u64 {
+    let n = match value.as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("off") => Some(0),
+        Some(v) => v.parse::<u64>().ok(),
+        None => None,
+    };
+    match n {
+        Some(0) => u64::MAX,
+        Some(n) => n,
+        None => {
+            eprintln!("pepack_emu: {flag} takes a number or `off`");
+            std::process::exit(2);
+        }
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut files: Vec<PathBuf> = Vec::new();
     let mut dump_dir: Option<PathBuf> = None;
-    let mut ticks: u64 = 200_000_000;
+    let defaults = Limits::default();
+    let mut ticks = defaults.max_pe_stub_steps;
+    let mut idle_ticks = defaults.max_pe_idle_steps;
     let mut trace = false;
     let mut force_all = false;
     while let Some(a) = args.next() {
@@ -23,17 +47,16 @@ fn main() {
             "--trace" => trace = true,
             "--all" => force_all = true,
             "--dump" => dump_dir = args.next().map(PathBuf::from),
-            "--ticks" => {
-                ticks = args
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(200_000_000)
-            }
+            "--max-pe-stub-steps" => ticks = steps("--max-pe-stub-steps", args.next()),
+            "--max-pe-idle-steps" => idle_ticks = steps("--max-pe-idle-steps", args.next()),
             _ => files.push(PathBuf::from(a)),
         }
     }
     if files.is_empty() {
-        eprintln!("usage: pepack_emu [--dump DIR] [--ticks N] [--trace] [--all] FILE...");
+        eprintln!(
+            "usage: pepack_emu [--dump DIR] [--max-pe-stub-steps N|off] \
+             [--max-pe-idle-steps N|off] [--trace] [--all] FILE..."
+        );
         std::process::exit(2);
     }
     if let Some(d) = &dump_dir {
@@ -55,7 +78,7 @@ fn main() {
             continue;
         }
         let started = std::time::Instant::now();
-        let (summary, images) = exav_unpack::emulate_pe(&data, ticks, trace);
+        let (summary, images) = exav_unpack::emulate_pe(&data, ticks, idle_ticks, trace);
         let ms = started.elapsed().as_millis();
         println!(
             "{}: in={}KiB {summary} [{ms}ms]",

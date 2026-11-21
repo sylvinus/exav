@@ -50,8 +50,10 @@ use std::rc::Rc;
 ///
 /// The daemon's per-job wall-clock and memory limits bound the time a scan may
 /// take; this only has to stop a program that never terminates.
-const MAX_STEPS: u64 = 1_000_000_000;
-const MAX_BYTES: usize = 16 << 20;
+///
+/// This is the default of the setting (`--max-bytecode-steps`, carried by
+/// [`WriteLimits::steps`]).
+pub const DEFAULT_STEPS: u64 = 1_000_000_000;
 const MAX_DEPTH: usize = 64;
 
 /// The predefined global holding the scanned file's size (`GLOBAL_FILESIZE`).
@@ -97,9 +99,6 @@ const R_STACK: i64 = 0x1000;
 const R_HEAP: i64 = 0x8000;
 /// Base for global regions; region `R_GLOBAL + g` is global id `g`.
 const R_GLOBAL: i64 = 0x10_0000;
-/// Cap on one extraction buffer. It is exav's own: a `write` past it stops
-/// the run as incomplete.
-const MAX_ALLOC: usize = 256 << 20;
 /// The largest `malloc` ClamAV 1.4.3 grants: it returns NULL from
 /// `(128 << 20) - 8` bytes up, and so does exav.
 const MAX_MALLOC: usize = (128 << 20) - 9;
@@ -108,6 +107,12 @@ const MAX_MALLOC: usize = (128 << 20) - 9;
 const BYTES_PER_STEP: u64 = 16;
 /// Size of `__clambc_pedata`.
 const PEDATA_LEN: usize = 648;
+
+#[cfg(test)]
+thread_local! {
+    /// The single stores made on this thread, for the tests that count them.
+    static STORES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 fn compose(region: i64, off: u32) -> i64 {
     (region << 32) | i64::from(off)
@@ -335,6 +340,9 @@ pub struct Outcome {
     /// Also true when a `write` was refused at the scan's limits: the run
     /// went on, but what it would have written was not scanned.
     pub incomplete: bool,
+    /// What `incomplete` is for, in words that name the flag of the limit
+    /// reached.
+    pub cut: Option<String>,
     /// Buffers the program extracted (via `write`+`extract_new`) for the engine
     /// to recursively re-scan (how unpacker programs surface embedded files).
     pub extracted: Vec<Vec<u8>>,
@@ -473,23 +481,107 @@ pub struct Ctx<'a> {
 pub struct WriteLimits {
     pub file: u64,
     pub total: u64,
+    /// The flag of the limit that `total` is what is left of, for the reason
+    /// a `write` past it gives.
+    pub total_flag: &'static str,
     /// What a run may hold in all: its `malloc`s (a program frees nothing, and
     /// a loop of allocations each under the per-allocation limit would take
     /// the host's memory long before its steps ran out), the frames of the
     /// calls in progress, and the globals it has read. Past it the run stops as
     /// incomplete.
+    ///
+    /// Also the most one extraction buffer (what `write` appends to) may
+    /// take: a `write` past it stops the run as incomplete.
     pub memory: u64,
+    /// The instructions a run may execute. Past it the run stops as
+    /// incomplete.
+    pub steps: u64,
+    /// The most one function's frame may take, a share of the scan's object
+    /// limit: a call to a function with a larger one stops the run as
+    /// incomplete. Also the most one zero-fill (a read of the zero region),
+    /// `memset` or environment block of a program takes, which is cut to it
+    /// without a word.
+    pub frame: u64,
 }
 
 /// What a run may hold unless the scan says otherwise.
 pub const DEFAULT_MEMORY: u64 = 256 << 20;
 
+/// The most a frame takes at the default object limit (`--max-object-bytes`).
+pub const DEFAULT_FRAME: u64 = 16 << 20;
+
 impl WriteLimits {
     pub const NONE: Self = WriteLimits {
         file: u64::MAX,
         total: u64::MAX,
+        total_flag: "",
         memory: DEFAULT_MEMORY,
+        steps: DEFAULT_STEPS,
+        frame: DEFAULT_FRAME,
     };
+}
+
+/// Why exav, not the program, stopped a run short, so that what the program
+/// would have found is unknown and the scan is incomplete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// More instructions than [`WriteLimits::steps`].
+    Steps,
+    /// More held than [`WriteLimits::memory`]: a `malloc`, a frame, a global
+    /// or an extraction buffer; or a fill that the allocator would not give,
+    /// which only a lifted [`WriteLimits::frame`] lets a program ask for.
+    Memory,
+    /// A `write` of a buffer past [`WriteLimits::file`].
+    File,
+    /// A `write` past the bytes the scan has left ([`WriteLimits::total`]).
+    Total,
+    /// Calls nested past `MAX_DEPTH`.
+    Depth,
+    /// A function whose frame is past [`WriteLimits::frame`].
+    Frame,
+    /// A call to an API that exav does not implement.
+    Api,
+    /// An instruction that exav does not implement.
+    Op,
+    /// A PE whose header data exav does not have, read by the program.
+    PeData,
+    /// The interpreter failed on the program, and the failure was contained.
+    Panic,
+}
+
+impl Cut {
+    /// The reason the scan gives, naming the flag of the limit reached.
+    pub fn reason(self, limits: &WriteLimits) -> String {
+        match self {
+            Cut::Steps => "a bytecode program ran past --max-bytecode-steps".into(),
+            Cut::Memory => {
+                "a bytecode program held more than --max-bytecode-memory-bytes".into()
+            }
+            Cut::File => "a bytecode program wrote a buffer past --max-object-bytes".into(),
+            Cut::Total => format!(
+                "a bytecode program wrote past the bytes the scan has left ({})",
+                limits.total_flag
+            ),
+            Cut::Depth => {
+                format!("a bytecode program nested calls more than {MAX_DEPTH} deep, a fixed bound")
+            }
+            Cut::Frame => format!(
+                "a bytecode function needs a frame of more than {} bytes, a share of \
+                 --max-object-bytes",
+                crate::engine::grouped(usize::try_from(limits.frame).unwrap_or(usize::MAX))
+            ),
+            Cut::Api => "a bytecode program called an API that exav does not implement".into(),
+            Cut::Op => "a bytecode program used an instruction that exav does not implement".into(),
+            Cut::PeData => {
+                "a bytecode program read the PE header data, which exav does not have for this \
+                 object"
+                    .into()
+            }
+            Cut::Panic => "the bytecode interpreter failed on a program, and the failure was \
+                           contained"
+                .into(),
+        }
+    }
 }
 
 /// One function activation.
@@ -547,6 +639,9 @@ struct Machine<'a> {
     /// Something the interpreter does not model, or one of its own bounds,
     /// stopped the run: what the program would have found is unknown.
     gap: bool,
+    /// The first thing that stopped the run short, which `gap`, `limited` and
+    /// a run past its steps all come from.
+    cut: Option<Cut>,
     halt: bool,
     /// The file is a PE whose header data `ctx.pe` lacks.
     pe_missing: bool,
@@ -575,9 +670,10 @@ impl<'a> Machine<'a> {
 
     /// [`Self::flag`] for a stop that is exav's, not the program's: the run is
     /// then incomplete rather than a program failure ClamAV would also have.
-    fn gap(&mut self) {
+    fn gap(&mut self, why: Cut) {
         self.flag();
         self.gap = true;
+        self.cut.get_or_insert(why);
     }
 
     /// `__clambc_pedata`. A file that is not a PE reads as zeros, as in
@@ -588,7 +684,7 @@ impl<'a> Machine<'a> {
             return Some(&pe.pedata);
         }
         if self.pe_missing {
-            self.gap();
+            self.gap(Cut::PeData);
             return None;
         }
         Some(&[0; PEDATA_LEN])
@@ -823,6 +919,8 @@ impl<'a> Machine<'a> {
         0
     }
     fn store_int(&mut self, p: i64, w: usize, val: i64) {
+        #[cfg(test)]
+        STORES.with(|c| c.set(c.get() + 1));
         let region = ptr_region(p);
         if (R_HEAP..R_GLOBAL).contains(&region) {
             self.wr_heap((region - R_HEAP) as usize, ptr_off(p), w, val);
@@ -856,7 +954,7 @@ impl<'a> Machine<'a> {
         if self.gcache.get(g).is_some_and(Option::is_none) {
             let len = self.ctx.globals.values[g].len();
             if !self.hold(len) {
-                self.gap();
+                self.gap(Cut::Memory);
                 return &[];
             }
             self.gcache[g] = Some(self.ctx.globals.values[g].bytes());
@@ -865,9 +963,24 @@ impl<'a> Machine<'a> {
     }
 
     /// Charges the steps a copy of `n` bytes is worth; the run ends, as it
-    /// does for any other instruction, when they pass `MAX_STEPS`.
+    /// does for any other instruction, when they pass the step limit.
     fn charge_bytes(&mut self, n: usize) {
         self.steps = self.steps.saturating_add(n as u64 / BYTES_PER_STEP);
+    }
+
+    /// `n` bytes of `val`, cut to [`WriteLimits::frame`]: `n` comes from the
+    /// program, and a buffer of any length it names would abort the process.
+    /// Cutting marks nothing; a buffer the allocator will not give (the limit
+    /// is lifted) ends the run as incomplete.
+    fn filled(&mut self, val: u8, n: usize) -> Vec<u8> {
+        let n = n.min(usize::try_from(self.ctx.write_limits.frame).unwrap_or(usize::MAX));
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(n).is_err() {
+            self.gap(Cut::Memory);
+            return buf;
+        }
+        buf.resize(n, val);
+        buf
     }
 
     /// Takes `n` bytes of the run's memory, or says that none is left.
@@ -883,7 +996,7 @@ impl<'a> Machine<'a> {
 
     /// Read `len` bytes through a pointer (for API arguments and memops).
     fn read_region(&mut self, p: i64, len: usize) -> Vec<u8> {
-        self.charge_bytes(len.min(MAX_ALLOC));
+        self.charge_bytes(len.min(self.memory));
         let (region, off) = (ptr_region(p), ptr_off(p) as usize);
         let slice = |buf: &[u8]| {
             buf.get(off..off.saturating_add(len).min(buf.len()))
@@ -897,7 +1010,7 @@ impl<'a> Machine<'a> {
             // Cap the zero-fill: `len` is attacker-controlled (memcpy/memmem/
             // memstr feed it), and an uncapped `vec![0; len]` would abort the
             // process on a huge length. Short reads are already normal here.
-            return vec![0u8; len.min(MAX_BYTES)];
+            return self.filled(0, len);
         }
         // The two regions [`Self::deref_int`] reads as values, read as bytes.
         if region == R_FILESIZE {
@@ -1193,7 +1306,7 @@ impl<'a> Machine<'a> {
                     eprintln!("[trace] malloc({size}) -> heap#{}", self.heaps.len());
                 }
                 if !self.hold(size as usize) {
-                    self.gap();
+                    self.gap(Cut::Memory);
                     return 0;
                 }
                 let idx = self.heaps.len();
@@ -1214,10 +1327,12 @@ impl<'a> Machine<'a> {
                     // The program sees the failure and carries on; what it
                     // would have written goes unscanned.
                     self.limited = true;
+                    self.cut
+                        .get_or_insert(if file > limits.file { Cut::File } else { Cut::Total });
                     return -1;
                 }
-                if self.extract_cur.len() + n > MAX_ALLOC {
-                    self.gap();
+                if self.extract_cur.len() + n > self.memory {
+                    self.gap(Cut::Memory);
                     return -1;
                 }
                 self.extract_cur.extend_from_slice(&bytes);
@@ -1276,9 +1391,10 @@ impl<'a> Machine<'a> {
                 // Zero-fill the caller's cli_environment (platform unknown).
                 let len = self
                     .value_nat(fi, args.get(1).unwrap_or(&Operand::Const(0)))
-                    .clamp(0, MAX_ALLOC as i64) as usize;
+                    .max(0) as usize;
                 let p = self.ptr(fi, args.first().unwrap_or(&Operand::Const(0)));
-                self.write_region(p, &vec![0u8; len]);
+                let zeros = self.filled(0, len);
+                self.write_region(p, &zeros);
                 0
             }
             // No icon-group matching yet.
@@ -1439,7 +1555,7 @@ impl<'a> Machine<'a> {
             Api::StubNeg => -1,
             Api::StubNull => 0,
             Api::Unsupported => {
-                self.gap();
+                self.gap(Cut::Api);
                 0
             }
         }
@@ -1509,7 +1625,7 @@ impl<'a> Machine<'a> {
             return 0;
         }
         if depth > MAX_DEPTH {
-            self.gap();
+            self.gap(Cut::Depth);
             return 0;
         }
         let Some(f) = funcs.get(idx) else {
@@ -1522,8 +1638,12 @@ impl<'a> Machine<'a> {
         let types = self.ctx.types;
         let (slots, nbytes) = self.layouts[idx].get_or_insert_with(|| layout(f, types));
         let (slots, nbytes) = (Rc::clone(slots), *nbytes);
-        if nbytes > MAX_BYTES || !self.hold(nbytes) {
-            self.gap();
+        if nbytes as u64 > self.ctx.write_limits.frame {
+            self.gap(Cut::Frame);
+            return 0;
+        }
+        if !self.hold(nbytes) {
+            self.gap(Cut::Memory);
             return 0;
         }
         self.frames.push(Frame {
@@ -1542,8 +1662,9 @@ impl<'a> Machine<'a> {
             let mut next: Option<usize> = None;
             for inst in block {
                 self.steps += 1;
-                if self.steps > MAX_STEPS {
+                if self.steps > self.ctx.write_limits.steps {
                     self.unsupported = true; // failsafe cap hit: result is incomplete
+                    self.cut.get_or_insert(Cut::Steps);
                     break 'outer;
                 }
                 if self.halt {
@@ -1752,7 +1873,8 @@ impl<'a> Machine<'a> {
                 let n = self.value_nat(fi, &ops[2]).max(0) as usize;
                 let val = self.value_nat(fi, &ops[1]) as u8;
                 let dst = self.ptr(fi, &ops[0]);
-                self.write_region(dst, &vec![val; n.min(MAX_BYTES)]);
+                let bytes = self.filled(val, n);
+                self.write_region(dst, &bytes);
             }
             OP_MEMCMP => {
                 let n = self.value_nat(fi, &ops[2]).max(0) as usize;
@@ -1799,7 +1921,7 @@ impl<'a> Machine<'a> {
                 self.flag();
                 return Flow::Return(0);
             }
-            _ => self.gap(), // any remaining op needs more modeling
+            _ => self.gap(Cut::Op), // any remaining op needs more modeling
         }
         Flow::Next
     }
@@ -1978,6 +2100,7 @@ fn run_inner(funcs: &[Function], entry: usize, ctx: &Ctx, pe_missing: bool) -> O
         steps: 0,
         unsupported: false,
         gap: false,
+        cut: None,
         halt: false,
         pe_missing,
         stubbed: std::collections::BTreeSet::new(),
@@ -2003,7 +2126,8 @@ fn run_inner(funcs: &[Function], entry: usize, ctx: &Ctx, pe_missing: bool) -> O
         detection: m.detection,
         steps: m.steps,
         hit_unsupported: m.unsupported,
-        incomplete: m.steps > MAX_STEPS || m.gap || m.limited,
+        incomplete: m.steps > ctx.write_limits.steps || m.gap || m.limited,
+        cut: m.cut.map(|c| c.reason(&ctx.write_limits)),
         extracted: m.extracted,
         stubbed: m.stubbed.into_iter().collect(),
     }
@@ -2129,6 +2253,7 @@ mod tests {
             steps: 0,
             unsupported: false,
             gap: false,
+            cut: None,
             halt: false,
             pe_missing: false,
             stubbed: std::collections::BTreeSet::new(),
@@ -2516,6 +2641,7 @@ mod tests {
         assert!(!m.gap, "six of them are inside 100 MiB");
         assert!(m.global_bytes(6).is_empty());
         assert!(m.gap && m.halt, "the seventh ends the run as incomplete");
+        assert_eq!(m.cut, Some(Cut::Memory));
         // One read twice is held once.
         assert_eq!(m.held, 6 << 24);
         assert_eq!(m.global_bytes(0).len(), 1 << 24);
@@ -2531,17 +2657,82 @@ mod tests {
         let mut m = machine(&c);
         let p = m.call_api(0, Api::Malloc, &[Operand::Const(16 << 20)]);
         let before = m.steps;
-        let started = std::time::Instant::now();
+        STORES.with(|c| c.set(0));
         m.write_region(p, &vec![7u8; 16 << 20]);
-        assert!(started.elapsed().as_millis() < 500, "{:?}", started.elapsed());
+        assert_eq!(STORES.with(|c| c.get()), 0, "a store for each byte");
         assert_eq!(m.steps - before, (16 << 20) / BYTES_PER_STEP);
         assert!(!m.halt);
         assert_eq!(m.read_region(p, 4), [7, 7, 7, 7]);
         // The bytes before the end of the region are written, and the first
         // one past it ends the run.
         m.write_region(p, &vec![9u8; (16 << 20) + 1]);
+        assert!(STORES.with(|c| c.get()) > 0, "the count reaches the stores");
         assert!(m.halt);
         assert_eq!(m.read_region(p, 1), [9]);
+    }
+
+    /// What a program fills in one go (a read of the zero region, the
+    /// environment block, `memset`) is cut to the frame's share of the object
+    /// limit, 16 MiB at the default, and marks nothing when it is; a fill the
+    /// allocator will not give, which a lifted limit allows a program to ask
+    /// for, ends the run as incomplete and not the process.
+    #[test]
+    fn a_fill_is_cut_to_the_frames_share_of_the_object_limit() {
+        let (apis, globals, types) = (apis(), Globals::default(), TypeTable::default());
+        let with_frame = |frame: u64| Ctx {
+            write_limits: WriteLimits {
+                frame,
+                ..WriteLimits::NONE
+            },
+            ..ctx(b"", &apis, &globals, &types)
+        };
+        let zeros = compose(R_ZERO, 0);
+        for (frame, asked, got) in [
+            (DEFAULT_FRAME, (16 << 20) + 5, 16 << 20),
+            (DEFAULT_FRAME, 1000, 1000),
+            (100, 1000, 100),
+            (0, 1000, 0),
+            (u64::MAX, (16 << 20) + 5, (16 << 20) + 5),
+        ] {
+            let c = with_frame(frame);
+            let mut m = machine(&c);
+            assert_eq!(m.read_region(zeros, asked).len(), got, "zero region, {frame}");
+            assert!(!m.gap && m.cut.is_none(), "cutting marks nothing");
+        }
+
+        // The environment block and `memset`, into a heap buffer that a
+        // pointer in the first value of the frame names.
+        for (frame, got) in [(DEFAULT_FRAME, 1000), (100, 100), (0, 0)] {
+            let c = with_frame(frame);
+            let mut m = machine(&c);
+            let p = m.call_api(0, Api::Malloc, &[Operand::Const(1000)]);
+            m.frames[0] = Frame {
+                vtypes: &[0],
+                slots: Rc::from([Slot { off: 0, w: 8 }]),
+                stack: p.to_le_bytes().to_vec(),
+            };
+            let count = |m: &Machine<'_>, b: u8| m.heaps[0].iter().filter(|&&x| x == b).count();
+            m.write_region(p, &[7u8; 1000]);
+            m.call_api(0, Api::GetEnvironment, &[Operand::Reg(0), Operand::Const(1000)]);
+            assert_eq!(count(&m, 0), got, "environment, {frame}");
+            let set = Inst {
+                opcode: OP_MEMSET,
+                dest: 0,
+                ty: 0,
+                body: Body::Ops(vec![]),
+            };
+            m.step_ops(0, &set, &[Operand::Reg(0), Operand::Const(9), Operand::Const(1000)]);
+            assert_eq!(count(&m, 9), got, "memset, {frame}");
+            assert!(!m.gap && m.cut.is_none(), "cutting marks nothing");
+        }
+
+        // Past `isize::MAX`, which no allocator gives on any target (on wasm32,
+        // `usize::MAX / 2` is 2 GiB, which it may).
+        let c = with_frame(u64::MAX);
+        let mut m = machine(&c);
+        assert!(m.read_region(zeros, usize::MAX / 2 + 1).is_empty());
+        assert_eq!(m.cut, Some(Cut::Memory));
+        assert!(m.gap && m.halt);
     }
 
     #[test]
@@ -2555,26 +2746,29 @@ mod tests {
         assert!(!m.halt);
         assert_eq!(m.call_api(0, Api::Malloc, &[each]), 0);
         assert!(m.gap && m.halt, "the run ends as incomplete");
+        assert_eq!(m.cut, Some(Cut::Memory));
         assert_eq!(m.held, 200 << 20);
     }
 
-    /// Output past exav's own cap is not dropped silently: the run stops
-    /// as incomplete.
+    /// Output past the memory a run may hold (`--max-bytecode-memory-bytes`)
+    /// is not dropped silently: the run stops as incomplete.
     #[test]
     fn write_past_the_extraction_cap_is_a_gap() {
         let globals = Globals {
             values: vec![vec![0, 1].into(), vec![0x41, 0x42].into()],
         };
         let (apis, types) = (apis(), TypeTable::default());
-        let c = ctx(b"", &apis, &globals, &types);
+        let mut c = ctx(b"", &apis, &globals, &types);
+        c.write_limits.memory = 1000;
         let mut m = machine(&c);
         let args = [Operand::Global(0), Operand::Const(2)];
-        m.extract_cur = vec![0; MAX_ALLOC - 2];
+        m.extract_cur = vec![0; 998];
         assert_eq!(m.call_api(0, Api::Write, &args), 2);
         assert!(!m.gap);
         assert_eq!(m.call_api(0, Api::Write, &args), -1);
-        assert_eq!(m.extract_cur.len(), MAX_ALLOC);
+        assert_eq!(m.extract_cur.len(), 1000);
         assert!(m.gap && m.halt);
+        assert_eq!(m.cut, Some(Cut::Memory));
     }
 
     /// A `write` past the scan's limits, on one output file or on all of a
@@ -2600,6 +2794,7 @@ mod tests {
         assert_eq!(m.call_api(0, Api::Write, &args), 3);
         assert_eq!(m.call_api(0, Api::Write, &args), -1, "past one file's limit");
         assert!(m.limited && !m.halt && !m.gap && !m.unsupported);
+        assert_eq!(m.cut, Some(Cut::File));
         m.call_api(0, Api::ExtractNew, &[]);
         assert_eq!(m.call_api(0, Api::Write, &args), 3);
         m.call_api(0, Api::ExtractNew, &[]);
@@ -2637,6 +2832,7 @@ mod tests {
         m.pe_missing = true;
         assert_eq!(m.deref_int(compose(R_PEDATA, 4), 4), 0);
         assert!(m.gap);
+        assert_eq!(m.cut, Some(Cut::PeData));
     }
 
     #[test]
@@ -2656,10 +2852,13 @@ mod tests {
             blocks,
         }];
         let (apis, globals, types) = (Vec::new(), Globals::default(), TypeTable::default());
-        let out = run(&funcs, 0, &ctx(b"", &apis, &globals, &types));
-        assert!(out.steps <= MAX_STEPS + 1);
+        let mut c = ctx(b"", &apis, &globals, &types);
+        c.write_limits.steps = 10_000;
+        let out = run(&funcs, 0, &c);
+        assert!(out.steps <= 10_001);
         assert!(out.detection.is_none());
         assert!(out.incomplete, "a program cut short is not one that found nothing");
+        assert_eq!(out.cut, Some(Cut::Steps.reason(&c.write_limits)));
     }
 
     /// Each call's frame may be large and a program may recurse deep, so the
@@ -2683,6 +2882,127 @@ mod tests {
         m.held = m.memory;
         m.exec_fn(&funcs, 0, &[], 1);
         assert!(m.gap && m.halt, "no room left for another frame");
+        assert_eq!(m.cut, Some(Cut::Memory));
+    }
+
+    /// The other things that stop a run short each have their cut: a call to an
+    /// API or an instruction exav does not implement, calls nested too deep,
+    /// and a `write` past the bytes the scan has left, which names the flag
+    /// of that limit.
+    #[test]
+    fn each_other_way_a_run_is_cut_short_has_its_cut() {
+        let globals = Globals {
+            values: vec![vec![0, 1].into(), vec![0x41, 0x42, 0x43].into()],
+        };
+        let (apis, types) = (apis(), TypeTable::default());
+        let c = ctx(b"", &apis, &globals, &types);
+        let mut m = machine(&c);
+        m.call_api(0, Api::Unsupported, &[]);
+        assert_eq!(m.cut, Some(Cut::Api));
+
+        let mut m = machine(&c);
+        let unmodeled = Inst {
+            opcode: 255,
+            dest: 0,
+            ty: 0,
+            body: Body::Ops(vec![]),
+        };
+        m.step_ops(0, &unmodeled, &[]);
+        assert_eq!(m.cut, Some(Cut::Op));
+
+        let funcs = vec![Function {
+            num_args: 0,
+            return_type: 0,
+            types: vec![],
+            num_insts: 0,
+            num_bb: 1,
+            blocks: vec![vec![]],
+        }];
+        let mut m = machine(&c);
+        m.exec_fn(&funcs, 0, &[], MAX_DEPTH + 1);
+        assert_eq!(m.cut, Some(Cut::Depth));
+
+        // Two million and a bit of 8-byte values are a frame past the 16 MiB
+        // of the default object limit.
+        let big = vec![Function {
+            types: vec![64; 2_200_000],
+            ..funcs[0].clone()
+        }];
+        let mut m = machine(&c);
+        m.exec_fn(&big, 0, &[], 0);
+        assert_eq!(m.cut, Some(Cut::Frame));
+
+        // The frame a scan allows is the share of its object limit that the
+        // setting gives: 4,096 bytes stop a frame of 1,000 values, 16,384 do
+        // not, and a lifted limit lets the big one run.
+        let frame_of = |n: usize| {
+            vec![Function {
+                types: vec![64; n],
+                ..funcs[0].clone()
+            }]
+        };
+        let with_frame = |frame: u64| Ctx {
+            write_limits: WriteLimits {
+                frame,
+                ..WriteLimits::NONE
+            },
+            ..ctx(b"", &apis, &globals, &types)
+        };
+        for (frame, values, cut) in [
+            (4096, 1000, Some(Cut::Frame)),
+            (16_384, 1000, None),
+            (8000, 1000, None),
+            (7999, 1000, Some(Cut::Frame)),
+            (u64::MAX, 2_200_000, None),
+        ] {
+            let c = with_frame(frame);
+            let mut m = machine(&c);
+            let one = frame_of(values);
+            m.exec_fn(&one, 0, &[], 0);
+            assert_eq!(m.cut, cut, "a frame of {values} values within {frame} bytes");
+        }
+
+        let c = Ctx {
+            write_limits: WriteLimits {
+                total: 2,
+                total_flag: "--the-flag",
+                ..WriteLimits::NONE
+            },
+            ..ctx(b"", &apis, &globals, &types)
+        };
+        let mut m = machine(&c);
+        let args = [Operand::Global(0), Operand::Const(3)];
+        assert_eq!(m.call_api(0, Api::Write, &args), -1);
+        assert_eq!(m.cut, Some(Cut::Total));
+        assert_eq!(
+            Cut::Total.reason(&c.write_limits),
+            "a bytecode program wrote past the bytes the scan has left (--the-flag)"
+        );
+    }
+
+    /// What each cut says: the flag of the limit reached, or that the bound is
+    /// fixed, or in plain words what exav does not do.
+    #[test]
+    fn the_reason_of_a_cut_names_its_flag_or_says_the_bound_is_fixed() {
+        let limits = WriteLimits::NONE;
+        let r = |c: Cut| c.reason(&limits);
+        assert_eq!(r(Cut::Steps), "a bytecode program ran past --max-bytecode-steps");
+        assert_eq!(r(Cut::Memory), "a bytecode program held more than --max-bytecode-memory-bytes");
+        assert_eq!(r(Cut::File), "a bytecode program wrote a buffer past --max-object-bytes");
+        assert_eq!(r(Cut::Depth), "a bytecode program nested calls more than 64 deep, a fixed bound");
+        assert_eq!(
+            r(Cut::Frame),
+            "a bytecode function needs a frame of more than 16,777,216 bytes, a share of \
+             --max-object-bytes"
+        );
+        assert_eq!(
+            Cut::Frame.reason(&WriteLimits { frame: 4096, ..limits }),
+            "a bytecode function needs a frame of more than 4,096 bytes, a share of \
+             --max-object-bytes"
+        );
+        for plain in [Cut::Api, Cut::Op, Cut::PeData, Cut::Panic] {
+            assert!(!r(plain).contains("--"), "{plain:?}: {}", r(plain));
+        }
     }
 
     #[test]

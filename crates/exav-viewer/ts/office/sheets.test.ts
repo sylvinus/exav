@@ -7,7 +7,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { RenderContext } from "../core/types.js";
 import { compoundFile } from "../test/compound.js";
-import { officeKindsNow, start } from "../test/sniff.js";
+import { officeFormatNow, start } from "../test/sniff.js";
 import { storedZip } from "../test/stored-zip.js";
 import type { ConversionOptions } from "./index.js";
 import { SheetConversionError, sniffSheet as sniff } from "./sheets.js";
@@ -15,7 +15,7 @@ import { SheetConversionError, sniffSheet as sniff } from "./sheets.js";
 // The containers are read by exav's readers, which the tests run in this process.
 vi.mock("./zip-engine.js", () => import("../test/sniff.js"));
 beforeAll(start);
-const sniffSheet = (b: Uint8Array) => sniff(b, officeKindsNow(b));
+const sniffSheet = (b: Uint8Array) => officeFormatNow("sheets", b);
 
 const bytes = (...parts: (string | number[])[]) =>
   new Uint8Array(parts.flatMap((p) => (typeof p === "string" ? [...p].map((c) => c.charCodeAt(0)) : p)));
@@ -44,8 +44,12 @@ describe("what the bytes are", () => {
     expect(sniffSheet(compoundFile(["Contents"]))).toBeNull();
     // The workbook of a file that holds a Word document too.
     expect(sniffSheet(compoundFile(["WordDocument", "Workbook"]))).toBe("xls");
-    // One the reader could not look into (`officeKinds` says `null`) is taken as its name says.
-    expect(sniff(compoundFile(["WordDocument"]), null)).toBe("xls");
+  });
+
+  it("asks the reader, which answers from the sniff module", async () => {
+    expect(await sniff(compoundFile(["Workbook"]))).toBe("xls");
+    expect(await sniff(bytes("ID;PWXL;N;E\r\n"))).toBe("slk");
+    expect(await sniff(bytes("a,b\n1,2"))).toBeNull();
   });
 
   it("tells the packages apart by their members", () => {
@@ -163,8 +167,9 @@ describe("a spreadsheet opened", () => {
         expect((error as SheetConversionError).kind).toBe(kind);
         expect((error as SheetConversionError).format).toBe("xls");
         expect(nested).not.toHaveBeenCalled();
-        // The external converter never got the file.
-        expect(convertExternal).not.toHaveBeenCalled();
+        // An external converter set got the file next, and failing too, left the first error the file's.
+        expect(convertExternal).toHaveBeenCalledTimes(external ? 1 : 0);
+        convertExternal.mockClear();
         warn.mockRestore();
       }
     }
@@ -237,11 +242,12 @@ describe("a spreadsheet opened", () => {
     expect(convertExternal).toHaveBeenCalledWith(XLS, expect.objectContaining({ hint: "xls" }));
   });
 
-  it("ends in the needs-converter error when the options ask for an external converter and there is none", async () => {
+  it("goes to the package's converter when the options ask for an external converter and there is none", async () => {
     const { rendererFor } = await import("./convert.js");
-    const { ctx, statuses } = context(XLS, { converter: "external" }, false);
+    convertSheet.mockResolvedValue({ xlsx: new Uint8Array([1]).buffer, warnings: "" });
+    const { ctx, nested } = context(XLS, { converter: "external" }, false);
     await rendererFor("xls").mount(document.createElement("div"), ctx);
-    expect((statuses.at(-1) as { error: { code: string } }).error.code).toBe("needs_converter");
-    expect(convertSheet).not.toHaveBeenCalled();
+    expect(convertSheet).toHaveBeenCalledTimes(1);
+    expect((nested.mock.calls[0] as unknown as [unknown, { format: string }])[1].format).toBe("xlsx");
   });
 });

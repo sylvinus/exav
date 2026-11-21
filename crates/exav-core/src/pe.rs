@@ -5,173 +5,34 @@
 
 use std::borrow::Cow;
 
+use exav_pe_emu::pe::imports::{Function, Imports, Library};
+use exav_pe_emu::pe::{self as reader, DataDirectory, Pe, Reading, RvaMap, data_size, data_start, field};
 use md5::{Digest, Md5};
 
 use crate::byte_source::ByteSource;
 use crate::hexsig::encode_hex;
 
-mod exports;
 mod ordinals;
 
-pub(crate) use exports::Export;
+pub(crate) use exav_pe_emu::pe::Unread;
+pub(crate) use exav_pe_emu::pe::exports::Export;
 
-/// A PE's headers and section table, read without its data directories.
-///
-/// What signatures, section hashes, icons and bytecode read, and bounded: the
-/// section headers must fit in the file. A full parse also walks imports,
-/// exports, resources and the certificate table, and refuses the whole file
-/// over one malformed entry in any of them (a certificate table sized past
-/// the end of the file, say); its permissive mode instead keeps going through
-/// them, and a malformed import table took it to gigabytes.
-pub(crate) struct Headers<'a> {
-    pub header: goblin::pe::header::Header<'a>,
-    pub sections: Vec<goblin::pe::section_table::SectionTable>,
+/// The window of a source, for the reader of headers.
+fn window_of<'a>(src: &'a dyn ByteSource) -> impl Fn(usize, usize) -> Cow<'a, [u8]> {
+    move |off, len| src.window(off, len)
 }
 
-/// [`Headers`] of `data`, `None` if they do not parse.
-///
-/// goblin refuses a PE whose header starts before the end of the DOS header
-/// (`e_lfanew` under 0x40), which some packers lay out and Windows loads. No
-/// check reads the DOS stub, so the header is read without it then.
-pub(crate) fn headers(data: &[u8]) -> Option<Headers<'_>> {
-    use goblin::pe::header::{DosHeader, Header, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC};
-    let header = Header::parse(data).ok().or_else(|| {
-        let dos = DosHeader::parse(data).ok()?;
-        let mut header = Header::parse_without_dos(data.get(dos.pe_pointer as usize..)?).ok()?;
-        header.dos_header = dos;
-        Some(header)
-    })?;
-    let mut at = (header.dos_header.pe_pointer as usize)
-        .checked_add(SIZEOF_PE_MAGIC + SIZEOF_COFF_HEADER)?
-        .checked_add(usize::from(header.coff_header.size_of_optional_header))?;
-    let coff = header.coff_header;
-    let (pointer, count) = (coff.pointer_to_symbol_table, coff.number_of_symbol_table);
-    // A table goblin could not add up is left out, as it was for goblin.
-    let strings = if symbol_table_fits(pointer, count, usize::MAX as u64) {
-        pointer as usize + 18 * count as usize
-    } else {
-        0
-    };
-    let sections = section_table(data, &mut at, usize::from(coff.number_of_sections), strings)?;
-    Some(Headers { header, sections })
-}
-
-/// The section headers at `at`, `count` of them, as goblin reads them, the
-/// COFF string table that holds their long names at `strings`. Each long name
-/// is read once, however many headers name it, and the long names read in all
-/// stop at the size of the file: a header past that keeps its short form, as
-/// one whose name does not read does.
-fn section_table(
-    data: &[u8],
-    at: &mut usize,
-    count: usize,
-    strings: usize,
-) -> Option<Vec<goblin::pe::section_table::SectionTable>> {
-    use goblin::pe::section_table::SectionTable;
-    if count > data.len() / 40 {
-        return None;
-    }
-    let mut names: std::collections::HashMap<usize, Option<String>> = Default::default();
-    let mut left = data.len();
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let h = data.get(*at..)?.first_chunk::<40>()?;
-        *at += 40;
-        let word = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
-        let half = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]);
-        let mut s = SectionTable {
-            name: *h.first_chunk::<8>()?,
-            virtual_size: word(8),
-            virtual_address: word(12),
-            size_of_raw_data: word(16),
-            pointer_to_raw_data: word(20),
-            pointer_to_relocations: word(24),
-            pointer_to_linenumbers: word(28),
-            number_of_relocations: half(32),
-            number_of_linenumbers: half(34),
-            characteristics: word(36),
-            ..Default::default()
-        };
-        if let Some(index) = long_name_index(&s.name).ok()? {
-            s.real_name = match names.get(&index) {
-                Some(name) => name.clone(),
-                None => {
-                    let name = match strings.checked_add(index).and_then(|o| data.get(o..)) {
-                        None => None,
-                        Some(rest) => {
-                            let end = rest.iter().take(left).position(|&b| b == 0);
-                            match end.or((rest.len() <= left).then_some(rest.len())) {
-                                Some(len) => {
-                                    left -= len;
-                                    std::str::from_utf8(&rest[..len]).ok().map(String::from)
-                                }
-                                // Past the size of the file: no more is read.
-                                None => {
-                                    left = 0;
-                                    None
-                                }
-                            }
-                        }
-                    };
-                    names.insert(index, name.clone());
-                    name
-                }
-            };
-        }
-        out.push(s);
-    }
-    Some(out)
-}
-
-/// Where a long section name (`/` and its offset, or `//` and its offset in
-/// base 64) is in the string table, as goblin reads it; `Err` for a name that
-/// says it is one and is not.
-fn long_name_index(name: &[u8; 8]) -> Result<Option<usize>, ()> {
-    if name[0] != b'/' {
-        return Ok(None);
-    }
-    let text = |from: usize| {
-        let rest = &name[from..];
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        std::str::from_utf8(&rest[..end]).map_err(|_| ())
-    };
-    if name[1] != b'/' {
-        return text(1)?.parse().map(Some).map_err(|_| ());
-    }
-    let mut index = 0usize;
-    for c in text(2)?.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(()),
-        };
-        index = index * 64 + usize::from(v);
-    }
-    Ok(Some(index))
-}
-
-/// Whether goblin can add the end of the symbol table to an index, to find the
-/// string table that holds the long names of sections, without a sum passing
-/// `limit`, the largest `usize`: it adds in `usize`, which a table that ends
-/// near 4 GiB overflows on a 32-bit target, and that aborts the process. A
-/// table it cannot add is left out, and the long names of sections with it.
-fn symbol_table_fits(pointer: u32, count: u32, limit: u64) -> bool {
-    // A long name is `/` and at most seven digits.
-    let end = u64::from(pointer) + 18 * u64::from(count);
-    end + 10_000_000 <= limit
-}
-
-/// Why a table of a PE could not be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unread {
-    /// It does not parse: something it points to maps to no section or runs
-    /// off the object.
-    Malformed,
-    /// Parsing it would take more memory than the caller allows.
-    TooLarge,
+/// The headers of `data` as the checks of the scanner take them: signatures,
+/// section hashes, icons and bytecode read the PE's headers and section table,
+/// and not its data directories, which a full parse also walks, and refuses the
+/// whole file over one malformed entry in any of them (a certificate table
+/// sized past the end of the file, say). So the table of sections must lie whole
+/// in the file, and so must the table of data directories the optional header
+/// declares; `None` if they do not, as for a file that is not a PE.
+pub(crate) fn headers(data: &[u8]) -> Option<Pe> {
+    let pe = Pe::parse(data)?;
+    let directories_cut = pe.optional.as_ref().is_some_and(|o| o.directories_cut);
+    (!pe.sections_cut && !directories_cut).then_some(pe)
 }
 
 /// The headers of a PE with its import and export tables, each parsed on its
@@ -182,14 +43,13 @@ pub(crate) enum Unread {
 /// file over one malformed entry in any of them, imports included (a debug
 /// directory that points outside every section, which Windows ignores, is
 /// enough). Here only a fault in a table is reported, and only for that table.
-/// goblin's permissive mode is not used: it reads on through a fault in a
-/// table, and would give the import hash of part of it.
+/// A reading that carries on through a fault in a table would give the import
+/// hash of part of it.
 ///
-/// The exports are read only when asked for ([`Tables::exports`]), by
-/// [`exports::read_exports`]. The imports are read by [`read_imports`],
-/// which goblin's reader cannot be made to do: it stops at a descriptor with no
-/// address table, needs the address table to map when the lookup table does,
-/// and refuses a name that is not UTF-8, where the references read the file on.
+/// The exports are read only when asked for ([`Tables::exports`]). The imports
+/// are read by [`reader::imports::read`]: it does not stop at a descriptor with
+/// no address table, needs no address table to map when the lookup table does,
+/// and takes a name that is not UTF-8, as the references read the file on.
 ///
 /// clamscan and yara-x do not map an RVA to the file the same way, so the
 /// import table is read as clamscan reads it (`imports`, what `.imp` signatures
@@ -197,20 +57,22 @@ pub(crate) enum Unread {
 /// module and `pe.imphash()` list). It is one reading, with each RVA looked up
 /// both ways, as long as the two agree on every RVA the reading looks up, which
 /// they do for an ordinary PE. If they differ, the table is read again with
-/// yara-x's mapping, within what the first reading left of `room`.
+/// yara-x's mapping, within what the first reading left of `room`. The
+/// clamscan reading takes the import directory as the loader counts it; the
+/// yara-x one only an entry that lies inside the optional header.
 pub(crate) struct Tables<'a> {
-    pub header: goblin::pe::header::Header<'a>,
-    pub sections: Vec<goblin::pe::section_table::SectionTable>,
+    pub pe: Pe,
     pub is_64: bool,
     /// Empty when the PE has no import table.
     pub imports: Result<Imports<'a>, Unread>,
     /// The reading with yara-x's mapping, when it is not `imports`.
     listed_apart: Option<Result<Imports<'a>, Unread>>,
-    /// What [`Tables::exports`] needs: the export data directory, and the
-    /// sections and file alignment that map its RVAs.
-    export_dir: Option<goblin::pe::data_directories::DataDirectory>,
-    map: Vec<goblin::pe::section_table::SectionTable>,
-    file_alignment: u32,
+    /// What [`Tables::exports`] needs: the export data directory as yara-x
+    /// takes it, and its map.
+    export_dir: Option<DataDirectory>,
+    /// The map of yara-x, which the exports are read by, and the `pe` module
+    /// places addresses by.
+    pub yarax: RvaMap,
 }
 
 impl<'a> Tables<'a> {
@@ -220,7 +82,11 @@ impl<'a> Tables<'a> {
     /// [`Unread::TooLarge`].
     pub(crate) fn exports(&self, data: &'a [u8], room: usize) -> Result<Vec<Export<'a>>, Unread> {
         match self.export_dir {
-            Some(dir) => exports::read_exports(data, dir, &self.map, self.file_alignment, room),
+            Some(dir) => {
+                #[cfg(test)]
+                EXPORT_READS.with(|reads| reads.set(reads.get() + 1));
+                reader::exports::read(data, dir, &self.yarax, room)
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -230,6 +96,55 @@ impl<'a> Tables<'a> {
         self.listed_apart.as_ref().unwrap_or(&self.imports)
     }
 
+    /// Whether the Windows loader reads no more of the import table than
+    /// yara-x ([`Tables::listed`]) did: the directory maps nowhere for both,
+    /// or every descriptor the size of the directory leaves room for that the
+    /// loader reads, yara-x read too. The table is read again by the loader's
+    /// map, `room` bytes of memory at most.
+    pub(crate) fn loader_reads_no_more_imports(&self, data: &[u8], room: usize) -> bool {
+        let Some(dir) = self
+            .pe
+            .directory_in_header(field::DIRECTORY_IMPORT)
+            .filter(|dir| !dir.is_empty() && dir.address != 0)
+        else {
+            return false;
+        };
+        let map = RvaMap::new(&self.pe, Reading::Loader);
+        let loader = reader::imports::read(data, dir, &|rva| map.offset(rva), self.is_64, room);
+        match (self.listed(), loader) {
+            (Err(Unread::Malformed), Err(Unread::Malformed)) | (Ok(_), Err(Unread::Malformed)) => {
+                true
+            }
+            (Ok(yarax), Ok(loader)) => {
+                let covered = u64::from(dir.size.saturating_sub(1) / 20);
+                let mut listed = yarax.libraries.iter().map(|l| l.index).peekable();
+                loader
+                    .libraries
+                    .iter()
+                    .map(|l| l.index)
+                    .filter(|&index| (index as u64) < covered)
+                    .all(|index| {
+                        while listed.next_if(|&read| read < index).is_some() {}
+                        listed.peek() == Some(&index)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the Windows loader's map leaves the export table as unread as
+    /// yara-x's does ([`Tables::exports`]): `Unread::Malformed` by both.
+    pub(crate) fn loader_reads_no_more_exports(&self, data: &[u8], room: usize) -> bool {
+        let Some(dir) = self.export_dir else {
+            return false;
+        };
+        let map = RvaMap::new(&self.pe, Reading::Loader);
+        matches!(
+            reader::exports::read(data, dir, &map, room),
+            Err(Unread::Malformed)
+        )
+    }
+
     /// The memory the readings of the import table hold, as they count it.
     fn held(&self) -> usize {
         let spent = |read: &Result<Imports<'_>, Unread>| read.as_ref().map_or(0, |read| read.spent);
@@ -237,148 +152,10 @@ impl<'a> Tables<'a> {
     }
 }
 
-/// The import table of a PE as the file holds it. What a check makes of it is
-/// the check's own: clamscan and yara-x read the same table and list
-/// different things from it (see [`Imports::clamscan_hash`] and
-/// [`Imports::listed`]).
-#[derive(Default)]
-pub(crate) struct Imports<'a> {
-    /// The size the import data directory says the descriptors take.
-    pub dir_size: u32,
-    /// The file offset where the directory, so sized, ends.
-    pub dir_end: u64,
-    /// Every descriptor before the null one that could be read, including
-    /// those that import nothing.
-    pub libraries: Vec<Library<'a>>,
-    /// Whether a descriptor that the size of the directory leaves room for
-    /// could not be read, and is not in `libraries`. What is in them is read;
-    /// the table as a whole is not.
-    pub fault: bool,
-    /// Whether the directory starts at or past the end of the bytes read, so
-    /// that no descriptor could be.
-    pub past_end: bool,
-    /// The memory the libraries and their functions take, as [`LIBRARY_COST`]
-    /// and [`FUNCTION_COST`] count it.
-    pub spent: usize,
-}
-
-/// A descriptor of the import table and what its thunks name.
-pub(crate) struct Library<'a> {
-    /// Where its descriptor is in the directory, from 0.
-    pub index: usize,
-    /// Its name, up to [`MAX_LIBRARY_NAME`] bytes: one that long is not
-    /// finished.
-    pub name: &'a [u8],
-    /// Whether the descriptor has neither a lookup table nor an address table.
-    /// clamscan hashes such a library as one function it cannot read; yara-x
-    /// ends the table there.
-    pub tableless: bool,
-    pub functions: Vec<Function<'a>>,
-}
-
-/// An entry of a thunk table.
-pub(crate) enum Function<'a> {
-    /// A hint/name entry: the name, up to [`MAX_FUNCTION_NAME`] bytes, and
-    /// the offset in the object of the entry.
-    Named { name: &'a [u8], at: usize },
-    /// An import by ordinal: the low 16 bits of the thunk, and whether other
-    /// bits of it below the flag are set.
-    Ordinal { number: u16, high_bits: bool },
-    /// A thunk that names nothing that can be read: an entry which maps to no
-    /// section or to a place the object does not reach, or a descriptor with
-    /// no table.
-    Unread,
-}
-
-/// The most bytes read of a library's name, and of a function's: yara-x's
-/// limits. The checks that cut shorter do so themselves.
-const MAX_LIBRARY_NAME: usize = 512;
-const MAX_FUNCTION_NAME: usize = 1024;
-
-/// Estimates of the memory a parse of the tables makes, in bytes, to charge
-/// against what the caller allows: a library of the import table, a function
-/// it lists, an export (and its entries in the three tables that list it).
-const LIBRARY_COST: usize = size_of::<Library<'static>>();
-const FUNCTION_COST: usize = size_of::<Function<'static>>();
-const EXPORT_COST: usize = 128;
-
-/// How far the headers map: an RVA below the value returned that no section
-/// holds is the file offset of the same value. Packers keep import names and
-/// entries there (WinUpack, in the DOS header); goblin does not map them.
-///
-/// Windows maps `SizeOfHeaders` bytes, clamscan that rounded up to the section
-/// alignment, libyara and yara-x everything below the lowest section. The
-/// smaller of the last two is used for the clamscan reading of the imports;
-/// the yara-x reading maps all of it ([`yarax_offset`]).
-fn header_end(
-    opt: &goblin::pe::optional_header::OptionalHeader,
-    sections: &[goblin::pe::section_table::SectionTable],
-) -> u32 {
-    let of_headers = u64::from(opt.windows_fields.size_of_headers);
-    let alignment = u64::from(opt.windows_fields.section_alignment);
-    let rounded = if alignment.is_power_of_two() {
-        of_headers.next_multiple_of(alignment)
-    } else {
-        of_headers
-    };
-    let lowest = sections.iter().map(|s| u64::from(s.virtual_address)).min();
-    u32::try_from(lowest.map_or(rounded, |lowest| rounded.min(lowest))).unwrap_or(u32::MAX)
-}
-
-/// The sections the readers of the tables resolve an RVA through: those of
-/// the PE, then one for its headers (see [`header_end`]). It is not the list
-/// of the PE's sections, which [`Tables`] keeps. It places the data as clamscan
-/// does (see [`data_start`]); [`yarax_offset`] is yara-x's own. A section that
-/// goblin cannot use without overflowing is left out (see [`goblin_can_map`]).
-/// `goblin_alignment` is the file alignment as goblin takes it.
-///
-/// The section for the headers starts at RVA 1, as RVA 0 is the absent table
-/// (a lookup table at 0 is read from the address table). goblin sizes a
-/// section in whole file alignments, so it can hold a few RVAs past
-/// `header_end`.
-fn rva_map(
-    opt: &goblin::pe::optional_header::OptionalHeader,
-    sections: &[goblin::pe::section_table::SectionTable],
-    goblin_alignment: u32,
-) -> Vec<goblin::pe::section_table::SectionTable> {
-    let mut map: Vec<_> = sections
-        .iter()
-        .map(|s| goblin::pe::section_table::SectionTable {
-            pointer_to_raw_data: data_start(s.pointer_to_raw_data, opt.windows_fields.file_alignment),
-            ..s.clone()
-        })
-        .filter(|s| goblin_can_map(s, goblin_alignment, usize::MAX as u64))
-        .collect();
-    let end = header_end(opt, sections);
-    if end > 1 {
-        map.push(goblin::pe::section_table::SectionTable {
-            virtual_address: 1,
-            pointer_to_raw_data: 1,
-            size_of_raw_data: end - 1,
-            ..Default::default()
-        });
-    }
-    map
-}
-
-/// Whether goblin can use `section` to map an RVA without a sum of its
-/// overflowing `usize`, which is `limit` at most: goblin adds the pointer, the
-/// sizes, the alignment and the RVA in `usize`, which a section laid out near
-/// 4 GiB overflows on a 32-bit target, and that aborts the process. A section
-/// that goblin cannot map is not mapped: the file does not reach it.
-fn goblin_can_map(
-    section: &goblin::pe::section_table::SectionTable,
-    file_alignment: u32,
-    limit: u64,
-) -> bool {
-    // The most goblin takes of a section: its sizes rounded up to a page.
-    let size = u64::from(section.virtual_size.max(section.size_of_raw_data)) + 0xfff;
-    let sums = [
-        u64::from(section.pointer_to_raw_data) + u64::from(section.size_of_raw_data) + u64::from(file_alignment),
-        u64::from(section.virtual_address) + size,
-        u64::from(section.pointer_to_raw_data) + size,
-    ];
-    sums.iter().all(|&sum| sum <= limit)
+#[cfg(test)]
+thread_local! {
+    /// How many export directories were read on this thread.
+    static EXPORT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`Tables`] of the PE in `data`, `None` if its headers do not parse. Each
@@ -386,381 +163,104 @@ fn goblin_can_map(
 /// imports, `room` between them); one that would take more is
 /// [`Unread::TooLarge`].
 pub(crate) fn tables(data: &[u8], room: usize) -> Option<Tables<'_>> {
-    use goblin::pe::optional_header::MAGIC_64;
-    let Headers { header, sections } = headers(data)?;
+    tables_of(headers(data)?, data, room)
+}
+
+/// [`tables`] for the `pe` module, which reads the headers as yara-x does: a
+/// table of sections or of data directories cut by the end of the file gives
+/// the sections and entries there are.
+pub(crate) fn yara_tables(data: &[u8], room: usize) -> Option<Tables<'_>> {
+    tables_of(Pe::parse(data)?, data, room)
+}
+
+fn tables_of(pe: Pe, data: &[u8], room: usize) -> Option<Tables<'_>> {
+    let yarax = RvaMap::new(&pe, Reading::YaraX);
     let mut tables = Tables {
-        header,
-        sections,
-        is_64: false,
+        is_64: pe.is_64(),
         imports: Ok(Imports::default()),
         listed_apart: None,
         export_dir: None,
-        map: Vec::new(),
-        file_alignment: 0,
+        yarax,
+        pe,
     };
-    let Some(opt) = tables.header.optional_header.as_ref() else {
+    if tables.pe.optional.is_none() {
         return Some(tables);
-    };
-    // goblin maps no RVA at all if the file alignment is 0 or not a power of
-    // two, which no loader accepts; clamscan maps as for 0x200 (where the data
-    // of a section starts is [`data_start`]'s).
-    let file_alignment = Some(opt.windows_fields.file_alignment)
-        .filter(|alignment| alignment.is_power_of_two())
-        .unwrap_or(0x200);
-    let is_64 = opt.standard_fields.magic == MAGIC_64;
-    let map = rva_map(opt, &tables.sections, file_alignment);
-    if let Some(&dir) = opt.data_directories.get_import_table() {
-        let opts = goblin::pe::options::ParseOptions::default();
-        let by_clamscan =
-            |rva: u32| goblin::pe::utils::find_offset(rva as usize, &map, file_alignment, &opts);
-        let (file_alignment, section_alignment) =
-            (opt.windows_fields.file_alignment, opt.windows_fields.section_alignment);
-        let by_yarax = |rva: u32| {
-            yarax_offset(rva, &tables.sections, file_alignment, section_alignment)
-                .and_then(|at| usize::try_from(at).ok())
-        };
+    }
+    let by_yarax = |rva: u32| tables.yarax.offset(rva);
+    let is_64 = tables.is_64;
+    // The import table as the loader counts it, which clamscan reads, and as
+    // libyara and yara-x take it, which only has an entry inside the header.
+    let counted = tables.pe.directory(field::DIRECTORY_IMPORT).filter(|dir| !dir.is_empty());
+    let listed = tables.pe.directory_in_header(field::DIRECTORY_IMPORT).filter(|dir| !dir.is_empty());
+    if let Some(dir) = counted {
+        let clamscan = RvaMap::new(&tables.pe, Reading::Clamscan);
         // Both mappings answer each lookup of the first reading, and say if
         // they ever differ.
         let apart = std::cell::Cell::new(false);
         let both = |rva: u32| {
-            let at = by_clamscan(rva);
+            let at = clamscan.offset(rva);
             apart.set(apart.get() || at != by_yarax(rva));
             at
         };
-        tables.imports = read_imports(data, dir, &both, is_64, room);
-        // yara-x has no imports for a directory at RVA 0.
-        if apart.get() || dir.virtual_address == 0 {
+        tables.imports = reader::imports::read(data, dir, &both, is_64, room);
+        // yara-x has no imports for a directory at RVA 0, or one that is not
+        // inside the optional header.
+        if apart.get() || listed != Some(dir) || dir.address == 0 {
             let room = match &tables.imports {
                 Ok(read) => room.saturating_sub(read.spent),
                 Err(_) => room,
             };
-            tables.listed_apart = Some(if dir.virtual_address == 0 {
-                Ok(Imports::default())
-            } else {
-                read_imports(data, dir, &by_yarax, is_64, room)
+            tables.listed_apart = Some(match listed {
+                Some(dir) if dir.address != 0 => reader::imports::read(data, dir, &by_yarax, is_64, room),
+                _ => Ok(Imports::default()),
             });
         }
     }
-    tables.export_dir = opt.data_directories.get_export_table().copied();
-    tables.map = map;
-    tables.file_alignment = file_alignment;
-    tables.is_64 = is_64;
+    tables.export_dir = tables.pe.directory_in_header(field::DIRECTORY_EXPORT).filter(|dir| !dir.is_empty());
     Some(tables)
 }
 
-/// The import table of the PE: its descriptors up to the first that names no
-/// library, and what the thunks of each name.
+/// The name yara-x lists the library under, if it lists it: a name that is
+/// UTF-8, has no control character and none of ` "*<>?|` (characters Windows
+/// does not allow in a file name, and the space). It may be empty. libyara
+/// also refuses a name of 256 bytes or more, or with a byte that is not
+/// printable ASCII, and accepts the space.
+fn library_listed_name<'a>(library: &Library<'a>) -> Option<&'a str> {
+    let name = std::str::from_utf8(library.name).ok()?;
+    let refused = |c: char| c.is_ascii_control() || " \"*<>?|".contains(c);
+    (!name.chars().any(refused)).then_some(name)
+}
+
+/// The name yara-x lists for the function, if it lists one. `library` is the
+/// name the library is listed under.
 ///
-/// Read as clamscan, libyara and yara-x all read it:
-/// - the end is a descriptor with no name; one with no address table does not
-///   end it, and neither does one with no lookup table or whose lookup table
-///   maps nowhere (the address table is read then);
-/// - the address table need not map when the lookup table does;
-/// - a table of thunks ends at a null thunk or at the end of the object;
-/// - a thunk that names an entry which maps nowhere, or to the end of the
-///   object or past it, is kept as [`Function::Unread`]: clamscan hashes it,
-///   libyara and yara-x do not list it;
-/// - a name is read as the bytes the file holds, whatever they are.
-///
-/// A directory that maps nowhere is [`Unread::Malformed`], as before. In a
-/// descriptor that the size of the directory leaves room for (the null one
-/// apart), a library name or tables that map nowhere leave the descriptor out
-/// and set [`Imports::fault`]: what the other descriptors list is read, and
-/// the table as a whole is not. The same fault in a descriptor past that size
-/// is skipped without a trace, as libyara skips it and clamscan does not read
-/// it (a packer that sizes the directory for its one descriptor leaves other
-/// bytes after it).
-///
-/// `offset` maps an RVA to a file offset, which the references do not all do
-/// the same way: see [`Tables`].
-///
-/// Every descriptor lists a thunk table, and any number of descriptors can
-/// point at the same long one, so a table of a few kilobytes comes to
-/// gigabytes. The table is walked twice. The first walk counts the memory the
-/// second would keep, and stops with [`Unread::TooLarge`] when it passes `room`,
-/// before anything is allocated; the second keeps it, in vectors of the sizes
-/// counted.
-fn read_imports<'a>(
-    data: &'a [u8],
-    dir: goblin::pe::data_directories::DataDirectory,
-    offset: &dyn Fn(u32) -> Option<usize>,
-    is_64: bool,
-    room: usize,
-) -> Result<Imports<'a>, Unread> {
-    let at = offset(dir.virtual_address).ok_or(Unread::Malformed)?;
-    let walk = Walk { data, at, dir_size: dir.size, offset, is_64, room };
-    let counted = walk.over(None)?;
-    let mut imports = Imports {
-        dir_size: dir.size,
-        dir_end: u64::try_from(at).unwrap_or(u64::MAX).saturating_add(u64::from(dir.size)),
-        libraries: Vec::with_capacity(counted.libraries),
-        fault: false,
-        past_end: at >= data.len(),
-        spent: counted.spent,
-    };
-    walk.over(Some(&mut imports))?;
-    Ok(imports)
-}
-
-/// What a pass over the descriptors counted.
-struct Counted {
-    libraries: usize,
-    spent: usize,
-}
-
-/// The import descriptors of a table, for [`read_imports`] to pass over.
-struct Walk<'d, 'f> {
-    data: &'d [u8],
-    /// Where the first descriptor is in `data`.
-    at: usize,
-    /// The size the directory says the descriptors take.
-    dir_size: u32,
-    offset: &'f dyn Fn(u32) -> Option<usize>,
-    is_64: bool,
-    room: usize,
-}
-
-impl<'d> Walk<'d, '_> {
-    /// One pass over the descriptors, counting the memory they take and
-    /// stopping when it passes `room`. With `keep`, it also reads the
-    /// libraries into it (and whether one was left out), by the same steps: a
-    /// table that fits the count is kept whole.
-    fn over(&self, mut keep: Option<&mut Imports<'d>>) -> Result<Counted, Unread> {
-        const DESCRIPTOR: usize = 20;
-        let (mut at, mut spent, mut libraries) = (self.at, 0usize, 0usize);
-        let width = if self.is_64 { 8 } else { 4 };
-        let mut fault = false;
-        for index in 0.. {
-            // Whether the descriptor is one of those the size in the header
-            // leaves room for, besides the null one that ends them.
-            let covered = (index as u64) < u64::from(self.dir_size.saturating_sub(1) / DESCRIPTOR as u32);
-            let Some(d) = self.data.get(at..).and_then(|rest| rest.first_chunk::<DESCRIPTOR>()) else {
-                fault |= covered;
-                break;
-            };
-            let word = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
-            let (lookup, name, address) = (word(0), word(12), word(16));
-            if name == 0 {
-                break;
-            }
-            spent = spent.saturating_add(LIBRARY_COST);
-            if spent > self.room {
-                return Err(Unread::TooLarge);
-            }
-            match locate_library(self.data, self.offset, width, (lookup, name, address)) {
-                Some(found) => {
-                    spent = spent.saturating_add(found.functions(width).saturating_mul(FUNCTION_COST));
-                    if spent > self.room {
-                        return Err(Unread::TooLarge);
-                    }
-                    libraries += 1;
-                    if let Some(imports) = keep.as_deref_mut() {
-                        imports.libraries.push(Library {
-                            index,
-                            name: found.name,
-                            tableless: found.tableless,
-                            functions: read_functions(self.data, self.offset, width, &found),
-                        });
-                    }
-                }
-                None => fault |= covered,
-            }
-            at = at.saturating_add(DESCRIPTOR);
+/// An import by ordinal is named from the table of its library, and `ord` and
+/// the ordinal if the library has no table or the ordinal is not in it. A name
+/// is listed if it is not empty and has only the printable ASCII characters
+/// that are not a space. An entry that maps nowhere is not listed. libyara
+/// lists only letters, digits and `._?@$()<>`, and cuts a name at 512 bytes.
+fn function_listed_name<'a>(function: &Function<'a>, library: &str) -> Option<Cow<'a, str>> {
+    match *function {
+        // yara-x skips a thunk with other bits set below the flag.
+        Function::Ordinal { high_bits: true, .. } => None,
+        Function::Ordinal { number, .. } => Some(match ordinals::name_exact(library, number) {
+            Some(name) => Cow::Borrowed(name),
+            None => Cow::Owned(format!("ord{number}")),
+        }),
+        Function::Named { name, .. } => {
+            let valid = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
+            valid.then(|| std::str::from_utf8(name).ok()).flatten().map(Cow::Borrowed)
         }
-        if let Some(imports) = keep {
-            imports.fault = fault;
-        }
-        Ok(Counted { libraries, spent })
-    }
-}
-
-/// A descriptor's library and where its thunks are.
-struct Located<'a> {
-    name: &'a [u8],
-    /// Whether it has neither a lookup table nor an address table.
-    tableless: bool,
-    /// The thunks, up to the null one that ends them or the end of the object;
-    /// `None` for a library that has one function that cannot be read.
-    thunks: Option<&'a [u8]>,
-}
-
-impl Located<'_> {
-    /// How many functions it lists.
-    fn functions(&self, width: usize) -> usize {
-        self.thunks.map_or(1, |thunks| thunks.len() / width)
-    }
-}
-
-/// The library a descriptor names and where its thunks are: the lookup table is
-/// read, or the address table when there is no lookup table or it maps
-/// nowhere. `None` if the name or both tables map nowhere. A lookup table that
-/// maps nowhere with no address table to fall back to is a function that
-/// cannot be read, as a descriptor with no table at all is: clamscan hashes
-/// both as an empty name.
-fn locate_library<'a>(
-    data: &'a [u8],
-    offset: &dyn Fn(u32) -> Option<usize>,
-    width: usize,
-    (lookup, name, address): (u32, u32, u32),
-) -> Option<Located<'a>> {
-    let name = offset(name).and_then(|at| data.get(at..)).filter(|rest| !rest.is_empty())?;
-    let name = until_nul(name, MAX_LIBRARY_NAME);
-    if lookup == 0 && address == 0 {
-        return Some(Located { name, tableless: true, thunks: None });
-    }
-    let rest = [lookup, address]
-        .into_iter()
-        .filter(|&rva| rva != 0)
-        .find_map(|rva| offset(rva).and_then(|at| data.get(at..)));
-    let Some(rest) = rest else {
-        return (address == 0).then_some(Located { name, tableless: false, thunks: None });
-    };
-    let count = rest
-        .chunks_exact(width)
-        .position(|thunk| thunk.iter().all(|&b| b == 0))
-        .unwrap_or(rest.len() / width);
-    Some(Located { name, tableless: false, thunks: Some(&rest[..count * width]) })
-}
-
-/// The functions a located library's thunks name.
-fn read_functions<'a>(
-    data: &'a [u8],
-    offset: &dyn Fn(u32) -> Option<usize>,
-    width: usize,
-    found: &Located<'a>,
-) -> Vec<Function<'a>> {
-    let Some(thunks) = found.thunks else {
-        // clamscan hashes the library with a function it cannot read.
-        return vec![Function::Unread];
-    };
-    let flag = 1u64 << (8 * width - 1);
-    thunks
-        .chunks_exact(width)
-        .map(|chunk| {
-            let thunk = chunk.iter().rev().fold(0u64, |all, &b| all << 8 | u64::from(b));
-            if thunk & flag != 0 {
-                return Function::Ordinal {
-                    number: thunk as u16,
-                    high_bits: thunk & !0xffff != flag,
-                };
-            }
-            match u32::try_from(thunk).ok().and_then(offset).and_then(|at| data.get(at..)) {
-                Some(entry) if !entry.is_empty() => Function::Named {
-                    name: entry.get(2..).map_or(&[][..], |name| until_nul(name, MAX_FUNCTION_NAME)),
-                    at: data.len() - entry.len(),
-                },
-                _ => Function::Unread,
-            }
-        })
-        .collect()
-}
-
-/// Where the data of a section starts in the file, for a pointer in its header
-/// and the file alignment of the PE, as clamscan places it (measured on 1.4.3):
-/// the pointer as it is if the alignment is 0; rounded down to the alignment if
-/// that is a power of two up to 0x400; else rounded down to 0x200. libyara and
-/// yara-x round to the smaller of the alignment and 0x200, then to 0x200 when
-/// the section alignment is 0x1000 or more (see [`yarax_offset`]).
-fn data_start(pointer: u32, file_alignment: u32) -> u32 {
-    match file_alignment {
-        0 => pointer,
-        alignment if alignment.is_power_of_two() && alignment <= 0x400 => pointer & !(alignment - 1),
-        _ => pointer & !0x1ff,
-    }
-}
-
-/// Convert an RVA to a file offset as yara-x does. Ported from yara-x's
-/// `pe/rva2off.rs` (libyara 4.5.2 does the same in the cases measured).
-pub(crate) fn yarax_offset(
-    rva: u32,
-    sections: &[goblin::pe::section_table::SectionTable],
-    file_alignment: u32,
-    section_alignment: u32,
-) -> Option<u32> {
-    let lowest_section_rva = sections.iter().map(|s| s.virtual_address).min();
-    if matches!(lowest_section_rva, Some(x) if rva < x) {
-        return Some(rva);
-    }
-
-    let mut section_rva = 0;
-    let mut section_offset = 0;
-    let mut section_raw_size = 0;
-
-    for s in sections {
-        let size = s.virtual_size.max(s.size_of_raw_data);
-        let start = s.virtual_address;
-        let end = start.saturating_add(size);
-
-        if section_rva <= s.virtual_address && (start..end).contains(&rva) {
-            section_rva = s.virtual_address;
-            section_offset = s.pointer_to_raw_data;
-            section_raw_size = s.size_of_raw_data;
-
-            let file_alignment = file_alignment.min(0x200);
-            if let Some(rem) = section_offset.checked_rem(file_alignment) {
-                section_offset -= rem;
-            }
-            if section_alignment >= 0x1000 {
-                section_offset = section_offset.saturating_sub(section_offset % 0x200);
-            }
-        }
-    }
-
-    if rva.saturating_sub(section_rva) >= section_raw_size {
-        return None;
-    }
-    Some(section_offset.saturating_add(rva - section_rva))
-}
-
-/// The bytes of `rest` up to the first NUL, at most `cap` of them.
-fn until_nul(rest: &[u8], cap: usize) -> &[u8] {
-    let rest = &rest[..rest.len().min(cap)];
-    rest.iter().position(|&b| b == 0).map_or(rest, |end| &rest[..end])
-}
-
-impl<'a> Library<'a> {
-    /// The name yara-x lists the library under, if it lists it: a name that is
-    /// UTF-8, has no control character and none of ` "*<>?|` (characters
-    /// Windows does not allow in a file name, and the space). It may be empty.
-    /// libyara also refuses a name of 256 bytes or more, or with a byte that is
-    /// not printable ASCII, and accepts the space.
-    pub(crate) fn listed_name(&self) -> Option<&'a str> {
-        let name = std::str::from_utf8(self.name).ok()?;
-        let refused = |c: char| c.is_ascii_control() || " \"*<>?|".contains(c);
-        (!name.chars().any(refused)).then_some(name)
-    }
-}
-
-impl<'a> Function<'a> {
-    /// The name yara-x lists for the function, if it lists one. `library` is
-    /// the name the library is listed under.
-    ///
-    /// An import by ordinal is named from the table of its library, and `ord`
-    /// and the ordinal if the library has no table or the ordinal is not in
-    /// it. A name is listed if it is not empty and has only the printable ASCII
-    /// characters that are not a space. An entry that maps nowhere is not
-    /// listed. libyara lists only letters, digits and `._?@$()<>`, and cuts a
-    /// name at 512 bytes.
-    pub(crate) fn listed_name(&self, library: &str) -> Option<Cow<'a, str>> {
-        match *self {
-            // yara-x skips a thunk with other bits set below the flag.
-            Function::Ordinal { high_bits: true, .. } => None,
-            Function::Ordinal { number, .. } => Some(match ordinals::name_exact(library, number) {
-                Some(name) => Cow::Borrowed(name),
-                None => Cow::Owned(format!("ord{number}")),
-            }),
-            Function::Named { name, .. } => {
-                let valid = !name.is_empty() && name.iter().all(u8::is_ascii_graphic);
-                valid.then(|| std::str::from_utf8(name).ok()).flatten().map(Cow::Borrowed)
-            }
-            Function::Unread => None,
-        }
+        Function::Unread => None,
     }
 }
 
 /// The most thunks and descriptors yara-x reads, and the number of listed
-/// functions it stops after.
+/// functions it stops after. What the limits leave out of the `pe` module
+/// marks the scan incomplete ([`ImportsExt::listed_past_bounds`]).
 const YARAX_MAX_IMPORTS: usize = 16384;
+/// The text of the bound for the reason of that mark.
+pub(crate) const IMPORTS_BOUND: &str = "an import table past 16,384 functions";
 
 /// An import yara-x lists.
 pub(crate) struct Listed<'s, 'a> {
@@ -780,8 +280,10 @@ pub(crate) struct Listing<'s, 'a> {
     current: Option<(&'s Library<'a>, &'a str, std::iter::Take<std::slice::Iter<'s, Function<'a>>>)>,
     /// How many it has listed.
     total: usize,
-    /// Whether it ends where yara-x ends the table.
-    capped: bool,
+    /// Whether it ends at a descriptor with no table, as yara-x does.
+    ends_at_tableless: bool,
+    /// Whether it keeps the limits of [`YARAX_MAX_IMPORTS`].
+    bounded: bool,
 }
 
 impl<'s, 'a> Iterator for Listing<'s, 'a> {
@@ -792,7 +294,7 @@ impl<'s, 'a> Iterator for Listing<'s, 'a> {
             if let Some((library, library_name, thunks)) = &mut self.current {
                 let (library, library_name) = (*library, *library_name);
                 for function in thunks.by_ref() {
-                    if let Some(name) = function.listed_name(library_name) {
+                    if let Some(name) = function_listed_name(function, library_name) {
                         self.total += 1;
                         let ordinal = match *function {
                             Function::Ordinal { number, .. } => Some(number),
@@ -803,44 +305,83 @@ impl<'s, 'a> Iterator for Listing<'s, 'a> {
                 }
                 self.current = None;
                 // The listing ends with the library that reaches the limit.
-                if self.capped && self.total >= YARAX_MAX_IMPORTS {
+                if self.bounded && self.total >= YARAX_MAX_IMPORTS {
                     return None;
                 }
             }
             let library = self.libraries.next()?;
             // The table ends at a descriptor with neither table, and after
             // the limit of descriptors.
-            if self.capped && (library.tableless || library.index >= YARAX_MAX_IMPORTS) {
+            if (self.ends_at_tableless && library.tableless)
+                || (self.bounded && library.index >= YARAX_MAX_IMPORTS)
+            {
                 return None;
             }
-            let Some(name) = library.listed_name() else {
+            let Some(name) = library_listed_name(library) else {
                 continue;
             };
-            let thunks = if self.capped { YARAX_MAX_IMPORTS } else { usize::MAX };
+            let thunks = if self.bounded { YARAX_MAX_IMPORTS } else { usize::MAX };
             self.current = Some((library, name, library.functions.iter().take(thunks)));
         }
     }
 }
 
-impl<'a> Imports<'a> {
+/// What the scanner makes of the import table the reader gives: the list
+/// yara-x makes of it and the import hash clamscan does.
+pub(crate) trait ImportsExt<'a> {
     /// The imports libyara and yara-x list, which is what the `pe` module
     /// shows and `pe.imphash()` is made of.
     ///
-    /// Of the descriptors, those that name a library [`Library::listed_name`]
+    /// Of the descriptors, those that name a library [`library_listed_name`]
     /// lists, up to the first that has no table; of the first 16384 thunks of
-    /// each, those that [`Function::listed_name`] lists. It stops after the
-    /// library that brings the total to 16384, and at the 16384th descriptor
-    /// (yara-x's limits; libyara stops at 16384 functions wherever they are).
-    pub(crate) fn listed(&self) -> Listing<'_, 'a> {
-        Listing { libraries: self.libraries.iter(), current: None, total: 0, capped: true }
+    /// each, those that [`function_listed_name`] lists. It stops after the
+    /// library that brings the total to 16384, and after the first 16384
+    /// descriptors (yara-x's limits; libyara stops at 16384 functions wherever
+    /// they are).
+    fn listed(&self) -> Listing<'_, 'a>;
+
+    /// [`ImportsExt::listed`] without yara-x's limits and its end at a
+    /// descriptor with no table: every function of every library that is
+    /// listed. The checks of exav's own (the count of imports, the suspicious
+    /// ones) look at all of the table the reader read.
+    fn listed_in_full(&self) -> Listing<'_, 'a>;
+
+    /// Whether [`ImportsExt::listed`] leaves out a function that it would
+    /// list without the limits of 16384, which is a bound of yara-x and not
+    /// the end of its table: the end at a descriptor with no table is kept.
+    fn listed_past_bounds(&self) -> bool;
+}
+
+impl<'a> ImportsExt<'a> for Imports<'a> {
+    fn listed(&self) -> Listing<'_, 'a> {
+        Listing {
+            libraries: self.libraries.iter(),
+            current: None,
+            total: 0,
+            ends_at_tableless: true,
+            bounded: true,
+        }
     }
 
-    /// [`Imports::listed`] without yara-x's limits and its end at a descriptor
-    /// with no table: every function of every library that is listed. The
-    /// checks of exav's own (the count of imports, the suspicious ones) look
-    /// at all of the table the reader read.
-    pub(crate) fn listed_in_full(&self) -> Listing<'_, 'a> {
-        Listing { libraries: self.libraries.iter(), current: None, total: 0, capped: false }
+    fn listed_in_full(&self) -> Listing<'_, 'a> {
+        Listing {
+            libraries: self.libraries.iter(),
+            current: None,
+            total: 0,
+            ends_at_tableless: false,
+            bounded: false,
+        }
+    }
+
+    fn listed_past_bounds(&self) -> bool {
+        let unbounded = Listing {
+            libraries: self.libraries.iter(),
+            current: None,
+            total: 0,
+            ends_at_tableless: true,
+            bounded: false,
+        };
+        unbounded.count() > self.listed().count()
     }
 }
 
@@ -868,7 +409,13 @@ fn clamscan_stem(library: &[u8]) -> &[u8] {
     }
 }
 
-impl Imports<'_> {
+/// The import hash clamscan makes of a table.
+pub(crate) trait ClamscanHash {
+    /// The import hash and the length of the string hashed; see the impl.
+    fn clamscan_hash(&self, object_len: usize, room: &mut usize) -> Result<Option<(String, usize)>, Cut>;
+}
+
+impl ClamscanHash for Imports<'_> {
     /// The import hash as clamscan makes it, with the length of the string
     /// hashed: the MD5 of `library.function` for each function of the
     /// libraries it reads, lowercased and joined by commas. `None` if clamscan
@@ -894,11 +441,7 @@ impl Imports<'_> {
     ///
     /// `room` is the memory the string may take: the bytes added are taken from
     /// it, and `Cut::Names` is the answer when it runs out.
-    pub(crate) fn clamscan_hash(
-        &self,
-        object_len: usize,
-        room: &mut usize,
-    ) -> Result<Option<(String, usize)>, Cut> {
+    fn clamscan_hash(&self, object_len: usize, room: &mut usize) -> Result<Option<(String, usize)>, Cut> {
         if self.dir_size == 0 || self.dir_end > object_len as u64 || self.fault {
             return Ok(None);
         }
@@ -943,69 +486,17 @@ impl Imports<'_> {
 /// its headers are the bytes before. `None` if `src` is not a PE, or the table
 /// runs past the end of it.
 pub(crate) fn headers_end(src: &dyn ByteSource) -> Option<usize> {
-    let dos = src.window(0, 0x40);
-    if dos.len() < 0x40 || !dos.starts_with(b"MZ") {
-        return None;
-    }
-    let lfanew = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]);
-    let coff = src.window(usize::try_from(lfanew).ok()?, 24);
-    if coff.len() < 24 || coff[..4] != *b"PE\0\0" {
-        return None;
-    }
-    let sections = u64::from(u16::from_le_bytes([coff[6], coff[7]]));
-    let optional = u64::from(u16::from_le_bytes([coff[20], coff[21]]));
-    let end = u64::from(lfanew) + 24 + optional + 40 * sections;
-    usize::try_from(end).ok().filter(|&end| end <= src.len())
+    Pe::header_len(&window_of(src), src.len())
 }
 
-/// How far into a PE its structure reaches, from its headers alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Extent {
-    /// End of the section table.
-    pub headers: usize,
-    /// End of the image: the headers, `SizeOfHeaders`, and the raw data of
-    /// every section with the padding after it that an address of the
-    /// section maps to (a page at most), at most the object. The tables the
-    /// checks read ([`tables`]) lie before it. The certificate table, the
-    /// debug records and whatever else follows is the overlay.
-    pub image: usize,
-}
+pub(crate) use exav_pe_emu::pe::Extent;
 
 /// [`Extent`] of the PE in `src`, `None` if `src` is not a PE whose headers
-/// parse. Headers longer than `limit` are not read, and `image` is then their
+/// parse. The tables the checks read ([`tables`]) lie before the end of its
+/// image. Headers longer than `limit` are not read, and `image` is then their
 /// end, which is past `limit` as the image is.
 pub(crate) fn extent(src: &dyn ByteSource, limit: usize) -> Option<Extent> {
-    let headers = headers_end(src)?;
-    if headers > limit {
-        return Some(Extent { headers, image: headers });
-    }
-    let head = src.window(0, headers);
-    if head.len() != headers {
-        return None;
-    }
-    let pe = self::headers(&head)?;
-    let of_headers = pe
-        .header
-        .optional_header
-        .map_or(0, |o| u64::from(o.windows_fields.size_of_headers));
-    let image = pe
-        .sections
-        .iter()
-        .filter(|s| s.size_of_raw_data != 0)
-        .map(|s| u64::from(s.pointer_to_raw_data) + page_up(u64::from(s.size_of_raw_data)))
-        .fold(of_headers.max(headers as u64), u64::max);
-    Some(Extent {
-        headers,
-        image: usize::try_from(image).map_or(src.len(), |image| image.min(src.len())),
-    })
-}
-
-/// `n` rounded up to a whole page. An address of a section maps to the file
-/// from the start of its data for as many bytes as the parse of a PE reads:
-/// those of the data, and the padding that follows them up to the file
-/// alignment, at most a page of it.
-fn page_up(n: u64) -> u64 {
-    n.div_ceil(0x1000) * 0x1000
+    Pe::extent(&window_of(src), src.len(), limit)
 }
 
 /// The image of the PE in `src` held in memory, when it is at most `limit`
@@ -1013,12 +504,7 @@ fn page_up(n: u64) -> u64 {
 /// too large to hold. `None` if `src` is not a PE whose headers parse, or its
 /// image is longer, or cannot be read.
 pub(crate) fn image_in(src: &dyn ByteSource, limit: usize) -> Option<Cow<'_, [u8]>> {
-    let image = extent(src, limit)?.image;
-    if image > limit {
-        return None;
-    }
-    let bytes = src.window(0, image);
-    (bytes.len() == image).then_some(bytes)
+    crate::unpack::pe_image(src, limit)
 }
 
 /// Structural facts extracted from a PE file.
@@ -1199,16 +685,14 @@ pub(crate) fn analyze_within(
     };
     let (imports, listed) = pe.readings(views)?;
 
-    let mut sections = Vec::with_capacity(pe.sections.len());
+    let mut sections = Vec::with_capacity(pe.pe.sections.len());
     let mut max_entropy = 0.0f64;
-    for s in &pe.sections {
-        let name = s.name().map(|n| n.to_string()).unwrap_or_else(|_| {
-            s.real_name
-                .clone()
-                .unwrap_or_else(|| "<unnamed>".to_string())
-        });
-        let start = s.pointer_to_raw_data as usize;
-        let len = s.size_of_raw_data as usize;
+    for s in &pe.pe.sections {
+        // The name as the header has it, up to its first NUL: a long name
+        // (`/` and a number) is not looked up in the string table.
+        let name = std::str::from_utf8(s.name_bytes()).map_or_else(|_| "<unnamed>".to_string(), str::to_string);
+        let start = s.raw_pointer as usize;
+        let len = s.raw_size as usize;
         let entropy = match data.get(start..start.saturating_add(len)) {
             Some(slice) if !slice.is_empty() => {
                 scanned(slice.len() as u64).map_err(Cut::Scanned)?;
@@ -1225,7 +709,7 @@ pub(crate) fn analyze_within(
     let imported = imported_from(&pe, imports, listed, object_len, names)?;
     Ok(Some(PeInfo {
         is_64: pe.is_64,
-        section_count: pe.sections.len(),
+        section_count: pe.pe.sections.len(),
         max_entropy,
         sections,
         imphash: imported.imphash,
@@ -1454,11 +938,6 @@ impl<'a> Fields<'a> {
         self.buf.get(off - self.at..end - self.at)
     }
 
-    fn u16(&mut self, off: u64) -> Option<u16> {
-        let be = self.be;
-        self.get(off, 2).map(|b| read_uint(b, be) as u16)
-    }
-
     fn u32(&mut self, off: u64) -> Option<u32> {
         let be = self.be;
         self.get(off, 4).map(|b| read_uint(b, be) as u32)
@@ -1491,41 +970,48 @@ fn round_up(x: u64, a: u64) -> u64 {
 }
 
 fn pe_broken(src: &dyn ByteSource) -> bool {
-    let mut f = Fields::new(src);
     let n = src.len() as u64;
+    let window = window_of(src);
     // No PE header is a DOS program, and a COFF header cut short is too little
     // to judge: neither describes a layout.
-    let Some(e) = f.u32(0x3c).map(u64::from) else {
+    let at = window(field::DOS_E_LFANEW, 4);
+    let Ok(at) = <[u8; 4]>::try_from(&at[..]) else {
         return false;
     };
-    let Some(coff) = f.get(e, 24) else {
+    let e_lfanew = u32::from_le_bytes(at);
+    let Some(coff) = reader::Coff::read(&window, e_lfanew as usize) else {
         return false;
     };
-    if coff[..4] != *b"PE\0\0" {
-        return false;
-    }
-    let nsec = u64::from(u16::from_le_bytes([coff[6], coff[7]]));
-    let optsz = u64::from(u16::from_le_bytes([coff[20], coff[21]]));
-    let opt = e + 24;
+    let optsz = u64::from(coff.optional_size);
     // Any magic but PE32+ is read as PE32.
-    let fixed = if f.u16(opt) == Some(0x20b) { 112 } else { 96 };
+    let fixed = if coff.magic == Some(reader::PE32_PLUS) { 112 } else { 96 };
     if optsz < fixed {
         return true;
     }
-    let Some(h) = f.get(opt, fixed as usize) else {
+    // The optional header cut short is broken, the data directories only
+    // incomplete.
+    let Some(pe) = Pe::read_at(&window, e_lfanew) else {
         return true;
     };
-    let le32 = |at: usize| u64::from(u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]));
-    let (entry, salign, falign, headers) = (le32(16), le32(32), le32(36), le32(60));
-    let native = u16::from_le_bytes([h[68], h[69]]) == 1;
-    let dirs = le32(fixed as usize - 4).min(16) * 8;
+    let Some(optional) = pe.optional.as_ref() else {
+        return true;
+    };
+    let (entry, salign, falign, headers) = (
+        u64::from(optional.entry_point),
+        u64::from(optional.section_alignment),
+        u64::from(optional.file_alignment),
+        u64::from(optional.size_of_headers),
+    );
+    let native = optional.subsystem == 1;
+    let dirs = u64::from(optional.directory_count).min(16) * 8;
     if optsz < fixed + dirs {
         return true;
     }
     // The data directories cut short: incomplete rather than wrong.
-    if opt + fixed + dirs > n {
+    if optional.directories_cut {
         return false;
     }
+    let nsec = u64::from(pe.section_count);
     if nsec == 0 {
         return true;
     }
@@ -1534,20 +1020,22 @@ fn pe_broken(src: &dyn ByteSource) -> bool {
     if salign == 0 || !(native || aligned) {
         return true;
     }
-    let Some(table) = f.get(opt + optsz, (nsec * 40) as usize) else {
+    if pe.sections_cut {
         return true;
-    };
+    }
     // (VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData). A
     // section whose raw data starts at or past the end of the file is left out
     // of the layout, as though the table did not list it.
     let sections = || {
-        table
-            .as_chunks::<40>()
-            .0
+        pe.sections
             .iter()
             .map(|s| {
-                let at = |i: usize| u64::from(u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]));
-                (at(8), at(12), at(16), at(20))
+                (
+                    u64::from(s.virtual_size),
+                    u64::from(s.virtual_address),
+                    u64::from(s.raw_size),
+                    u64::from(s.raw_pointer),
+                )
             })
             .filter(|&(_, _, raw_size, raw_ptr)| raw_size == 0 || raw_ptr < n)
     };
@@ -1580,59 +1068,7 @@ fn pe_broken(src: &dyn ByteSource) -> bool {
 }
 
 fn elf_broken(src: &dyn ByteSource) -> bool {
-    let mut f = Fields::new(src);
-    let Some(ident) = f.get(0, 16) else {
-        return false;
-    };
-    let wide = match ident[4] {
-        1 => false,
-        2 => true,
-        _ => return true,
-    };
-    // Anything but little-endian is read as big-endian.
-    f.be = ident[5] != 1;
-    let (header, ph_size, sh_size) = if wide { (64, 56, 64) } else { (52, 32, 40) };
-    // A header cut short is too little to judge.
-    if f.get(0, header).is_none() {
-        return false;
-    }
-    let w = if wide { 8 } else { 4 };
-    let (Some(entry), Some(phoff), Some(shoff)) =
-        (f.word(24, wide), f.word(24 + w, wide), f.word(24 + 2 * w, wide))
-    else {
-        return false;
-    };
-    let fields = 28 + 3 * w; // e_ehsize, then the table geometry
-    let geometry = [2, 4, 6, 8].map(|i| f.u16(fields + i).map(u64::from));
-    let [Some(ph_entsize), Some(phnum), Some(sh_entsize), Some(shnum)] = geometry else {
-        return false;
-    };
-    if phnum > 0 {
-        if phnum > 128 || ph_entsize != ph_size {
-            return true;
-        }
-        if f.get(phoff, (phnum * ph_size) as usize).is_none() {
-            return true;
-        }
-        // Inside some segment's memory image, whatever its type. 0 is no entry.
-        let (vaddr_at, memsz_at) = if wide { (16, 40) } else { (8, 20) };
-        let mapped = (0..phnum).any(|i| {
-            let p = phoff + i * ph_size;
-            let (Some(vaddr), Some(memsz)) = (f.word(p + vaddr_at, wide), f.word(p + memsz_at, wide)) else {
-                return false;
-            };
-            entry >= vaddr && entry - vaddr < memsz
-        });
-        if entry != 0 && !mapped {
-            return true;
-        }
-    }
-    // A zero entry size is a stripped section table, which is reported under
-    // its own name (see `elf_section_headers_stripped`).
-    if sh_entsize == 0 {
-        return false;
-    }
-    sh_entsize != sh_size || (shnum > 0 && f.get(shoff, (shnum * sh_size) as usize).is_none())
+    crate::unpack::elf::is_broken(&window_of(src), src.len())
 }
 
 fn macho_broken(src: &dyn ByteSource) -> bool {
@@ -1702,30 +1138,19 @@ fn macho_broken(src: &dyn ByteSource) -> bool {
 /// Extract [`PeLayout`] from a PE. `None` if `data` is not a parseable PE.
 pub fn layout(data: &[u8]) -> Option<PeLayout> {
     let pe = headers(data)?;
-    let mut section_rawptrs = Vec::with_capacity(pe.sections.len());
-    let mut section_rawsizes = Vec::with_capacity(pe.sections.len());
-    let entry_rva = pe
-        .header
-        .optional_header
-        .map_or(0, |o| u64::from(o.standard_fields.address_of_entry_point));
-    let mut entry = None;
-    for s in &pe.sections {
-        let va = s.virtual_address as u64;
-        let vsize = (s.virtual_size as u64).max(s.size_of_raw_data as u64);
-        let ptr = s.pointer_to_raw_data as u64;
-        section_rawptrs.push(ptr);
-        section_rawsizes.push(s.size_of_raw_data as u64);
-        if entry.is_none() && entry_rva >= va && entry_rva < va.saturating_add(vsize) {
-            entry = Some(ptr + (entry_rva - va));
-        }
-    }
-    // An entry point in the headers is at the file offset of its RVA.
-    if entry.is_none()
-        && let Some(opt) = pe.header.optional_header.as_ref()
-        && entry_rva < u64::from(header_end(opt, &pe.sections))
-    {
-        entry = Some(entry_rva);
-    }
+    // Where an anchor is, as clamscan has it: a section's data starts at its
+    // pointer rounded down and is as long as its raw size rounded up, and the
+    // entry point is in the last section that has raw data and holds it (else
+    // in the headers, at its RVA).
+    let file_alignment = pe.optional.as_ref().map_or(0, |o| o.file_alignment);
+    let entry_rva = pe.optional.as_ref().map_or(0, |o| o.entry_point);
+    let entry = RvaMap::new(&pe, Reading::Clamscan).entry(entry_rva);
+    let section_rawptrs = pe
+        .sections
+        .iter()
+        .map(|s| u64::from(data_start(s.raw_pointer, file_alignment)))
+        .collect();
+    let section_rawsizes = pe.sections.iter().map(|s| data_size(s.raw_size, file_alignment)).collect();
     Some(PeLayout {
         entry,
         section_rawptrs,
@@ -1734,88 +1159,17 @@ pub fn layout(data: &[u8]) -> Option<PeLayout> {
     })
 }
 
-/// Most sections an ELF or Mach-O layout lists: a section table is a `u16`
-/// long in an ELF, and nothing a real file has comes near it.
+/// Most sections a Mach-O layout lists: nothing a real file has comes near it.
 const MAX_EXEC_SECTIONS: u64 = 1 << 16;
 
 /// [`PeLayout`] of an ELF file, for the `EP`, `Sn`, `SL` and `SEn` offsets of a
 /// `Target:6` signature, read from the headers alone (the object is not held).
-///
-/// As clamscan resolves them (measured, with one signature per offset and one
-/// wrong by three bytes as the control): `EP` is the entry point's file
-/// offset, found by the loadable segment whose memory image holds it (the
-/// part past the file's bytes, the `.bss`, included), and `Sn` is the file
-/// offset of section header `n`, counted from the null section at 0.
-/// A section with no bytes in the file (`SHT_NOBITS`) is a point.
 pub fn elf_layout(src: &dyn ByteSource) -> Option<PeLayout> {
-    let mut f = Fields::new(src);
-    let ident = f.get(0, 16)?;
-    if &ident[..4] != b"\x7fELF" {
-        return None;
-    }
-    let wide = match ident[4] {
-        1 => false,
-        2 => true,
-        _ => return None,
-    };
-    // Anything but little-endian is read as big-endian, as `elf_broken` does.
-    f.be = ident[5] != 1;
-    let (header, ph_min, sh_min) = if wide { (64, 56, 64) } else { (52, 32, 40) };
-    f.get(0, header)?;
-    let w = if wide { 8 } else { 4 };
-    let entry_va = f.word(24, wide)?;
-    let (phoff, shoff) = (f.word(24 + w, wide)?, f.word(24 + 2 * w, wide)?);
-    let fields = 28 + 3 * w;
-    let [ph_entsize, phnum, sh_entsize, shnum] =
-        [2, 4, 6, 8].map(|i| f.u16(fields + i).map(u64::from));
-    let (ph_entsize, phnum, sh_entsize, shnum) =
-        (ph_entsize?, phnum?, sh_entsize?, shnum?);
-
-    let mut entry = None;
-    if ph_entsize >= ph_min {
-        let (offset_at, vaddr_at, memsz_at) = if wide { (8, 16, 40) } else { (4, 8, 20) };
-        for i in 0..phnum {
-            let p = phoff.checked_add(i * ph_entsize)?;
-            let (Some(kind), Some(offset), Some(vaddr), Some(memsz)) = (
-                f.u32(p),
-                p.checked_add(offset_at).and_then(|a| f.word(a, wide)),
-                p.checked_add(vaddr_at).and_then(|a| f.word(a, wide)),
-                p.checked_add(memsz_at).and_then(|a| f.word(a, wide)),
-            ) else {
-                break;
-            };
-            // PT_LOAD
-            if kind == 1 && entry_va >= vaddr && entry_va - vaddr < memsz {
-                entry = offset.checked_add(entry_va - vaddr);
-                break;
-            }
-        }
-    }
-
-    let mut section_rawptrs = Vec::new();
-    let mut section_rawsizes = Vec::new();
-    if sh_entsize >= sh_min {
-        let (offset_at, size_at) = if wide { (24, 32) } else { (16, 20) };
-        for i in 0..shnum.min(MAX_EXEC_SECTIONS) {
-            let Some(s) = shoff.checked_add(i * sh_entsize) else {
-                break;
-            };
-            let (Some(kind), Some(offset), Some(size)) = (
-                s.checked_add(4).and_then(|a| f.u32(a)),
-                s.checked_add(offset_at).and_then(|a| f.word(a, wide)),
-                s.checked_add(size_at).and_then(|a| f.word(a, wide)),
-            ) else {
-                break;
-            };
-            section_rawptrs.push(offset);
-            // SHT_NOBITS
-            section_rawsizes.push(if kind == 8 { 0 } else { size });
-        }
-    }
+    let layout = crate::unpack::elf::layout(&window_of(src), src.len())?;
     Some(PeLayout {
-        entry,
-        section_rawptrs,
-        section_rawsizes,
+        entry: layout.entry,
+        section_rawptrs: layout.section_rawptrs,
+        section_rawsizes: layout.section_rawsizes,
         version_info: Vec::new(),
     })
 }
@@ -1841,76 +1195,7 @@ pub(crate) fn elf_image_in(src: &dyn ByteSource, limit: usize) -> Option<Cow<'_,
 /// The end of the ELF image of `src` (see [`elf_image_in`]). A table longer
 /// than `limit` is not read, and its end, past `limit`, is the answer.
 fn elf_image_end(src: &dyn ByteSource, limit: usize) -> Option<usize> {
-    let mut f = Fields::new(src);
-    let ident = f.get(0, 16)?;
-    if &ident[..4] != b"\x7fELF" {
-        return None;
-    }
-    let wide = match ident[4] {
-        1 => false,
-        2 => true,
-        _ => return None,
-    };
-    f.be = match ident[5] {
-        1 => false,
-        2 => true,
-        _ => return None,
-    };
-    let (header, ph_min, sh_min) = if wide { (64, 56, 64) } else { (52, 32, 40) };
-    f.get(0, header)?;
-    let w = if wide { 8 } else { 4 };
-    let (phoff, shoff) = (f.word(24 + w, wide)?, f.word(24 + 2 * w, wide)?);
-    let fields = 28 + 3 * w;
-    let [ph_entsize, phnum, sh_entsize, shnum] =
-        [2, 4, 6, 8].map(|i| f.u16(fields + i).map(u64::from));
-    let (ph_entsize, phnum, sh_entsize, shnum) = (ph_entsize?, phnum?, sh_entsize?, shnum?);
-    let len = src.len() as u64;
-    let mut end = header as u64;
-    // Each table, then what each of its entries holds: (offset, size) fields
-    // at these places of an entry, and the type that is no bytes of the file.
-    let (ph_at, sh_at) = if wide { ((8, 32), (24, 32)) } else { ((4, 16), (16, 20)) };
-    // No section table at offset 0, and with no count the null section's size
-    // is the count (what a table of 0xff00 sections or more does).
-    let shnum = match shnum {
-        _ if shoff == 0 => 0,
-        0 => f.word(shoff.checked_add(sh_at.1)?, wide)?,
-        n => n,
-    };
-    for (off, num, entsize, min, (offset_at, size_at), nobits) in [
-        (phoff, phnum, ph_entsize, ph_min, ph_at, None),
-        (shoff, shnum, sh_entsize, sh_min, sh_at, Some(8)),
-    ] {
-        if num == 0 {
-            continue;
-        }
-        if entsize < min {
-            return None;
-        }
-        let table_end = off.checked_add(num.checked_mul(entsize)?)?;
-        if table_end > len {
-            return None;
-        }
-        end = end.max(table_end);
-        if table_end > limit as u64 {
-            return usize::try_from(table_end).ok();
-        }
-        for i in 0..num {
-            let e = off + i * entsize;
-            // A section's type is the word after its name: `SHT_NOBITS` has
-            // no bytes in the file, whatever its size says.
-            let kind = f.u32(e + 4);
-            let (Some(offset), Some(size)) =
-                (f.word(e + offset_at, wide), f.word(e + size_at, wide))
-            else {
-                return None;
-            };
-            if nobits.is_some_and(|t| kind == Some(t)) {
-                continue;
-            }
-            end = end.max(offset.saturating_add(size).min(len));
-        }
-    }
-    usize::try_from(end).ok()
+    crate::unpack::elf::image_end(&|off, len| src.window(off, len), src.len(), limit)
 }
 
 /// [`PeLayout`] of a thin Mach-O file, for the `Sn`, `SL` and `SEn` offsets
@@ -2062,20 +1347,16 @@ pub(crate) fn bytecode_pe_in(src: &dyn ByteSource, limit: usize) -> Result<Optio
 }
 
 /// [`BcPe`] of parsed headers, in a file of `file_size` bytes.
-fn bytecode_of(pe: &Headers, file_size: usize) -> BcPe {
-    let hdr_size = pe
-        .header
-        .optional_header
-        .map(|o| o.windows_fields.size_of_headers)
-        .unwrap_or(0);
+fn bytecode_of(pe: &Pe, file_size: usize) -> BcPe {
+    let hdr_size = pe.optional.as_ref().map_or(0, |o| o.size_of_headers);
     let sections: Vec<BcPeSection> = pe
         .sections
         .iter()
         .map(|s| BcPeSection {
             rva: s.virtual_address,
             vsz: s.virtual_size,
-            raw: s.pointer_to_raw_data,
-            rsz: s.size_of_raw_data,
+            raw: s.raw_pointer,
+            rsz: s.raw_size,
             chr: s.characteristics,
         })
         .collect();
@@ -2084,13 +1365,13 @@ fn bytecode_of(pe: &Headers, file_size: usize) -> BcPe {
         hdr_size,
         pedata: Vec::new(),
     };
-    bc.pedata = build_pedata(&pe.header, &bc, file_size);
+    bc.pedata = build_pedata(pe, &bc, file_size);
     bc
 }
 
 /// Build the `cli_pe_hook_data` byte image the way the bytecode compiler lays
 /// it out (offsets verified against the field accesses real programs make).
-fn build_pedata(header: &goblin::pe::header::Header, bc: &BcPe, file_size: usize) -> Vec<u8> {
+fn build_pedata(pe: &Pe, bc: &BcPe, file_size: usize) -> Vec<u8> {
     let mut b = vec![0u8; PEDATA_SIZE];
     let put16 =
         |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_le_bytes());
@@ -2099,54 +1380,51 @@ fn build_pedata(header: &goblin::pe::header::Header, bc: &BcPe, file_size: usize
     let put64 =
         |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 
-    let coff = &header.coff_header;
-    let e_lfanew = header.dos_header.pe_pointer;
+    let e_lfanew = pe.e_lfanew;
     put32(&mut b, 0, e_lfanew); // offset
-    put16(&mut b, 8, coff.number_of_sections); // nsections
+    put16(&mut b, 8, pe.section_count); // nsections
 
     // file_hdr @12: Magic "PE\0\0", then the COFF header fields.
     b[12..16].copy_from_slice(b"PE\0\0");
-    put16(&mut b, 16, coff.machine);
-    put16(&mut b, 18, coff.number_of_sections);
-    put32(&mut b, 20, coff.time_date_stamp);
-    put32(&mut b, 24, coff.pointer_to_symbol_table);
-    put32(&mut b, 28, coff.number_of_symbol_table);
-    put16(&mut b, 32, coff.size_of_optional_header);
-    put16(&mut b, 34, coff.characteristics);
+    put16(&mut b, 16, pe.machine);
+    put16(&mut b, 18, pe.section_count);
+    put32(&mut b, 20, pe.timestamp);
+    put32(&mut b, 24, pe.symbol_table);
+    put32(&mut b, 28, pe.symbol_count);
+    put16(&mut b, 32, pe.optional_size);
+    put16(&mut b, 34, pe.characteristics);
 
-    if let Some(oh) = header.optional_header {
-        let s = &oh.standard_fields;
-        let w = &oh.windows_fields;
-        let ep = s.address_of_entry_point;
+    if let Some(o) = &pe.optional {
+        let ep = o.entry_point;
         put32(&mut b, 4, bc.rawaddr(ep, file_size).unwrap_or(0)); // ep as file offset
                                                                   // The compiler's struct inlines DataDirectory[16] into each opt header,
                                                                   // so opt32 spans 36..260 and opt64 spans 264..504.
-        if s.magic == 0x20b {
+        if o.magic == reader::PE32_PLUS {
             let base = 264;
-            put16(&mut b, base, s.magic);
+            put16(&mut b, base, o.magic);
             put32(&mut b, base + 16, ep);
-            put64(&mut b, base + 24, w.image_base);
-            put32(&mut b, base + 32, w.section_alignment);
-            put32(&mut b, base + 36, w.file_alignment);
-            put32(&mut b, base + 56, w.size_of_image);
-            put32(&mut b, base + 60, w.size_of_headers);
-            put16(&mut b, base + 68, w.subsystem);
-            put32(&mut b, base + 108, w.number_of_rva_and_sizes);
-            put_dirs(&mut b, 376, &oh); // opt64 data dirs
+            put64(&mut b, base + 24, o.image_base);
+            put32(&mut b, base + 32, o.section_alignment);
+            put32(&mut b, base + 36, o.file_alignment);
+            put32(&mut b, base + 56, o.size_of_image);
+            put32(&mut b, base + 60, o.size_of_headers);
+            put16(&mut b, base + 68, o.subsystem);
+            put32(&mut b, base + 108, o.directory_count);
+            put_dirs(&mut b, 376, pe); // opt64 data dirs
         } else {
             let base = 36;
-            put16(&mut b, base, s.magic);
+            put16(&mut b, base, o.magic);
             put32(&mut b, base + 16, ep);
-            put32(&mut b, base + 28, w.image_base as u32);
-            put32(&mut b, base + 32, w.section_alignment);
-            put32(&mut b, base + 36, w.file_alignment);
-            put32(&mut b, base + 56, w.size_of_image);
-            put32(&mut b, base + 60, w.size_of_headers);
-            put16(&mut b, base + 68, w.subsystem);
-            put32(&mut b, base + 92, w.number_of_rva_and_sizes);
-            put_dirs(&mut b, 132, &oh); // opt32 data dirs
+            put32(&mut b, base + 28, o.image_base as u32);
+            put32(&mut b, base + 32, o.section_alignment);
+            put32(&mut b, base + 36, o.file_alignment);
+            put32(&mut b, base + 56, o.size_of_image);
+            put32(&mut b, base + 60, o.size_of_headers);
+            put16(&mut b, base + 68, o.subsystem);
+            put32(&mut b, base + 92, o.directory_count);
+            put_dirs(&mut b, 132, pe); // opt32 data dirs
         }
-        put_dirs(&mut b, 504, &oh); // merged dirs[16]
+        put_dirs(&mut b, 504, pe); // merged dirs[16]
     }
 
     put32(&mut b, 632, e_lfanew); // e_lfanew
@@ -2154,14 +1432,13 @@ fn build_pedata(header: &goblin::pe::header::Header, bc: &BcPe, file_size: usize
     b
 }
 
-/// The raw array, not `dirs()`: that skips absent entries, so enumerating it
-/// shifts the slots, and it panics on the reserved 16th entry.
-fn put_dirs(b: &mut [u8], base: usize, oh: &goblin::pe::optional_header::OptionalHeader) {
-    for (i, dd) in oh.data_directories.data_directories.iter().enumerate().take(16) {
-        let Some((_, dd)) = dd else { continue };
+/// The data directories the loader counts, each in its slot.
+fn put_dirs(b: &mut [u8], base: usize, pe: &Pe) {
+    for i in 0..reader::DIRECTORIES {
+        let Some(dir) = pe.directory(i) else { continue };
         let off = base + i * 8;
-        b[off..off + 4].copy_from_slice(&dd.virtual_address.to_le_bytes());
-        b[off + 4..off + 8].copy_from_slice(&dd.size.to_le_bytes());
+        b[off..off + 4].copy_from_slice(&dir.address.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&dir.size.to_le_bytes());
     }
 }
 
@@ -2242,7 +1519,46 @@ const CARVE_MAGICS: [(&[u8], Magic); 15] = [
 /// is validated as it is met. The search stops once every kind is at its cap
 /// and one more candidate has been seen past a cap.
 pub(crate) fn embedded_in(data: &dyn ByteSource, caps: CarveCaps) -> Embedded {
-    let mut carving = Carving::new(usize::MAX, caps);
+    search(data, Carving::new(usize::MAX, caps))
+}
+
+/// [`embedded_in`] for an object some of whose bytes are scanned another way
+/// (`inside`, from [`merged`]): the candidates there are neither listed nor
+/// counted toward the caps.
+pub(crate) fn embedded_outside(
+    data: &dyn ByteSource,
+    caps: CarveCaps,
+    inside: &[(u64, u64)],
+) -> Embedded {
+    search(data, Carving::new(usize::MAX, caps).outside(inside))
+}
+
+/// `ranges`, each an `(offset, length)`, as sorted ranges that do not touch,
+/// none of them empty.
+pub(crate) fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(_, len)| len > 0);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, len) in ranges {
+        match out.last_mut() {
+            Some((from, run)) if start <= from.saturating_add(*run) => {
+                let end = start.saturating_add(len).max(from.saturating_add(*run));
+                *run = end - *from;
+            }
+            _ => out.push((start, len)),
+        }
+    }
+    out
+}
+
+/// Whether `off` is inside one of `ranges`, which [`merged`] made.
+pub(crate) fn in_ranges(ranges: &[(u64, u64)], off: usize) -> bool {
+    let off = off as u64;
+    let after = ranges.partition_point(|&(start, _)| start <= off);
+    after > 0 && off - ranges[after - 1].0 < ranges[after - 1].1
+}
+
+fn search(data: &dyn ByteSource, mut carving: Carving) -> Embedded {
     let len = data.len();
     let mut at = 0;
     while at < len && !carving.full() {
@@ -2278,6 +1594,8 @@ pub(crate) struct Carving {
     /// How many of those wait before they are settled.
     far_max: usize,
     caps: CarveCaps,
+    /// Ranges whose candidates are left out, from [`merged`].
+    skip: Vec<(u64, u64)>,
     pub(crate) found: Embedded,
 }
 
@@ -2328,8 +1646,16 @@ impl Carving {
             far: Vec::new(),
             far_max: far_max.max(1),
             caps,
+            skip: Vec::new(),
             found: Embedded::default(),
         }
+    }
+
+    /// The search, leaving out the candidates inside `ranges` (from
+    /// [`merged`]).
+    fn outside(mut self, ranges: &[(u64, u64)]) -> Self {
+        self.skip = ranges.to_vec();
+        self
     }
 
     /// Whether the rest of the object has nothing more to add: every kind is
@@ -2353,7 +1679,7 @@ impl Carving {
         let hits = &mut self.hits;
         let zip_next = &mut self.zip_next;
         let far = &mut self.far;
-        let caps = self.caps;
+        let (caps, skip) = (self.caps, &self.skip);
         // A header beyond the window is a read of its own, where the object
         // is not in memory.
         let held = at + w.len();
@@ -2371,6 +1697,9 @@ impl Carving {
                 if zip {
                     *zip_next = zip_next_header(data, off);
                 }
+                continue;
+            }
+            if in_ranges(skip, off) {
                 continue;
             }
             // The next entry of a ZIP already taken is read when that ZIP is:
@@ -2562,23 +1891,17 @@ fn le_u32_at(data: &dyn ByteSource, at: usize) -> Option<u32> {
 /// [`layout`] still computes an "entry" from the junk section table. ClamAV
 /// gates embedded-PE extraction the same way. `pe` is the offset of `PE\0\0`.
 fn valid_pe_coff(data: &dyn ByteSource, pe: usize) -> bool {
-    // 20-byte COFF header after `PE\0\0`, then the optional-header magic.
-    if pe + 26 > data.len() {
+    // The COFF header after `PE\0\0`, then the optional-header magic.
+    let Some(coff) = reader::Coff::read(&window_of(data), pe) else {
         return false;
-    }
-    let h = data.window(pe, 26);
-    if h.len() != 26 {
-        return false;
-    }
-    let rd16 = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]);
-    let machine = rd16(4);
-    let n_sections = rd16(6);
-    let opt_size = rd16(20);
-    let magic = rd16(24);
+    };
     // Machine must be set, section count within the PE-spec maximum (96), an
     // optional header must be present, and its magic must be PE32 (0x10b) or
     // PE32+ (0x20b). Random data clears all four only vanishingly rarely.
-    machine != 0 && (1..=96).contains(&n_sections) && opt_size != 0 && matches!(magic, 0x10b | 0x20b)
+    coff.machine != 0
+        && (1..=reader::LOADER_MAX_SECTIONS).contains(&usize::from(coff.section_count))
+        && coff.optional_size != 0
+        && matches!(coff.magic, Some(reader::PE32 | reader::PE32_PLUS))
 }
 
 /// Offsets of ELF images embedded at a **non-zero** offset (a validated
@@ -2662,27 +1985,32 @@ pub(crate) fn upx_compiled_in() -> bool {
     })
 }
 
-/// `(raw_size, section_bytes)` for each PE section, for `.mdb`/`.msb`
+/// `(size, section_bytes)` for each PE section, for `.mdb`/`.msb`
 /// section-hash matching. The caller computes whatever digests it needs (so
 /// SHA can be skipped when no `.msb` signatures are loaded). Empty if `data`
 /// is not a parseable PE.
+///
+/// The section is where clamscan puts it (measured on 1.4.3): its data starts at
+/// the pointer rounded down and is as long as the raw size rounded up (see
+/// [`data_start`] and [`data_size`]), which is the size the signature has.
 pub fn section_slices(data: &[u8]) -> Vec<(u64, &[u8])> {
     let Some(pe) = headers(data) else {
         return Vec::new();
     };
+    let file_alignment = pe.optional.as_ref().map_or(0, |o| o.file_alignment);
     let mut out = Vec::with_capacity(pe.sections.len());
     for s in &pe.sections {
-        let start = s.pointer_to_raw_data as usize;
-        let len = s.size_of_raw_data as usize;
-        if len == 0 || start >= data.len() {
+        let start = data_start(s.raw_pointer, file_alignment) as usize;
+        let len = data_size(s.raw_size, file_alignment);
+        if s.raw_size == 0 || start >= data.len() {
             continue;
         }
         // Clamp to the bytes actually present rather than dropping the section:
         // overlay-trimmed / truncated PEs declare a raw size that overruns EOF,
         // and dropping them would lose section-hash detections. The size key is
-        // the declared raw size; the hash is over the available bytes.
-        let end = start.saturating_add(len).min(data.len());
-        out.push((len as u64, &data[start..end]));
+        // the size the section has, the hash is over the available bytes.
+        let end = usize::try_from(len).map_or(data.len(), |len| start.saturating_add(len).min(data.len()));
+        out.push((len, &data[start..end]));
     }
     out
 }
@@ -2710,23 +2038,13 @@ pub fn elf_section_headers_stripped(data: &[u8]) -> bool {
 /// [`elf_section_headers_stripped`] over an object that need not be held in
 /// memory.
 pub(crate) fn elf_section_headers_stripped_in(src: &dyn ByteSource) -> bool {
-    let h = src.window(0, 64);
-    if !h.starts_with(b"\x7fELF") {
-        return false;
-    }
-    // `e_shentsize`, placed by the class. Zero reads the same in either byte
-    // order.
-    let off = match h.get(4) {
-        Some(1) => 46,
-        Some(2) => 58,
-        _ => return false,
-    };
-    crate::bytes::at(&h, off, 2) == Some(&[0, 0][..])
+    crate::unpack::elf::section_headers_stripped(&window_of(src))
 }
 
 #[cfg(test)]
 mod tests {
-    use goblin::pe::PE;
+    use exav_pe_emu::pe::exports::EXPORT_COST;
+    use exav_pe_emu::pe::imports::{FUNCTION_COST, LIBRARY_COST, MAX_FUNCTION_NAME};
 
     use super::*;
 
@@ -2928,6 +2246,37 @@ mod tests {
         let found = embedded_in(&&data[..], caps);
         assert_eq!(found.archives.len(), caps.archives);
         assert!(found.others_capped);
+    }
+
+    /// The candidates inside the ranges left out are neither listed nor
+    /// counted toward the caps: those after them are listed, and not capped.
+    #[test]
+    fn candidates_inside_the_ranges_left_out_do_not_count() {
+        let caps = CarveCaps::default();
+        let mut data = vec![b'x'; 64 * 100];
+        let gz = [0x1f, 0x8b, 0x08, 0, 1, 2, 3, 4, 2, 3];
+        for k in 1..100 {
+            data[k * 64..k * 64 + 10].copy_from_slice(&gz);
+        }
+        // Candidates 1 to 79 are inside, and the 20 after them are not.
+        let inside = merged(vec![(64, 64 * 79), (64 * 40, 100)]);
+        assert_eq!(inside, [(64, 64 * 79)]);
+        let found = embedded_outside(&&data[..], caps, &inside);
+        let after: Vec<usize> = (80..100).map(|k| k * 64).collect();
+        assert_eq!(found.archives, after[..caps.archives.min(after.len())]);
+        assert!(!found.others_capped);
+        // As counted without the ranges: capped in what they hold.
+        let all = embedded_in(&&data[..], caps);
+        assert!(all.others_capped && all.archives.iter().all(|&o| o < 64 * 80));
+    }
+
+    #[test]
+    fn ranges_are_merged_and_searched() {
+        let ranges = merged(vec![(10, 5), (0, 0), (30, 10), (12, 8), (20, 1), (35, 100)]);
+        assert_eq!(ranges, [(10, 11), (30, 105)]);
+        let inside: Vec<usize> = (0..140).filter(|&o| in_ranges(&ranges, o)).collect();
+        assert_eq!(inside, (10..21).chain(30..135).collect::<Vec<_>>());
+        assert!(!in_ranges(&[], 0));
     }
 
     /// A ZIP local header for an entry named `name` holding `len` bytes, with
@@ -3150,7 +2499,9 @@ mod tests {
         let pe = minimal_pe(body);
         let slices = section_slices(&pe);
         assert_eq!(slices.len(), 1, "expected one section");
-        assert_eq!(slices[0].0, body.len() as u64);
+        // The size of its data is its raw size rounded up to the file
+        // alignment, 0x200, as clamscan counts it.
+        assert_eq!(slices[0].0, 0x200);
         assert_eq!(slices[0].1, body);
         assert_eq!(
             encode_hex(&Md5::digest(slices[0].1)),
@@ -3170,6 +2521,36 @@ mod tests {
         assert_eq!(l.section_rawptrs, vec![0x200]);
         // entry RVA 0x1000 falls in the section at VA 0x1000 / file 0x200.
         assert_eq!(l.entry, Some(0x200));
+    }
+
+    /// A section's data is where clamscan puts it (measured on 1.4.3): from its
+    /// pointer rounded down, as long as its raw size rounded up, by the file
+    /// alignment up to 0x400 and by 0x200 above it. That is where `Sn`, `SL`
+    /// and `SEn` offsets are, and the size and the bytes `.mdb` hashes.
+    #[test]
+    fn a_sections_data_starts_at_its_pointer_rounded_down_and_is_its_size_rounded_up() {
+        // (file alignment, the pointer, its data, the raw size, its size)
+        for (alignment, pointer, start, raw, size) in [
+            (0x200, 0x210, 0x200, 0x1f0, 0x200),
+            (0x200, 0x200, 0x200, 0x201, 0x400),
+            (0x100, 0x2f0, 0x200, 0x101, 0x200),
+            (0x300, 0x3ff, 0x200, 0x101, 0x200),
+            (0x1000, 0x3ff, 0x200, 0x201, 0x400),
+            (0, 0x210, 0x210, 0x1f0, 0x1f0),
+        ] {
+            let mut pe = minimal_pe(&[0xaa; 0x400]);
+            set32(&mut pe, 0x58 + 36, alignment);
+            set32(&mut pe, 0x148 + 16, raw);
+            set32(&mut pe, 0x148 + 20, pointer);
+            let what = format!("alignment {alignment:#x}, pointer {pointer:#x}, size {raw:#x}");
+            let l = layout(&pe).unwrap();
+            assert_eq!((l.section_rawptrs, l.section_rawsizes), (vec![start], vec![size]), "{what}");
+            let slices = section_slices(&pe);
+            assert_eq!(slices.len(), 1, "{what}");
+            assert_eq!(slices[0].0, size, "{what}");
+            let end = ((start + size) as usize).min(pe.len());
+            assert_eq!(slices[0].1, &pe[start as usize..end], "{what}");
+        }
     }
 
     #[test]
@@ -3217,7 +2598,7 @@ mod tests {
     }
 
     /// Each data directory lands in its own slot, whichever are absent, and
-    /// the reserved 16th one (which goblin's `dirs()` panics on) is copied too.
+    /// the reserved 16th one is copied too.
     #[test]
     fn pedata_data_directories_keep_their_index() {
         let set_dir = |pe: &mut Vec<u8>, i: usize, rva: u32, size: u32| {
@@ -3226,7 +2607,7 @@ mod tests {
             pe[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
         };
         let mut pe = minimal_pe(b"abcdefgh");
-        set_dir(&mut pe, 8, 0x1004, 4); // GlobalPtr, not parsed by goblin
+        set_dir(&mut pe, 8, 0x1004, 4); // GlobalPtr, which no check reads
         set_dir(&mut pe, 15, 0x1008, 8); // reserved
         let bc = bytecode_pe(&pe).expect("parses");
         let pd = &bc.pedata;
@@ -3239,7 +2620,7 @@ mod tests {
     }
 
     /// From a live DLL in an MSI: a certificate table sized past the end of the
-    /// file fails goblin's full parse. Its bytecode PE data was missing, so
+    /// file fails a full parse. Its bytecode PE data was missing, so
     /// every bytecode program reading it left the scan `LIMITS-EXCEEDED`, and
     /// its section hashes were never computed. None of them reads a directory.
     #[test]
@@ -3249,9 +2630,8 @@ mod tests {
         let at = 0x58 + 112 + 4 * 8; // the certificate table's directory entry
         pe[at..at + 4].copy_from_slice(&0x200u32.to_le_bytes());
         pe[at + 4..at + 8].copy_from_slice(&2_409_852_894u32.to_le_bytes());
-        assert!(PE::parse(&pe).is_err(), "the full parse refuses it");
         assert_eq!(bytecode_pe(&pe).expect("parses").sections.len(), 1);
-        assert_eq!(section_slices(&pe), vec![(body.len() as u64, &body[..])]);
+        assert_eq!(section_slices(&pe), vec![(0x200, &body[..])]);
         assert_eq!(layout(&pe).expect("parses").entry, Some(0x200));
         assert!(analyze(&pe).is_some(), "and its imports are read");
     }
@@ -3461,7 +2841,6 @@ mod tests {
         let at = 0x58 + 112 + 4 * 8; // the certificate table's directory entry
         set32(&mut file, at, 0x4000);
         set32(&mut file, at + 4, 0x100);
-        assert!(PE::parse(&file).is_err(), "the full parse refuses it");
         assert!(tables(&file, usize::MAX).is_some());
         assert!(analyze(&file).is_some());
     }
@@ -3498,7 +2877,7 @@ mod tests {
         set32(pe, 0x58 + 112 + 8 * i + 4, size);
     }
 
-    /// The library and the function of every import, as goblin writes them: an
+    /// The library and the function of every import, as pefile writes them: an
     /// import by ordinal is `ORDINAL n`, and a thunk that names nothing is left
     /// out.
     fn imports_of(t: &Tables) -> Vec<(String, String)> {
@@ -3517,41 +2896,26 @@ mod tests {
         all
     }
 
-    /// The tables of a PE are what goblin's parse of the whole file gives, for
-    /// every PE the repository holds that it parses.
+    /// The tables of the PEs the repository holds, as a full parse of the whole
+    /// file gives them (none has an export table).
     #[test]
     fn the_tables_are_those_of_a_full_parse() {
-        let files: [&[u8]; 4] = [
-            include_bytes!("../tests/testdata/tiny_pe32.exe"),
-            include_bytes!("../tests/fixtures/pe/icon32.exe"),
-            include_bytes!("../tests/fixtures/dotnet/system_buffers.dll"),
-            include_bytes!("../tests/fixtures/authenticode/signed_mismatch.exe"),
+        /// A file, its section count, its imports as (library, function).
+        type Row = (&'static [u8], usize, &'static [(&'static str, &'static str)]);
+        let files: [Row; 4] = [
+            (include_bytes!("../tests/testdata/tiny_pe32.exe"), 1, &[("kernel32.dll", "ExitProcess")]),
+            (include_bytes!("../tests/fixtures/pe/icon32.exe"), 2, &[]),
+            (include_bytes!("../tests/fixtures/dotnet/system_buffers.dll"), 3, &[("mscoree.dll", "_CorDllMain")]),
+            (include_bytes!("../tests/fixtures/authenticode/signed_mismatch.exe"), 1, &[]),
         ];
-        let mut listed = 0;
-        for (n, file) in files.into_iter().enumerate() {
-            let full = PE::parse(file).unwrap_or_else(|e| panic!("file {n}: {e}"));
+        for (n, (file, sections, imports)) in files.into_iter().enumerate() {
             let t = tables(file, usize::MAX).expect("headers parse");
-            assert_eq!(t.is_64, full.is_64, "file {n}");
-            assert_eq!(t.sections.len(), full.sections.len(), "file {n}");
-            let want: Vec<_> = full
-                .imports
-                .iter()
-                .map(|i| (i.dll.to_string(), i.name.to_string()))
-                .collect();
+            assert!(!t.is_64, "file {n}");
+            assert_eq!(t.pe.sections.len(), sections, "file {n}");
+            let want: Vec<_> = imports.iter().map(|(dll, name)| (dll.to_string(), name.to_string())).collect();
             assert_eq!(imports_of(&t), want, "file {n}");
-            // goblin lists the named exports only.
-            let got: Vec<_> = t
-                .exports(file, usize::MAX)
-                .unwrap()
-                .iter()
-                .filter(|e| e.name.is_some())
-                .map(|e| (e.name, e.rva as usize, e.offset))
-                .collect();
-            let want: Vec<_> = full.exports.iter().map(|e| (e.name, e.rva, e.offset)).collect();
-            assert_eq!(got, want, "file {n}");
-            listed += want.len() + imports_of(&t).len();
+            assert!(t.exports(file, usize::MAX).unwrap().is_empty(), "file {n}");
         }
-        assert!(listed > 0, "some of them have imports or exports");
     }
 
     /// A directory that no check reads does not hide the tables they do: a
@@ -3564,13 +2928,10 @@ mod tests {
         assert_eq!(want.len(), 6);
         assert_eq!(want[0].0, "A.dll");
         assert_eq!(want[0].1, "F");
-        // Each directory goblin parses, pointing outside every section.
+        // Each directory a full parse walks, pointing outside every section.
         for dir in [2, 3, 5, 6, 9, 10, 14] {
             let mut bad = pe.clone();
             set_dir(&mut bad, dir, 0x9000, 28);
-            if dir == 6 {
-                assert!(PE::parse(&bad).is_err(), "the full parse refuses a debug directory");
-            }
             let t = tables(&bad, usize::MAX).expect("headers parse");
             assert_eq!(imports_of(&t), want, "directory {dir}");
             assert!(t.exports(&bad, usize::MAX).is_ok(), "directory {dir}");
@@ -3609,9 +2970,9 @@ mod tests {
     }
 
     /// A PE whose header starts inside the DOS header (some packers lay it
-    /// out so, and Windows loads it) is read, which goblin's strict parse
-    /// refuses. The optional header's `ImageBase` then lies where `e_lfanew`
-    /// does (at 0x3c, for a PE32+).
+    /// out so, and Windows loads it) is read, which a parse that wants a whole
+    /// DOS header refuses. The optional header's `ImageBase` then lies where
+    /// `e_lfanew` does (at 0x3c, for a PE32+).
     #[test]
     fn a_header_inside_the_dos_header_is_read() {
         let pe = pe_with_imports(1, 2);
@@ -3619,10 +2980,9 @@ mod tests {
         moved[0x0c..0x1cc].copy_from_slice(&pe[0x40..0x200]);
         moved[0x1cc..0x200].fill(0);
         set32(&mut moved, 0x3c, 0x0c);
-        assert!(goblin::pe::header::Header::parse(&moved).is_err(), "goblin refuses it");
         let (want, got) = (tables(&pe, usize::MAX).unwrap(), tables(&moved, usize::MAX).unwrap());
-        assert_eq!(got.sections.len(), 1);
-        assert_eq!(got.header.dos_header.pe_pointer, 0x0c);
+        assert_eq!(got.pe.sections.len(), 1);
+        assert_eq!(got.pe.e_lfanew, 0x0c);
         assert_eq!(imports_of(&got), imports_of(&want));
         assert_eq!(layout(&moved).map(|l| l.entry), layout(&pe).map(|l| l.entry));
         assert!(analyze(&moved).is_some());
@@ -3719,7 +3079,8 @@ mod tests {
     }
 
     /// Names that a PE keeps in its headers are read: Windows maps the headers,
-    /// and goblin does not. The library's name and an entry in the DOS header,
+    /// and a reader of the sections alone does not. The library's name and an
+    /// entry in the DOS header,
     /// as WinUpack does (clamscan and libyara read them), an entry in the
     /// part of the headers after the section table, and one between the
     /// headers and the first section, which both read as well.
@@ -3748,43 +3109,6 @@ mod tests {
             let t = tables(&pe, usize::MAX).unwrap();
             assert_eq!(names_of(&t).len(), listed, "an entry at {entry:#x}");
         }
-    }
-
-    /// How far the headers map: the span clamscan and libyara both read.
-    #[test]
-    fn the_headers_map_as_far_as_clamscan_and_libyara_both_read() {
-        let pe = minimal_pe(b"abcdefgh");
-        let Headers { header, mut sections } = headers(&pe).unwrap();
-        let mut opt = header.optional_header.unwrap();
-        for (of_headers, alignment, first, want) in [
-            // Rounded up to the section alignment.
-            (0x200, 0x1000, 0x1000, 0x1000),
-            (0x1001, 0x1000, 0x3000, 0x2000),
-            // But not to one that is not a power of two, or is 0.
-            (0x201, 0x300, 0x1000, 0x201),
-            (0x200, 0, 0x1000, 0x200),
-            // Not past the lowest section.
-            (0x2000, 0x1000, 0x1000, 0x1000),
-            (0x400, 0x1000, 0x800, 0x800),
-            // A low alignment, which a PE may have.
-            (0x200, 0x200, 0x400, 0x200),
-            (0x300, 0x200, 0x1000, 0x400),
-            (0, 0x1000, 0x1000, 0),
-        ] {
-            opt.windows_fields.size_of_headers = of_headers;
-            opt.windows_fields.section_alignment = alignment;
-            sections[0].virtual_address = first;
-            assert_eq!(header_end(&opt, &sections), want, "{of_headers:#x} {alignment:#x} {first:#x}");
-        }
-        // The lowest section is not the first in the table.
-        let mut two = vec![sections[0].clone(), sections[0].clone()];
-        two[0].virtual_address = 0x5000;
-        two[1].virtual_address = 0x1000;
-        opt.windows_fields.size_of_headers = 0x200;
-        opt.windows_fields.section_alignment = 0x4000;
-        assert_eq!(header_end(&opt, &two), 0x1000);
-        // No section.
-        assert_eq!(header_end(&opt, &[]), 0x4000);
     }
 
     /// An entry point in the headers is at the file offset of its RVA, as
@@ -3877,9 +3201,11 @@ mod tests {
     #[test]
     fn an_export_name_is_read_up_to_the_name_limit() {
         let mut pe = pe_exporting();
-        // The name starts right after the section data, at RVA 0x1008.
+        // The name starts right after the section's first 8 bytes, at RVA
+        // 0x1008, and the section's data goes on without a NUL.
         set32(&mut pe, 0x1b4, 0x1008);
         pe.extend(vec![b'a'; 3 * MAX_FUNCTION_NAME]);
+        set32(&mut pe, 0x148 + 16, (8 + 3 * MAX_FUNCTION_NAME) as u32);
         let t = tables(&pe, usize::MAX).unwrap();
         let exports = t.exports(&pe, usize::MAX).unwrap();
         assert_eq!(exports.len(), 1);
@@ -3909,7 +3235,7 @@ mod tests {
     #[test]
     fn the_export_table_is_read_only_when_asked_for() {
         let pe = pe_exporting();
-        let reads = || exports::READS.with(|reads| reads.get());
+        let reads = || EXPORT_READS.with(|reads| reads.get());
         let before = reads();
         assert!(analyze(&pe).is_some());
         assert!(matches!(imports_within(&pe, pe.len(), usize::MAX, Views::ALL), Ok(Some(_))));
@@ -3917,99 +3243,6 @@ mod tests {
         assert_eq!(reads(), before);
         assert_eq!(t.exports(&pe, usize::MAX).unwrap().len(), 1);
         assert_eq!(reads(), before + 1);
-    }
-
-    /// The export reader against goblin's, which read the export table before
-    /// it: for each PE named in the file `EXAV_DEBUG_PE_LIST` (one path per line),
-    /// every difference in (name, rva, offset, forwarder) is printed, with a
-    /// count of the functions listed by ordinal alone, which goblin does not
-    /// list. Run with `--ignored --nocapture`.
-    #[test]
-    #[ignore = "reads the files named in EXAV_DEBUG_PE_LIST"]
-    fn the_exports_are_those_goblin_reads() {
-        use goblin::pe::export::{Export as Goblin, ExportData, Reexport};
-        let Ok(list) = std::env::var("EXAV_DEBUG_PE_LIST") else {
-            return;
-        };
-        let list = std::fs::read_to_string(list).unwrap();
-        let (mut files, mut tables_seen, mut by_ordinal) = (0, 0, 0);
-        for path in list.lines().filter(|line| !line.is_empty()) {
-            let Ok(data) = std::fs::read(path) else { continue };
-            let Some(t) = tables(&data, usize::MAX) else { continue };
-            files += 1;
-            let Some(dir) = t.export_dir else { continue };
-            tables_seen += 1;
-            let opts = goblin::pe::options::ParseOptions::default();
-            let old = ExportData::parse_with_opts(&data, dir, &t.map, t.file_alignment, &opts)
-                .and_then(|table| Goblin::parse_with_opts(&data, &table, &t.map, t.file_alignment, &opts));
-            let new = t.exports(&data, usize::MAX);
-            let (old, new) = match (old, new) {
-                (Ok(old), Ok(new)) => (old, new),
-                (Err(_), Err(why)) => {
-                    eprintln!("{path}: both fail ({why:?})");
-                    continue;
-                }
-                (old, new) => {
-                    eprintln!("{path}: goblin {:?}, exav {:?}", old.map(|e| e.len()), new.map(|e| e.len()));
-                    continue;
-                }
-            };
-            type Key = (Option<String>, usize, Option<usize>, Option<String>);
-            let mut want: Vec<Key> = old
-                .iter()
-                .map(|e| {
-                    let forwarder = e.reexport.as_ref().map(|r| match r {
-                        Reexport::DLLName { export, lib } => format!("{lib}.{export}"),
-                        Reexport::DLLOrdinal { ordinal, lib } => format!("{lib}.#{ordinal}"),
-                    });
-                    (e.name.map(str::to_owned), e.rva, e.offset, forwarder)
-                })
-                .collect();
-            let mut got: Vec<Key> = Vec::new();
-            for e in &new {
-                if e.name.is_none() {
-                    by_ordinal += 1;
-                }
-                got.push((e.name.map(str::to_owned), e.rva as usize, e.offset, e.forwarder.map(str::to_owned)));
-            }
-            want.sort();
-            got.sort();
-            for key in want.iter().filter(|key| !got.contains(key)) {
-                eprintln!("{path}: goblin only {key:?}");
-            }
-            for key in got.iter().filter(|key| key.0.is_some() && !want.contains(key)) {
-                eprintln!("{path}: exav only {key:?}");
-            }
-        }
-        eprintln!("{files} PE files, {tables_seen} with an export directory, {by_ordinal} functions by ordinal alone");
-    }
-
-    /// The index of RVAs gives the offsets goblin's lookup does, sections that
-    /// overlap included (the first holds the RVA).
-    #[test]
-    fn the_rva_index_maps_as_goblin_does() {
-        let section = |va, size, pointer, raw| goblin::pe::section_table::SectionTable {
-            virtual_address: va,
-            virtual_size: size,
-            pointer_to_raw_data: pointer,
-            size_of_raw_data: raw,
-            ..Default::default()
-        };
-        let sections = [
-            section(0x1000, 0x300, 0x400, 0x200),
-            section(0x1100, 0x2000, 0x800, 0x1000),
-            section(0x1000, 0, 0xc00, 0x100),
-            section(0x4000, 0x10, 0x1800, 0),
-            section(0x5000, 0x1f00, 0x1801, 0x200),
-        ];
-        let opts = goblin::pe::options::ParseOptions::default();
-        for alignment in [0x200, 0x1000] {
-            let index = exports::RvaIndex::new(&sections, alignment);
-            for rva in (0..0x7000u32).step_by(7).chain([0xfff, 0x1000, 0x10ff, 0x1100, 0x13ff, 0x1400, 0x5000]) {
-                let want = goblin::pe::utils::find_offset(rva as usize, &sections, alignment, &opts);
-                assert_eq!(index.offset(rva), want, "rva {rva:#x}, alignment {alignment:#x}");
-            }
-        }
     }
 
     /// The image of a PE holds its headers, and what the headers map below the
@@ -4453,12 +3686,16 @@ mod tests {
     /// on clamscan 1.4.3, libyara 4.5.2 and yara-x 1.21.0.
     #[test]
     fn the_data_of_a_section_starts_where_each_reference_puts_it() {
-        let section = |pointer: u32| goblin::pe::section_table::SectionTable {
-            virtual_address: 0x1000,
-            virtual_size: 0x1000,
-            size_of_raw_data: 0x1000,
-            pointer_to_raw_data: pointer,
-            ..Default::default()
+        // yara-x's offset of RVA 0x1000, in a PE of one section there.
+        let yarax_offset = |pointer: u32, file: u32, sect: u32| {
+            let mut pe = minimal_pe(b"");
+            set32(&mut pe, 0x148 + 8, 0x1000);
+            set32(&mut pe, 0x148 + 12, 0x1000);
+            set32(&mut pe, 0x148 + 16, 0x1000);
+            set32(&mut pe, 0x148 + 20, pointer);
+            set32(&mut pe, 0x58 + 32, sect);
+            set32(&mut pe, 0x58 + 36, file);
+            RvaMap::new(&Pe::parse(&pe).unwrap(), Reading::YaraX).offset(0x1000)
         };
         for (file, sect, pointer, clamscan, yarax) in [
             (0x200, 0x200, 0x7f0, 0x600, 0x600),
@@ -4479,7 +3716,7 @@ mod tests {
         ] {
             let what = format!("file alignment {file:#x}, section alignment {sect:#x}, pointer {pointer:#x}");
             assert_eq!(data_start(pointer, file), clamscan, "clamscan: {what}");
-            assert_eq!(yarax_offset(0x1000, &[section(pointer)], file, sect), Some(yarax), "yara-x: {what}");
+            assert_eq!(yarax_offset(pointer, file, sect), Some(yarax), "yara-x: {what}");
         }
         // A PE whose data is where clamscan puts it, and not where yara-x
         // does: each reads its own.
@@ -4548,18 +3785,17 @@ mod tests {
         }
     }
 
-    /// goblin adds a section's pointer, sizes, alignment and an RVA in `usize`,
-    /// and one laid out near 4 GiB made that overflow on a 32-bit target, which
-    /// aborted a wasm32 build (the run of this suite there is the check). Such a
-    /// section is not used to map an RVA.
+    /// A section laid out near 4 GiB maps an RVA to an offset that a 32-bit
+    /// target cannot add up: the sums are made in 64 bits and an offset that
+    /// does not fit is no offset, on any target (the run of this suite on wasm32
+    /// is the check).
     #[test]
-    fn a_section_laid_out_near_4_gib_is_not_mapped_through_goblin() {
+    fn a_section_laid_out_near_4_gib_is_read_without_overflow() {
         let mut pe = pe_with_imports(1, 1);
         set32(&mut pe, 0x148 + 20, 0xffff_fe00);
         set32(&mut pe, 0x148 + 16, 0x1000);
         let t = tables(&pe, usize::MAX).unwrap();
-        // Nothing is read, either because the section is left out or because
-        // the data it points at is past the end of the file.
+        // Nothing is read: the data it points at is past the end of the file.
         assert!(t.imports.as_ref().map_or(true, |imports| imports.libraries.is_empty()));
     }
 
@@ -4584,111 +3820,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// The section headers are read as goblin reads them, long names (`/N`,
-    /// `//` in base 64) included, and a name that says it is long and is not
-    /// leaves the PE without headers, as goblin leaves it. What is read of the
-    /// long names stops at the size of the file.
-    #[test]
-    fn section_headers_are_read_as_goblin_reads_them_within_the_file_size() {
-        use goblin::pe::section_table::SectionTable;
-        let header = |name: &[u8]| {
-            let mut h = [0u8; 40];
-            h[..name.len()].copy_from_slice(name);
-            h[8..12].copy_from_slice(&0x1234u32.to_le_bytes());
-            h[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
-            h
-        };
-        let same = |data: &[u8], count: usize, strings: usize| {
-            let ours = section_table(data, &mut 0, count, strings).unwrap();
-            let mut at = 0;
-            for s in &ours {
-                let theirs = SectionTable::parse(data, &mut at, strings).unwrap();
-                assert_eq!(s, &theirs);
-            }
-            ours
-        };
-        let names: [&[u8]; 6] = [b".text", b"/4", b"//AAAAAE", b"/0", b"/999999", b"/4"];
-        let mut data: Vec<u8> = names.iter().flat_map(|n| header(n)).collect();
-        let strings = data.len();
-        data.extend_from_slice(b"\0\0\0\0.debug_info\0");
-        let read = same(&data, names.len(), strings);
-        assert_eq!(read[1].real_name.as_deref(), Some(".debug_info"));
-        assert_eq!(read[2].real_name.as_deref(), Some(".debug_info"));
-        assert_eq!(read[3].real_name.as_deref(), Some(""));
-        assert_eq!(read[4].real_name, None);
-        assert!(section_table(&header(b"/x1"), &mut 0, 1, 40).is_none());
-        assert!(SectionTable::parse(&header(b"/x1"), &mut 0, 40).is_err());
-
-        // Long names that start along one long string: those read while the
-        // file's size allows are goblin's, the rest are left unread.
-        let count = 64;
-        let mut data: Vec<u8> = (0..count).flat_map(|i| header(format!("/{i}").as_bytes())).collect();
-        let strings = data.len();
-        data.extend(std::iter::repeat_n(b'a', 4096));
-        data.push(0);
-        let ours = section_table(&data, &mut 0, count, strings).unwrap();
-        let read: usize = ours.iter().filter_map(|s| s.real_name.as_ref()).map(String::len).sum();
-        assert!(read <= data.len(), "{read} of {}", data.len());
-        assert!(ours[0].real_name.is_some() && ours[count - 1].real_name.is_none());
-        let mut at = 0;
-        for s in ours.iter().filter(|s| s.real_name.is_some()) {
-            assert_eq!(s, &SectionTable::parse(&data, &mut at, strings).unwrap());
-        }
-    }
-
-    /// The end of the symbol table goblin adds to find the long names of
-    /// sections, against the largest `usize`; a header whose table ends near
-    /// 4 GiB aborted a wasm32 build (the run of the test above there is the
-    /// check of the header itself).
-    #[test]
-    fn goblin_finds_the_string_table_when_its_sum_fits_in_usize() {
-        let limit = u64::from(u32::MAX);
-        for (pointer, count, fits) in [
-            (0, 0, true),
-            (0x1000, 100, true),
-            (0x1_0000, 1_000_000, true),
-            (0, 238_000_000, true),
-            (0, 239_000_000, false),
-            (0, 0xffff_ffff, false),
-            (0xffff_0000, 10, false),
-            (0xffff_ffff, 0, false),
-        ] {
-            assert_eq!(symbol_table_fits(pointer, count, limit), fits, "{pointer:#x} {count}");
-            assert!(symbol_table_fits(pointer, count, u64::MAX));
-        }
-    }
-
-    /// The sums goblin makes of a section, against the largest `usize`.
-    #[test]
-    fn goblin_maps_a_section_whose_sums_fit_in_usize() {
-        let section = |pointer: u32, raw: u32, virtual_size: u32, virtual_address: u32| {
-            goblin::pe::section_table::SectionTable {
-                pointer_to_raw_data: pointer,
-                size_of_raw_data: raw,
-                virtual_size,
-                virtual_address,
-                ..Default::default()
-            }
-        };
-        let limit = u64::from(u32::MAX);
-        for (what, s, fits) in [
-            ("a usual section", section(0x400, 0x200, 0x1a0, 0x1000), true),
-            ("a large one", section(0x400, 0x4000_0000, 0x4000_0000, 0x1000), true),
-            ("pointer near 4 GiB", section(0xffff_fe00, 0x1000, 0x1000, 0x1000), false),
-            ("raw size near 4 GiB", section(0x400, 0xffff_f000, 0x1000, 0x1000), false),
-            ("virtual size near 4 GiB", section(0x400, 0x200, 0xffff_ffff, 0x1000), false),
-            ("address near 4 GiB", section(0x400, 0x200, 0x1000, 0xffff_f000), false),
-        ] {
-            assert_eq!(goblin_can_map(&s, 0x200, limit), fits, "{what}");
-            // Every sum fits a 64-bit `usize`.
-            assert!(goblin_can_map(&s, 0x200, u64::MAX), "{what}");
-        }
-        // The file alignment is one of the sums.
-        let s = section(0xffff_0000, 0x200, 0x200, 0x1000);
-        assert!(goblin_can_map(&s, 0x200, limit));
-        assert!(!goblin_can_map(&s, 0x8000_0000, limit));
     }
 
     /// A table that fits is held in the memory counted for it, to the byte:
@@ -4725,14 +3856,11 @@ mod tests {
             }
             rva.checked_sub(0x1000).map(|at| at as usize + 0x200)
         };
-        let dir = goblin::pe::data_directories::DataDirectory {
-            virtual_address: 0x1000,
-            size: 20 * (libs as u32 + 1),
-        };
+        let dir = DataDirectory { address: 0x1000, size: 20 * (libs as u32 + 1) };
         let cost = libs * (LIBRARY_COST + thunks * FUNCTION_COST);
-        assert!(matches!(read_imports(&pe, dir, &offset, true, cost - 1), Err(Unread::TooLarge)));
+        assert!(matches!(reader::imports::read(&pe, dir, &offset, true, cost - 1), Err(Unread::TooLarge)));
         assert_eq!(looked.get(), 0, "an entry was looked at");
-        let read = read_imports(&pe, dir, &offset, true, cost).unwrap();
+        let read = reader::imports::read(&pe, dir, &offset, true, cost).unwrap();
         assert_eq!(read.libraries.len(), libs);
         assert_eq!(looked.get(), libs * thunks, "each entry is looked at once, by the second pass");
     }
@@ -4744,10 +3872,10 @@ mod tests {
         let (libs, thunks) = (2, 3);
         let pe = pe_with_imports(libs, thunks);
         let entry = (0x1000 + 20 * (libs + 1) + 8 * (thunks + 1)) as u32;
-        let dir = goblin::pe::data_directories::DataDirectory { virtual_address: 0x1000, size: 60 };
+        let dir = DataDirectory { address: 0x1000, size: 60 };
         for top in [usize::MAX, usize::MAX - 1, usize::MAX - 2, usize::MAX - 19] {
             // The directory is there.
-            let read = read_imports(&pe, dir, &|_| Some(top), true, usize::MAX).unwrap();
+            let read = reader::imports::read(&pe, dir, &|_| Some(top), true, usize::MAX).unwrap();
             assert!(read.libraries.is_empty() && read.fault);
             assert!(read.dir_end >= u64::try_from(top).unwrap_or(u64::MAX));
             // Only the entries are.
@@ -4758,7 +3886,7 @@ mod tests {
                     rva.checked_sub(0x1000).map(|at| at as usize + 0x200)
                 }
             };
-            let read = read_imports(&pe, dir, &offset, true, usize::MAX).unwrap();
+            let read = reader::imports::read(&pe, dir, &offset, true, usize::MAX).unwrap();
             assert!(!read.fault);
             assert_eq!(read.libraries.len(), libs);
             for library in &read.libraries {
@@ -4812,7 +3940,7 @@ mod tests {
             (b"k\xe9rnel.dll", false),
         ] {
             let library = Library { index: 0, name, tableless: false, functions: Vec::new() };
-            assert_eq!(library.listed_name().is_some(), listed, "{:?}", String::from_utf8_lossy(name));
+            assert_eq!(library_listed_name(&library).is_some(), listed, "{:?}", String::from_utf8_lossy(name));
         }
     }
 
@@ -4863,6 +3991,65 @@ mod tests {
             assert_eq!(t.listed().as_ref().unwrap().listed_in_full().count(), all, "{counts:?}");
             assert_eq!(analyze(&pe).unwrap().import_count, all, "{counts:?}");
         }
+    }
+
+    /// The reason the scan of `data` is marked incomplete when the rules
+    /// import `pe`, and when they import another module only.
+    #[cfg(feature = "yara")]
+    fn marked(data: &[u8]) -> (Option<String>, Option<String>) {
+        let scan = |rules: &str| crate::yara::scan_cut(data, rules);
+        (
+            scan("import \"pe\"\nrule R { condition: pe.number_of_sections == 9999 }"),
+            scan("import \"elf\"\nrule R { condition: elf.number_of_sections == 9999 }"),
+        )
+    }
+
+    /// A function that the 16384 limits of yara-x leave out marks the scan
+    /// incomplete when a rule imports `pe`, at each of the three ends: a
+    /// library's 16384th thunk, the 16384th descriptor, and the library that
+    /// brings the total to 16384. The end at a descriptor with no table is not
+    /// a limit, and the mark does not depend on the function a rule calls.
+    #[cfg(feature = "yara")]
+    #[test]
+    fn a_function_left_out_by_the_limits_marks_the_scan_incomplete() {
+        let ordinals = |n: usize| -> Vec<Thunk> { (0..n).map(|_| Ordinal(1)).collect() };
+        let reason = Some(format!(
+            "YARA module pe: {IMPORTS_BOUND}, the bound yara-x keeps; what is past it is not seen by rules"
+        ));
+        assert!(IMPORTS_BOUND.contains("16,384") && YARAX_MAX_IMPORTS == 16384);
+        // Thunks and totals: (functions of each library, whether one is left out).
+        for (counts, marks) in [
+            (&[16384][..], false),
+            (&[16385], true),
+            (&[16383, 1], false),
+            (&[16384, 1], true),
+            (&[8000, 8384, 1], true),
+            (&[8000, 8383, 1], false),
+        ] {
+            let thunks: Vec<Vec<Thunk>> = counts.iter().map(|&n| ordinals(n)).collect();
+            let libs: Vec<(&[u8], &[Thunk])> = thunks.iter().map(|t| (&b"K.DLL"[..], t.as_slice())).collect();
+            let pe = pe_importing(&libs, 300);
+            assert_eq!(marked(&pe), (marks.then(|| reason.clone()).flatten(), None), "{counts:?}");
+        }
+        // Descriptors: empty tables fill the first 16384, so the function of
+        // the next one is at the limit, or past it.
+        let (empty, one) = (ordinals(0), ordinals(1));
+        for (before, marks) in [(16383, false), (16384, true)] {
+            let mut libs: Vec<(&[u8], &[Thunk])> = vec![(&b"K"[..], empty.as_slice()); before];
+            libs.push((&b"K"[..], one.as_slice()));
+            let pe = pe_importing(&libs, 300);
+            assert_eq!(marked(&pe), (marks.then(|| reason.clone()).flatten(), None), "{before} descriptors before");
+        }
+        // A descriptor with no table ends the table, which yara-x does at any
+        // size.
+        let (some, one) = (ordinals(3), ordinals(1));
+        let libs: [(&[u8], &[Thunk]); 3] = [(b"K", &some), (b"L", &one), (b"M", &one)];
+        let mut pe = pe_importing(&libs, 300);
+        for field in [0, 16] {
+            set32(&mut pe, 0x200 + 20 + field, 0);
+        }
+        assert_eq!(listed_in(&pe).len(), 3);
+        assert_eq!(marked(&pe), (None, None), "tableless");
     }
 
     /// The import hash of `pe.imphash()`: the MD5 of `library.function`,

@@ -3,7 +3,10 @@
 //! `--png DIR`, the preview is also saved there as `<file name>.png`.
 //!
 //!     cargo run --release -p exav-render --example raw_preview -- \
-//!         [--png DIR] [--budget BYTES] <file>...
+//!         [--png DIR] [--budget BYTES] [--develop] <file>...
+//!
+//! `--develop` shows the picture developed from the sensor data even where a
+//! preview would be shown.
 
 use std::time::Instant;
 
@@ -12,11 +15,12 @@ use exav_render::image::raw;
 
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
-    let (mut png_dir, mut budget) = (None, DECODE_MAX);
+    let (mut png_dir, mut budget, mut force) = (None, DECODE_MAX, false);
     let mut files = Vec::new();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--png" => png_dir = args.next(),
+            "--develop" => force = true,
             "--budget" => budget = args.next().and_then(|v| v.parse().ok()).unwrap_or(budget),
             _ => files.push(a),
         }
@@ -33,7 +37,11 @@ fn main() {
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let started = Instant::now();
-        let result = raw::preview(&data, budget);
+        let result = if force {
+            raw::develop(&data, budget)
+        } else {
+            raw::preview(&data, budget)
+        };
         let ms = started.elapsed().as_millis();
         match result {
             Ok((pixels, info)) => {
@@ -43,7 +51,13 @@ fn main() {
                     info.width,
                     info.height,
                     info.orientation,
-                    if info.jpeg { "jpeg" } else { "samples" },
+                    if info.developed {
+                        "developed"
+                    } else if info.jpeg {
+                        "jpeg"
+                    } else {
+                        "samples"
+                    },
                     info.found,
                     pixels.width,
                     pixels.height,

@@ -56,7 +56,7 @@ pub(crate) use extract::extract_dwg;
 pub use file::{
     Class, DEFAULT_MAX_BYTES, Dwg, Locator, PreviewImage, PreviewKind, preview, trim_zeros,
 };
-pub use links::{Hyperlink, Hyperlinks};
+pub use links::{APP as HYPERLINK_APP, Hyperlink, Hyperlinks, parse as parse_hyperlinks};
 pub use object::{Eed, EedValue, EntityColor, EntityCommon, HeaderStreams, Object, Text};
 
 pub use super::codepage::Decoder;

@@ -13,10 +13,10 @@
 //! - [`cad`]: DXF drawings into a drawing model, read from the pairs
 //!   `exav_unpack::dxf` gives, and DWG (R13 to 2018) from the
 //!   objects `exav_unpack::dwg` reads. Feature `dwg`.
-//! - [`ifc`], [`stl`], [`obj`], [`ply`] and [`gltf`]: IFC models (IFC2X3,
-//!   IFC4, IFC4X3), STL, Wavefront OBJ, Stanford PLY and glTF 2.0 (GLB too)
-//!   meshes into the triangle batches of a [`mesh::Scene`]. Features `ifc`,
-//!   `stl`, `obj`, `ply`, `gltf`.
+//! - [`ifc`], [`stl`], [`obj`], [`ply`], [`gltf`] and [`threemf`]: IFC models
+//!   (IFC2X3, IFC4, IFC4X3), STL, Wavefront OBJ, Stanford PLY, glTF 2.0 (GLB
+//!   too) and 3MF meshes into the triangle batches of a [`mesh::Scene`].
+//!   Features `ifc`, `stl`, `obj`, `ply`, `gltf`, `threemf`.
 //! - [`markdown`]: Markdown into a tree of blocks and inlines, as data. Raw
 //!   HTML is text, links are limited to http, https and mailto. Feature
 //!   `markdown`.
@@ -61,7 +61,8 @@ pub use formats::markdown;
     feature = "stl",
     feature = "obj",
     feature = "ply",
-    feature = "gltf"
+    feature = "gltf",
+    feature = "threemf"
 ))]
 pub use formats::mesh;
 #[cfg(feature = "obj")]
@@ -78,12 +79,16 @@ pub use formats::pdf_image;
 pub use formats::ply;
 #[cfg(feature = "qr")]
 pub use formats::qr;
+#[cfg(all(feature = "qr", feature = "text-pdf"))]
+pub use formats::scene;
 #[cfg(feature = "stl")]
 pub use formats::stl;
 #[cfg(feature = "text")]
 pub use formats::text;
 #[cfg(feature = "text-view")]
 pub use formats::text_view;
+#[cfg(feature = "threemf")]
+pub use formats::threemf;
 
 #[cfg(feature = "image")]
 mod image_codecs;

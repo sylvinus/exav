@@ -11,30 +11,52 @@
 //!   those segments of the object are searched once fed. A pattern with no
 //!   atom is searched all over.
 //! * A regexp or hex pattern follows the bytes with its lazy DFAs, from the
-//!   first atom found less the longest a match can be, or from the start of
-//!   the object when it has no longest or no atom. A search that starts over
-//!   inside bytes that passed, and the run back over a match, read them
-//!   again from the cache. Both are charged to the pattern's steps the way
-//!   a read of its own charges them.
+//!   first atom found less how far back from an atom a match can start (the
+//!   longest match, or how far into what every match begins with the atom
+//!   lies), or from the start of the object when neither is known or it has
+//!   no atom. The patterns that have neither and whose atom came after the
+//!   start wait, and are brought up together in one read of what passed: when
+//!   the bytes fed have grown enough since the last such read
+//!   (`CATCH_UP_GROWTH`), and at the end. A search that starts over inside
+//!   bytes that passed reads them again from the cache, as does the run back
+//!   over a match, which goes no further than where the search began. The
+//!   steps are charged as a read of the pattern's own charges them.
+//!   Where a search begins, and the byte before it, are worked out when the
+//!   pattern is first followed and kept, so that following it again (in a
+//!   batch after the read) reads nothing for them. An object held in memory
+//!   has these patterns found the same way, from where its atoms were found
+//!   (`find_all_held`), when their searches skip to a literal.
+//! * The state tables of those searches may take the memory given them
+//!   together. A pattern given up for want of it is followed again once the
+//!   read is over, in further reads of the object that each take as many of
+//!   those patterns as fit together.
 //!
 //! A result the read cannot vouch for is not handed over: a pattern whose
 //! searches reached their limit, kept all the matches it may, could not
-//! follow the object, or whose state tables did not fit in the memory given
-//! them is left to the search [`Scanner`](crate::yara::Scanner) makes after
-//! the read, which gives what it always gave.
+//! follow the object, or whose state tables do not fit in the memory given
+//! them even alone is left to the search [`Scanner`](crate::yara::Scanner)
+//! makes after the read, which gives what it always gave.
 
 use std::collections::BTreeMap;
 
 use crate::byte_source::{ByteSource, CHUNK};
 use crate::engine::WholeLimits;
 use crate::grams::Sweeper;
+use crate::hashes::Digests;
+use crate::stream_regex::Begin;
 use crate::yara::atoms::PatternGate;
-use crate::yara::matcher::{Found, RegexTap, WindowedTap};
+use crate::yara::matcher::{Found, RegexTap, StreamRegexes, WindowedTap};
+use crate::yara::modules::ranges::{Whole, WholeUse};
 use crate::yara::scanner::Rules;
 
 /// Bytes of the object searched together for the patterns that an atom found
 /// in or near them names. Small in tests, so that hits fall near the edges.
 const SEG: usize = if cfg!(test) { 64 } else { 4096 };
+
+/// The patterns that wait for a read of what passed get it once the bytes fed
+/// are this many times what they were at the last such read, so that the
+/// reads of what passed add up to a few times the object.
+const CATCH_UP_GROWTH: usize = 2;
 
 /// How the patterns of a rule set are fed, worked out once.
 pub(crate) struct FeedPlan {
@@ -93,6 +115,24 @@ pub(crate) struct YaraPass {
     pub(crate) run: Vec<bool>,
     /// Per pattern, its matches, where the read found them.
     pub(crate) found: Vec<Option<Found>>,
+    /// What the read worked out of all of the object, for the functions of
+    /// the `hash` and `math` modules.
+    pub(crate) whole: Option<Whole>,
+}
+
+impl YaraPass {
+    /// The pass with the digests and byte counts the read made.
+    pub(crate) fn with_whole(
+        mut self,
+        digests: Option<&Digests>,
+        counts: Option<&[u64; 256]>,
+    ) -> Self {
+        self.whole = (digests.is_some() || counts.is_some()).then(|| Whole {
+            digests: digests.cloned().unwrap_or_default(),
+            counts: counts.map(|c| Box::new(*c)),
+        });
+        self
+    }
 }
 
 /// The atoms found, and what they name.
@@ -170,6 +210,15 @@ impl Hits<'_> {
     }
 }
 
+/// A regexp pattern to follow, and where each of its regexps begins, which
+/// its first atom decides.
+struct Spec<'a> {
+    pid: usize,
+    fullword: bool,
+    regexes: &'a StreamRegexes,
+    begins: Vec<Begin>,
+}
+
 /// The search of a rule set's patterns in an object read once.
 pub(crate) struct YaraFeed<'a> {
     rules: &'a Rules,
@@ -191,20 +240,30 @@ pub(crate) struct YaraFeed<'a> {
     rxs: Vec<Option<RegexTap<'a>>>,
     /// The regexp patterns that still take bytes.
     active: Vec<usize>,
-    /// The regexp patterns that were followed and not given up.
-    made: Vec<usize>,
+    /// The regexp patterns that are followed.
+    made: Vec<Spec<'a>>,
+    /// The regexp patterns given up for want of memory, with the memory their
+    /// tables took, which [`Self::passes`] follows again.
+    left: Vec<(Spec<'a>, usize)>,
+    /// What the followed patterns found, once they are done.
+    done: Vec<Option<Found>>,
+    /// The regexp patterns to follow from the start of the object, not yet
+    /// given what passed.
+    waiting: Vec<Spec<'a>>,
+    /// Where the bytes fed stood at the last read of what passed for them.
+    caught_up: usize,
 }
 
 impl<'a> YaraFeed<'a> {
     /// The search of `rules` over `src`, which `whole` limits. `None` when
-    /// the rules have no pattern.
+    /// the rules have no pattern and ask nothing of all of the object.
     pub(crate) fn new(
         rules: &'a Rules,
         src: &'a dyn ByteSource,
         whole: &WholeLimits,
     ) -> Option<Self> {
         let n = rules.patterns.len();
-        if n == 0 {
+        if n == 0 && rules.whole_use().is_empty() {
             return None;
         }
         let plan = rules.feed_plan.get_or_init(|| FeedPlan::new(rules));
@@ -220,7 +279,7 @@ impl<'a> YaraFeed<'a> {
             plan,
             src,
             len: src.len(),
-            steps: whole.regex_steps,
+            steps: whole.regex_budget(src.len()),
             memory: whole.search_bytes,
             sweeper: (unslated > 0).then(|| gate.sweeper(src)),
             hits: Hits {
@@ -241,6 +300,10 @@ impl<'a> YaraFeed<'a> {
             rxs: (0..n).map(|_| None).collect(),
             active: Vec::new(),
             made: Vec::new(),
+            left: Vec::new(),
+            done: (0..n).map(|_| None).collect(),
+            waiting: Vec::new(),
+            caught_up: 0,
         })
     }
 
@@ -267,9 +330,19 @@ impl<'a> YaraFeed<'a> {
                 self.start_regex(pid, Some(first));
             }
         }
+        if !self.waiting.is_empty() && at / CATCH_UP_GROWTH >= self.caught_up {
+            self.catch_up(at);
+            self.caught_up = at;
+        }
         self.feed_regexes(at, w);
         self.search_ungated(self.end);
         self.close(false);
+    }
+
+    /// What the rules ask of all of the object, which the read that feeds
+    /// this can work out as well.
+    pub(crate) fn whole_use(&self) -> WholeUse {
+        self.rules.whole_use()
     }
 
     /// Whether more of the object is to come.
@@ -284,29 +357,25 @@ impl<'a> YaraFeed<'a> {
         }
         self.begin();
         self.close(true);
-        let src = self.src;
-        for &pid in &self.active {
-            if let Some(tap) = self.rxs[pid].as_mut() {
-                tap.finish(src);
-            }
-        }
+        self.catch_up(self.end);
+        self.settle();
+        self.passes();
         let YaraFeed {
-            hits, lits, rxs, ..
+            hits, lits, done, ..
         } = self;
         let found = hits
             .run
             .iter()
-            .zip(lits.into_iter().zip(rxs))
+            .zip(lits.into_iter().zip(done))
             .map(|(&run, (lit, rx))| match run {
-                true => lit
-                    .and_then(WindowedTap::found)
-                    .or(rx.and_then(RegexTap::found)),
+                true => lit.and_then(WindowedTap::found).or(rx),
                 false => None,
             })
             .collect();
         Some(YaraPass {
             run: hits.run,
             found,
+            whole: None,
         })
     }
 
@@ -333,16 +402,70 @@ impl<'a> YaraFeed<'a> {
             return;
         };
         let Some(regexes) = rules.stream_regexes[pid]
-            .get_or_init(|| rules.defs[pid].stream_regexes())
+            .get_or_init(|| rules.defs[pid].stream_regexes(self.memory))
             .as_ref()
         else {
             return;
         };
-        if let Some(tap) = RegexTap::new(regexes, fullword, self.steps, self.src, hit) {
+        let spec = Spec {
+            pid,
+            fullword,
+            regexes,
+            begins: RegexTap::begins(regexes, self.src, hit),
+        };
+        match hit {
+            Some(_) if RegexTap::from_start(regexes) => self.waiting.push(spec),
+            _ => self.follow(spec),
+        }
+    }
+
+    /// Follow the object with a regexp pattern from where its searches begin.
+    fn follow(&mut self, spec: Spec<'a>) {
+        let pid = spec.pid;
+        let tap = RegexTap::new(
+            spec.regexes,
+            spec.fullword,
+            self.steps,
+            self.len,
+            &spec.begins,
+        );
+        if let Some(tap) = tap {
             self.rxs[pid] = Some(tap);
             self.active.push(pid);
-            self.made.push(pid);
+            self.made.push(spec);
         }
+    }
+
+    /// Follow the patterns that wait, and give them the bytes before `upto`
+    /// in one read of the object, each taking those from where its searches
+    /// begin. A read that comes back short is left to the patterns, which
+    /// each make their own.
+    fn catch_up(&mut self, upto: usize) {
+        let before = self.made.len();
+        for spec in std::mem::take(&mut self.waiting) {
+            self.follow(spec);
+        }
+        let mut live: Vec<usize> = self.made[before..].iter().map(|s| s.pid).collect();
+        let src = self.src;
+        let next = |rxs: &[Option<RegexTap<'a>>], pid: usize| rxs[pid].as_ref()?.next_at();
+        let Some(from) = live.iter().filter_map(|&pid| next(&self.rxs, pid)).min() else {
+            return;
+        };
+        if from >= upto || live.is_empty() {
+            return;
+        }
+        // One pass, so that a source that decodes again to go back does it
+        // once and not for each chunk.
+        src.chunks(from, upto, &mut |at, w| {
+            for &pid in &live {
+                if let Some(tap) = self.rxs[pid].as_mut() {
+                    tap.feed(src, at, w);
+                }
+            }
+            self.trim();
+            live.retain(|&pid| self.rxs[pid].as_ref().is_some_and(|t| !t.is_over()));
+            !live.is_empty()
+        });
     }
 
     /// Hand the regexp patterns the window, and drop those it spoils.
@@ -359,8 +482,11 @@ impl<'a> YaraFeed<'a> {
             if tap.spoiled() {
                 self.rxs[pid] = None;
                 self.active.swap_remove(i);
+                self.made.retain(|s| s.pid != pid);
             } else if tap.is_over() {
                 self.active.swap_remove(i);
+                self.done[pid] = self.rxs[pid].take().and_then(RegexTap::found);
+                self.made.retain(|s| s.pid != pid);
             } else {
                 i += 1;
             }
@@ -369,19 +495,99 @@ impl<'a> YaraFeed<'a> {
     }
 
     /// Give up the regexp patterns with the most state until what they hold
-    /// fits in the memory given them.
+    /// fits in the memory given them. Those that could fit alone are
+    /// followed again by [`Self::passes`].
     fn trim(&mut self) {
         let size =
             |rxs: &[Option<RegexTap<'a>>], pid: usize| rxs[pid].as_ref().map_or(0, |t| t.memory());
-        let mut total: usize = self.made.iter().map(|&pid| size(&self.rxs, pid)).sum();
+        let mut total: usize = self.made.iter().map(|s| size(&self.rxs, s.pid)).sum();
         while total > self.memory {
-            let Some(&pid) = self.made.iter().max_by_key(|&&pid| size(&self.rxs, pid)) else {
+            let Some(i) = (0..self.made.len()).max_by_key(|&i| size(&self.rxs, self.made[i].pid))
+            else {
                 return;
             };
-            total -= size(&self.rxs, pid);
-            self.rxs[pid] = None;
-            self.active.retain(|&p| p != pid);
-            self.made.retain(|&p| p != pid);
+            let spec = self.made.remove(i);
+            let held = size(&self.rxs, spec.pid);
+            total -= held;
+            self.rxs[spec.pid] = None;
+            self.active.retain(|&p| p != spec.pid);
+            self.left.push((spec, held));
+        }
+    }
+
+    /// The object is all fed: finish the patterns that are followed and keep
+    /// what they found.
+    fn settle(&mut self) {
+        let src = self.src;
+        for &pid in &self.active {
+            if let Some(tap) = self.rxs[pid].as_mut() {
+                tap.finish(src);
+            }
+        }
+        self.active.clear();
+        for spec in std::mem::take(&mut self.made) {
+            self.done[spec.pid] = self.rxs[spec.pid].take().and_then(RegexTap::found);
+        }
+    }
+
+    /// Follow the patterns the read gave up for want of memory, in reads of
+    /// the object that each take as many as fit together. One whose tables
+    /// would not fit alone is left to the search made after the read.
+    fn passes(&mut self) {
+        let mut left = std::mem::take(&mut self.left);
+        loop {
+            let (mut batch, mut rest, mut total) = (Vec::new(), Vec::new(), 0);
+            for (spec, size) in left {
+                if size > self.memory {
+                    continue;
+                }
+                if size <= self.memory - total {
+                    total += size;
+                    batch.push(spec);
+                } else {
+                    rest.push((spec, size));
+                }
+            }
+            if batch.is_empty() {
+                return;
+            }
+            for spec in batch {
+                self.follow(spec);
+            }
+            self.read_through();
+            self.settle();
+            left = rest;
+            left.append(&mut self.left);
+        }
+    }
+
+    /// Give the patterns that are followed the object in one read, each
+    /// taking what lies after where its searches begin. A read that comes
+    /// back short leaves them to the search made after the read.
+    fn read_through(&mut self) {
+        let src = self.src;
+        let from = self
+            .made
+            .iter()
+            .filter_map(|s| self.rxs[s.pid].as_ref()?.next_at());
+        let Some(from) = from.min() else {
+            return;
+        };
+        if from >= self.len || self.active.is_empty() {
+            return;
+        }
+        // One pass, as in `catch_up`.
+        let mut next = from;
+        src.chunks(from, self.len, &mut |at, w| {
+            self.feed_regexes(at, w);
+            next = at + w.len();
+            !self.active.is_empty()
+        });
+        if next < self.len && !self.active.is_empty() {
+            for spec in std::mem::take(&mut self.made) {
+                self.rxs[spec.pid] = None;
+            }
+            self.active.clear();
         }
     }
 
@@ -546,6 +752,115 @@ mod tests {
         }
         // Some gated patterns were slated and some were not.
         assert!(slated[0] > 50 && slated[1] > 50, "{slated:?}");
+    }
+
+    /// A source that counts the reads of one byte.
+    struct OneByteReads<'a>(
+        &'a dyn crate::byte_source::ByteSource,
+        std::cell::Cell<usize>,
+    );
+
+    impl crate::byte_source::ByteSource for OneByteReads<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+            if len == 1 {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0.window(off, len)
+        }
+        fn identity(&self) -> (usize, usize) {
+            self.0.identity()
+        }
+    }
+
+    /// A pattern followed again (the read gave it up for want of memory) begins
+    /// where it did, with the byte before: that byte was read when the pattern
+    /// was first followed, and is not read from the cache once more for each
+    /// batch, which is a block read for each pattern.
+    #[test]
+    fn a_pattern_followed_again_does_not_read_the_byte_before_its_start() {
+        let rules = rules(r#"rule r { strings: $a = /tok[a-f]+/ condition: $a }"#);
+        let mut h: Vec<u8> = (0..60_000u32).map(|i| 0x80 | (i * 7 % 100) as u8).collect();
+        h[50_000..50_007].copy_from_slice(b"tokabcd");
+        let cache = BlockCache::with_sizes(Cursor::new(h.clone()), 4096, 1 << 16).unwrap();
+        let spy = OneByteReads(&cache, Default::default());
+        let mut feed = rules.feed(&spy, &WholeLimits::NONE).expect("patterns");
+        for (i, w) in <[u8]>::chunks(&h, 7000).enumerate() {
+            feed.feed(i * 7000, w);
+        }
+        assert_eq!(feed.made.len(), 1, "the pattern is followed");
+        let (first, begun) = (spy.1.get(), feed.made[0].begins.len());
+        assert!(first > 0, "its begin was read once");
+        for _ in 0..5 {
+            let spec = feed.made.remove(0);
+            feed.rxs[spec.pid] = None;
+            feed.active.clear();
+            feed.follow(spec);
+            assert_eq!(feed.made[0].begins.len(), begun);
+        }
+        assert_eq!(spy.1.get(), first, "followed again, nothing was read");
+        let pass = feed.finish().expect("all of the object was fed");
+        let found = pass.found[0].as_ref().expect("found in the read");
+        assert_eq!(found.matches.len(), 1);
+        assert_eq!(found.matches[0].offset, 50_000);
+    }
+
+    /// A source that counts the reads of a window and the passes over a range.
+    struct ReadsAndPasses<'a>(
+        &'a dyn crate::byte_source::ByteSource,
+        std::cell::Cell<usize>,
+        std::cell::Cell<usize>,
+    );
+
+    impl crate::byte_source::ByteSource for ReadsAndPasses<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+            self.1.set(self.1.get() + 1);
+            self.0.window(off, len)
+        }
+        fn chunks(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, &[u8]) -> bool) {
+            self.2.set(self.2.get() + 1);
+            self.0.chunks(from, to, f)
+        }
+        fn identity(&self) -> (usize, usize) {
+            self.0.identity()
+        }
+    }
+
+    /// A pattern the read gave up for want of memory is followed again in one
+    /// pass over the object, not in a read of a window at a time, which for a
+    /// source that decodes again to go back is a decoding for each window.
+    #[test]
+    fn a_pattern_given_up_for_memory_is_followed_in_one_pass_over_the_object() {
+        let rules = rules(
+            r#"rule r { strings: $a = /tok[a-f]+x/ $b = /tak[0-9a-f]{4,10}y/ $c = /tuk[a-z]+z/ $d = /tik[0-9]+q/ condition: any of them }"#,
+        );
+        let mut h: Vec<u8> = (0..60_000u32).map(|i| 0x80 | (i * 7 % 100) as u8).collect();
+        h[50_000..50_008].copy_from_slice(b"tokabcdx");
+        // The start of another, which the read follows to no end.
+        h[40_000..40_008].copy_from_slice(b"tak12abc");
+        let mut whole = WholeLimits::NONE;
+        // Room for one of the two the read follows.
+        whole.search_bytes = 1 << 12;
+        let cache = BlockCache::with_sizes(Cursor::new(h.clone()), 4096, 1 << 16).unwrap();
+        let spy = ReadsAndPasses(&cache, Default::default(), Default::default());
+        let mut feed = rules.feed(&spy, &whole).expect("patterns");
+        for (i, w) in <[u8]>::chunks(&h, 7000).enumerate() {
+            feed.feed(i * 7000, w);
+        }
+        assert_eq!((feed.made.len(), feed.left.len()), (1, 1));
+        let (windows, passes) = (spy.1.get(), spy.2.get());
+        let pass = feed.finish().expect("all of the object was fed");
+        let found = pass.found[0].as_ref().expect("found in the read");
+        assert_eq!(found.matches.len(), 1);
+        assert_eq!(found.matches[0].offset, 50_000);
+        assert_eq!(spy.2.get() - passes, 1, "one pass over the object");
+        let read = spy.1.get() - windows;
+        assert!(read < 5, "{read} windows");
     }
 
     /// A long run of one byte names millions of segments for an atom made of

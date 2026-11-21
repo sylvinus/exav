@@ -42,8 +42,8 @@ use std::collections::HashSet;
 use std::io::{Cursor, Read};
 
 use super::vol::{
-    Attrs, Emit, Fill, Got, List, Next, Piece, Pieces, Plan, Step, UNREADABLE, Vol, give, le16,
-    le32, le64, read_file,
+    Attrs, DICT_OVER_LIMIT, Emit, Fill, Got, List, Next, OVER_LIMIT, Piece, Pieces, Plan, Step,
+    UNREADABLE, Vol, give, le16, le32, le64, read_file,
 };
 use crate::source::ByteSource;
 use crate::stream::Visit;
@@ -51,9 +51,6 @@ use crate::{Budget, LimitHit, Mtime};
 
 /// The most directories a path passes through.
 const MAX_DEPTH: usize = 256;
-
-/// The most a directory is, bytes.
-const MAX_DIR: u64 = 64 << 20;
 
 /// How the data of an inode is laid out.
 const FLAT_PLAIN: u16 = 0;
@@ -257,12 +254,12 @@ impl Erofs {
         limit: usize,
     ) -> (Vec<(String, u64)>, bool) {
         let mut out = Vec::new();
-        if dir.size > MAX_DIR || dir.size > *left {
+        if dir.size > *left {
             return (out, false);
         }
         *left = left.saturating_sub(dir.size);
-        let bytes = match self.data(v, dir, MAX_DIR) {
-            Got::Whole(b) => b,
+        let bytes = match self.data(v, dir, v.max as u64) {
+            Got::Whole(b) | Got::Sparse(b, _, None) => b,
             _ => return (out, false),
         };
         let bs = crate::bytes::to_usize(self.bs);
@@ -451,8 +448,6 @@ const DAMAGED: &str = "EROFS compressed file with a damaged header";
 const NO_CHUNKS: &str = "EROFS file with a chunk format exav does not read";
 const NO_EXTENT: &str = "EROFS compressed file whose map of extents is unreadable or damaged";
 const NO_PLAIN: &str = "EROFS compressed file with a stored extent longer than its blocks";
-const OVER_LIMIT: &str =
-    "EROFS compressed file with a physical cluster over the buffer limit (--max-object-bytes)";
 const NO_CODED: &str = "EROFS compressed file with an extent whose coded bytes could not be opened";
 const CUT_CODED: &str = "EROFS compressed file whose coded bytes did not decode to their extent";
 
@@ -1009,26 +1004,30 @@ impl Zfile {
         let input = Cursor::new(packed);
         Some(match algo {
             LZ4 => Box::new(super::lz4::BlockReader::new(input.into_inner(), llen)),
-            LZMA => {
-                // The first byte is the properties, inverted, and the range
-                // coder's first byte, always 0, is not there.
-                let mut packed = input.into_inner();
-                let props = !*packed.first()?;
-                *packed.first_mut()? = 0;
-                // What the output can reach back to is no more than it is.
-                let dict = match self.lzma_dict {
-                    0 => u64::MAX,
-                    d => u64::from(d),
-                };
-                let dict = u32::try_from(dict.min(llen.max(4096)).min(max.max(4096))).ok()?;
-                let stream =
-                    lzma_rust2::LzmaStream::new_with_props(llen, props, dict, None).ok()?;
-                Box::new(super::lzma::SansIo::new(Cursor::new(packed), stream))
-            }
+            LZMA => lzma_extent(self.lzma_dict, input.into_inner(), llen, max)?,
             DEFLATE => Box::new(crate::inflate::Inflate::new(input).take(llen)),
             _ => Box::new(super::zstd::ZstdReader::new(input).take(llen)),
         })
     }
+}
+
+/// A reader of the first `llen` bytes the LZMA stream `packed` of an extent
+/// decodes to, for a volume that says its streams were made with a dictionary
+/// of `declared` bytes (0: it does not say). The dictionary is the window
+/// [`crate::lzma_window`] gives for it: an extent that goes on past that, when
+/// the volume declares more, is a limit.
+fn lzma_extent(declared: u32, mut packed: Vec<u8>, llen: u64, max: u64) -> Option<Box<dyn Read>> {
+    // The first byte is the properties, inverted, and the range coder's first
+    // byte, always 0, is not there.
+    let props = !*packed.first()?;
+    *packed.first_mut()? = 0;
+    let declared = if declared == 0 { u32::MAX } else { declared };
+    let (dict, fits) = crate::lzma_window(declared, llen, max);
+    let reader = super::lzma::member_reader(Cursor::new(packed), llen, props, dict)?;
+    Some(match fits {
+        true => reader,
+        false => Box::new(super::lzma::Windowed::new(reader, dict, DICT_OVER_LIMIT)),
+    })
 }
 
 impl Fill for Zfile {
@@ -1091,9 +1090,14 @@ impl Fill for Zfile {
             }
             Src::Coded(r) => {
                 out.resize(base.saturating_add(n), 0);
-                let k = r.read(&mut out[base..]).unwrap_or(0);
+                let (k, cut) = match r.read(&mut out[base..]) {
+                    Ok(k) => (k, CUT_CODED),
+                    // The stream goes on past its window: a limit.
+                    Err(e) if crate::stream::is_budget_overflow(&e) => (0, DICT_OVER_LIMIT),
+                    Err(_) => (0, CUT_CODED),
+                };
                 out.truncate(base.saturating_add(k));
-                (k as u64, CUT_CODED)
+                (k as u64, cut)
             }
         };
         if got == 0 {
@@ -1152,6 +1156,15 @@ pub(crate) fn walk_volume(
             damaged = true;
             continue;
         };
+        // The listing is held whole.
+        if dir.size > v.max as u64 {
+            budget.skip(format_args!(
+                "erofs: a directory of {} bytes is over the buffer limit (--max-object-bytes), \
+                 its entries are not read",
+                dir.size
+            ));
+            continue;
+        }
         let (list, intact) = fs.entries(&mut v, &dir, &mut left, limit);
         damaged |= !intact;
         let mut below = Vec::new();
@@ -1474,6 +1487,28 @@ mod tests {
         assert_eq!(e.len(), 2);
     }
 
+    /// A directory is held whole, up to the buffer limit
+    /// (`--max-object-bytes`); past it the walk ends with a limit naming it,
+    /// not with damage.
+    #[test]
+    fn a_directory_over_the_buffer_limit_is_a_limit() {
+        let img = tree().d;
+        let limits = Limits {
+            max_buffer_bytes: 10,
+            ..Limits::default()
+        };
+        let mut budget = Budget::new(limits);
+        let end = crate::walk::<()>(
+            crate::Format::Erofs,
+            &img.as_slice(),
+            &mut budget,
+            &mut |_, _, _| None,
+        );
+        let hit = end.unwrap_err();
+        assert!(!hit.is_corrupt(), "{}", hit.reason);
+        assert!(hit.reason.contains("--max-object-bytes"), "{}", hit.reason);
+    }
+
     #[test]
     fn files_over_the_buffer_limit_are_read_as_they_go_in_each_layout() {
         let img = tree().d;
@@ -1527,5 +1562,119 @@ mod tests {
         assert!(e[0].1, "read as it goes");
         let want: Vec<u8> = (0..n).flat_map(|_| pat(BS)).collect();
         assert_eq!(e[0].0.data, want);
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// The LZMA stream of 65 MiB of zeros as an extent stores it: the
+    /// properties, inverted, where the range coder's first byte (0) would be.
+    /// A shorter extent is the first of it.
+    fn zeros_extent() -> &'static [u8] {
+        use std::io::Write;
+        static PACKED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        PACKED.get_or_init(|| {
+            let mut opts = lzma_rust2::LzmaOptions::with_preset(0);
+            opts.dict_size = 1 << 20;
+            let mut w = lzma_rust2::LzmaWriter::new_no_header(Vec::new(), &opts, false).unwrap();
+            let props = w.props();
+            let zeros = vec![0u8; MIB as usize];
+            for _ in 0..65 {
+                w.write_all(&zeros).unwrap();
+            }
+            let mut packed = w.finish().unwrap();
+            packed[0] = !props;
+            packed
+        })
+    }
+
+    /// What `lzma_extent` gives, and the error it ends in.
+    fn read_extent(
+        declared: u32,
+        packed: &[u8],
+        llen: u64,
+        max: u64,
+    ) -> (u64, Option<std::io::Error>) {
+        let mut r = lzma_extent(declared, packed.to_vec(), llen, max).unwrap();
+        let mut buf = vec![0u8; 1 << 16];
+        let mut got = 0;
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => return (got, None),
+                Ok(n) => {
+                    assert!(buf[..n].iter().all(|&b| b == 0));
+                    got += n as u64;
+                }
+                Err(e) => return (got, Some(e)),
+            }
+        }
+    }
+
+    /// The dictionary of an extent is at least 64 MiB whatever the buffer limit
+    /// is, and an extent that reaches past what the volume declares and the
+    /// window allows is read to the end of the window and then is a limit.
+    #[test]
+    fn an_lzma_extent_is_read_through_the_window_and_then_is_a_limit() {
+        let small = 1 << 16;
+        let packed = zeros_extent();
+        // 128 MiB declared, 65 MiB made: the window is 64 MiB.
+        let (got, err) = read_extent(128 << 20, packed, 65 * MIB, small);
+        assert_eq!(got, 64 * MIB);
+        let err = err.expect("a limit");
+        assert!(crate::stream::is_budget_overflow(&err), "{err}");
+        assert!(err.to_string().contains("--max-object-bytes"), "{err}");
+        // Not said: the dictionary could be any size.
+        let (got, err) = read_extent(0, packed, 65 * MIB, small);
+        assert_eq!(got, 64 * MIB);
+        assert!(err.is_some());
+        // The limit raises the window.
+        let (got, err) = read_extent(128 << 20, packed, 65 * MIB, 128 * MIB);
+        assert_eq!((got, err.is_none()), (65 * MIB, true));
+        // The dictionary the volume says fits the window.
+        let (got, err) = read_extent(32 << 20, packed, 65 * MIB, small);
+        assert_eq!((got, err.is_none()), (65 * MIB, true));
+    }
+
+    /// A file whose extent goes on past its window ends in the limit, and not
+    /// in damage, where the file is read as it goes.
+    #[test]
+    fn a_file_past_the_window_of_its_extent_fails_with_the_limit() {
+        let mut disk = Cursor::new(Vec::new());
+        let mut v = Vol {
+            disk: &mut disk,
+            len: 0,
+            max: 1 << 16,
+        };
+        let reader = lzma_extent(128 << 20, zeros_extent().to_vec(), 65 * MIB, 1 << 16).unwrap();
+        let mut z = Zfile {
+            bs: 4096,
+            size: 65 * MIB,
+            compact: false,
+            advise: 0,
+            lb: 12,
+            algo: [LZMA, LZMA],
+            ebase: 0,
+            total: 0,
+            lzma_dict: 128 << 20,
+            tail: None,
+            index: Vec::new(),
+            index_at: 0,
+            la: 0,
+            run: Some(Run {
+                left: 65 * MIB,
+                src: Src::Coded(reader),
+            }),
+            holes: 0,
+        };
+        let mut out = Vec::new();
+        let mut given = 0u64;
+        let end = loop {
+            out.clear();
+            match z.fill(&mut v, &mut out) {
+                Step::More => given += out.len() as u64,
+                end => break end,
+            }
+        };
+        assert_eq!(given, 64 * MIB);
+        assert!(matches!(end, Step::Broken(why) if why == DICT_OVER_LIMIT));
     }
 }

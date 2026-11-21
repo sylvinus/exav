@@ -27,7 +27,7 @@
 
 mod source;
 
-use exav_unpack::source::{BLOCK_SIZE, BlockCache};
+use exav_unpack::source::BlockCache;
 use exav_unpack::{
     Budget, ByteSource, Entry as UnpackEntry, Format, Limits, Member, MemberMeta, read_entry, walk,
 };
@@ -37,6 +37,9 @@ use wasm_bindgen::prelude::*;
 
 /// Memory of the block cache of an archive read from a `Blob` or a callback.
 const BROWSER_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes of one block of that cache, one read of the callback.
+const BROWSER_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Carry any error's message out to JS.
 fn err<E: std::fmt::Display>(e: E) -> JsValue {
@@ -198,8 +201,8 @@ fn browser_limits() -> Limits {
     l
 }
 
-/// Read a `{ maxExtractedBytes, maxBufferBytes, maxScannedBytes, maxMembers,
-/// maxRecursion }` object from JS. Absent keys keep the browser default; a
+/// Read a `{ maxExtractedBytes, maxBufferBytes, maxScannedBytes, maxHoleBytes,
+/// maxMembers, maxRecursion }` object from JS. Absent keys keep the browser default; a
 /// caller sets only what it cares about. The compression ratio is not one: it
 /// acts only on a member past `maxBufferBytes`, which is not held.
 fn limits_from_js(v: &JsValue) -> Limits {
@@ -221,6 +224,9 @@ fn limits_from_js(v: &JsValue) -> Limits {
     }
     if let Some(n) = num("maxScannedBytes") {
         l.max_scanned_bytes = n as u64;
+    }
+    if let Some(n) = num("maxHoleBytes") {
+        l.max_hole_bytes = n as u64;
     }
     if let Some(n) = num("maxMembers") {
         l.max_members = n as u64;
@@ -297,7 +303,9 @@ impl Archive {
         let mut limits = self.limits.clone();
         limits.max_extracted_bytes = limits.max_extracted_bytes.saturating_sub(self.extracted);
         let passwords = passwords.map(|p| parse_passwords(&p)).unwrap_or_default();
-        Budget::with_passwords(limits, passwords)
+        let mut budget = Budget::with_passwords(limits, passwords);
+        budget.set_object_cache_bytes(BROWSER_CACHE_BYTES as u64);
+        budget
     }
 }
 
@@ -313,7 +321,7 @@ impl Archive {
     /// `limits` is optional and bounds every extraction from this archive:
     /// `{ maxExtractedBytes, maxBufferBytes, maxScannedBytes, maxMembers,
     /// maxRecursion, allowedFormats }`. Absent keys keep the browser
-    /// default, which is an order of magnitude below the library's own: a tab
+    /// default, which for the two byte budgets is an eighth of the library's: a tab
     /// has far less room than a server, and running out of it aborts the module
     /// rather than returning an error.
     #[wasm_bindgen(js_name = "open")]
@@ -322,7 +330,7 @@ impl Archive {
         // A tab has far less memory than the 32 MiB library default of the
         // cache, so the browser keeps 8 MiB.
         let reader = |src: Src| {
-            BlockCache::with_sizes(src, BLOCK_SIZE, BROWSER_CACHE_BYTES)
+            BlockCache::with_sizes(src, BROWSER_BLOCK_BYTES, BROWSER_CACHE_BYTES)
                 .map(Bytes::Reader)
                 .map_err(err)
         };
@@ -434,6 +442,8 @@ impl Archive {
     ///
     /// One budget across the walk, so `maxMembers` and `maxExtractedBytes`
     /// bound the ARCHIVE rather than each member of it.
+    /// A member over `maxBufferBytes` is returned with no bytes and its
+    /// `unsupported` set, and the walk goes on.
     /// A limit reached part-way is reported as a final member saying so,
     /// because a list that simply ends reads as an archive that simply ended.
     #[wasm_bindgen(js_name = "extractAll")]

@@ -3,6 +3,7 @@
 use super::props::*;
 use crate::formats::office::common::xmlout::{esc_into, hex};
 use crate::formats::office::docs::model::*;
+use std::collections::HashMap;
 use std::fmt::Write;
 
 pub const REL_IMAGE: &str =
@@ -17,20 +18,21 @@ pub const REL_FOOTER: &str =
 #[derive(Default)]
 pub struct Rels {
     pub items: Vec<(String, String, String, bool)>,
+    /// Where each (type, target, external) is in `items`. Keys, so that tests
+    /// count what a lookup compares.
+    at: HashMap<Key<(String, String, bool)>, usize>,
 }
 
 impl Rels {
     pub fn add(&mut self, typ: &str, target: &str, external: bool) -> String {
-        if let Some(r) = self
-            .items
-            .iter()
-            .find(|r| r.1 == typ && r.2 == target && r.3 == external)
-        {
-            return r.0.clone();
+        let key = Key::new((typ.to_string(), target.to_string(), external));
+        if let Some(&i) = self.at.get(&key) {
+            return self.items[i].0.clone();
         }
         let id = format!("rId{}", self.items.len() + 1);
-        self.items
-            .push((id.clone(), typ.to_string(), target.to_string(), external));
+        let (typ, target, external) = key.get().clone();
+        self.items.push((id.clone(), typ, target, external));
+        self.at.insert(key, self.items.len() - 1);
         id
     }
 }
@@ -38,7 +40,9 @@ impl Rels {
 /// A header or footer part written while a section is.
 pub struct HfPart {
     pub name: String,
-    pub header: bool,
+    /// A header, not a footer. A key, so that tests count what a count of the
+    /// parts of a kind compares.
+    pub header: Key<bool>,
     pub xml: String,
     pub rels: Rels,
 }
@@ -47,6 +51,8 @@ pub struct W<'a> {
     pub doc: &'a Document,
     pub next_id: u32,
     pub parts: Vec<HfPart>,
+    /// The header parts and the footer parts in `parts`, to number the next.
+    pub kinds: [usize; 2],
     /// The part being written is a note or a comment: no section breaks.
     pub depth: u32,
     /// What one part's XML may take in memory before it is deflated.
@@ -70,6 +76,7 @@ impl<'a> W<'a> {
             doc,
             next_id: 1,
             parts: vec![],
+            kinds: [0; 2],
             depth: 0,
             limit,
             over: false,
@@ -438,7 +445,9 @@ impl<'a> W<'a> {
                 ("even", &hf.even),
             ] {
                 let Some(blocks) = content else { continue };
-                let n = self.parts.iter().filter(|p| p.header == header).count() + 1;
+                let kind_count = &mut self.kinds[usize::from(!header)];
+                *kind_count += 1;
+                let n = *kind_count;
                 let name = format!("{}{}.xml", if header { "header" } else { "footer" }, n);
                 let mut xml = root(if header { "hdr" } else { "ftr" });
                 let mut prels = Rels::default();
@@ -449,7 +458,7 @@ impl<'a> W<'a> {
                 xml.push_str(if header { "</w:hdr>" } else { "</w:ftr>" });
                 self.parts.push(HfPart {
                     name: name.clone(),
-                    header,
+                    header: Key::new(header),
                     xml,
                     rels: prels,
                 });
@@ -616,6 +625,89 @@ mod tests {
             Err(crate::formats::office::docs::error::Error::TooLarge(
                 "memory"
             ))
+        );
+    }
+
+    /// The relationships are found by a hash map: a link met again compares
+    /// its key once, and a new one compares none (now and then one that meets
+    /// another key's tag); never one for each link made before it.
+    #[test]
+    fn many_links_are_numbered_without_a_scan_of_the_relationships() {
+        use crate::formats::office::common::key::COMPARED;
+        const LINKS: u64 = 20_000;
+        // The second half of the links repeat the first.
+        let link = |i: u64| {
+            Block::Para(Para {
+                content: vec![Inline::Hyperlink {
+                    target: Some(format!("https://example.org/{}", i % (LINKS / 2))),
+                    anchor: None,
+                    tooltip: None,
+                    content: vec![],
+                }],
+                ..Para::default()
+            })
+        };
+        let doc = Document {
+            body: (0..LINKS).map(link).collect(),
+            ..Document::default()
+        };
+        COMPARED.with(|c| c.set(0));
+        let bytes = crate::formats::office::docs::docx::write(&doc, 1 << 28).unwrap();
+        let compared = COMPARED.with(|c| c.get());
+        let mut z = Zip::open(&bytes).unwrap();
+        let rels = z
+            .read("word/_rels/document.xml.rels", 1 << 24)
+            .unwrap()
+            .unwrap();
+        let rels = String::from_utf8(rels).unwrap();
+        assert_eq!(
+            rels.matches("TargetMode=\"External\"").count() as u64,
+            LINKS / 2
+        );
+        assert!(
+            compared >= LINKS / 2,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 2 * LINKS,
+            "{compared} comparisons for {LINKS} links"
+        );
+    }
+
+    /// The header and footer parts are numbered by a count kept as they are
+    /// written, not by a count of the parts before each.
+    #[test]
+    fn many_sections_with_headers_are_numbered_without_a_count_of_the_parts() {
+        use crate::formats::office::common::key::COMPARED;
+        const SECTIONS: u64 = 20_000;
+        let section = || {
+            Block::Para(Para {
+                section: Some(Box::new(Section {
+                    headers: HeaderFooter {
+                        default: Some(vec![]),
+                        ..HeaderFooter::default()
+                    },
+                    ..Section::default()
+                })),
+                ..Para::default()
+            })
+        };
+        let doc = Document {
+            body: (0..SECTIONS).map(|_| section()).collect(),
+            ..Document::default()
+        };
+        COMPARED.with(|c| c.set(0));
+        let bytes = crate::formats::office::docs::docx::write(&doc, 1 << 28).unwrap();
+        let compared = COMPARED.with(|c| c.get());
+        let mut z = Zip::open(&bytes).unwrap();
+        assert!(
+            z.read(&format!("word/header{SECTIONS}.xml"), 1 << 20)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            compared <= SECTIONS,
+            "{compared} comparisons for {SECTIONS} headers"
         );
     }
 }

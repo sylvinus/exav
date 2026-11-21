@@ -13,7 +13,9 @@ use std::sync::Once;
 use exav_render::image::{
     Channels, DECODE_MAX, Error, Format, Pixels, Samples, decode, decode_any,
 };
-use exav_render::pdf_image::{CcittParams, JpxParams, decode_ccitt, decode_jbig2, decode_jpx};
+use exav_render::pdf_image::{
+    CcittParams, JpxParams, decode_ccitt, decode_jbig2, decode_jbig2_strict, decode_jpx,
+};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
@@ -142,14 +144,26 @@ fn each_format_is_known_by_its_first_bytes() {
 }
 
 #[test]
-fn a_file_of_several_jbig2_pages_is_refused_rather_than_drawn_merged() {
-    let mut file = fixture("generic.jb2");
+fn a_file_of_several_jbig2_pages_gives_the_first_not_a_merge() {
+    let one = fixture("generic.jb2");
+    let mut file = one.clone();
     // The header's page count, after the ID and the flags.
     file[9..13].copy_from_slice(&2u32.to_be_bytes());
-    assert_eq!(
-        decode_any(&file, DECODE_MAX).unwrap_err(),
-        Error::Undecodable
-    );
+    // Page 2: copies of the page information (segment 0, bytes 13..43) and
+    // the generic region (segment 1, to 224), numbered 4 and 5, with the
+    // region drawn 7 pixels to the right. Page 1's end of page segment
+    // follows them.
+    let mut two = one[13..224].to_vec();
+    two[3] = 4;
+    two[6] = 2;
+    two[30 + 3] = 5;
+    two[30 + 6] = 2;
+    two[30 + 11 + 8..30 + 11 + 12].copy_from_slice(&7u32.to_be_bytes());
+    file.splice(224..224, two);
+    let first = decode_any(&one, DECODE_MAX).unwrap();
+    let got = decode_any(&file, DECODE_MAX).unwrap();
+    assert_eq!((got.width, got.height), (first.width, first.height));
+    assert!(bytes(&got) == bytes(&first), "page 1 expected");
 }
 
 /// Every prefix, and every byte inverted in turn: an error or a picture,
@@ -177,11 +191,16 @@ fn damaged_files_are_errors_not_panics() {
             let _ = decode_any(&d, 16 << 20);
             assert!(!panicked(), "{file} with byte {at} inverted");
         }
-        assert_eq!(
-            decode_any(&data[..data.len() / 2], DECODE_MAX).map(|_| ()),
-            Err(Error::Undecodable),
-            "{file} cut in half"
-        );
+        // The decoders show what a damaged file holds; the size stays the
+        // file's.
+        let full = decode_any(&data, DECODE_MAX).unwrap();
+        if let Ok(half) = decode_any(&data[..data.len() / 2], DECODE_MAX) {
+            assert_eq!(
+                (half.width, half.height),
+                (full.width, full.height),
+                "{file} cut in half"
+            );
+        }
     }
 }
 
@@ -206,6 +225,7 @@ fn damaged_pdf_streams_are_errors_not_panics() {
                     indexed: num_components == 1,
                     smask_in_data: num_components == 0,
                     reduce_power: 0,
+                    pad_components: false,
                 };
                 let _ = decode_jpx(&d, p, 16 << 20);
             }
@@ -274,9 +294,10 @@ fn a_huge_declared_size_is_refused_before_decoding() {
             Error::TooLarge,
             "{what}"
         );
+        // Over the limit given, whatever it is: there is no ceiling above it.
         assert_eq!(
             decode(&data, format, DECODE_MAX).unwrap_err(),
-            Error::Undecodable,
+            Error::TooLarge,
             "{what}"
         );
     }
@@ -372,6 +393,7 @@ fn jpx_gives_the_layout_pdfjs_asks_for() {
                 indexed: false,
                 smask_in_data,
                 reduce_power,
+                pad_components: false,
             },
             1 << 30,
         )
@@ -403,6 +425,148 @@ fn jpx_gives_the_layout_pdfjs_asks_for() {
         "Unknown format"
     );
     assert!(decode_jpx(&jp2[..jp2.len() / 2], JpxParams::default(), 1 << 30).is_err());
+}
+
+// The layouts of tests/fixtures/images/make-layouts.py, 32 by 24: the sample
+// of component `c` at (x, y) of its own plane.
+const LAYOUT: (usize, usize) = (32, 24);
+
+fn layout_sample(c: usize, x: usize, y: usize) -> u8 {
+    ((x * 13 + y * 7 + c * 50 + (x * y) % 11) % 256) as u8
+}
+
+/// The sample of a component subsampled by `d`, in an image area starting at
+/// `offset` of the reference grid, that covers the pixel (x, y) of the image.
+fn covering(c: usize, d: (usize, usize), offset: (usize, usize), x: usize, y: usize) -> u8 {
+    let at =
+        |origin: usize, d: usize, i: usize| ((origin + i) / d).saturating_sub(origin.div_ceil(d));
+    layout_sample(c, at(offset.0, d.0, x), at(offset.1, d.1, y))
+}
+
+/// `decode_jpx` as pdf.js 6.5 calls it (`pad`) or 6.4 does, for the layout
+/// `name`, with no colour space (RGBA) for `wanted` 0.
+fn layout(name: &str, wanted: u32, pad: bool) -> Option<exav_render::pdf_image::JpxImage> {
+    let params = JpxParams {
+        num_components: wanted,
+        pad_components: pad,
+        ..JpxParams::default()
+    };
+    decode_jpx(&fixture(name), params, 1 << 30).unwrap()
+}
+
+/// pdf.js 6.5 asks for as many components as the PDF's colour space has
+/// (`padComponents`) and its decoder gives exactly those, zero past what the
+/// image holds, for two components, five, and more asked than the image has.
+/// Without the flag (6.4) the decoder gives no pixels for two and five, and
+/// what the image holds when it holds fewer than asked.
+#[test]
+fn jpx_gives_the_components_pdfjs_6_5_asks_for() {
+    let (w, h) = LAYOUT;
+    let expected = |components: usize, wanted: usize| -> Vec<u8> {
+        (0..w * h)
+            .flat_map(|i| {
+                (0..wanted).map(move |c| {
+                    if c < components {
+                        layout_sample(c, i % w, i / w)
+                    } else {
+                        0
+                    }
+                })
+            })
+            .collect()
+    };
+    for (file, components, asked) in [
+        ("layout-2comps.j2k", 2, [2, 3, 4, 7].as_slice()),
+        ("layout-5comps.j2k", 5, [5, 6].as_slice()),
+    ] {
+        for &wanted in asked {
+            let got = layout(file, wanted as u32, true).expect("pixels");
+            assert_eq!((got.width, got.height), (w as u32, h as u32), "{file}");
+            assert_eq!(got.components as usize, wanted, "{file} {wanted}");
+            assert_eq!(got.data, expected(components, wanted), "{file} {wanted}");
+        }
+    }
+    // More than the image has, where it has one, three or four.
+    let rgb = source("rgb.png");
+    let padded = layout("rgb.j2k", 4, true).expect("pixels");
+    assert_eq!(padded.data, interleave_with(&rgb, Some(0)));
+    let grey = source("grey.png");
+    let padded = layout("grey.j2k", 3, true).expect("pixels");
+    let want: Vec<u8> = bytes(&grey).iter().flat_map(|&g| [g, 0, 0]).collect();
+    assert_eq!(padded.data, want);
+    // 6.4's output is unchanged: two and five components give nothing, and
+    // the components the image has are all it gives.
+    assert!(layout("layout-2comps.j2k", 2, false).is_none());
+    assert!(layout("layout-2comps.j2k", 3, false).is_none());
+    assert!(layout("layout-5comps.j2k", 5, false).is_none());
+    assert_eq!(
+        layout("rgb.j2k", 4, false).expect("pixels").data,
+        bytes(&rgb)
+    );
+    assert_eq!(
+        layout("grey.j2k", 3, false).expect("pixels").data,
+        bytes(&grey)
+    );
+}
+
+/// What the PDF asks for is not a measure of the memory a decode takes.
+#[test]
+fn padding_to_the_components_asked_for_is_counted_against_the_budget() {
+    let params = JpxParams {
+        num_components: 1_000_000,
+        pad_components: true,
+        ..JpxParams::default()
+    };
+    let err = decode_jpx(&fixture("layout-2comps.j2k"), params, 1 << 20).unwrap_err();
+    assert_eq!(err.message(), "Image too large");
+}
+
+/// Components stored at a lower resolution are brought to the image's size,
+/// each place of the image taking the sample that covers it (pdf.js 6.5's
+/// decoder). hayro-jpeg2000 does it for components subsampled differently
+/// (YCC 4:2:0), but gives the size of the components when they are all
+/// subsampled alike, which is done here. 6.4's decoder gives that size too,
+/// and so does this one without the flag.
+#[test]
+fn jpx_brings_subsampled_components_to_the_images_size() {
+    let (w, h) = LAYOUT;
+    for (file, subsampling, offset) in [
+        ("layout-sub-all.j2k", vec![(2, 2)], (0, 0)),
+        ("layout-sub-mixed.j2k", vec![(1, 1), (2, 1)], (0, 0)),
+        ("layout-ycc420.j2k", vec![(1, 1), (2, 2), (2, 2)], (0, 0)),
+        (
+            "layout-ycc420-offset.j2k",
+            vec![(1, 1), (2, 2), (2, 2)],
+            (1, 1),
+        ),
+    ] {
+        let wanted = subsampling.len();
+        let got = layout(file, wanted as u32, true).expect("pixels");
+        assert_eq!((got.width, got.height), (w as u32, h as u32), "{file}");
+        let want: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let subsampling = &subsampling;
+                (0..wanted).map(move |c| covering(c, subsampling[c], offset, i % w, i / w))
+            })
+            .collect();
+        assert_eq!(got.data, want, "{file}");
+    }
+    // RGBA: a grey image, opaque.
+    let got = layout("layout-sub-all.j2k", 0, true).expect("pixels");
+    let want: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let g = covering(0, (2, 2), (0, 0), i % w, i / w);
+            [g, g, g, 255]
+        })
+        .collect();
+    assert_eq!(got.data, want);
+    // The components' own size, as 6.4's decoder gives it.
+    let own = layout("layout-sub-all.j2k", 1, false).expect("pixels");
+    assert_eq!((own.width, own.height), (w as u32 / 2, h as u32 / 2));
+    let want: Vec<u8> = (0..w * h / 4)
+        .map(|i| layout_sample(0, i % (w / 2), i / (w / 2)))
+        .collect();
+    assert_eq!(own.data, want);
 }
 
 /// Found by the `imagehash` fuzz target: hayro-jpeg2000 0.4.1 places a
@@ -605,7 +769,7 @@ fn a_jbig2_symbol_dictionary_with_far_more_symbols_than_its_bytes_is_refused_at_
         .collect();
     assert_eq!(data.len(), 243);
     let started = std::time::Instant::now();
-    assert_eq!(decode_any(&data, DECODE_MAX), Err(Error::Undecodable));
+    assert_eq!(decode_any(&data, DECODE_MAX), Err(Error::TooLarge));
     assert!(started.elapsed().as_secs() < 5);
 }
 
@@ -665,4 +829,18 @@ fn rows_a_ccitt_stream_does_not_reach_are_zero() {
     };
     let out = decode_ccitt(&[], p, 1 << 30).unwrap();
     assert!(out.iter().all(|&b| b == 0));
+}
+
+/// Text regions without the symbols of their /JBIG2Globals: pdf.js's decoder
+/// in the viewer gets a white page, the scanner an error.
+#[test]
+fn a_jbig2_stream_lacking_its_symbols_is_an_error_for_the_scanner_only() {
+    let path = format!(
+        "{}/../exav-viewer/e2e/fixtures/pdf-images/symbol.jbig2",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let stream = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let page = decode_jbig2(&stream, 120, 64, None, 1 << 30).unwrap();
+    assert!(page.iter().all(|&b| b == 0xFF));
+    assert!(decode_jbig2_strict(&stream, 120, 64, None, 1 << 30).is_err());
 }

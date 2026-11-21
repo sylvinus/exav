@@ -553,11 +553,14 @@ where
         }
         let color: PixelColor = self.buffer.get_pixel(x, y).into();
         match color {
-            PixelColor::Discarded(r) => self.cache.get(r).unwrap(),
+            // A color the cache has no region for belongs to no pattern.
+            PixelColor::Discarded(r) => self.cache.get(r).unwrap_or(ColoredRegion::CapStone),
             PixelColor::Black => {
                 let cache_fill = self.cache.len();
                 let reg_idx = if cache_fill == CACHE_SIZE {
-                    let (c, reg) = self.cache.pop_lru().expect("fill is at capacity (251)");
+                    let Some((c, reg)) = self.cache.pop_lru() else {
+                        return ColoredRegion::CapStone;
+                    };
                     #[allow(clippy::single_match)]
                     match reg {
                         ColoredRegion::Unclaimed {
@@ -597,7 +600,10 @@ where
             PixelColor::Tmp1 => ColoredRegion::Tmp1,
             PixelColor::Alignment => ColoredRegion::Alignment,
             PixelColor::CapStone => ColoredRegion::CapStone,
-            PixelColor::White => panic!("Tried to color white patch"),
+            // White has no region. The finder scan takes each color of a row
+            // for a run of its own, so the middle run of a pattern may be white
+            // where the row mixes colors.
+            PixelColor::White => ColoredRegion::CapStone,
         }
     }
 
@@ -614,8 +620,9 @@ where
             return fill;
         }
         let src = self.buffer.get_pixel(x, y);
+        // A white pixel is not repainted, nor one already of the color asked.
         if PixelColor::White == src || target_color == src {
-            panic!("Cannot repaint with white or same color");
+            return fill;
         }
 
         self.flood_fill(x, y, src, target_color.into(), fill)
@@ -635,7 +642,9 @@ where
     where
         F: AreaFiller,
     {
-        assert_ne!(from, to);
+        if from == to {
+            return fill;
+        }
         let w = self.width();
         let mut queue = Vec::new();
         queue.push((x, y));
@@ -1086,6 +1095,18 @@ mod tests {
         assert_eq!(found.stop, Some(Stop::CandidateGrids));
         assert_eq!(found.candidate_grids, 1);
         assert_eq!(found.grids.len(), 1);
+    }
+
+    #[test]
+    fn a_white_pixel_has_no_region_and_is_not_repainted() {
+        let mut img = img_from_array([[0, 0, 0], [0, 1, 0], [0, 0, 0]]);
+        assert_eq!(img.get_region((0, 0)), ColoredRegion::CapStone);
+        let counter = img.repaint_and_apply((0, 0), PixelColor::Tmp1, AreaCounter(0));
+        assert_eq!(counter.0, 0);
+        // A pixel of the color asked for is left as it is.
+        let counter = img.repaint_and_apply((1, 1), PixelColor::Black, AreaCounter(0));
+        assert_eq!(counter.0, 0);
+        assert_eq!(img.get_pixel_at(1, 1), PixelColor::Black);
     }
 
     #[test]

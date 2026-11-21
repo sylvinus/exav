@@ -1,15 +1,16 @@
 //! Virtualizing protectors must be recognised and reported, never passed over.
 //!
-//! VMProtect, Themida/WinLicense and Enigma are the three most common packers in
-//! current sample sets, more common than every packer any engine unpacks, by an
-//! order of magnitude. None of them can be unpacked: the protected functions are
-//! translated into a private bytecode when the file is *built*, so unlike a
-//! compressor there is no original code sitting in memory at runtime to recover.
-//! No engine unpacks them, and a better emulator would not change that.
+//! VMProtect, Themida/WinLicense and Enigma translate the functions they protect
+//! into a private bytecode when the file is *built*, so unlike a compressor
+//! there is no original code for those functions in memory at runtime to
+//! recover, and a better emulator would not change that. exav does not unpack
+//! the rest of such an image either (for Themida's whole-program protection
+//! without virtualized functions, public unpackers recover the entry point and
+//! the imports).
 //!
-//! What exav can do is say so. Silence on the most prevalent packers in the wild
-//! is the one outcome worse than not unpacking them: it reads identically to
-//! "we looked and found nothing".
+//! What exav can do is say so. Silence on these files is the one outcome worse
+//! than not unpacking them: it reads identically to "we looked and found
+//! nothing".
 
 use exav_unpack::{Budget, Format, Limits, extract};
 
@@ -94,15 +95,12 @@ fn every_virtualizing_protector_is_recognised() {
     ] {
         let pe = pe_with_sections(&sections);
         let reason = reported_reason(&pe).unwrap_or_else(|| {
-            panic!(
-                "{name}: went unreported, a silent pass on the \
-                                       most prevalent packers in the wild"
-            )
+            panic!("{name}: went unreported, a silent pass on a protected file")
         });
         assert!(
             reason.contains("virtualizer"),
-            "{name}: reported, but with the compressor wording. A virtualizer has \
-             no original image to recover, and saying otherwise sends the reader \
+            "{name}: reported, but with the compressor wording. A virtualizer's \
+             functions cannot be recovered, and saying otherwise sends the reader \
              looking for an unpacker that cannot exist. Got: {reason}"
         );
     }

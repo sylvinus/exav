@@ -202,6 +202,21 @@ pub fn url_basename(url: &str) -> Option<String> {
     Some(seg.to_string())
 }
 
+/// ureq's default TLS settings (webpki roots, certificate checks, rustls's
+/// protocol versions) with the ring provider, which ureq, built without its
+/// `rustls` feature, leaves unset.
+///
+/// rustls 0.23.48 deprecates the ring provider (no post-quantum key exchange).
+/// It stays: the other one, aws-lc-rs, is a much larger C library.
+#[allow(deprecated)]
+fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .build()
+}
+
 /// Core conditional fetch: install `url` at `dest` only if it changed, running
 /// `validate` on the body before it can replace a good file.
 ///
@@ -230,6 +245,7 @@ fn fetch_into(
     // cannot quietly change how far this follows.
     let scheme = scheme_of(url);
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls_config())
         .user_agent(concat!("exav-update/", env!("CARGO_PKG_VERSION")))
         .timeout_global(Some(std::time::Duration::from_secs(300)))
         .https_only(scheme == "https")
@@ -269,14 +285,21 @@ fn fetch_into(
     let have_dest = dest.exists();
 
     // HEAD shortcut: unchanged validator -> no body transfer.
-    if have_dest
-        && let Some(p) = prev
-        && let Ok(head) = with_auth(agent.head(url)).call()
-        && validator_of(&head).as_deref() == Some(p)
-    {
-        return Ok(Fetch::Unchanged {
-            validator: Some(p.to_string()),
-        });
+    if have_dest && let Some(p) = prev {
+        match with_auth(agent.head(url)).call() {
+            Ok(head) if validator_of(&head).as_deref() == Some(p) => {
+                return Ok(Fetch::Unchanged {
+                    validator: Some(p.to_string()),
+                });
+            }
+            // A server that refuses or rate limits the HEAD is not asked again
+            // at once with a GET: the check fails and the next one is a full
+            // interval away.
+            Err(e @ ureq::Error::StatusCode(403 | 429)) => {
+                return Err(io::Error::other(e.to_string()));
+            }
+            _ => {}
+        }
     }
 
     let mut req = with_auth(agent.get(url));
@@ -736,6 +759,67 @@ mod tests {
                 "{url}: refused before dialling, not after a failed connection"
             );
         }
+    }
+
+    /// A `429` or `403` on the validator check ends the check. Falling through
+    /// to a GET would send a second request to a server that just said to slow
+    /// down, for each source, at every poll.
+    #[test]
+    fn a_refused_head_is_not_followed_by_a_get() {
+        for status in ["429 Too Many Requests", "403 Forbidden"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}/db.cvd");
+            let server = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                // A request that is not answered ends the loop: the last
+                // connection is the test's own, made to unblock `accept`.
+                while let Ok((mut conn, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen.push(head.split(' ').next().unwrap().to_string());
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    conn.write_all(reply.as_bytes()).unwrap();
+                }
+                seen
+            });
+            let dir = std::env::temp_dir().join(format!("exav-update-head-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dest = dir.join("db.cvd");
+            std::fs::write(&dest, b"old").unwrap();
+            let err = fetch_into(&url, &dest, Some("\"v1\""), |_| Ok(()))
+                .expect_err("a refused check is an error");
+            assert!(err.to_string().contains(&status[..3]), "{err}");
+            // Unblock the accept loop with an empty connection.
+            drop(std::net::TcpStream::connect(addr).unwrap());
+            assert_eq!(server.join().unwrap(), ["HEAD"], "{status}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// An `https://` URL starts a TLS handshake: the agent has a crypto
+    /// provider (ureq is built without one of its own), so what reaches the
+    /// server is a ClientHello, and the failed handshake is an error.
+    #[test]
+    fn https_starts_a_tls_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/db.cvd", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut head = [0u8; 3];
+            conn.read_exact(&mut head).unwrap();
+            head
+        });
+        let dest = Path::new("/nonexistent/exav-test/db.cvd");
+        fetch_into(&url, dest, None, |_| Ok(())).expect_err("nothing answers the handshake");
+        // A handshake record, TLS 1.x.
+        assert_eq!(server.join().unwrap()[..2], [0x16, 0x03]);
     }
 
     #[test]

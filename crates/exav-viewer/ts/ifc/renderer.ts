@@ -2,9 +2,12 @@ import type { BufferGeometry, Mesh, Object3D } from "three";
 
 import { writable } from "../core/store.js";
 import type { GroundController, LayersController, Renderer, Selection } from "../core/types.js";
-import { createModelEngine, DEFAULT_MAX_TRIANGLES, DEFAULT_TIMEOUT_MS, modelWarnings, type ParsedModel } from "../model/engine.js";
-import { createModelRaster } from "../model/raster.js";
+import { createModelEngine, DEFAULT_MAX_PROPERTY_BYTES, DEFAULT_MAX_TRIANGLES, DEFAULT_TIMEOUT_MS, modelWarnings, type ParsedModel } from "../model/engine.js";
+import { modelWorker } from "../model/model-worker.js";
+import { createScene } from "../model/scene.js";
 import { createStoreys, storeyShown } from "../model/storeys.js";
+import { batchLook, categoryColor } from "./colours.js";
+import { followDetails } from "./details.js";
 import type { IfcOptions } from "./index.js";
 
 const GROUNDS = { light: "#ffffff", dark: "#212830" } as const;
@@ -18,26 +21,11 @@ const INK = {
 /** Hidden until asked for: rooms are boxes around everything else. */
 const HIDDEN_AT_FIRST = new Set(["IFCSPACE"]);
 
-/**
- * A colour per category, derived from its name so the same class is the same
- * colour in every model (IFC has some nine hundred). Also the fill of
- * elements the file gives no colour.
- */
-export function categoryColor(name: string): string {
-  return `hsl(${categoryHue(name)} 42% 58%)`;
-}
-
-function categoryHue(name: string): number {
-  let hash = 0;
-  for (const c of name) hash = (hash * 31 + c.charCodeAt(0)) | 0;
-  return Math.abs(hash) % 360;
-}
-
 export const renderer: Renderer<IfcOptions> = {
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
     const colors = { ...GROUNDS, ...ctx.options.colors };
-    const engine = createModelEngine();
+    const engine = createModelEngine(modelWorker);
     let destroyed = false;
     const disposers: (() => void)[] = [() => engine.destroy()];
     const destroy = () => {
@@ -58,14 +46,22 @@ export const renderer: Renderer<IfcOptions> = {
       if (destroyed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
       ctx.status({ phase: "loading", step: "read" });
       const bytes = source.slice();
-      const model = (await engine.call(
-        { kind: "ifc", bytes: bytes.buffer as ArrayBuffer, maxTriangles: ctx.options.maxTriangles ?? DEFAULT_MAX_TRIANGLES },
-        [bytes.buffer as ArrayBuffer],
-        ctx.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      )) as ParsedModel;
-      // The engine's work is done: its memory goes back now.
+      const timeout = ctx.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+      const model = (await engine.call({ kind: "ifc", bytes: bytes.buffer as ArrayBuffer, maxTriangles: ctx.options.maxTriangles ?? DEFAULT_MAX_TRIANGLES }, [bytes.buffer as ArrayBuffer], timeout)) as ParsedModel;
+      // The engine that read the file holds what the reading took, several
+      // times the file's size: it is stopped now. Another keeps the file,
+      // indexed, to say what it holds of each element tapped, and goes, with
+      // that memory, when the model is closed.
       engine.destroy();
+      const file = model.file;
+      delete model.file;
       if (destroyed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
+      const properties = createModelEngine(modelWorker);
+      disposers.push(() => properties.destroy());
+      // Not waited for: a question asked meanwhile waits behind it in the
+      // worker. A file that cannot be opened leaves the elements' details
+      // unavailable, and the model as it is.
+      if (file) properties.call({ kind: "ifc", open: true, bytes: file }, [file], timeout).catch(() => undefined);
       ctx.status({ phase: "loading", step: "render" });
       const { meta } = model;
 
@@ -74,18 +70,28 @@ export const renderer: Renderer<IfcOptions> = {
       host.append(root);
       disposers.push(() => root.remove());
 
-      const gl = new three.WebGLRenderer({ antialias: true });
-      disposers.push(() => {
-        gl.dispose();
-        // Give the context back now: a browser holds about sixteen.
-        gl.forceContextLoss();
-        gl.domElement.remove();
-      });
-      gl.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      gl.domElement.className = "exav-viewer-model-canvas";
-      root.append(gl.domElement);
+      // What the view is framed on, in model metres relative to its origin:
+      // the elements, less any left far from the rest (the reader's `framing`).
+      const b = meta.framing ?? meta.bounds ?? [0, 0, 0, 1, 1, 1];
+      const box = new three.Box3(new three.Vector3(b[0], b[2], -b[4]), new three.Vector3(b[3], b[5], -b[1]));
+      const sphere = box.getBoundingSphere(new three.Sphere());
+      const radius = Math.max(sphere.radius, 0.5);
+      // Framed from the front, above and to the right, at the distance the fit gives.
+      const direction = new three.Vector3(1, 0.7, 1).normalize();
 
-      const scene = new three.Scene();
+      const view = createScene({
+        three,
+        Controls: OrbitControls,
+        root,
+        file: { name: ctx.file.name, kind: "IFC" },
+        renderer: {},
+        camera: { near: radius / 1000, far: radius * 100, position: sphere.center.clone().add(direction), target: sphere.center, fitRadius: radius },
+        arrowKeys: ctx.options.arrowKeys,
+        keyboard: ctx.options.keyboard,
+        wheel: ctx.options.wheel,
+      });
+      disposers.push(view.destroy);
+      const { gl, scene } = view;
       // IFC is Z-up, three.js Y-up.
       const world = new three.Group();
       world.rotation.x = -Math.PI / 2;
@@ -130,12 +136,10 @@ export const renderer: Renderer<IfcOptions> = {
         geometry.setAttribute("normal", new three.BufferAttribute(model.normals.subarray(b.vertex * 3, (b.vertex + b.vertices) * 3), 3));
         geometry.setIndex(new three.BufferAttribute(model.indices.subarray(b.index, b.index + b.indices), 1));
         geometries.push(geometry);
-        const alpha = b.color?.[3] ?? 1;
-        // The swatch's colour where the file gives none (three.js does not
-        // read CSS's space-separated hsl()).
-        const color = b.color
-          ? new three.Color().setRGB(b.color[0], b.color[1], b.color[2], three.SRGBColorSpace)
-          : new three.Color().setHSL(categoryHue(b.class) / 360, 0.42, 0.58, three.SRGBColorSpace);
+        // The class's colour where the file gives none.
+        const look = batchLook(b.color, b.class);
+        const alpha = look.alpha;
+        const color = new three.Color().setRGB(look.rgb[0], look.rgb[1], look.rgb[2], three.SRGBColorSpace);
         const material = new three.MeshLambertMaterial({
           color,
           // Files do not agree on which way a face points.
@@ -177,13 +181,6 @@ export const renderer: Renderer<IfcOptions> = {
       };
       applyVisibility();
 
-      // What the view is framed on, in model metres relative to its origin:
-      // the elements, less any left far from the rest (the reader's `framing`).
-      const b = meta.framing ?? meta.bounds ?? [0, 0, 0, 1, 1, 1];
-      const box = new three.Box3(new three.Vector3(b[0], b[2], -b[4]), new three.Vector3(b[3], b[5], -b[1]));
-      const sphere = box.getBoundingSphere(new three.Sphere());
-      const radius = Math.max(sphere.radius, 0.5);
-
       // A floor grid under the model, a metre per cell up to a hundred cells.
       const span = Math.max(box.max.x - box.min.x, box.max.z - box.min.z, 1) * 1.5;
       const cells = Math.min(Math.max(Math.round(span), 10), 100);
@@ -198,25 +195,7 @@ export const renderer: Renderer<IfcOptions> = {
         (grid.material as { dispose(): void }).dispose();
       });
 
-      const camera = new three.PerspectiveCamera(45, 1, radius / 1000, radius * 100);
-      // Framed from the front, above and to the right.
-      const direction = new three.Vector3(1, 0.7, 1).normalize();
-      const distance = radius / Math.sin(((camera.fov / 2) * Math.PI) / 180);
-      camera.position.copy(sphere.center).addScaledVector(direction, distance);
-      const controls = new OrbitControls(camera, gl.domElement);
-      disposers.push(() => controls.dispose());
-      controls.target.copy(sphere.center);
-      // Towards what is under the pointer, not the middle of the model.
-      controls.zoomToCursor = true;
-      controls.enableDamping = true;
-      controls.update();
-
-      const raster = createModelRaster({
-        three,
-        scene,
-        camera,
-        controls,
-        renderer: gl,
+      const raster = view.raster({
         // IFC is Z up in metres, the buffers are relative to the engine's origin.
         frame: { zUp: true, origin: meta.origin, offset: [0, 0, 0] },
         sphere: { center: [sphere.center.x, sphere.center.y, sphere.center.z], radius },
@@ -226,10 +205,7 @@ export const renderer: Renderer<IfcOptions> = {
         tile: ctx.options.rasterTile,
         supersample: ctx.options.rasterSupersample,
       });
-      disposers.push(raster.destroy);
 
-      let dirty = true;
-      controls.addEventListener("change", () => (dirty = true));
       const paint = () => {
         scene.background = new three.Color(colors[ground]);
         edgeMaterial.color.set(INK[ground].edges);
@@ -238,34 +214,10 @@ export const renderer: Renderer<IfcOptions> = {
         (grid.material as { dispose(): void }).dispose();
         grid = new three.GridHelper(span, cells, INK[ground].grid, INK[ground].grid);
         placeGrid();
-        dirty = true;
+        view.invalidate();
       };
       paint();
-
-      const resize = () => {
-        const { clientWidth, clientHeight } = root;
-        if (!clientWidth || !clientHeight) return;
-        gl.setSize(clientWidth, clientHeight, false);
-        camera.aspect = clientWidth / clientHeight;
-        camera.updateProjectionMatrix();
-        dirty = true;
-      };
-      resize();
-      const observer = new ResizeObserver(resize);
-      observer.observe(root);
-      disposers.push(() => observer.disconnect());
-
-      let frame = 0;
-      const tick = () => {
-        frame = requestAnimationFrame(tick);
-        controls.update();
-        raster.sync();
-        if (!dirty) return;
-        dirty = false;
-        gl.render(scene, camera);
-      };
-      tick();
-      disposers.push(() => cancelAnimationFrame(frame));
+      view.start();
 
       // ── selection ──
       const selection = writable<Selection | null>(null);
@@ -291,7 +243,7 @@ export const renderer: Renderer<IfcOptions> = {
         clearHighlight();
         if (index === null) {
           selection.set(null);
-          dirty = true;
+          view.invalidate();
           return;
         }
         const e = meta.elements[index]!;
@@ -312,8 +264,18 @@ export const renderer: Renderer<IfcOptions> = {
         highlight = new three.Mesh(g, highlightMaterial);
         world.add(highlight);
         const storey = e.node !== null ? meta.nodes[e.node]?.name : undefined;
-        selection.set({ name: e.name, category: e.class, ...(storey ? { storey } : {}) });
-        dirty = true;
+        const base: Selection = { name: e.name, category: e.class, ...(storey ? { storey } : {}), ...(e.globalId ? { globalId: e.globalId } : {}) };
+        selection.set({ ...base, details: "waiting" });
+        view.invalidate();
+        // What the file says of it comes from the engine that opened the file.
+        void followDetails({
+          engine: properties,
+          id: e.id,
+          maxBytes: ctx.options.maxPropertyBytes ?? DEFAULT_MAX_PROPERTY_BYTES,
+          timeoutMs: timeout,
+          current: () => !destroyed && !ctx.signal.aborted && selected === index,
+          show: (details) => selection.set({ ...base, details }),
+        });
       };
       const raycaster = new three.Raycaster();
       const pointer = new three.Vector2();
@@ -325,7 +287,7 @@ export const renderer: Renderer<IfcOptions> = {
         down = null;
         const r = gl.domElement.getBoundingClientRect();
         pointer.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
-        raycaster.setFromCamera(pointer, camera);
+        raycaster.setFromCamera(pointer, view.camera);
         const hit = raycaster.intersectObjects(
           meshes.filter((m) => m.visible),
           false,
@@ -345,7 +307,7 @@ export const renderer: Renderer<IfcOptions> = {
         for (const id of ids) if (visible.has(id)) visible.set(id, v);
         applyVisibility();
         publish();
-        dirty = true;
+        view.invalidate();
       };
       const layers: LayersController = {
         ...layersStore,
@@ -358,7 +320,7 @@ export const renderer: Renderer<IfcOptions> = {
         applyVisibility();
         const storey = selected === null ? null : (meta.elements[selected]?.storey ?? null);
         if (storey !== null && hidden.has(storey)) select(null);
-        dirty = true;
+        view.invalidate();
       });
       const groundStore = writable(ground);
       const groundController: GroundController = {
@@ -374,7 +336,7 @@ export const renderer: Renderer<IfcOptions> = {
       ctx.status(meta.elements.length > 0 ? { phase: "ready" } : { phase: "empty" });
       return {
         controllers: { layers, ...(storeys ? { storeys } : {}), ground: groundController, selection, warnings, pictures: raster.pictures, viewport: raster.viewport },
-        resize,
+        resize: view.resize,
         destroy,
       };
     } catch (error) {

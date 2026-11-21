@@ -19,6 +19,7 @@
 // Each build has the filesystems and the partition walker its features give it.
 #![allow(dead_code, unused_imports, unused_variables)]
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use super::vol::{Disk, Emit, Found};
@@ -260,6 +261,8 @@ fn walk_fs(
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
+    // Borrowed mutably by the filesystem arms; with none compiled in, by none.
+    #[allow(unused_mut)]
     let mut window = Window::new(disk, start, len);
     entries(budget, visit, prefix, &mut |budget, sink| match fs {
         #[cfg(feature = "ntfs")]
@@ -326,25 +329,15 @@ pub(crate) fn walk_regions(
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let cap = budget.limits().max_buffer_bytes;
-    if mode == Mode::Virtual {
-        let first = regions
-            .iter()
-            .filter_map(|r| match r {
-                Region::Member(_, off, _) => Some(*off),
-                Region::Unwalked(..) => None,
-            })
-            .min();
-        let n = first.map_or(0, |f| f.min(BOOT_AREA).min(cap));
-        if let Some(n) = usize::try_from(n).ok().filter(|&n| n > 0) {
-            let boot = crate::read_at(disk, 0, n)?;
-            budget.count_entry()?;
-            let e = Entry::new("<boot-area>".to_string(), boot);
-            if let Some(t) = emit_entry(e, budget, &mut *visit)? {
-                return Ok(Some(t));
-            }
-        }
+    if mode == Mode::Virtual
+        && let Some(t) = boot_area(disk, 0, "", &regions, budget, &mut *visit)?
+    {
+        return Ok(Some(t));
     }
-    for region in regions {
+    // A partition table inside a volume puts its partitions at the front, so
+    // they are walked in the order the tables list them.
+    let mut work: VecDeque<Region> = regions.into();
+    while let Some(region) = work.pop_front() {
         let (name, off, len) = match region {
             Region::Member(name, off, len) => (name, off, len),
             // A part of the table that was not walked arrives as it always did.
@@ -361,11 +354,27 @@ pub(crate) fn walk_regions(
             let head = crate::read_at(&mut Window::new(disk, off, len), 0, HEAD)?;
             match sniff(&head) {
                 Some(fs) => walk_fs(fs, disk, off, len, &name, budget, &mut *visit)?,
-                None if mode == Mode::Raw => stream_volume(disk, name, off, len, budget, visit)?,
                 None => {
-                    let why = "a volume larger than the buffer limit that is not a filesystem \
-                               exav reads in place, so its bytes were not examined";
-                    report(&name, len, why, budget, &mut *visit)?
+                    if let Some(inner) = nested_table(disk, &name, off, len, budget)? {
+                        if mode == Mode::Virtual
+                            && let Some(t) =
+                                boot_area(disk, off, &name, &inner, budget, &mut *visit)?
+                        {
+                            return Ok(Some(t));
+                        }
+                        for r in inner.into_iter().rev() {
+                            work.push_front(r);
+                        }
+                        continue;
+                    }
+                    if mode == Mode::Raw {
+                        stream_volume(disk, name, off, len, budget, visit)?
+                    } else {
+                        let why = "a volume larger than the buffer limit that is not a \
+                                   filesystem exav reads in place, so its bytes were not \
+                                   examined";
+                        report(&name, len, why, budget, &mut *visit)?
+                    }
                 }
             }
         } else {
@@ -376,6 +385,80 @@ pub(crate) fn walk_regions(
         }
     }
     Ok(None)
+}
+
+/// The bytes of the volume starting at `base` that come before its first
+/// partition, as a member `<boot-area>` under `prefix`.
+fn boot_area(
+    disk: &mut dyn Disk,
+    base: u64,
+    prefix: &str,
+    regions: &[Region],
+    budget: &mut Budget,
+    visit: Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    let first = regions
+        .iter()
+        .filter_map(|r| match r {
+            Region::Member(_, off, _) => Some(off.saturating_sub(base)),
+            Region::Unwalked(..) => None,
+        })
+        .min();
+    let cap = budget.limits().max_buffer_bytes;
+    let n = first.map_or(0, |f| f.min(BOOT_AREA).min(cap));
+    let Some(n) = usize::try_from(n).ok().filter(|&n| n > 0) else {
+        return Ok(None);
+    };
+    let boot = crate::read_at(&mut Window::new(disk, base, u64::MAX), 0, n)?;
+    budget.count_entry()?;
+    let name = if prefix.is_empty() {
+        "<boot-area>".to_string()
+    } else {
+        format!("{prefix}/<boot-area>")
+    };
+    emit_entry(Entry::new(name, boot), budget, visit)
+}
+
+/// The partitions of the table that starts the volume `[off, off + len)` of
+/// `disk`, at their places in `disk` and named under `name`. A volume with no
+/// table, or one with nothing in it, gives `None`.
+fn nested_table(
+    disk: &mut dyn Disk,
+    name: &str,
+    off: u64,
+    len: u64,
+    budget: &mut Budget,
+) -> Result<Option<Vec<Region>>, LimitHit> {
+    #[cfg(not(feature = "partition"))]
+    {
+        Ok(None)
+    }
+    #[cfg(feature = "partition")]
+    {
+        let found = super::partition::stream_offsets(
+            &mut Window::new(&mut *disk, off, len),
+            budget.limits(),
+        );
+        // A table that does not parse leaves the volume as it was.
+        let Ok(regions) = found else {
+            return Ok(None);
+        };
+        if regions.is_empty() {
+            return Ok(None);
+        }
+        budget.count_entry()?;
+        Ok(Some(
+            regions
+                .into_iter()
+                .map(|r| match r {
+                    Region::Member(n, o, l) => {
+                        Region::Member(format!("{name}/{n}"), off.saturating_add(o), l)
+                    }
+                    Region::Unwalked(n, why) => Region::Unwalked(format!("{name}/{n}"), why),
+                })
+                .collect(),
+        ))
+    }
 }
 
 /// Hand the visitor the bytes of a volume as a stream.

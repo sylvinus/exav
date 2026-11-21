@@ -610,4 +610,20 @@ describe("the viewport", () => {
     const r = await raster.pictures.raster(1, { longEdge: 40 });
     expect((r.region as CameraRegion).position).toEqual(opened);
   });
+
+  it("the default region is the camera that holds the model where the viewer gives one, in the same place whatever the viewer's shape, with a wider field for a narrow one", async () => {
+    const home = vi.fn(() => ({ position: [0, 0, 10] as Vec3, target: [0, 0, 0] as Vec3 }));
+    const fov = async (aspect: number) => {
+      const c = config({ home });
+      const raster = createModelRaster(c);
+      c.camera.aspect = aspect;
+      const r = await raster.pictures.raster(1, { longEdge: 40 });
+      expect((r.region as CameraRegion).position).toEqual([0, 0, 10]);
+      expect((r.region as CameraRegion).target).toEqual([0, 0, 0]);
+      expect((r.region as CameraRegion).aspect).toBeCloseTo(aspect, 9);
+      return (r.region as CameraRegion).projection as { fov: number };
+    };
+    expect((await fov(2)).fov).toBeCloseTo(45, 9);
+    expect((await fov(0.5)).fov).toBeGreaterThan(45);
+  });
 });

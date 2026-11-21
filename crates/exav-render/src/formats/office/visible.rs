@@ -3,6 +3,8 @@
 //! reach (DOC, XLS, PPT, RTF, Word 2003 XML, SpreadsheetML 2003, SYLK, the
 //! flat OpenDocument files, Numbers, Pages, Keynote). For [`crate::text`].
 
+use super::common::limits::Limits;
+use super::detect::is_biff;
 use super::text::Text;
 use super::{docs, sheets, slides};
 use exav_unpack::cfb::Kind;
@@ -29,85 +31,55 @@ const NAMED_EXTENSIONS: &[&str] = &[
 
 const OLE2: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
-/// The start of a text document as ASCII, lower case: UTF-16 by its byte
-/// order mark read a byte in two, a UTF-8 mark and leading white space
-/// skipped. At most `n` characters.
-fn ascii_head(data: &[u8], n: usize) -> String {
-    let (step, from) = match data {
-        [0xFF, 0xFE, ..] => (2, 2),
-        [0xFE, 0xFF, ..] => (2, 3),
-        [0xEF, 0xBB, 0xBF, ..] => (1, 3),
-        _ => (1, 0),
-    };
-    data.iter()
-        .skip(from)
-        .step_by(step)
-        .take(n)
-        .map(|&b| {
-            if b < 0x80 {
-                b.to_ascii_lowercase() as char
-            } else {
-                '?'
-            }
-        })
-        .collect::<String>()
-        .trim_start()
-        .to_string()
-}
-
 fn has_extension(name: &str, list: &[&str]) -> bool {
     let lower = name.to_ascii_lowercase();
     list.iter().any(|e| lower.ends_with(e))
 }
 
-fn is_rtf(head: &[u8]) -> bool {
-    let h = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
-    let at = h
-        .iter()
-        .take(16)
-        .take_while(|b| b.is_ascii_whitespace())
-        .count();
-    h[at..].starts_with(b"{\\rtf")
+/// The flat text document the first bytes of a file say it is, by the
+/// converters' own rules (`detect`): flat OpenDocument, SpreadsheetML 2003,
+/// Word 2003 XML and SYLK. Not HTML, which another reader takes, nor the
+/// binary and RTF documents.
+fn flat_kind(head: &[u8]) -> Option<Doc> {
+    use super::detect::Detected::Convert;
+    // No container: a file that is not a compound file or a ZIP.
+    let kinds = Some(&[][..]);
+    if let Some(Convert(
+        f @ (sheets::Format::Fods | sheets::Format::SpreadsheetMl | sheets::Format::Sylk),
+    )) = sheets::detect(head, kinds)
+    {
+        return Some(Doc::Sheets(f));
+    }
+    if let Some(Convert(f @ (docs::Format::Fodt | docs::Format::Wml2003))) =
+        docs::detect(head, kinds)
+    {
+        return Some(Doc::Docs(f));
+    }
+    match slides::detect(head, kinds) {
+        Some(Convert(f @ (slides::Format::Fodp | slides::Format::Fodg))) => Some(Doc::Slides(f)),
+        _ => None,
+    }
 }
 
-/// The XML a flat file's first bytes say it is.
-fn xml_kind(head: &str) -> Option<Doc> {
-    if head.contains("urn:schemas-microsoft-com:office:spreadsheet")
-        && head.contains("workbook")
-        && !head.contains("<html")
-    {
-        return Some(Doc::Sheets(sheets::Format::SpreadsheetMl));
-    }
-    if head.contains("w:worddocument") || head.contains("schemas-microsoft-com:office:word") {
-        return Some(Doc::Docs(docs::Format::Wml2003));
-    }
-    if head.contains("office:document") {
-        for (marker, doc) in [
-            ("opendocument.text", Doc::Docs(docs::Format::Fodt)),
-            (
-                "opendocument.spreadsheet",
-                Doc::Sheets(sheets::Format::Fods),
-            ),
-            (
-                "opendocument.presentation",
-                Doc::Slides(slides::Format::Fodp),
-            ),
-            ("opendocument.graphics", Doc::Slides(slides::Format::Fodg)),
-            ("opendocument.drawing", Doc::Slides(slides::Format::Fodg)),
-        ] {
-            if head.contains(marker) {
-                return Some(doc);
-            }
-        }
-    }
-    None
+/// Whether `head`, a file's first kilobyte, says it is one of the flat XML
+/// documents read here (SpreadsheetML or Word 2003 XML, a flat
+/// OpenDocument file): a document that HTML's tags in it (a SpreadsheetML
+/// `<Table>`) do not make a page.
+pub(crate) fn flat_xml(head: &[u8]) -> bool {
+    let first = &head[..head.len().min(1024)];
+    let utf16 = first.starts_with(&[0xFF, 0xFE]) || first.starts_with(&[0xFE, 0xFF]);
+    let xml = !matches!(
+        flat_kind(first),
+        None | Some(Doc::Sheets(sheets::Format::Sylk))
+    );
+    (utf16 || exav_unpack::text::looks_text(first)) && xml
 }
 
 /// Whether a file or member called `name`, starting with `head` (a kilobyte
 /// is enough), may be an office document read here. Cheap: nothing is
 /// parsed, and a compound file or an archive is told by its name.
 pub fn wants(name: &str, head: &[u8]) -> bool {
-    if is_rtf(head) {
+    if exav_unpack::is_rtf_after_space(head) {
         return true;
     }
     if head.starts_with(&OLE2) {
@@ -123,8 +95,7 @@ pub fn wants(name: &str, head: &[u8]) -> bool {
     if !(utf16 || exav_unpack::text::looks_text(head)) {
         return false;
     }
-    let text = ascii_head(&head[..head.len().min(1024)], 1024);
-    text.starts_with("id;") || xml_kind(&text).is_some()
+    flat_kind(&head[..head.len().min(1024)]).is_some()
 }
 
 /// The documents of a compound file ([`exav_unpack::cfb::compound_kinds`]): a
@@ -143,7 +114,7 @@ fn compound_kinds(data: &[u8]) -> Vec<Doc> {
 /// What kind of document `data` is, when it is one read here.
 fn kind(name: &str, data: &[u8]) -> Option<Doc> {
     let head = &data[..data.len().min(4096)];
-    if is_rtf(head) {
+    if exav_unpack::is_rtf_after_space(head) {
         return Some(Doc::Docs(docs::Format::Rtf));
     }
     if head.starts_with(&OLE2) {
@@ -167,13 +138,9 @@ fn kind(name: &str, data: &[u8]) -> Option<Doc> {
     // is not a document of that kind.
     let utf16 = first.starts_with(&[0xFF, 0xFE]) || first.starts_with(&[0xFE, 0xFF]);
     let sniffable = utf16 || exav_unpack::text::looks_text(first);
-    let text = ascii_head(first, 1024);
-    if sniffable && text.starts_with("id;") {
-        return Some(Doc::Sheets(sheets::Format::Sylk));
-    }
-    sniffable.then(|| xml_kind(&text)).flatten().or_else(|| {
+    sniffable.then(|| flat_kind(first)).flatten().or_else(|| {
         has_extension(name, &[".fodt", ".fods", ".fodp", ".fodg"])
-            .then(|| xml_kind(&ascii_head(head, 4096)))
+            .then(|| flat_kind(head))
             .flatten()
     })
 }
@@ -191,11 +158,6 @@ fn iwork(name: &str) -> Option<Doc> {
     } else {
         None
     }
-}
-
-/// A BIFF2 to BIFF4 worksheet's first record (BOF).
-fn is_biff(head: &[u8]) -> bool {
-    matches!(head, [0x09, 0 | 2 | 4, b, 0, ..] if *b < 0x20)
 }
 
 /// What reading an office document's text gave.
@@ -237,7 +199,15 @@ fn read_all(kinds: &[Doc], data: &[u8], cap: usize, limits: &exav_unpack::Limits
                 let at = all.text.len();
                 all.text.push_str(&t.text);
                 all.truncated |= t.truncated;
-                let room = super::text::MAX_LINKS.saturating_sub(all.links.len());
+                if all.cut.is_none() {
+                    all.cut = t.cut;
+                }
+                let room = usize::try_from(limits.max_page_links)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(all.links.len());
+                // Links dropped here are as much a cut as those a reader drops.
+                all.truncated |= t.links.len() > room;
+                all.links_cut |= t.links_cut || t.links.len() > room;
                 all.links.extend(t.links.into_iter().take(room));
                 all.sections.extend(t.sections.into_iter().map(|mut s| {
                     s.range = s.range.start + at..s.range.end + at;
@@ -246,6 +216,9 @@ fn read_all(kinds: &[Doc], data: &[u8], cap: usize, limits: &exav_unpack::Limits
             }
             Some(Read::Unreadable(w)) => {
                 all.truncated = true;
+                all.cut.get_or_insert_with(|| {
+                    format!("a document of the compound file could not be read ({w})")
+                });
                 why.get_or_insert(w);
             }
             None => {}
@@ -258,38 +231,109 @@ fn read_all(kinds: &[Doc], data: &[u8], cap: usize, limits: &exav_unpack::Limits
     }
 }
 
+/// The size the converters' limits follow: the object limit, or when that is
+/// off the extraction budget, or when both are off the object limit's default.
+/// Never unbounded, so a converter's memory always has a ceiling.
+fn bound(limits: &exav_unpack::Limits) -> u64 {
+    [limits.max_buffer_bytes, limits.max_extracted_bytes]
+        .into_iter()
+        .find(|&b| b != u64::MAX)
+        .unwrap_or(exav_unpack::Limits::default().max_buffer_bytes)
+}
+
+/// The converters' limits for a scan under `limits`. Sizes (one part, memory)
+/// are the bound itself; counts grow in proportion to it from their defaults,
+/// which are what the bound's default gives; an input is at least its default.
+fn converters(limits: &exav_unpack::Limits) -> Limits {
+    let bound = bound(limits);
+    let base = exav_unpack::Limits::default().max_buffer_bytes;
+    let count = |n: u64| {
+        let scaled = u128::from(n) * u128::from(bound) / u128::from(base);
+        u64::try_from(scaled).unwrap_or(u64::MAX).max(n)
+    };
+    let count32 = |n: u32| u32::try_from(count(n.into())).unwrap_or(u32::MAX);
+    let d = Limits::default();
+    Limits {
+        max_input: bound.max(d.max_input),
+        max_memory: bound,
+        max_part: bound,
+        max_paragraphs: count(d.max_paragraphs),
+        max_cells: count(d.max_cells),
+        max_sheets: count32(d.max_sheets),
+        max_slides: count32(d.max_slides),
+        max_shapes: count(d.max_shapes),
+        max_links: limits.max_page_links,
+    }
+}
+
 fn read_one(doc: Doc, data: &[u8], cap: usize, limits: &exav_unpack::Limits) -> Option<Read> {
-    let memory = limits.max_buffer_bytes;
+    let c = converters(limits);
     let made = match doc {
-        Doc::Docs(f) => docs::text(
-            data,
-            f,
-            &docs::Limits::default()
-                .with_max_memory(memory.min(docs::Limits::default().max_memory)),
-            cap,
-        )
-        .map_err(|e| (e.kind(), e.to_string())),
-        Doc::Sheets(f) => sheets::text(
-            data,
-            f,
-            &sheets::Limits::default()
-                .with_max_memory(memory.min(sheets::Limits::default().max_memory)),
-            cap,
-        )
-        .map_err(|e| (e.kind(), e.to_string())),
-        Doc::Slides(f) => slides::text(
-            data,
-            f,
-            &slides::Limits::default()
-                .with_max_memory(memory.min(slides::Limits::default().max_memory)),
-            cap,
-        )
-        .map_err(|e| (e.kind(), e.to_string())),
+        Doc::Docs(f) => docs::text(data, f, &c, cap).map_err(|e| (e.kind(), e.to_string())),
+        Doc::Sheets(f) => sheets::text(data, f, &c, cap).map_err(|e| (e.kind(), e.to_string())),
+        Doc::Slides(f) => slides::text(data, f, &c, cap).map_err(|e| (e.kind(), e.to_string())),
     };
     match made {
         Ok(t) => Some(Read::Text(t)),
         // Not that kind of file after all: nothing to say.
         Err(("not-format", _)) => None,
         Err((kind, why)) => Some(Read::Unreadable(format!("{kind}: {why}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn with_object(bytes: u64) -> exav_unpack::Limits {
+        let mut l = exav_unpack::Limits::default();
+        l.max_buffer_bytes = bytes;
+        l
+    }
+
+    #[test]
+    fn the_default_object_limit_gives_the_numbers_the_converters_always_had() {
+        assert_eq!(
+            converters(&exav_unpack::Limits::default()),
+            Limits::default().with_max_memory(256 * MIB)
+        );
+    }
+
+    #[test]
+    fn a_raised_object_limit_raises_sizes_to_it_and_counts_in_proportion() {
+        let c = converters(&with_object(2048 * MIB));
+        assert_eq!(c.max_memory, 2048 * MIB);
+        assert_eq!(c.max_part, 2048 * MIB);
+        assert_eq!(c.max_input, 2048 * MIB);
+        assert_eq!(c.max_paragraphs, 40_000_000);
+        assert_eq!(c.max_cells, 32_000_000);
+        assert_eq!(c.max_sheets, 32_768);
+        assert_eq!(c.max_slides, 80_000);
+        assert_eq!(c.max_shapes, 8_000_000);
+    }
+
+    #[test]
+    fn a_lowered_object_limit_lowers_sizes_but_not_counts() {
+        let c = converters(&with_object(8 * MIB));
+        assert_eq!(c.max_memory, 8 * MIB);
+        assert_eq!(c.max_part, 8 * MIB);
+        assert_eq!(c.max_input, Limits::default().max_input);
+        assert_eq!(c.max_cells, Limits::default().max_cells);
+        assert_eq!(c.max_paragraphs, Limits::default().max_paragraphs);
+    }
+
+    #[test]
+    fn with_the_object_limit_off_the_converters_follow_the_extraction_budget() {
+        let mut l = with_object(u64::MAX);
+        let c = converters(&l);
+        assert_eq!(c.max_memory, l.max_extracted_bytes);
+        assert_eq!(c.max_cells, 4 * Limits::default().max_cells);
+        // Both off: the object limit's default, never unbounded.
+        l.max_extracted_bytes = u64::MAX;
+        let c = converters(&l);
+        assert_eq!(c.max_memory, 256 * MIB);
+        assert_eq!(c.max_part, 256 * MIB);
     }
 }

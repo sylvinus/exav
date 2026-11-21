@@ -15,10 +15,14 @@
 /// Longest span one anchor is read over.
 const MAX_ANCHOR_SPAN: usize = 8192;
 
-/// Cap on `.wdb` allow-list lookups per document. Each one runs every `X:`
-/// regex, and a lookup is made only for a link that would otherwise be
-/// reported, so an ordinary document never comes near it.
-const MAX_ALLOW_CHECKS: usize = 4096;
+/// What a scan says when [`scan_complete`] stopped at `max_checks`
+/// allow-list lookups.
+pub(crate) fn allow_list_cut(max_checks: u64) -> String {
+    format!(
+        "more than {} links of one document needed the phishing allow-list (--max-page-links)",
+        crate::engine::grouped(usize::try_from(max_checks).unwrap_or(usize::MAX))
+    )
+}
 
 /// Serialisable phishing-DB parts for the prebuilt database: `(protected domains,
 /// `M:` allow-list host pairs, `X:` allow-list regex source pairs)`. Compiled
@@ -184,23 +188,28 @@ impl Phish {
 }
 
 /// Scan an HTML/text buffer for a phishing link; consult `db` for allow-listing
-/// and brand scoping (`&PhishingDb::default()` = standalone heuristic).
+/// and brand scoping (`&PhishingDb::default()` = standalone heuristic). At
+/// most [`DEFAULT_MAX_PAGE_LINKS`](crate::unpack::DEFAULT_MAX_PAGE_LINKS) links
+/// are looked up in the allow-list; [`scan_complete`] takes the number.
 pub fn scan(data: &[u8], db: &PhishingDb) -> Option<Phish> {
-    scan_complete(data, db).0
+    scan_complete(data, db, crate::unpack::DEFAULT_MAX_PAGE_LINKS).0
 }
 
-/// [`scan`], also saying whether every link was examined: `false` when the
-/// allow-list budget ran out before the end of `data`.
-pub fn scan_complete(data: &[u8], db: &PhishingDb) -> (Option<Phish>, bool) {
-    scan_complete_source(&data, db)
+/// [`scan`], also saying whether every link was examined: `false` when
+/// `max_checks` allow-list lookups (`Limits::max_page_links`, one for each
+/// link that would otherwise be reported; each runs every `X:` regex) were
+/// made before the end of `data`.
+pub fn scan_complete(data: &[u8], db: &PhishingDb, max_checks: u64) -> (Option<Phish>, bool) {
+    scan_complete_source(&data, db, max_checks)
 }
 
 /// [`scan_complete`] over an object that need not be held in memory.
 pub(crate) fn scan_complete_source(
     data: &dyn crate::byte_source::ByteSource,
     db: &PhishingDb,
+    max_checks: u64,
 ) -> (Option<Phish>, bool) {
-    let mut allow_checks = 0usize;
+    let mut allow_checks = 0u64;
     let mut bytes = crate::byte_source::Stepper::new(data);
     let mut next = find_anchor(data, &mut bytes, 0);
     while let Some(start) = next {
@@ -220,7 +229,7 @@ pub(crate) fn scan_complete_source(
             continue;
         };
         if db.has_allow_list() {
-            if allow_checks == MAX_ALLOW_CHECKS {
+            if allow_checks == max_checks {
                 return (None, false);
             }
             allow_checks += 1;
@@ -237,14 +246,18 @@ pub(crate) fn scan_complete_source(
 /// document that is not HTML (Markdown, a PDF) and has its own way of saying
 /// where a link goes. Judged as an anchor is, allow-list included.
 #[cfg(any(feature = "visible-text", feature = "qr"))]
-pub(crate) fn scan_links(links: &[(String, String)], db: &PhishingDb) -> (Option<Phish>, bool) {
-    let mut allow_checks = 0usize;
+pub(crate) fn scan_links(
+    links: &[(String, String)],
+    db: &PhishingDb,
+    max_checks: u64,
+) -> (Option<Phish>, bool) {
+    let mut allow_checks = 0u64;
     for (display, href) in links {
         let Some(p) = classify(href, display, db) else {
             continue;
         };
         if db.has_allow_list() {
-            if allow_checks == MAX_ALLOW_CHECKS {
+            if allow_checks == max_checks {
                 return (None, false);
             }
             allow_checks += 1;
@@ -525,10 +538,10 @@ mod tests {
             page.extend_from_slice(&benign.repeat(50));
             let cache =
                 BlockCache::with_sizes(std::io::Cursor::new(page.clone()), 61, 4 * 61).unwrap();
-            let want = scan_complete(&page, &PhishingDb::default());
+            let want = scan_complete(&page, &PhishingDb::default(), u64::MAX);
             assert_eq!(want.0, Some(Phish::SpoofedDomain), "at {at}");
             assert_eq!(
-                scan_complete_source(&cache, &PhishingDb::default()),
+                scan_complete_source(&cache, &PhishingDb::default(), u64::MAX),
                 want,
                 "at {at}"
             );
@@ -573,7 +586,7 @@ mod tests {
             let cache =
                 BlockCache::with_sizes(std::io::Cursor::new(page.clone()), 61, 4 * 61).unwrap();
             assert_eq!(
-                scan_complete_source(&cache, &PhishingDb::default()).0,
+                scan_complete_source(&cache, &PhishingDb::default(), u64::MAX).0,
                 Some(Phish::SpoofedDomain),
                 "{space:?} in blocks"
             );
@@ -700,13 +713,25 @@ mod tests {
         let mut db = PhishingDb::default();
         db.add_text("wdb", "M:info.searscard.com:sears.com\n");
         let link = br#"<a href="http://info.searscard.com/x">sears.com</a>"#;
+        // The checks made are the ones `Limits::max_page_links` allows, 4096
+        // at the default; none are made at 0.
+        assert_eq!(crate::unpack::DEFAULT_MAX_PAGE_LINKS, 4096);
+        for max in [4096, 50, 1, 0] {
+            let n = max as usize;
+            assert_eq!(
+                scan_complete(&link.repeat(n), &db, max),
+                (None, true),
+                "{max}"
+            );
+            assert_eq!(
+                scan_complete(&link.repeat(n + 1), &db, max),
+                (None, false),
+                "{max}"
+            );
+        }
         assert_eq!(
-            scan_complete(&link.repeat(MAX_ALLOW_CHECKS), &db),
+            scan_complete(&link.repeat(5000), &db, u64::MAX),
             (None, true)
-        );
-        assert_eq!(
-            scan_complete(&link.repeat(MAX_ALLOW_CHECKS + 1), &db),
-            (None, false)
         );
     }
 

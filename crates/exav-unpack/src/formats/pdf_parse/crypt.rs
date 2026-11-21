@@ -28,6 +28,8 @@ pub(crate) struct CryptDict {
     pub encrypt_metadata: bool,
     pub crypt_filters: HashMap<String, CryptFilter>,
     pub default_stream_filter: Option<String>,
+    /// The crypt filter the strings are encrypted with (`/StrF`).
+    pub default_string_filter: Option<String>,
     pub oe: Option<Vec<u8>>,
     pub ue: Option<Vec<u8>>,
 }
@@ -54,6 +56,10 @@ impl CryptDict {
 
         let mut crypt_filters = HashMap::new();
         let mut default_stream_filter = None;
+        let default_string_filter = match dict.get("StrF") {
+            Some(Primitive::Name(n)) => Some(n.clone()),
+            _ => None,
+        };
 
         if let Some(Primitive::Dictionary(cf_dict)) = dict.get("CF") {
             for (name, val) in cf_dict {
@@ -92,6 +98,7 @@ impl CryptDict {
             encrypt_metadata,
             crypt_filters,
             default_stream_filter,
+            default_string_filter,
             oe,
             ue,
         })
@@ -107,7 +114,10 @@ pub(crate) struct CryptFilter {
 pub(crate) struct Decoder {
     pub key: Vec<u8>,
     pub key_size: usize,
+    /// How streams are encrypted (`/StmF`).
     pub method: CryptMethod,
+    /// How strings are (`/StrF`).
+    pub string_method: CryptMethod,
 }
 
 impl Decoder {
@@ -117,6 +127,7 @@ impl Decoder {
         pass: &[u8],
     ) -> Result<Self, PdfCryptError> {
         let (key_bits, method) = resolve_crypt_method(dict)?;
+        let string_method = resolve_string_method(dict, method)?;
         let level = dict.r;
 
         if (2..=4).contains(&level) {
@@ -128,43 +139,53 @@ impl Decoder {
                     key,
                     key_size,
                     method,
+                    string_method,
                 });
             }
 
-            let password_wrap_key = key_derivation_owner_password_rc4(level, key_size, pass)?;
-            let mut data = dict.o.clone();
-            let rounds = if level == 2 { 1u8 } else { 20u8 };
-            for round in 0..rounds {
-                let mut round_key = password_wrap_key.clone();
-                for byte in round_key.iter_mut() {
-                    *byte ^= round;
-                }
-                rc4_apply(&round_key, &mut data);
-            }
-
+            let data = user_password_padded(level, key_size, dict, pass)?;
             let key = key_derivation_user_password_rc4(level, key_size, dict, id, &data);
             if check_password_rc4(level, &dict.u, id, &key[..key_size]) {
                 return Ok(Decoder {
                     key,
                     key_size,
                     method,
+                    string_method,
                 });
             }
             return Err(PdfCryptError::InvalidPassword);
         }
 
         if level == 5 || level == 6 {
-            return derive_key_v5_v6(dict, id, pass, method);
+            return derive_key_v5_v6(dict, id, pass, method, string_method);
         }
 
         Err(PdfCryptError::UnsupportedRevision(level))
     }
 
     pub(crate) fn decrypt_stream(&self, obj_id: u32, r#gen: u32, data: &mut Vec<u8>) {
-        if data.is_empty() || self.method == CryptMethod::None {
+        self.decrypt_as(self.method, obj_id, r#gen, data);
+    }
+
+    /// A string of the object, as the document's `/StrF` says it is
+    /// encrypted.
+    pub(crate) fn decrypt_string(&self, obj_id: u32, r#gen: u32, data: &mut Vec<u8>) {
+        self.decrypt_as(self.string_method, obj_id, r#gen, data);
+    }
+
+    /// [`Self::decrypt_stream`] with the method of another crypt filter than
+    /// the document's `/StmF`, under the same file key.
+    pub(crate) fn decrypt_as(
+        &self,
+        method: CryptMethod,
+        obj_id: u32,
+        r#gen: u32,
+        data: &mut Vec<u8>,
+    ) {
+        if data.is_empty() || method == CryptMethod::None {
             return;
         }
-        match self.method {
+        match method {
             CryptMethod::V2 => {
                 let key = self.per_object_key(obj_id, r#gen, None);
                 rc4_apply(&key, data);
@@ -267,6 +288,33 @@ fn resolve_crypt_method(dict: &CryptDict) -> Result<(u32, CryptMethod), PdfCrypt
         }
         v => Err(PdfCryptError::InvalidData(format!(
             "unsupported V value {v}"
+        ))),
+    }
+}
+
+/// The method strings are encrypted with. Before V4 they are as the streams
+/// are (`stream`); after, the crypt filter `/StrF` names, which is `Identity`
+/// (no encryption) when the entry is absent.
+fn resolve_string_method(
+    dict: &CryptDict,
+    stream: CryptMethod,
+) -> Result<CryptMethod, PdfCryptError> {
+    if !(4..=6).contains(&dict.v) {
+        return Ok(stream);
+    }
+    let name = match dict.default_string_filter.as_deref() {
+        None | Some("Identity") => return Ok(CryptMethod::None),
+        Some(name) => name,
+    };
+    let cf = dict
+        .crypt_filters
+        .get(name)
+        .ok_or_else(|| PdfCryptError::MissingEntry(format!("CF/{name}")))?;
+    match cf.method {
+        CryptMethod::V2 | CryptMethod::AESV2 => Ok(cf.method),
+        CryptMethod::AESV3 if dict.v >= 5 => Ok(cf.method),
+        m => Err(PdfCryptError::InvalidData(format!(
+            "unsupported crypt method {m:?}"
         ))),
     }
 }
@@ -423,6 +471,55 @@ fn key_derivation_owner_password_rc4(
     Ok(digest[..key_size.min(digest.len())].to_vec())
 }
 
+/// The user password that `/O` holds under the owner password `owner`, as
+/// the 32 bytes the file pads it to (revisions 2 to 4, ISO 32000-1, algorithm
+/// 7).
+fn user_password_padded(
+    revision: u32,
+    key_size: usize,
+    dict: &CryptDict,
+    owner: &[u8],
+) -> Result<Vec<u8>, PdfCryptError> {
+    let wrap_key = key_derivation_owner_password_rc4(revision, key_size, owner)?;
+    let mut data = dict.o.clone();
+    let rounds = if revision == 2 { 1u8 } else { 20u8 };
+    for round in 0..rounds {
+        let mut round_key = wrap_key.clone();
+        for byte in round_key.iter_mut() {
+            *byte ^= round;
+        }
+        rc4_apply(&round_key, &mut data);
+    }
+    Ok(data)
+}
+
+/// The password a reader that tries one password opens the file with, when
+/// this crate opened it with `pass`. Revisions 2 to 4 take it as the user
+/// password: when `pass` is the owner password, that is the user password `/O`
+/// holds. Revisions 5 and 6 accept either password.
+pub(crate) fn password_for_reader(dict: &CryptDict, id: &[u8], pass: &[u8]) -> Vec<u8> {
+    let revision = dict.r;
+    if !(2..=4).contains(&revision) {
+        return pass.to_vec();
+    }
+    let Ok((key_bits, _)) = resolve_crypt_method(dict) else {
+        return pass.to_vec();
+    };
+    let key_size = key_bits as usize / 8;
+    let Ok(padded) = user_password_padded(revision, key_size, dict, pass) else {
+        return pass.to_vec();
+    };
+    let key = key_derivation_user_password_rc4(revision, key_size, dict, id, &padded);
+    if padded.len() < 32 || !check_password_rc4(revision, &dict.u, id, &key[..key_size]) {
+        return pass.to_vec();
+    }
+    // The password ends where the padding string starts.
+    let end = (0..=32)
+        .find(|&n| padded[n..] == PADDING[..32 - n])
+        .unwrap_or(32);
+    padded[..end].to_vec()
+}
+
 fn check_password_rc4(revision: u32, document_u: &[u8], id: &[u8], key: &[u8]) -> bool {
     match revision {
         2 => {
@@ -458,6 +555,7 @@ fn derive_key_v5_v6(
     _id: &[u8],
     pass: &[u8],
     method: CryptMethod,
+    string_method: CryptMethod,
 ) -> Result<Decoder, PdfCryptError> {
     let u = &dict.u;
     let o = &dict.o;
@@ -527,6 +625,7 @@ fn derive_key_v5_v6(
         key: key_data,
         key_size: 32,
         method,
+        string_method,
     })
 }
 
@@ -693,6 +792,7 @@ mod tests {
             key: vec![7; 5],
             key_size: 32,
             method: CryptMethod::None,
+            string_method: CryptMethod::None,
         };
         // The file's 5-byte key, plus 5 bytes of the object's number and generation.
         assert_eq!(d.per_object_key(1, 0, None).len(), 10);
@@ -728,6 +828,7 @@ mod tests {
                     },
                 )]),
                 default_stream_filter: Some("StdCF".to_string()),
+                default_string_filter: None,
                 oe: None,
                 ue: None,
             };
@@ -736,6 +837,61 @@ mod tests {
                 (128, CryptMethod::AESV2)
             );
         }
+    }
+
+    /// Strings are encrypted with the filter `/StrF` names, streams with the one
+    /// `/StmF` names: a document can encrypt the one and not the other.
+    #[test]
+    fn strings_are_decrypted_by_strf_and_streams_by_stmf() {
+        let dict = |string: Option<&str>| CryptDict {
+            o: Vec::new(),
+            u: Vec::new(),
+            r: 4,
+            v: 4,
+            bits: 128,
+            p: -4,
+            encrypt_metadata: true,
+            crypt_filters: HashMap::from([(
+                "StdCF".to_string(),
+                CryptFilter {
+                    method: CryptMethod::AESV2,
+                    length: Some(16),
+                },
+            )]),
+            default_stream_filter: Some("StdCF".to_string()),
+            default_string_filter: string.map(str::to_string),
+            oe: None,
+            ue: None,
+        };
+        let string_method = |d: &CryptDict| resolve_string_method(d, CryptMethod::AESV2).unwrap();
+        assert_eq!(string_method(&dict(Some("StdCF"))), CryptMethod::AESV2);
+        assert_eq!(string_method(&dict(Some("Identity"))), CryptMethod::None);
+        // Absent is `Identity`, as it is for `/StmF`.
+        assert_eq!(string_method(&dict(None)), CryptMethod::None);
+        assert!(resolve_string_method(&dict(Some("Nope")), CryptMethod::AESV2).is_err());
+        // Before V4 there is one method.
+        let mut v2 = dict(None);
+        v2.v = 2;
+        assert_eq!(string_method(&v2), CryptMethod::AESV2);
+
+        let dec = Decoder {
+            key: vec![0x33; 16],
+            key_size: 16,
+            method: CryptMethod::AESV2,
+            string_method: CryptMethod::None,
+        };
+        let coded = unhex(
+            "22222222222222222222222222222222c0f2686b1de9823bb0b732f174856be9b2bde49ef0768d91635c34a59383f9e6064367ffe1064032238b380d4224a448",
+        );
+        let mut string = coded.clone();
+        dec.decrypt_string(7, 0, &mut string);
+        assert_eq!(
+            string, coded,
+            "a string that is not encrypted is left as it is"
+        );
+        let mut stream = coded;
+        dec.decrypt_stream(7, 0, &mut stream);
+        assert_eq!(stream, PLAIN);
     }
 
     /// An AES stream or string is the IV, then the ciphertext of the padded
@@ -748,11 +904,13 @@ mod tests {
             key: vec![0x11; 32],
             key_size: 32,
             method: CryptMethod::AESV3,
+            string_method: CryptMethod::AESV3,
         };
         let v2 = Decoder {
             key: vec![0x33; 16],
             key_size: 16,
             method: CryptMethod::AESV2,
+            string_method: CryptMethod::AESV2,
         };
         let cases = [
             (
@@ -811,6 +969,7 @@ mod tests {
             key: vec![0x11; 5],
             key_size: 5,
             method: CryptMethod::V2,
+            string_method: CryptMethod::V2,
         };
         let mut data = unhex("629b5068e6d08d72fc48ae484fcd3a7a9df5cc2a6b934775c7da599b709a1b2939");
         dec.decrypt_stream(9, 1, &mut data);

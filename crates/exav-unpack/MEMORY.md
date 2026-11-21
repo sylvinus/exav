@@ -13,6 +13,9 @@ never held in RAM.
 - API: `unpack::Limits::max_buffer_bytes` (core
   `ScanOptions::limits.max_buffer_bytes`), **256 MiB** by default.
   `--max-object-bytes` sets it; it is also what core holds an object whole up to.
+- Core's image hash (`fuzzy_img#`) may hold twice it beside the object: the
+  decoded pixels with their grey copy where one is made beside them, then the
+  grey pixels with the resize. 512 MiB at the default, ClamAV's bound.
 - Every forced-materialization site caps its largest allocation here.
 
   It is **not** a cap on peak memory. Several buffers are alive at once (a
@@ -53,10 +56,19 @@ goes through the same pipeline (`scan_object`).
 - **Containers** are walked by `walk` over the same source, at every depth.
 - **What cannot run over a source** needs the object in memory and is skipped
   past `max_buffer_bytes`, which makes the result `LIMITS-EXCEEDED` naming the
-  size limit unless something is found: goblin-parsed PE structure (layout,
-  icons, section hashes, imphash, Authenticode, UPX and packer detection),
+  size limit unless something is found: the PE structure read from its image (layout,
+  icons, section hashes, imphash, Authenticode, the packer check),
   YARA's `pe`/`elf`/`dotnet` modules, the structural heuristics that parse a
   whole file, and every container format read whole (`read_whole`).
+- **What reads parts of the object**: the readers of NSIS, AutoIt and UPX take
+  from the source what they decode (NSIS its data block as the decoder asks for
+  it, AutoIt a record at a time, UPX a block of its chain or the run its
+  `PackHeader` describes), and the PE packers' reader holds the image, which the
+  emulator maps. What they hold must fit `max_buffer_bytes`, whatever the
+  object's size; what does not is `LIMITS-EXCEEDED`. An ELF or a Mach-O is typed
+  from its start. A solid NSIS stream longer than a member is handed over as a
+  stream, decoded as it is read. The archive after a packed image is streamed
+  from where it lies, as a self-extractor's is.
 - **What a scan makes** of an object that large, its normalised text views,
   goes to spill files when the host provides them (`ScanOptions::spill`; the
   `exav` binary passes its `--spill-dir` ones). Without them those views are
@@ -123,6 +135,11 @@ goes through the same pipeline (`scan_object`).
   the total read of directories is bounded by the volume's size (a directory
   that lists one above it, or shares blocks with another, is walked once or
   runs the bound out and is reported).
+- **NSIS, AutoIt, UPX and the PE packers** decode each member whole from the
+  parts of the object they read (`hold`, `hold_prefix` and `read_image`:
+  zero-copy when the source is in memory, else at most `max_buffer_bytes` at a
+  time), and their members come out as `Bytes`, except the archive after a
+  packed image and an NSIS solid stream longer than a member, which are streams.
 - **Everything else** is read whole (`read_whole`: zero-copy when the source is
   in memory, bounded by `max_buffer_bytes`), and its members come out as
   `Bytes`.
@@ -136,9 +153,30 @@ the container.
 **Members, in exav-core.** One that fits in `max_buffer_bytes` is held and
 fully analysed. A larger one is written to a spill file and scanned from there
 like any object too large to hold, up to a decode error if it has one. With
-no spill, or when the spill fails, its first `max_buffer_bytes` bytes are
-scanned and the scan is reported `LIMITS-EXCEEDED` unless they hold a
-detection.
+no spill, or when the spill has no room for it, the rest of the member is
+counted (its first decoding), the reading that did is stopped and its decoder
+let go, and the container is read a second time: the members before it are left
+to the reader, the scan of the member runs in that reading, and the members
+after it go on in it. A read that goes back decodes the member again from its
+start, and a pass over a range (`ByteSource::chunks`, `ByteSource::find`,
+`source::windows`) does so once for all of it (`tree::redecode`). A consumer
+that reads a range a window at a time still goes back for each read-ahead.
+What goes back counts toward `--max-matcher-bytes`, and so does what the second
+reading's decoder skips, past which the scan is reported `LIMITS-EXCEEDED`
+unless something is found; what that decoder gives in order does not. Each
+reading of the container made to decode a member again charges the same meter
+(`Budget::fresh` shares it) for what its reader decodes to reach the member:
+a reader that decodes what it does not hand over (7z, RAR, Inno, CHM, a CAB
+folder: its gaps and what a visitor left of a file, the NSIS attempts that are
+not taken, the rest of an email part) charges it to the budget it is given as
+it decodes it (`stream::skip_decoded`), and so does a directory a reader
+decodes to read and hands to no one (the 7z encoded header, the XAR table of
+contents, a compressed WIM metadata resource: `stream::Charging`). Memory is
+the block cache, three blocks of the member's end, a
+read-ahead of a quarter of the cache, and two decoders of the member (the second
+reading's, and the one a read that goes back makes). Only a member whose
+container cannot be read a second time has its first `max_buffer_bytes` bytes
+scanned and the scan reported `LIMITS-EXCEEDED` unless they hold a detection.
 
 **Panic containment**: `walk` runs its dispatch inside `catch_unwind`, so a
 decoder panic becomes `Unscannable`.
@@ -215,9 +253,12 @@ Routing these through the knob would only let an operator lower them:
 - core's JavaScript normaliser output (32 MiB). The raw bytes are scanned in
   full; when the normalised view is cut, the scan is reported incomplete
   (`LIMITS-EXCEEDED` unless something is found). The normaliser reads the
-  script in one pass and holds only the output, the identifiers it renamed and
-  the calls still open (at most 256, a `fromCharCode` list as 4-byte values),
-  so the output cap is what bounds it.
+  script in one pass and holds only the output (a renamed identifier is a mark
+  and an id in it until the end), one entry for each identifier and the calls
+  still open (at most 256). The cap counts the output bytes only; the buffer
+  that holds the marks has a bound of its own at twice the cap (64 MiB), past
+  which the view is cut and reported the same way. In the decoding mode a
+  `fromCharCode` list is held as numbers, at most 8 Mi of them (32 MiB).
 
 ### Excluded by design
 

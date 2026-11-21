@@ -8,7 +8,7 @@
  */
 import "./headless.css";
 
-import { builtinTranslate, printPictures, type Controllers, type MessageKey, type Session, type Status, type Store } from "@exav/viewer";
+import { builtinTranslate, errorKey, printPictures, type Controllers, type Session, type Status, type Store } from "@exav/viewer";
 import { createSandboxedViewer } from "@exav/viewer/frame";
 
 declare const __DEMO_ORIGIN__: string;
@@ -50,7 +50,7 @@ function statusText(s: Status): string {
     case "converting":
       return t("loading");
     case "error":
-      return t(s.error.code === "pdf" ? "error" : (`error_${s.error.code}` as MessageKey));
+      return t(errorKey(s.error.code));
     case "empty":
       return t("empty_model");
     default:

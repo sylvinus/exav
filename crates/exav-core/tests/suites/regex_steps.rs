@@ -17,19 +17,27 @@ fn incomplete(v: &Verdict) -> bool {
     matches!(v, Verdict::LimitsExceeded { .. })
 }
 
+/// The rate (steps per MiB) that gives a search `steps` steps in an object
+/// under 50 MiB, the floor an object counts as at least; `None` for no limit.
+fn rate(steps: Option<u64>) -> Option<u64> {
+    steps.map(|s| {
+        assert_eq!(s % 50, 0, "{s}");
+        s / 50
+    })
+}
+
 /// The verdict with `steps` as the budget, the object held in memory.
 fn held(db: &Scanner, data: &[u8], steps: Option<u64>) -> Verdict {
     let mut opts = ScanOptions::default();
-    opts.max_regex_steps = steps;
+    opts.max_regex_steps = rate(steps);
     analyze(db, data, &opts).verdict
 }
 
 /// The verdict with `steps` as the budget, the object read through a block
 /// cache, as one past `--max-object-bytes` is.
-#[cfg(feature = "yara")]
 fn read_in_place(db: &Scanner, data: &[u8], steps: Option<u64>) -> Verdict {
     let mut opts = ScanOptions::default();
-    opts.max_regex_steps = steps;
+    opts.max_regex_steps = rate(steps);
     opts.limits.max_buffer_bytes = 512;
     opts.spill = Some(std::sync::Arc::new(
         exav_core::unpack::spill::MemSpill::new(),
@@ -89,12 +97,25 @@ fn a_search_within_the_budget_finishes_clean() {
 }
 
 #[test]
-fn the_default_budget_is_a_hundred_million_steps() {
-    assert_eq!(ScanOptions::default().max_regex_steps, Some(100_000_000));
+fn the_default_budget_is_two_million_steps_per_mib() {
+    assert_eq!(ScanOptions::default().max_regex_steps, Some(2_000_000));
     assert_eq!(
         ScanOptions::clamav_compat().max_regex_steps,
-        Some(100_000_000)
+        Some(2_000_000)
     );
+}
+
+/// The limit is a rate: 20 steps per MiB is 1,000 steps for an object under
+/// 50 MiB, which 14 `a`s run out of; a million per MiB does not stop them.
+#[test]
+fn the_limit_counts_per_mib_of_the_object() {
+    let db = backtracking();
+    let data = backtracking_input(14);
+    let mut opts = ScanOptions::default();
+    opts.max_regex_steps = Some(20);
+    assert!(incomplete(&analyze(&db, &data, &opts).verdict));
+    opts.max_regex_steps = Some(1_000_000);
+    assert!(matches!(analyze(&db, &data, &opts).verdict, Verdict::Clean));
 }
 
 #[test]
@@ -105,6 +126,48 @@ fn off_lifts_the_budget() {
         held(&db, &backtracking_input(36), None),
         Verdict::Clean
     ));
+}
+
+/// The reason of a PCRE search that stopped names the flag that stopped it, as
+/// the one of a YARA regexp does.
+fn limit_reason(v: Verdict) -> String {
+    match v {
+        Verdict::LimitsExceeded { reason } => reason,
+        other => panic!("expected LIMITS-EXCEEDED, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_pcre_search_out_of_steps_names_the_flag() {
+    let v = held(&backtracking(), &backtracking_input(36), Some(1_000_000));
+    assert_eq!(
+        limit_reason(v),
+        "a PCRE subsignature ran out of --max-regex-steps"
+    );
+}
+
+#[test]
+fn a_pcre_not_run_on_a_large_object_names_the_flag() {
+    let mut opts = ScanOptions::default();
+    opts.max_pcre_bytes = Some(8);
+    let v = analyze(&backtracking(), &backtracking_input(14), &opts).verdict;
+    assert_eq!(
+        limit_reason(v),
+        "PCRE subsignatures are not run on an object past --max-pcre-bytes"
+    );
+}
+
+/// A backtracking pattern needs the object in memory, and one past the object
+/// limit is read through a block cache.
+#[test]
+fn a_pcre_that_needs_the_object_whole_names_the_flag() {
+    let mut data = vec![b'x'; 600];
+    data.extend(backtracking_input(14));
+    let v = read_in_place(&backtracking(), &data, Some(1_000_000));
+    assert_eq!(
+        limit_reason(v),
+        "a PCRE subsignature needs the object read whole, which is past --max-object-bytes"
+    );
 }
 
 /// The matches of one subsignature under `g` are searches that share one

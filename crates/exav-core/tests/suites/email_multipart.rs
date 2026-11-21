@@ -2,8 +2,9 @@
 //! says it was not.
 //!
 //! The cases are a multipart whose delimiter never comes, a boundary longer
-//! than the 64 KiB piece a line is read in, and a boundary folded onto the
-//! next line. Each is a message past `limits.max_buffer_bytes` (read part by part
+//! than the 64 KiB piece a line is read in, a boundary folded onto the
+//! next line or written in another form, and a message attached to a message.
+//! Each is a message past `limits.max_buffer_bytes` (read part by part
 //! from a block cache), a message within it in a mailbox past it (read in
 //! memory, message by message), or both. The marker is in the body in plain
 //! text, or in a base64 attachment, so that it is found only if the parts are
@@ -241,6 +242,64 @@ fn a_message_within_the_limit_with_a_folded_boundary_is_scanned() {
     assert_infected(&[report.verdict]);
 }
 
+/// A mailbox that fits in memory is read message by message too: the
+/// attachment of its second message is decoded, as it is of the one after a
+/// mailbox past the limit. The attachment is a ZIP whose member holds the
+/// marker deflated, so that it is found only if the attachment is decoded and
+/// opened; and the second message has no two header lines that make a message
+/// of the text of the first, which the scan would read there as clamscan does.
+#[test]
+fn the_attachment_of_the_second_message_of_a_mailbox_in_memory_is_scanned() {
+    use exav_core::unpack::zip_write::{FileOptions, ZipWriter};
+    use std::io::Write;
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("m.txt", FileOptions::default()).unwrap();
+    zip.write_all(MARKER).unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    let second = format!(
+        "Subject: s\nContent-Type: multipart/mixed; boundary=\"XYZ\"\n\n\
+         --XYZ\nContent-Type: text/plain\n\nbody\n--XYZ\n\
+         Content-Type: application/zip\nContent-Transfer-Encoding: base64\n\n{}\n--XYZ--\n",
+        b64(&zip)
+    );
+    let blob = mailbox(1, &second);
+    assert!((blob.len() as u64) < ScanOptions::default().limits.max_buffer_bytes);
+    let report = scan_seekable(
+        &db(),
+        Cursor::new(blob.clone()),
+        blob.len() as u64,
+        &ScanOptions::default(),
+    )
+    .expect("scan");
+    assert_infected(&[report.verdict]);
+}
+
+/// A line that starts with `From ` in the text of a message is not where the
+/// next one starts, unless what follows it is a message: the text after it is
+/// decoded as the part it belongs to (the marker is quoted-printable, found
+/// only so), as in a message with no such line. A headerless text that was
+/// cut off would be read as it lies.
+#[test]
+fn a_from_line_in_the_text_of_a_message_does_not_cut_its_part() {
+    let message = format!(
+        "Subject: s\nContent-Type: multipart/mixed; boundary=\"XYZ\"\n\n\
+         --XYZ\nContent-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\n\
+         body\nFrom the start of the year\n{}\n--XYZ--\n",
+        marker_qp()
+    );
+    // After a message of its own: a real `From ` line still splits.
+    let blob = mailbox(1, &message);
+    assert!((blob.len() as u64) < ScanOptions::default().limits.max_buffer_bytes);
+    let report = scan_seekable(
+        &db(),
+        Cursor::new(blob.clone()),
+        blob.len() as u64,
+        &ScanOptions::default(),
+    )
+    .expect("scan");
+    assert_infected(&[report.verdict]);
+}
+
 /// An attached message past the limit, its attachment's base64 holding the
 /// marker.
 fn attached_message(filler: usize, inner_headers: &str) -> String {
@@ -257,31 +316,152 @@ fn attached_message(filler: usize, inner_headers: &str) -> String {
     )
 }
 
-/// The part-by-part reader hands the attached message over as its bytes; the
-/// scanner types them as mail and takes the message apart in its turn.
+/// The part-by-part reader takes the attached message apart where it lies.
 #[test]
 fn a_message_attached_to_a_message_past_the_limit_is_scanned() {
     let blob = attached_message(5_000, "From: c@example.com\nMIME-Version: 1.0\n").into_bytes();
     assert_infected(&scan_both(&blob, 8192, "attached"));
 }
 
-/// An attached message whose headers the scanner does not take for mail's
-/// (no field only mail has, a type that is not the first field) is not taken
-/// apart by it: the leaf says so.
+/// Headers of the attached message that the scanner would not take for mail's
+/// (no field only mail has, a type that is not the first field) are read as
+/// the headers of a message all the same, as in memory.
 #[test]
-fn a_message_attached_to_a_message_past_the_limit_that_is_not_typed_as_mail_is_not_clean() {
+fn a_message_attached_to_a_message_past_the_limit_with_other_headers_is_scanned() {
     let blob = attached_message(5_000, "X-A: 1\n").into_bytes();
-    assert_unscannable(&scan_both(&blob, 8192, "attached-untyped"));
+    assert_infected(&scan_both(&blob, 8192, "attached-untyped"));
 }
 
-/// A boundary in a form the part-by-part reader does not read (RFC 2231
-/// continuations): the parts are not told apart, and the scan says so.
+/// Boundaries in the forms of RFC 2231, and a delimiter that is not at the
+/// start of its line: read as the parser in memory reads them.
 #[test]
-fn a_message_past_the_limit_with_a_boundary_it_cannot_read_is_not_clean() {
-    let blob = mime(
-        "multipart/mixed; boundary*0=\"XY\"; boundary*1=\"Z\"",
-        &text_and_attachment("--XYZ", "--XYZ--", 20_000),
-    )
-    .into_bytes();
-    assert_unscannable(&scan_both(&blob, 8192, "rfc2231"));
+fn a_message_past_the_limit_with_a_boundary_in_a_less_common_form_is_scanned() {
+    for (what, content_type, open, close) in [
+        (
+            "continuations",
+            "multipart/mixed; boundary*0=\"XY\"; boundary*1=\"Z\"",
+            "--XYZ",
+            "--XYZ--",
+        ),
+        (
+            "extended",
+            "multipart/mixed; boundary*=utf-8''XYZ",
+            "--XYZ",
+            "--XYZ--",
+        ),
+        (
+            "semicolon in a name",
+            "multipart/mixed; name=\"a; boundary=FAKE\"; boundary=XYZ",
+            "--XYZ",
+            "--XYZ--",
+        ),
+        (
+            "inside a line",
+            "multipart/mixed; boundary=XYZ",
+            "text--XYZ",
+            "text--XYZ--",
+        ),
+        (
+            "followed by text",
+            "multipart/mixed; boundary=XYZ",
+            "--XYZ-extra",
+            "--XYZ-extra--",
+        ),
+    ] {
+        let blob = mime(content_type, &text_and_attachment(open, close, 20_000)).into_bytes();
+        assert_infected(&scan_both(&blob, 8192, what));
+    }
+}
+
+/// `depth` multiparts, each the only part of the one around it, the innermost
+/// a text part of `filler` bytes and an attachment whose base64 holds the
+/// marker. The boundaries have the same width.
+fn nested_multiparts(depth: usize, filler: usize) -> Vec<u8> {
+    let mut body = String::new();
+    for i in 0..depth {
+        body.push_str(&format!(
+            "--B{i:03}\nContent-Type: multipart/mixed; boundary=\"B{:03}\"\n\n",
+            i + 1
+        ));
+    }
+    body.push_str(&text_and_attachment(
+        &format!("--B{depth:03}"),
+        &format!("--B{depth:03}--"),
+        filler,
+    ));
+    for i in (0..depth).rev() {
+        body.push_str(&format!("--B{i:03}--\n"));
+    }
+    mime("multipart/mixed; boundary=\"B000\"", &body).into_bytes()
+}
+
+/// `levels` messages, each attached to the one around it as the only part of
+/// a multipart, the innermost with a text part of `filler` bytes and an
+/// attachment whose base64 holds the marker.
+fn attached_messages(levels: usize, filler: usize) -> Vec<u8> {
+    let mut inner = format!(
+        "From: z@example.com\nContent-Type: multipart/mixed; boundary=\"IN\"\n\n{}",
+        text_and_attachment("--IN", "--IN--", filler)
+    );
+    for i in 0..levels {
+        inner = format!(
+            "From: a@example.com\nContent-Type: multipart/mixed; boundary=\"L{i:03}\"\n\n\
+             --L{i:03}\nContent-Type: message/rfc822\n\n{inner}\n--L{i:03}--\n"
+        );
+    }
+    inner.into_bytes()
+}
+
+/// A message nested past the nesting setting, in multiparts or in attached
+/// messages, held or read part by part, alerts as a depth stop with
+/// `--alert-exceeds-max`, not as a size one.
+#[test]
+fn a_message_nested_past_the_nesting_setting_alerts_as_a_depth_stop() {
+    for (filler, limit) in [(100, 1 << 30), (20_000, 8192)] {
+        let (db, mut opts) = (db(), options(limit));
+        opts.alert_exceeds_max = true;
+        for (what, blob) in [
+            ("multiparts", nested_multiparts(17, filler)),
+            ("attached messages", attached_messages(17, filler)),
+        ] {
+            let report = scan_seekable(&db, Cursor::new(blob.clone()), blob.len() as u64, &opts)
+                .expect("scan");
+            match report.verdict {
+                Verdict::Infected { signature, .. } => assert_eq!(
+                    signature, "Heuristics.Limits.Exceeded.MaxRecursion",
+                    "{what}, {filler}"
+                ),
+                other => panic!("{what}, {filler}: {other:?}"),
+            }
+        }
+        // Within the setting, the marker is found.
+        let blob = attached_messages(16, filler);
+        let verdict = scan_seekable(&db, Cursor::new(blob.clone()), blob.len() as u64, &opts)
+            .expect("scan")
+            .verdict;
+        assert_infected(&[verdict]);
+    }
+}
+
+/// Multiparts nested past the nesting setting (16 by default) are a limit,
+/// held or read part by part, and not a part handed over whole to a scan that
+/// finds nothing: within it, the marker in the attachment is found.
+#[test]
+fn multiparts_nested_past_the_nesting_setting_are_a_limit() {
+    for (filler, limit) in [(100, 1 << 30), (20_000, 8192)] {
+        let (db, opts) = (db(), options(limit));
+        let scan = |blob: &[u8]| {
+            scan_seekable(&db, Cursor::new(blob.to_vec()), blob.len() as u64, &opts)
+                .expect("scan")
+                .verdict
+        };
+        assert_infected(&[scan(&nested_multiparts(15, filler))]);
+        // 16 multiparts open at once, then 17.
+        match scan(&nested_multiparts(16, filler)) {
+            Verdict::LimitsExceeded { reason } => {
+                assert!(reason.contains("multiparts nested"), "{reason}")
+            }
+            other => panic!("{filler}: past the nesting setting: {other:?}"),
+        }
+    }
 }

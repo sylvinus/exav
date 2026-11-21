@@ -23,6 +23,8 @@ icap = []
 # Declared so the source's `cfg`s name known features; never on (no TLS stack).
 http-scan = []
 http-update = []
+qr = []
+testing-faults = []
 
 # What crates/exav/Cargo.toml depends on, with the versions its workspace gives
 # `clap` and `walkdir`. Keep them in step: a dependency added there and not

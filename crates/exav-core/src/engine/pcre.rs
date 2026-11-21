@@ -1558,6 +1558,22 @@ mod tests {
         }
     }
 
+    /// A repeated group whose content is repeated is not folded into one
+    /// iteration when a backreference or a conditional reads the group: both
+    /// see what an earlier iteration left in it.
+    #[test]
+    fn a_group_read_by_a_backreference_or_a_conditional_is_not_folded() {
+        let cases: &[(&str, &[u8], bool)] = &[
+            (r"^(?:(\d+)+,)\1$", b"12,2", true),
+            (r"(a+)+\1x", b"aaaax", true),
+            (r"^((?(1)a|b)+)+$", b"baa", true),
+            (r"^((?(1)a|b)+)*c$", b"baac", true),
+        ];
+        for &(pattern, hay, want) in cases {
+            assert_eq!(matches(pattern, "", hay), want, "/{pattern}/ on {hay:?}");
+        }
+    }
+
     fn flags(s: &str) -> Flags {
         Flags {
             caseless: s.contains('i'),
