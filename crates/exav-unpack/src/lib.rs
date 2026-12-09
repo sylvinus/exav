@@ -155,6 +155,7 @@ pub use formats::rtf;
 #[cfg(feature = "zip")]
 pub use formats::zip::{
     Directory, DirectoryLimit, DirectoryMember, TailDirectory, directory_in_tail,
+    plausible_zip_local, zip_directory_absent,
 };
 #[allow(unused_imports)]
 pub(crate) use stream::Region;

@@ -1141,6 +1141,27 @@ fn plausible_local_header(data: &[u8], off: usize) -> bool {
         .is_some_and(|rest| plausible_header_at(rest, rest.len()))
 }
 
+/// Whether the local-header recovery path would consider this record. The
+/// caller already holds `prefix` from `off`; read across its end only when
+/// the header and name may straddle that boundary.
+pub fn plausible_zip_local(src: &dyn crate::source::ByteSource, off: usize, prefix: &[u8]) -> bool {
+    let left = src.len().saturating_sub(off);
+    let needed = (LFH_LEN + MAX_NAME).min(left);
+    if prefix.len() >= needed {
+        return plausible_header_at(prefix, left);
+    }
+    plausible_header_at(&src.window(off, needed), left)
+}
+
+/// The ordinary ZIP reader rules out a directory. Unsupported archives and
+/// I/O failures remain candidates.
+pub fn zip_directory_absent(src: &dyn crate::source::ByteSource) -> bool {
+    matches!(
+        open_archive(crate::source::Reader::new(src)),
+        Err(::zip::result::ZipError::InvalidArchive(_))
+    ) && src.read_error().is_none()
+}
+
 /// Longest local-header name taken for a real one.
 const MAX_NAME: usize = 4096;
 
