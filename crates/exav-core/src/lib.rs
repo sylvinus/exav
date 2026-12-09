@@ -696,6 +696,37 @@ fn one_line(reason: String) -> String {
     }
 }
 
+/// Observes the primary ZIP walk while the scanner retains ownership of its decoded bytes.
+/// Callbacks run synchronously. A caller that stages any bytes must wait for the final
+/// scan verdict and check its own output policy before publishing them.
+pub trait RootZipObserver: Send + Sync {
+    /// The scanner started walking the top-level ZIP.
+    fn begin(&self);
+    /// A direct member before its content scan. A rejoined set may have no metadata,
+    /// and a member with no addressable content has no source. The borrowed view can
+    /// be read during this call. `complete` describes decoding of this member.
+    fn member(
+        &self,
+        meta: Option<&unpack::MemberMeta>,
+        source: Option<&dyn ByteSource>,
+        complete: bool,
+    );
+    /// The primary walk ended. A completed walk can still lead to a detection.
+    fn finish(&self, complete: bool);
+    /// A whole-object allowlist entry skipped inspection, at any level of the scan.
+    /// This also fires for an allowlisted root, which has no walk to observe.
+    fn allowlisted_object(&self);
+    /// A retained reason for partial coverage in the observed walk.
+    fn blocked(&self, path: &str, kind: tree::ReasonKind, detail: &str);
+}
+
+fn notify_zip(observer: Option<&dyn RootZipObserver>, callback: impl FnOnce(&dyn RootZipObserver)) {
+    if let Some(observer) = observer {
+        let _outer = engine::SuspendedScan::take();
+        callback(observer);
+    }
+}
+
 /// Options controlling a scan and its limits.
 ///
 /// New fields may appear in any release. Build with
@@ -704,6 +735,8 @@ fn one_line(reason: String) -> String {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ScanOptions {
+    /// Optional observer for the primary ZIP walk and whole-object allowlist shortcuts.
+    pub root_zip_observer: Option<std::sync::Arc<dyn RootZipObserver>>,
     /// Max bytes for a single top-level file. `None` = unlimited (default).
     /// Exceeding yields `LimitsExceeded`.
     pub max_scan_size: Option<u64>,
@@ -1063,6 +1096,7 @@ impl Default for ScanOptions {
             max_qr_finders: qr_default!(DEFAULT_MAX_QR_FINDERS),
             max_qr_grids: qr_default!(DEFAULT_MAX_QR_GRIDS),
             alert_broken_authenticode: false,
+            root_zip_observer: None,
             filename: None,
             spill: None,
         }
@@ -1126,6 +1160,7 @@ impl ScanOptions {
             max_qr_finders: qr_default!(DEFAULT_MAX_QR_FINDERS),
             max_qr_grids: qr_default!(DEFAULT_MAX_QR_GRIDS),
             alert_broken_authenticode: false,
+            root_zip_observer: None,
             filename: None,
             spill: None,
         }
@@ -1690,7 +1725,11 @@ fn limits_outcome(opts: &ScanOptions, kind: unpack::LimitKind, reason: String) -
             method: Method::Heuristic,
         };
     }
-    DeepOutcome::Limits(reason)
+    DeepOutcome::Limits(tree::Reason {
+        kind: tree::ReasonKind::Limit(kind),
+        text: reason,
+        at: String::new(),
+    })
 }
 
 /// [`limits_outcome`] for a stop inside the object `sink` is under: an alert
@@ -1825,12 +1864,7 @@ fn visit_member(
         why.to_string(),
     ) {
         DeepOutcome::Limits(r) => {
-            note(
-                reasons,
-                &node.path,
-                tree::ReasonKind::Limit(unpack::LimitKind::MaxFileSize),
-                r,
-            );
+            note(reasons, &node.path, r.kind, r.text);
             None
         }
         alert => Some(alert),
@@ -1839,6 +1873,7 @@ fn visit_member(
 
 /// The members of one container, scanned as objects one level down.
 struct Members<'a, 'b> {
+    observer: Option<&'a dyn RootZipObserver>,
     cx: &'a MemberCtx<'a>,
     findings: &'a mut Vec<Finding>,
     sink: &'a mut Sink<'b>,
@@ -1848,7 +1883,7 @@ struct Members<'a, 'b> {
     encrypted: Option<&'static str>,
     /// The first limit a member's own scan ended in while scan budget was
     /// left: held until the walk ends, so the members after it are scanned.
-    limit: Option<String>,
+    limit: Option<tree::Reason>,
 }
 
 impl tree::Visitor<DeepOutcome> for Members<'_, '_> {
@@ -1858,6 +1893,13 @@ impl tree::Visitor<DeepOutcome> for Members<'_, '_> {
         cx: &mut tree::Cx<'_>,
         reasons: &mut tree::Reasons,
     ) -> tree::Flow<DeepOutcome> {
+        notify_zip(self.observer, |observer| {
+            observer.member(
+                node.meta,
+                node.source(),
+                node.end.is_complete() && node.capped.is_none(),
+            );
+        });
         // A detection in the member, or deeper, is located at its path.
         let mut sink = self.sink.under(node.path);
         let budget = cx.budget();
@@ -1889,8 +1931,15 @@ impl tree::Visitor<DeepOutcome> for Members<'_, '_> {
         match outcome {
             // A member that is a container whose walk met a limit leaves the
             // rest of this one to scan, while there is budget to scan it.
-            Some(DeepOutcome::Limits(text)) if budget.remaining_scan() > 0 => {
-                self.limit.get_or_insert(text);
+            Some(DeepOutcome::Limits(reason)) if budget.remaining_scan() > 0 => {
+                notify_zip(self.observer, |observer| {
+                    observer.blocked(
+                        &node.path.render(tree::PathStyle::Located),
+                        reason.kind,
+                        &reason.text,
+                    );
+                });
+                self.limit.get_or_insert(reason);
                 tree::Flow::Leaf
             }
             Some(stop) => tree::Flow::Stop(stop),
@@ -1942,7 +1991,14 @@ fn walk_members(
         depth: obj.depth,
         message_inside: obj.message_inside,
     };
+    let observer = if obj.depth == 0 && !obj.embedded && fmt == unpack::Format::Zip {
+        opts.root_zip_observer.as_deref()
+    } else {
+        None
+    };
+    notify_zip(observer, |o| o.begin());
     let mut members = Members {
+        observer,
         cx: &mctx,
         findings: &mut *findings,
         sink: &mut *sink,
@@ -1958,6 +2014,21 @@ fn walk_members(
     let encrypted = members.encrypted.take();
     let limit = members.limit.take();
     let tree::Descent { ended, reasons, .. } = below;
+    if observer.is_some() {
+        for reason in reasons.kept() {
+            notify_zip(observer, |o| {
+                o.blocked(&reason.at, reason.kind, &reason.text)
+            });
+        }
+        notify_zip(observer, |o| {
+            o.finish(
+                matches!(ended, tree::Ended::Complete)
+                    && reasons.is_empty()
+                    && encrypted.is_none()
+                    && limit.is_none(),
+            )
+        });
+    }
     let terminal = match ended {
         tree::Ended::Complete => None,
         tree::Ended::Stopped(outcome) => Some(outcome),
@@ -2270,7 +2341,7 @@ fn report_of_outcome(
             offset,
             method,
         } => ScanReport::infected(signature, offset, method, findings),
-        DeepOutcome::Limits(reason) => ScanReport::limits(reason, findings),
+        DeepOutcome::Limits(reason) => ScanReport::limits(reason.text, findings),
         DeepOutcome::Unscannable(reason) => ScanReport::unscannable(reason.text, findings),
         DeepOutcome::PasswordProtected(reason) => {
             ScanReport::password_protected(reason.text, findings)
@@ -2301,7 +2372,13 @@ fn unfinished(opts: &ScanOptions) -> Option<DeepOutcome> {
             at: String::new(),
         }));
     }
-    engine::scan_was_truncated().then(|| DeepOutcome::Limits(SEARCH_INCOMPLETE.into()))
+    engine::scan_was_truncated().then(|| {
+        DeepOutcome::Limits(tree::Reason {
+            kind: tree::ReasonKind::NotChecked,
+            text: SEARCH_INCOMPLETE.into(),
+            at: String::new(),
+        })
+    })
 }
 
 /// Every detection on `data` or its (recursively unpacked) members,
@@ -2404,7 +2481,7 @@ fn analyze_all_source(
     engine::reset_scan_truncated();
     let (mut names, outcome) = analyze_all_raw(db, data, opts);
     let outcome = match outcome {
-        Some(DeepOutcome::Limits(r)) => AllMatchOutcome::LimitsExceeded(one_line(r)),
+        Some(DeepOutcome::Limits(r)) => AllMatchOutcome::LimitsExceeded(one_line(r.text)),
         Some(DeepOutcome::Unscannable(r)) => AllMatchOutcome::Unscannable(one_line(r.text)),
         Some(DeepOutcome::PasswordProtected(r)) => {
             AllMatchOutcome::PasswordProtected(one_line(r.text))
@@ -2434,7 +2511,7 @@ fn analyze_all_source(
                 }
                 AllMatchOutcome::Complete
             }
-            Some(DeepOutcome::Limits(r)) => AllMatchOutcome::LimitsExceeded(one_line(r)),
+            Some(DeepOutcome::Limits(r)) => AllMatchOutcome::LimitsExceeded(one_line(r.text)),
             Some(DeepOutcome::Unscannable(r)) => AllMatchOutcome::Unscannable(one_line(r.text)),
             _ => AllMatchOutcome::Complete,
         },
@@ -2795,7 +2872,7 @@ enum DeepOutcome {
     },
     /// A bound was reached. In a part of an object it is kept, as the two
     /// below, unless the scan budget is used up ([`part_outcome`]).
-    Limits(String),
+    Limits(tree::Reason),
     /// A member was recognised but couldn't be decoded (unsupported method).
     /// It does not stop the scan of sibling members; it's remembered and
     /// surfaced only if nothing infected is found.
@@ -2837,7 +2914,7 @@ struct MemberCtx<'a> {
 fn reason_outcome(reason: tree::Reason) -> DeepOutcome {
     match reason.kind.class() {
         tree::ReasonClass::Password => DeepOutcome::PasswordProtected(reason),
-        tree::ReasonClass::Limits => DeepOutcome::Limits(reason.text),
+        tree::ReasonClass::Limits => DeepOutcome::Limits(reason),
         tree::ReasonClass::Unscannable => DeepOutcome::Unscannable(reason),
     }
 }
@@ -3293,6 +3370,9 @@ fn scan_object(
         });
     }
     if allowlisted(db, &facts) {
+        notify_zip(opts.root_zip_observer.as_deref(), |o| {
+            o.allowlisted_object()
+        });
         return DeepOutcome::Clean;
     }
     let ft = db.identify_facts(&facts);
@@ -6934,6 +7014,192 @@ mod tests {
         let d = digests_of(&zip);
         let db = db_from(&[("x.fp", &format!("{}:{}:Allowed\n", d.md5_hex(), zip.len()))]);
         assert_eq!(seekable(&db, &zip, &ScanOptions::default()), Verdict::Clean);
+    }
+
+    #[cfg(any(feature = "zip", feature = "all-formats"))]
+    mod root_zip_observer {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Walk {
+            begins: usize,
+            members: Vec<(String, Vec<u8>, bool)>,
+            ends: Vec<bool>,
+            blocked: Vec<(String, tree::ReasonKind)>,
+            skipped: usize,
+            on_finish: Option<fn()>,
+        }
+
+        impl RootZipObserver for Mutex<Walk> {
+            fn begin(&self) {
+                self.lock().unwrap().begins += 1;
+            }
+
+            fn member(
+                &self,
+                meta: Option<&unpack::MemberMeta>,
+                source: Option<&dyn ByteSource>,
+                complete: bool,
+            ) {
+                let name = meta.unwrap().name.clone();
+                let src = source.unwrap();
+                self.lock().unwrap().members.push((
+                    name,
+                    src.window(0, src.len()).into_owned(),
+                    complete,
+                ));
+            }
+
+            fn finish(&self, complete: bool) {
+                let action = {
+                    let mut walk = self.lock().unwrap();
+                    walk.ends.push(complete);
+                    walk.on_finish
+                };
+                if let Some(action) = action {
+                    action();
+                }
+            }
+            fn allowlisted_object(&self) {
+                self.lock().unwrap().skipped += 1;
+            }
+            fn blocked(&self, path: &str, kind: tree::ReasonKind, _: &str) {
+                self.lock().unwrap().blocked.push((path.to_owned(), kind));
+            }
+        }
+
+        fn observe(db: &Scanner, zip: &[u8], mut opts: ScanOptions) -> (Verdict, Walk) {
+            let expected = seekable(db, zip, &opts);
+            let trace = Arc::new(Mutex::new(Walk::default()));
+            opts.root_zip_observer = Some(trace.clone());
+            assert_eq!(seekable(db, zip, &opts), expected);
+            drop(opts);
+            let walk = Arc::into_inner(trace).unwrap().into_inner().unwrap();
+            (expected, walk)
+        }
+
+        #[test]
+        fn a_nested_scan_in_a_callback_preserves_outer_state() {
+            let observer = Mutex::new(Walk::default());
+            engine::reset_scan_truncated();
+            engine::mark_over_size(|| "outer size".into());
+            engine::mark_capped(|| "outer cap".into());
+            engine::mark_unreadable(|| "outer read".into());
+            engine::clean_seen_insert([1; 32], 0);
+            notify_zip(Some(&observer), |_| {
+                assert!(!engine::scan_was_truncated());
+                assert!(!engine::clean_seen(&[1; 32], 0));
+                assert_eq!(
+                    seekable(&Scanner::builtin(), b"note", &ScanOptions::default()),
+                    Verdict::Clean
+                );
+                engine::clean_seen_insert([2; 32], 0);
+            });
+            assert!(engine::scan_was_truncated());
+            assert_eq!(engine::scan_over_size().as_deref(), Some("outer size"));
+            assert_eq!(engine::scan_capped().as_deref(), Some("outer cap"));
+            assert_eq!(engine::scan_unreadable().as_deref(), Some("outer read"));
+            assert!(engine::clean_seen(&[1; 32], 0));
+            assert!(!engine::clean_seen(&[2; 32], 0));
+            engine::reset_scan_truncated();
+        }
+
+        #[test]
+        fn outer_verdict_is_independent_of_callback_work() {
+            let zip = build_zip(&[("note.txt", b"note")]);
+            let db = Scanner::builtin();
+            let trace = Mutex::new(Walk {
+                on_finish: Some(|| {
+                    assert_eq!(
+                        seekable(&Scanner::builtin(), b"inner", &ScanOptions::default()),
+                        Verdict::Clean
+                    );
+                    // Record an unfinished check inside the callback's own scope.
+                    engine::mark_scan_truncated();
+                }),
+                ..Walk::default()
+            });
+            let expected = seekable(&db, &zip, &ScanOptions::default());
+            assert_eq!(expected, Verdict::Clean);
+            let opts = ScanOptions {
+                root_zip_observer: Some(Arc::new(trace)),
+                ..ScanOptions::default()
+            };
+            assert_eq!(seekable(&db, &zip, &opts), expected);
+        }
+
+        #[test]
+        fn exact_decoded_bytes_of_direct_members_only() {
+            let inner = build_zip(&[("deeper.txt", b"inner bytes")]);
+            let zip = build_zip_deflated(&[("folder/inner.zip", &inner), ("note.txt", b"note")]);
+            let (verdict, walk) = observe(&Scanner::builtin(), &zip, ScanOptions::default());
+            assert_eq!(verdict, Verdict::Clean);
+            assert_eq!(walk.begins, 1);
+            assert_eq!(
+                walk.members,
+                vec![
+                    ("folder/inner.zip".into(), inner, true),
+                    ("note.txt".into(), b"note".to_vec(), true)
+                ]
+            );
+            assert_eq!(walk.ends, vec![true]);
+            assert!(walk.blocked.is_empty());
+            assert_eq!(walk.skipped, 0);
+        }
+
+        #[test]
+        fn a_limit_ends_the_walk_incomplete() {
+            let zip = build_zip(&[("one", b"first"), ("two", b"second")]);
+            let mut opts = ScanOptions::default();
+            opts.limits.max_members = 1;
+            let (verdict, walk) = observe(&Scanner::builtin(), &zip, opts);
+            assert!(matches!(verdict, Verdict::LimitsExceeded { .. }));
+            assert_eq!(walk.ends, vec![false]);
+        }
+
+        #[test]
+        fn reports_the_member_whose_nested_scan_hit_a_limit() {
+            let inner = build_zip(&[("a", b"first"), ("b", b"second")]);
+            let zip = build_zip(&[("inner.zip", &inner)]);
+            let mut opts = ScanOptions::default();
+            opts.limits.max_members = 2;
+            let (verdict, walk) = observe(&Scanner::builtin(), &zip, opts);
+            assert!(matches!(verdict, Verdict::LimitsExceeded { .. }));
+            assert!(
+                walk.blocked.contains(&(
+                    "inner.zip".into(),
+                    tree::ReasonKind::Limit(unpack::LimitKind::MaxFiles)
+                )),
+                "{:?}",
+                walk.blocked
+            );
+            assert_eq!(walk.ends, vec![false]);
+        }
+
+        #[test]
+        fn nested_detection_survives_observation() {
+            let inner = build_zip_deflated(&[("sample.txt", eicar())]);
+            let zip = build_zip_deflated(&[("inner.zip", &inner)]);
+            let (verdict, walk) = observe(&Scanner::builtin(), &zip, ScanOptions::default());
+            assert!(matches!(verdict, Verdict::Infected { .. }));
+            assert_eq!(walk.members, vec![("inner.zip".into(), inner, true)]);
+            assert_eq!(walk.ends, vec![false]);
+        }
+
+        #[test]
+        fn allowlisted_root_has_no_walk() {
+            let zip = build_zip(&[("note", b"note")]);
+            let db = db_from(&[(
+                "x.fp",
+                &format!("{}:{}:Allowed\n", digests_of(&zip).md5_hex(), zip.len()),
+            )]);
+            let (verdict, walk) = observe(&db, &zip, ScanOptions::default());
+            assert_eq!(verdict, Verdict::Clean);
+            assert_eq!(walk.skipped, 1);
+            assert_eq!(walk.begins, 0);
+            assert!(walk.members.is_empty() && walk.ends.is_empty());
+        }
     }
 
     /// The incomplete-search flag is per scan. Left over from an earlier scan
