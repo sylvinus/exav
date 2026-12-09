@@ -1925,6 +1925,39 @@ fn member_decodes<R: Read + Seek>(zip: &mut ::zip::ZipArchive<R>, i: usize) -> b
     zip.by_index(i).is_ok()
 }
 
+/// Can the local-header salvage produce a member here? Only used after the
+/// directory failed and the source is too large to buffer. Check the same
+/// headers as `scan_orphan_locals`, including ones after a spurious first hit.
+/// A short read or a buffer too small for the check leaves the limit in force.
+fn may_have_orphan_local(
+    src: &dyn crate::source::ByteSource,
+    budget: &mut Budget,
+) -> Result<bool, LimitHit> {
+    let lookahead = LFH_LEN + MAX_NAME - 1;
+    let window = budget.limits().max_buffer_bytes.min(1024 * 1024) as usize;
+    if window <= 2 * lookahead {
+        return Ok(true);
+    }
+    let mut at = 0;
+    while src.len() - at >= LFH_LEN {
+        let size = window.min(src.len() - at);
+        budget.charge_scan(size as u64)?;
+        let bytes = src.window(at, size);
+        if bytes.len() != size {
+            return Ok(true);
+        }
+        let last = size == src.len() - at;
+        let owned = if last { size } else { size - lookahead };
+        for off in memchr::memmem::find_iter(&bytes, b"PK\x03\x04").take_while(|&i| i < owned) {
+            if plausible_header_at(&bytes[off..], src.len() - at - off) {
+                return Ok(true);
+            }
+        }
+        at += owned;
+    }
+    Ok(src.read_error().is_some())
+}
+
 pub(crate) fn walk(
     src: &dyn crate::source::ByteSource,
     budget: &mut Budget,
@@ -1938,6 +1971,13 @@ pub(crate) fn walk(
     // members scanned rather than being written off (matching clamd).
     let mut zip = match open_archive(crate::source::Reader::new(src)) {
         Ok(z) => z,
+        Err(_)
+            if src.len() as u64 > budget.limits().max_buffer_bytes
+                && src.as_slice().is_none()
+                && !may_have_orphan_local(src, budget)? =>
+        {
+            return Ok(None);
+        }
         Err(_) => return whole(Format::Zip, src, budget, visit),
     };
     // A member left unread for a limit is reported after the rest are scanned
@@ -2318,6 +2358,42 @@ mod tail_end_tests {
             ));
         }
         out
+    }
+
+    #[test]
+    fn oversized_zip_salvage_checks_for_members_before_reporting_a_buffer_limit() {
+        use crate::source::BlockCache;
+        use std::io::Cursor;
+
+        let cap = 64 * 1024;
+        let mut carrier = vec![0xff; cap * 3];
+        carrier[..4].copy_from_slice(b"PK\x03\x04");
+
+        let inspect = |data: &[u8], scan_budget| {
+            let src = BlockCache::new(Cursor::new(data)).unwrap();
+            let mut budget = Budget::new(crate::Limits {
+                max_buffer_bytes: cap as u64,
+                max_scanned_bytes: scan_budget,
+                ..crate::Limits::default()
+            });
+            walk(&src, &mut budget, &mut |_, _, _| {
+                panic!("unexpected member")
+            })
+        };
+
+        assert!(inspect(&carrier, u64::MAX).unwrap().is_none());
+        assert!(inspect(&carrier, cap as u64).is_err());
+
+        // Directory-less, but with a recoverable local entry beyond the noise.
+        // Include headers and names straddling a read boundary.
+        let archive = zip(&[("notes.txt", b"hello")], b"", 0, false);
+        let local = &archive[..directory_at(&archive) as usize];
+        for off in [cap - LFH_LEN - MAX_NAME, cap - 2, cap, 2 * cap] {
+            let mut data = carrier.clone();
+            data[off..off + local.len()].copy_from_slice(local);
+            let error = inspect(&data, u64::MAX).unwrap_err();
+            assert!(error.to_string().contains("buffer limit"), "{error}");
+        }
     }
 
     fn zip64_record(entries: u64, size: u64, offset: u64) -> Vec<u8> {
