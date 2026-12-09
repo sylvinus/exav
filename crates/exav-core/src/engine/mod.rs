@@ -453,6 +453,41 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
+/// Temporarily detach the enclosing scan's thread-local results while calling
+/// user code. Move the memo out intact: it may contain thousands of entries.
+pub(crate) struct SuspendedScan {
+    truncated: bool,
+    over_size: Option<String>,
+    capped: Option<String>,
+    unreadable: Option<String>,
+    clean: std::collections::HashMap<[u8; 32], u32>,
+    retype: Option<(usize, usize, FileType)>,
+}
+
+impl SuspendedScan {
+    pub(crate) fn take() -> Self {
+        Self {
+            truncated: SCAN_TRUNCATED.take(),
+            over_size: SCAN_OVER_SIZE.take(),
+            capped: SCAN_CAPPED.take(),
+            unreadable: SCAN_UNREADABLE.take(),
+            clean: CLEAN_SEEN.take(),
+            retype: RETYPE.take(),
+        }
+    }
+}
+
+impl Drop for SuspendedScan {
+    fn drop(&mut self) {
+        SCAN_TRUNCATED.set(self.truncated);
+        SCAN_OVER_SIZE.set(self.over_size.take());
+        SCAN_CAPPED.set(self.capped.take());
+        SCAN_UNREADABLE.set(self.unreadable.take());
+        CLEAN_SEEN.set(std::mem::take(&mut self.clean));
+        RETYPE.set(self.retype.take());
+    }
+}
+
 /// Whether an object with this digest was already scanned clean at `depth` or
 /// shallower. Deeper copies are not covered: the walk has fewer levels left
 /// there, so the same bytes could be reported over the limit.
