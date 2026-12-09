@@ -3963,10 +3963,11 @@ fn scan_file(
         let restrict = opts.restrict_extractors;
         let images = embedded
             .pe
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|_| !restrict || ft == FileType::Pe)
-            .chain(embedded.elf.into_iter().filter(|_| !restrict))
-            .chain(embedded.macho.into_iter().filter(|_| !restrict));
+            .chain(embedded.elf.iter().copied().filter(|_| !restrict))
+            .chain(embedded.macho.iter().copied().filter(|_| !restrict));
         for off in images {
             let sub = &byte_source::Sub::new(data, off, data.len() - off);
             // An image that could not be read whole is reported if nothing
@@ -3986,7 +3987,7 @@ fn scan_file(
         // costs no search through the rest of the object. The carrier's own
         // match already covered the archive's bytes, so only what is inside it
         // is new.
-        for off in embedded.archives {
+        for &off in &embedded.archives {
             let sub = &byte_source::Sub::new(data, off, data.len() - off);
             let Some(fmt) = unpack::detect_archive_start(sub) else {
                 continue;
@@ -3999,6 +4000,18 @@ fn scan_file(
                     fmt,
                     unpack::Format::Gzip | unpack::Format::Bzip2 | unpack::Format::Xz
                 )
+            {
+                continue;
+            }
+            // The carrier pass already checked the bytes for local headers.
+            // If salvage could recover none, only a directory could make the
+            // suffix an archive. Preserve the ordinary reader's decision.
+            #[cfg(any(feature = "zip", feature = "all-formats"))]
+            if fmt == unpack::Format::Zip
+                && sub.len() as u64 > budget.limits().max_buffer_bytes
+                && embedded.no_zip_locals_after(off, data.len())
+                && data.read_error().is_none()
+                && unpack::zip_directory_absent(sub)
             {
                 continue;
             }
@@ -7764,6 +7777,39 @@ mod tests {
         let mut l = loader::Builder::new();
         l.add_named_bytes("m.ndb", b"Test.Mark:0:*:4d41524b2d6174\n", true);
         l.build().unwrap()
+    }
+
+    #[cfg(feature = "all-formats")]
+    #[test]
+    fn embedded_zip_noise_and_recoverable_members_have_distinct_verdicts() {
+        let db = mark_db();
+        let (mut opts, _) = small_limit(true);
+        opts.limits.max_buffer_bytes = 64 << 10;
+        let inspect = |data: &[u8]| {
+            scan_seekable(&db, Cursor::new(data), data.len() as u64, &opts)
+                .unwrap()
+                .verdict
+        };
+
+        let mut carrier = [0, 0xb7, 0, 0xf1].repeat(64 << 10);
+        for off in [4095, 65_535] {
+            carrier[off..off + 4].copy_from_slice(b"PK\x03\x04");
+        }
+        let result = inspect(&carrier);
+        assert!(matches!(result, Verdict::Clean), "{result:?}");
+
+        let archive = zip_bytes(&[("note.txt", b"MARK-at", false)]);
+        let directory = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let mut orphan = carrier.clone();
+        orphan[8192..8192 + directory].copy_from_slice(&archive[..directory]);
+        let result = inspect(&orphan);
+        assert!(
+            matches!(result, Verdict::LimitsExceeded { .. }),
+            "{result:?}"
+        );
+
+        carrier.extend_from_slice(&archive);
+        assert!(matches!(inspect(&carrier), Verdict::Infected { .. }));
     }
 
     /// `n` bytes of noise ending with the mark.

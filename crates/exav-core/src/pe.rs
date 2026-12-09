@@ -2201,11 +2201,24 @@ pub(crate) struct Embedded {
     pub(crate) elf: Vec<usize>,
     pub(crate) macho: Vec<usize>,
     pub(crate) archives: Vec<usize>,
+    #[cfg(any(feature = "zip", feature = "all-formats"))]
+    zip_searched: usize,
+    #[cfg(any(feature = "zip", feature = "all-formats"))]
+    last_zip_local: Option<usize>,
     /// A PE image that validated was left out at its cap, so the object is
     /// not fully scanned.
     pub(crate) pe_capped: bool,
     /// The same for an ELF or Mach-O image or an archive.
     pub(crate) others_capped: bool,
+}
+
+#[cfg(any(feature = "zip", feature = "all-formats"))]
+impl Embedded {
+    /// A complete pass has checked every local-header marker in the suffix
+    /// against the ZIP recovery reader's predicate.
+    pub(crate) fn no_zip_locals_after(&self, off: usize, end: usize) -> bool {
+        self.zip_searched == end && self.last_zip_local.is_none_or(|last| last < off)
+    }
 }
 
 /// The magics carving looks for, and what each marks.
@@ -2358,6 +2371,10 @@ impl Carving {
         // is not in memory.
         let held = at + w.len();
         let in_memory = data.as_slice().is_some();
+        #[cfg(any(feature = "zip", feature = "all-formats"))]
+        if at <= found.zip_searched {
+            found.zip_searched = found.zip_searched.max(at + owned);
+        }
         hits.clear();
         for (f, (_, kind)) in self.finders.iter().zip(CARVE_MAGICS) {
             hits.extend(f.find_iter(w).take_while(|&p| p < owned).map(|p| (at + p, kind)));
@@ -2365,6 +2382,10 @@ impl Carving {
         hits.sort_unstable_by_key(|&(off, _)| off);
         for &(off, kind) in hits.iter() {
             let zip = matches!(kind, Magic::Archive) && data.window(off, 4)[..] == *b"PK\x03\x04";
+            #[cfg(any(feature = "zip", feature = "all-formats"))]
+            if zip && crate::unpack::plausible_zip_local(data, off, &w[off - at..]) {
+                found.last_zip_local = Some(off);
+            }
             if off == 0 {
                 // The object's own image or archive; a ZIP's later entries
                 // are its own, not archives stapled inside it.
