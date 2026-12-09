@@ -7122,8 +7122,10 @@ mod tests {
             });
             let expected = seekable(&db, &zip, &ScanOptions::default());
             assert_eq!(expected, Verdict::Clean);
-            let mut opts = ScanOptions::default();
-            opts.root_zip_observer = Some(Arc::new(trace));
+            let opts = ScanOptions {
+                root_zip_observer: Some(Arc::new(trace)),
+                ..ScanOptions::default()
+            };
             assert_eq!(seekable(&db, &zip, &opts), expected);
         }
 
