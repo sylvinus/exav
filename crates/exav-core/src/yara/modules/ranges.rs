@@ -228,7 +228,7 @@ impl Ranges {
 
     /// The result of a function over a range, as `key` names them. Kept when
     /// the range is long enough to keep, else worked out by `work` each time.
-    pub(crate) fn kept(&self, key: Key, work: impl FnOnce() -> Option<Value>) -> Option<Value> {
+    pub(crate) fn kept(&self, key: Key, work: &mut dyn FnMut() -> Option<Value>) -> Option<Value> {
         if key.2 - key.1 < CHUNK {
             return work();
         }

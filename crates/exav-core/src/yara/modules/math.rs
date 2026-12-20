@@ -96,7 +96,7 @@ pub(crate) fn call(
 
         MathSerialCorrelationData => {
             let (start, end) = data_range(data, args[0].to_i64()?, args[1].to_i64()?)?;
-            ranges.kept((func, start, end, 0), || {
+            ranges.kept((func, start, end, 0), &mut || {
                 let mut sc = SerialCorrelation::default();
                 data.chunks(start, end, &mut |_, c| {
                     sc.feed(c);
@@ -109,7 +109,7 @@ pub(crate) fn call(
 
         MathMonteCarloPiData => {
             let (start, end) = data_range(data, args[0].to_i64()?, args[1].to_i64()?)?;
-            ranges.kept((func, start, end, 0), || {
+            ranges.kept((func, start, end, 0), &mut || {
                 let mut mc = MonteCarloPi::default();
                 data.chunks(start, end, &mut |_, c| {
                     mc.feed(c);
@@ -123,13 +123,13 @@ pub(crate) fn call(
         MathCountRange => {
             let byte: u8 = args[0].to_i64()?.try_into().ok()?;
             let (start, end) = data_range(data, args[1].to_i64()?, args[2].to_i64()?)?;
-            ranges.kept((func, start, end, byte.into()), || {
+            ranges.kept((func, start, end, byte.into()), &mut || {
                 Some(Value::Int(ranges.count(data, byte, start, end) as i64))
             })
         }
         MathCountGlobal => {
             let byte: u8 = args[0].to_i64()?.try_into().ok()?;
-            ranges.kept((func, 0, data.len(), byte.into()), || {
+            ranges.kept((func, 0, data.len(), byte.into()), &mut || {
                 Some(Value::Int(ranges.count(data, byte, 0, data.len()) as i64))
             })
         }
@@ -140,7 +140,7 @@ pub(crate) fn call(
             if start == end {
                 return None;
             }
-            ranges.kept((func, start, end, byte.into()), || {
+            ranges.kept((func, start, end, byte.into()), &mut || {
                 Some(Value::Float(
                     ranges.count(data, byte, start, end) as f64 / (end - start) as f64,
                 ))
@@ -151,7 +151,7 @@ pub(crate) fn call(
             if data.is_empty() {
                 return None;
             }
-            ranges.kept((func, 0, data.len(), byte.into()), || {
+            ranges.kept((func, 0, data.len(), byte.into()), &mut || {
                 Some(Value::Float(
                     ranges.count(data, byte, 0, data.len()) as f64 / data.len() as f64,
                 ))

@@ -28,7 +28,7 @@ from the current source:
 | `exav_viewer_text` | Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs | 218,797 | 79,534 | 96,541 |
 | `exav_viewer_sheets` | XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX | 1,315,721 | 504,368 | 620,685 |
 | `exav_viewer_slides` | PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX | 1,046,960 | 441,743 | 532,368 |
-| `exav_viewer_docs` | DOC, ODT, FODT, RTF, Pages, to DOCX | 1,112,036 | 434,362 | 533,157 |
+| `exav_viewer_docs` | DOC, ODT, FODT, RTF, Pages, to DOCX | 1,112,036 | 434,884 | 533,156 |
 | `exav_viewer_table` | CSV, TSV, to XLSX | 237,869 | 100,385 | 115,209 |
 | `exav_viewer_sniff` | What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is | 165,266 | 78,466 | 87,978 |
 | `openjpeg_nowasm_fallback.js` | JPEG 2000 images in PDFs (pdf.js's JPXDecode), the module in base64 | 292,051 | 89,996 | 108,315 |
@@ -99,9 +99,9 @@ format. The table is written from the build (`npm run sizes`):
 | Peer | Range | Tested with | Needed for | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- | --- | --- |
 | `pdfjs-dist` | `>=6.4.299 <7` | 6.4.299 | PDF | 3,699,311 | 1,786,847 | 2,083,188 |
-| `@silurus/ooxml` | `>=0.87.0 <1` | 0.89.3 | Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF, Pages | 15,566,588 | 3,980,131 | 5,180,287 |
+| `@silurus/ooxml` | `>=0.87.0 <1` | 0.89.12 | Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF, Pages | 15,980,360 | 4,089,191 | 5,320,834 |
 | `three` | `>=0.170.0 <1` | 0.186.1 | IFC, STL, OBJ, PLY, glTF, 3MF | 754,038 | 157,011 | 193,026 |
-| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.4 | Archives | 2,321,657 | 816,318 | 1,041,919 |
+| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.4 | Archives | 2,333,701 | 819,369 | 1,043,353 |
 | `react`, `react-dom` | `^19.0.0` |  | The React components (`@exav/viewer/react`); the host's own React, not measured |  |  |  |
 <!-- /sizes:peers -->
 
@@ -229,23 +229,23 @@ they share, the Office viewers' common code above all):
 <!-- sizes:frame -->
 | A frame for | `formats` | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- |
-| The frame itself, in every one |  | 186,795 | 55,592 | 63,765 |
-| PDF | `pdf` | 4,771,684 | 2,099,335 | 2,453,617 |
-| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 2,586,137 | 777,854 | 974,192 |
-| DWG, DXF | `dwg` | 3,110,786 | 2,264,349 | 2,374,213 |
-| IFC | `ifc` | 1,715,856 | 509,418 | 612,447 |
-| STL, OBJ, PLY, glTF | `stl` | 1,716,682 | 510,046 | 613,030 |
-| 3MF | `3mf` | 1,433,079 | 427,338 | 500,751 |
-| Word | `docx` | 7,705,344 | 1,974,690 | 2,524,043 |
-| Excel, CSV | `xlsx` | 6,000,474 | 1,589,932 | 2,007,999 |
-| PowerPoint | `pptx` | 5,958,560 | 1,508,219 | 1,942,340 |
-| XLS, ODS, Numbers | `xls` | 7,325,442 | 2,097,703 | 2,632,470 |
-| PPT, ODP, Keynote, ODG, Visio | `ppt` | 7,014,956 | 1,953,394 | 2,478,538 |
-| DOC, ODT, RTF, Pages | `rtf` | 8,826,737 | 2,412,486 | 3,061,014 |
-| Markdown, text | `text` | 593,814 | 221,195 | 256,728 |
-| Archives | `archive` | 2,717,145 | 963,195 | 1,208,844 |
-| Video, audio | `video` | 359,905 | 136,365 | 154,317 |
-| Every format |  | 33,350,040 | 11,767,492 | 14,265,286 |
+| The frame itself, in every one |  | 186,796 | 55,622 | 63,763 |
+| PDF | `pdf` | 4,771,685 | 2,099,365 | 2,453,615 |
+| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 2,586,138 | 777,884 | 974,190 |
+| DWG, DXF | `dwg` | 3,110,787 | 2,264,379 | 2,374,211 |
+| IFC | `ifc` | 1,715,857 | 509,448 | 612,445 |
+| STL, OBJ, PLY, glTF | `stl` | 1,716,683 | 510,076 | 613,028 |
+| 3MF | `3mf` | 1,433,080 | 427,368 | 500,749 |
+| Word | `docx` | 8,023,477 | 2,057,978 | 2,629,698 |
+| Excel, CSV | `xlsx` | 6,071,328 | 1,609,072 | 2,033,549 |
+| PowerPoint | `pptx` | 6,007,476 | 1,522,372 | 1,960,262 |
+| XLS, ODS, Numbers | `xls` | 7,396,296 | 2,116,843 | 2,658,020 |
+| PPT, ODP, Keynote, ODG, Visio | `ppt` | 7,063,872 | 1,967,547 | 2,496,460 |
+| DOC, ODT, RTF, Pages | `rtf` | 9,144,870 | 2,496,296 | 3,166,668 |
+| Markdown, text | `text` | 593,815 | 221,225 | 256,726 |
+| Archives | `archive` | 2,729,190 | 966,276 | 1,210,276 |
+| Video, audio | `video` | 359,906 | 136,395 | 154,315 |
+| Every format |  | 33,776,245 | 11,880,239 | 14,407,389 |
 <!-- /sizes:frame -->
 
 The core is the page, its policy and the code that decides which engine

@@ -44,7 +44,7 @@ pub(crate) fn call(
         HashSha256Str => Some(Value::Str(hex::<Sha256>(args[0].as_bytes()?))),
         HashCrc32Data => {
             let (start, end) = range(data, args)?;
-            ranges.kept((func, start, end, 0), || {
+            ranges.kept((func, start, end, 0), &mut || {
                 let mut h = crc32fast::Hasher::new();
                 data.chunks(start, end, &mut |_, c| {
                     h.update(c);
@@ -56,7 +56,7 @@ pub(crate) fn call(
         HashCrc32Str => Some(Value::Int(crc32fast::hash(args[0].as_bytes()?) as i64)),
         HashChecksum32Data => {
             let (start, end) = range(data, args)?;
-            ranges.kept((func, start, end, 0), || {
+            ranges.kept((func, start, end, 0), &mut || {
                 let mut sum = 0u32;
                 data.chunks(start, end, &mut |_, c| {
                     sum = sum.wrapping_add(checksum32(c));
@@ -92,7 +92,7 @@ fn hex_over_range<D: Digest>(
     whole: fn(&Digests) -> Option<&[u8]>,
 ) -> Option<Value> {
     let (start, end) = range(data, args)?;
-    ranges.kept((func, start, end, 0), || {
+    ranges.kept((func, start, end, 0), &mut || {
         let read = ranges
             .digests()
             .filter(|_| (start, end) == (0, data.len()))

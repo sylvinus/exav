@@ -206,7 +206,9 @@ pub(crate) fn skip_decoded(
     n: u64,
     budget: &mut Budget,
 ) -> Result<Skipped, LimitHit> {
-    let mut buf = [0u8; 16 * 1024];
+    // On the heap: a walk calls this at any level of nesting, under the frames
+    // of the levels above it.
+    let mut buf = vec![0u8; 16 * 1024];
     let mut done = 0u64;
     while done < n {
         let want = (n - done).min(buf.len() as u64) as usize;
