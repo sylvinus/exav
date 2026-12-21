@@ -4,19 +4,7 @@ Notable changes per release. Dates are release dates; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely, and versions
 follow [semantic versioning](https://semver.org/).
 
-## [Unreleased]
-
-### Fixed
-
-- **A ZIP magic met by chance no longer makes a large file `PARTIAL`.** Random
-  data holds `PK\x03\x04` once in 4 GiB, so many large videos have one: when
-  the rest of the file past it was over `--max-object-bytes`, the file was
-  reported `LIMITS-EXCEEDED`, after about four more reads of it than a file
-  without the magic takes. A magic with no directory and no local header after
-  it to make it an archive is now passed over. Reported, and first fixed, by
-  Adrian Galilea (#11, #13).
-
-## [0.0.4] - 2026-12-20
+## [0.0.4] - 2026-12-21
 
 A viewer that draws 3D models with their materials and textures and opens 3MF,
 Apple Pages and camera RAW files; ZIP, PE and ELF files read by readers of
@@ -433,6 +421,13 @@ scan could not read in full ends with a verdict that says so.
 
 ### Fixed
 
+- **A ZIP magic met by chance no longer makes a large file `PARTIAL`.** Random
+  data holds `PK\x03\x04` once in 4 GiB, so many large videos have one: when
+  the rest of the file past it was over `--max-object-bytes`, the file was
+  reported `LIMITS-EXCEEDED`, after about four more reads of it than a file
+  without the magic takes. A magic with no directory and no local header after
+  it to make it an archive is now passed over. Reported, and first fixed, by
+  Adrian Galilea (#11, #13).
 - **A scan that kills its process no longer drops every ICAP connection.** A
   worker killed or out of memory during an ICAP scan answers that request with
   the block page and leaves its connection open; before, the process that held
