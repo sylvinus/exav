@@ -2355,12 +2355,14 @@ impl<'a> ArchiveLens<'a> {
     /// Whether the archive of `src` at `start` holds nothing its reader would
     /// read: a ZIP's magic met by chance in other bytes, with no directory and
     /// no local header after it that the reader takes.
-    #[cfg_attr(not(feature = "zip"), allow(unused_variables))]
+    #[cfg(feature = "zip")]
     pub fn holds_nothing(&mut self, start: u64) -> bool {
-        #[cfg(feature = "zip")]
-        if self.zips.holds_nothing(start) {
-            return true;
-        }
+        self.zips.holds_nothing(start)
+    }
+
+    /// Without the `zip` feature no archive is said to hold nothing.
+    #[cfg(not(feature = "zip"))]
+    pub fn holds_nothing(&mut self, _start: u64) -> bool {
         false
     }
 }
