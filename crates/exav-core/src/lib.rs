@@ -4805,6 +4805,13 @@ fn scan_file(
             let Some(fmt) = unpack::detect_archive_start(&rest) else {
                 continue;
             };
+            // A ZIP's magic is four bytes, which random data holds once in 4
+            // GiB: a large video often has one. Where its reader would find
+            // nothing, it is not walked: the walk would hold the rest of the
+            // object to find that out, and past the limit report it unread.
+            if ends.holds_nothing(off as u64) {
+                continue;
+            }
             // An archive that says where it ends is taken to there. What
             // follows is no member of it, and its end record and directory
             // are its own: the archives stapled after it have theirs, and are
@@ -9292,6 +9299,85 @@ mod tests {
         scan_seekable(db, Cursor::new(data.to_vec()), size, opts)
             .unwrap()
             .verdict
+    }
+
+    /// ZIP magics met by chance in data past the limit leave it clean; local
+    /// headers with no directory are still members unread, and a ZIP appended
+    /// after them is still scanned.
+    #[test]
+    #[cfg(feature = "all-formats")]
+    fn embedded_zip_noise_and_recoverable_members_have_distinct_verdicts() {
+        let db = mark_db();
+        let opts = holding(64 << 10);
+
+        let mut carrier = [0, 0xb7, 0, 0xf1].repeat(64 << 10);
+        for off in [4095, 65_535] {
+            carrier[off..off + 4].copy_from_slice(b"PK\x03\x04");
+        }
+        let result = scan_of(&db, &carrier, &opts);
+        assert!(matches!(result, Verdict::Clean), "{result:?}");
+
+        let archive = zip_bytes(&[("note.txt", b"MARK-at", false)]);
+        let directory = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let mut orphan = carrier.clone();
+        orphan[8192..8192 + directory].copy_from_slice(&archive[..directory]);
+        let result = scan_of(&db, &orphan, &opts);
+        assert!(
+            matches!(&result, Verdict::LimitsExceeded { reason } if reason.contains("Zip container")),
+            "{result:?}"
+        );
+
+        carrier.extend_from_slice(&archive);
+        let result = scan_of(&db, &carrier, &opts);
+        assert!(matches!(result, Verdict::Infected { .. }), "{result:?}");
+
+        // Its end record too far from the end for the object to be typed a
+        // ZIP: only carving finds it.
+        carrier.extend_from_slice(&[0, 0xb7, 0, 0xf1].repeat(20 << 10));
+        let result = scan_of(&db, &carrier, &opts);
+        assert!(matches!(result, Verdict::Infected { .. }), "{result:?}");
+    }
+
+    /// An embedded ZIP whose local headers the salvage would not take is read
+    /// by its directory past the limit: followed by other data, and with its
+    /// counts in a ZIP64 record, whose end record holds no directory.
+    #[test]
+    #[cfg(feature = "all-formats")]
+    fn an_embedded_zip_with_unreadable_local_headers_is_read_by_its_directory() {
+        use exav_unpack::zip_write::{FileOptions, ZipWriter};
+        use std::io::Write;
+        let db = mark_db();
+        let opts = holding(64 << 10);
+        let noise = [0, 0xb7, 0, 0xf1].repeat(64 << 10);
+        for (zip64, after) in [(false, 80 << 10), (true, 0)] {
+            let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+            if zip64 {
+                z = z.with_thresholds(1, u64::MAX);
+            }
+            for (name, data) in [("a.txt", &b"first"[..]), ("note.txt", b"MARK-at")] {
+                z.start_file(name, FileOptions::default()).unwrap();
+                z.write_all(data).unwrap();
+            }
+            let mut archive = z.finish().unwrap().into_inner();
+            // "Version needed to extract" past any the salvage takes.
+            let directory = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+            let locals: Vec<usize> = (0..directory)
+                .filter(|&i| archive[i..].starts_with(b"PK\x03\x04"))
+                .collect();
+            assert_eq!(locals.len(), 2);
+            for at in locals {
+                archive[at + 4..at + 6].copy_from_slice(&[0xff, 0xff]);
+            }
+            let mut object = noise.clone();
+            object[4095..4099].copy_from_slice(b"PK\x03\x04");
+            object.extend_from_slice(&archive);
+            object.extend_from_slice(&noise[..after]);
+            let result = scan_of(&db, &object, &opts);
+            assert!(
+                matches!(result, Verdict::Infected { .. }),
+                "zip64 {zip64}: {result:?}"
+            );
+        }
     }
 
     /// A stored member over the limit is read where it is in the archive: all

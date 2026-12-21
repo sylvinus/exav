@@ -2351,6 +2351,20 @@ impl<'a> ArchiveLens<'a> {
             _ => archive_len(&rest),
         }
     }
+
+    /// Whether the archive of `src` at `start` holds nothing its reader would
+    /// read: a ZIP's magic met by chance in other bytes, with no directory and
+    /// no local header after it that the reader takes.
+    #[cfg(feature = "zip")]
+    pub fn holds_nothing(&mut self, start: u64) -> bool {
+        self.zips.holds_nothing(start)
+    }
+
+    /// Without the `zip` feature no archive is said to hold nothing.
+    #[cfg(not(feature = "zip"))]
+    pub fn holds_nothing(&mut self, _start: u64) -> bool {
+        false
+    }
 }
 
 /// The bytes of the executable `src`, read as an installer of `format` (NSIS,

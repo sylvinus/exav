@@ -111,6 +111,42 @@ fn a_rar_with_encrypted_headers_has_no_known_end() {
     }
 }
 
+/// A ZIP's magic in other bytes holds nothing, unless a local header the
+/// reader takes follows it, its name across the seam of two windows of the
+/// pass included, or a directory does, whatever its local headers are.
+#[test]
+fn a_zip_magic_in_other_bytes_holds_nothing() {
+    let mut object: Vec<u8> = (0..3 << 20).map(|i| (i * 7 % 251) as u8 | 0x80).collect();
+    object[100..104].copy_from_slice(b"PK\x03\x04");
+    assert!(ArchiveLens::new(&object, &[100]).holds_nothing(100));
+
+    let zip = stored_zip("", &[("a name that runs past the seam.txt", b"member")]);
+    let local = &zip[..zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap()];
+    let at = 100 + exav_unpack::source::CHUNK - 20;
+    let mut with_local = object.clone();
+    with_local[at..at + local.len()].copy_from_slice(local);
+    assert!(!ArchiveLens::new(&with_local, &[100]).holds_nothing(100));
+
+    // "Version needed to extract" past any the reader takes, and the same
+    // archive with its counts in a ZIP64 record, the end record's all ones.
+    for zip64 in [false, true] {
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        if zip64 {
+            z = z.with_thresholds(1, u64::MAX);
+        }
+        z.start_file("a.txt", FileOptions::default().method(Method::Stored))
+            .unwrap();
+        z.write_all(b"member").unwrap();
+        let mut unreadable = z.finish().unwrap().into_inner();
+        unreadable[4..6].copy_from_slice(&[0xff, 0xff]);
+        let appended = [&object[..], &unreadable].concat();
+        assert!(
+            !ArchiveLens::new(&appended, &[100]).holds_nothing(100),
+            "zip64: {zip64}"
+        );
+    }
+}
+
 /// An object that serves its bytes and counts them.
 struct Counting {
     data: Vec<u8>,
