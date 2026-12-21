@@ -49,9 +49,12 @@ impl Decoder {
     /// (`ANSI_1252`, `ANSI_932`...); `None` for a name this reader does not
     /// have. An empty or `UNDEFINED` name is Windows-1252.
     pub fn for_code_page(name: &str) -> Option<Decoder> {
-        code_page(name).map(|c| match c {
-            CodePage::Utf8 => Decoder(Kind::Utf8),
-            CodePage::Legacy(e) => Decoder(Kind::Legacy(e)),
+        super::charset::by_autocad_name(name).map(|e| {
+            if e == encoding_rs::UTF_8 {
+                Decoder(Kind::Utf8)
+            } else {
+                Decoder(Kind::Legacy(e))
+            }
         })
     }
 
@@ -92,48 +95,6 @@ impl Decoder {
             Cow::Owned(s) => s,
         }
     }
-}
-
-enum CodePage {
-    Utf8,
-    Legacy(&'static Encoding),
-}
-
-/// AutoCAD's code page names, as `$DWGCODEPAGE` holds them.
-fn code_page(name: &str) -> Option<CodePage> {
-    use encoding_rs as e;
-    let upper = name.trim().to_ascii_uppercase();
-    let enc = match upper.as_str() {
-        "" | "UNDEFINED" | "ANSI_1252" | "ISO8859-1" | "ISO8859_1" | "ASCII" => e::WINDOWS_1252,
-        "UTF8" | "UTF-8" => return Some(CodePage::Utf8),
-        "ANSI_874" => e::WINDOWS_874,
-        "ANSI_932" | "DOS932" | "SHIFT_JIS" => e::SHIFT_JIS,
-        "ANSI_936" | "GB2312" => e::GBK,
-        "ANSI_949" | "KSC5601" => e::EUC_KR,
-        "ANSI_950" | "BIG5" => e::BIG5,
-        "ANSI_1250" => e::WINDOWS_1250,
-        "ANSI_1251" => e::WINDOWS_1251,
-        "ANSI_1253" => e::WINDOWS_1253,
-        "ANSI_1254" => e::WINDOWS_1254,
-        "ANSI_1255" => e::WINDOWS_1255,
-        "ANSI_1256" => e::WINDOWS_1256,
-        "ANSI_1257" => e::WINDOWS_1257,
-        "ANSI_1258" => e::WINDOWS_1258,
-        "DOS866" => e::IBM866,
-        // The ODA converter's name for it.
-        "MACINTOSH" | "MAC-ROMAN" => e::MACINTOSH,
-        "ISO8859-2" => e::ISO_8859_2,
-        "ISO8859-3" => e::ISO_8859_3,
-        "ISO8859-4" => e::ISO_8859_4,
-        "ISO8859-5" => e::ISO_8859_5,
-        "ISO8859-6" => e::ISO_8859_6,
-        "ISO8859-7" => e::ISO_8859_7,
-        "ISO8859-8" => e::ISO_8859_8,
-        "ISO8859-9" => e::WINDOWS_1254,
-        "ISO8859-10" => e::ISO_8859_10,
-        _ => return None,
-    };
-    Some(CodePage::Legacy(enc))
 }
 
 fn hex_value(digits: &[u8]) -> Option<u32> {

@@ -1,4 +1,4 @@
-import { TEXT_KINDS } from "../core/formats.js";
+import { TEXT_KINDS, type TextKind } from "../core/formats.js";
 import { createHighlights } from "../core/highlights.js";
 import { writable } from "../core/store.js";
 import type { RenderContext, Renderer, RendererHandle } from "../core/types.js";
@@ -8,8 +8,9 @@ import { lineLength, type Line } from "./lines.js";
 import type { Parsed } from "./markdown.js";
 import { drawBlocks } from "./markdown-view.js";
 import { textHighlights } from "./highlights.js";
+import type { TextOptions } from "./index.js";
 
-export type TextKind = keyof typeof TEXT_KINDS;
+export type { TextKind };
 
 /** How `path` (or, failing that, `type`) says the text is to be shown. */
 export function kindOf(path: string, type = ""): TextKind {
@@ -73,7 +74,7 @@ function clipped(line: Line): Line | null {
   return out;
 }
 
-export const renderer: Renderer<Record<string, never>> = {
+export const renderer: Renderer<TextOptions> = {
   async mount(host, ctx) {
     const engine = openTextEngine(ctx.signal);
     try {
@@ -84,7 +85,7 @@ export const renderer: Renderer<Record<string, never>> = {
   },
 };
 
-async function show(engine: TextEngine, host: HTMLElement, ctx: RenderContext<Record<string, never>>): Promise<RendererHandle> {
+async function show(engine: TextEngine, host: HTMLElement, ctx: RenderContext<TextOptions>): Promise<RendererHandle> {
   ctx.status({ phase: "loading" });
   const blob = await ctx.source.blob();
   const partial = blob.size > MAX_BYTES;

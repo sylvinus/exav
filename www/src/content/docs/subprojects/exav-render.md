@@ -1,6 +1,6 @@
 ---
 title: exav-render
-description: Memory-safe decoders that turn a file into something to draw, raster images into pixels, DWG and DXF drawings and IFC, STL, OBJ, PLY and glTF models into GPU-ready buffers, and spreadsheets, presentations and text documents into XLSX, PPTX and DOCX, behind @exav/viewer and exav-imagehash.
+description: Memory-safe decoders that turn a file into something to draw, raster images into pixels, DWG and DXF drawings and IFC, STL, OBJ, PLY, glTF and 3MF models into GPU-ready buffers, and spreadsheets, presentations and text documents into XLSX, PPTX and DOCX, behind @exav/viewer and exav-imagehash.
 ---
 
 **Memory-safe decoders that turn a file into something to draw.** The Rust
@@ -11,10 +11,10 @@ so is the DWG reader it vendors.
 
 ```toml
 [dependencies]
-exav-render = "0.0.3"                                            # images
-exav-render = { version = "0.0.3", features = ["dwg"] }           # and drawings
-exav-render = { version = "0.0.3", features = ["ifc", "stl"] }    # and models
-exav-render = { version = "0.0.3", features = ["office"] }        # and office documents
+exav-render = "0.0.4"                                            # images
+exav-render = { version = "0.0.4", features = ["dwg"] }           # and drawings
+exav-render = { version = "0.0.4", features = ["ifc", "stl"] }    # and models
+exav-render = { version = "0.0.4", features = ["office"] }        # and office documents
 ```
 
 ## Images
@@ -36,7 +36,10 @@ let rgba = pixels.to_rgba8();
 
 `decode` takes the format, `decode_any` reads it off the bytes. Both refuse
 an image whose pixels would exceed the limit before allocating them;
-`DECODE_MAX` is 512 MiB. `Pixels` holds what the decoder produced, at its
+the limit is the caller's (the scanner gives `--max-object-bytes`, with no
+fixed ceiling). `DECODE_MAX`, 512 MiB, is the `image` crate's default that
+ClamAV decodes with, for a caller that has no setting of its own, and the most
+pixels a JBIG2 region may declare. `Pixels` holds what the decoder produced, at its
 bit depth, so a hash can be computed on exactly the samples a reference
 implementation sees.
 
@@ -70,10 +73,22 @@ from its header. `@exav/viewer`'s image module has it.
 
 Feature `raw`, a default. A RAW file holds the sensor data and, beside it,
 JPEG previews of several sizes, sometimes an uncompressed RGB one. The reader
-(`exav_render::image::raw`) finds them and `decode_any` shows the largest the
-budget allows, as 8-bit pixels with the Exif orientation applied (the JPEG's
-own, else the file's). The sensor data is never decoded: a file with no
-preview, such as most phones' DNG, is `Error::NoPreview`, not a blank.
+is exav-unpack's (`exav_unpack::raw`, which the scanner lists every preview
+with, as members of the file); `exav_render::image::raw` finds them with it and
+`decode_any` shows the largest the budget allows, as 8-bit pixels with the Exif
+orientation applied (the JPEG's own, else the file's). When the largest preview
+is a thumbnail (under 1,024 pixels on its longer side) or there is none, the
+picture is developed from the sensor data at half its size
+(`exav_render::image::raw::develop` does it whatever the previews are, and
+`Info::developed` says which was shown): the linearization table, black and
+white levels, white balance, the colour matrix to sRGB and the sRGB curve, one
+pixel to each 2 by 2 cell of the colour filter array (3 by 3 for X-Trans). It
+reads DNG (uncompressed or lossless JPEG, strips or tiles, colour filter array
+or linear raw; lossy DNG as 8-bit JPEG tiles; not JPEG XL DNG), Canon CR2,
+Minolta MRW, Olympus ORF, Nikon NEF and other TIFF/EP files of uncompressed
+samples, and Fujifilm RAF of uncompressed X-Trans samples, within the same
+`max_alloc` as any decode. A file with no preview whose sensor data is not one
+of these (CR3 and the compressed layouts) is `Error::NoPreview`, not a blank.
 
 ```rust
 use exav_render::image::{decode_any, raw, DECODE_MAX};
@@ -107,7 +122,7 @@ JPEG streams, which is where the makers keep theirs (maker notes, boxes,
 sections): a stream counts when its marker segments are well formed up to a
 first scan, with a baseline, extended sequential or progressive frame of
 8 bits. Lossless JPEG, which is what sensor data is compressed with, is not
-read, and neither is the baseline JPEG of a lossy DNG's linear raw data, which
+read as a preview (the developer reads it as sensor data), and neither is the baseline JPEG of a lossy DNG's linear raw data, which
 the directory that holds it tells apart. The reader takes the largest, tries
 the next when one does not decode, and counts each as the RGBA the page holds
 (four bytes a pixel, six when it must be turned) against the budget, so a
@@ -177,6 +192,14 @@ except an XLS encrypted with Excel's default password, which opens.
 | `slides` | PPTX | PowerPoint 95 and 97 to 2003 (.ppt, .pps, .pot; 2 to 4 are recognised and reported as unsupported), ODP, FODP and OTP, Apple Keynote of every version; and drawings: ODG, OTG and FODG, and Visio 2013 and later (VSDX, VSDM, VSTX, VSTM) |
 | `docs` | DOCX | Word 6 to 2003 (.doc, .dot), ODT, OTT and FODT, RTF, Word 2003 XML, Word's HTML (and its MHT form) and Apple Pages (text, page size and margins) |
 
+Each module has a `detect(head, kinds)` that says what a file is to it, by the
+file's first 16 KiB and by the formats its container says it may be (a
+compound file's streams, a ZIP's members: `exav_unpack::cfb::compound_kinds`
+and `exav_unpack::package_kinds`): the format it converts the file from, or a
+package shown as it is. `@exav/viewer` asks it in its sniff module, and the
+scanner's text view uses its rules for flat files, so that both type a file
+the same way.
+
 What each keeps:
 
 - **Spreadsheets**: values, formulas as text with their cached results, styles
@@ -198,22 +221,28 @@ What each keeps:
   are not read: `@exav/viewer` sends them to an external converter.
 - **Text documents**: styles stay styles; sections with their headers and
   footers, lists, tables, notes, comments, fields, pictures and OfficeArt
-  shapes. Tracked changes in a DOC are drawn as strike-through and underline.
+  shapes. Tracked changes in a DOC and in Word 2003 XML are drawn as
+  strike-through and underline.
 
-Every conversion is bounded by `Limits`, one per module, and fails with
-`Error::TooLarge` rather than convert part of a document. The error's `kind()`
-is `not-format`, `encrypted`, `unsupported`, `too-large` or `malformed`.
+Every conversion is bounded by `Limits`, one for the three modules (and one
+`Error`), and fails with `Error::TooLarge` rather than convert part of a
+document. The error's `kind()` is `not-format`, `encrypted`, `unsupported`,
+`too-large` or `malformed`. The table gives the defaults; a module counts the
+limits that are about its documents. The scanner, for the text of a document,
+derives the limits from `--max-object-bytes` (the sizes equal to it, the
+counts in proportion to it from the numbers below, which the default 256 MiB
+gives); the viewer's entry points take their own.
 
-| Limit | `sheets` | `slides` | `docs` |
-|---|---|---|---|
-| Input | 256 MiB | 512 MiB | 512 MiB |
-| Memory the model and the output may take | 1 GiB | 1 GiB | 1 GiB |
-| One decompressed part | 256 MiB | 256 MiB | 256 MiB |
-| Cells | 4,000,000 | | 2,000,000 |
-| Sheets | 4,096 | | |
-| Slides | | 10,000 | |
-| Shapes | | 1,000,000 | |
-| Paragraphs | | | 5,000,000 |
+| Limit | Default | Counted by |
+|---|---|---|
+| Input | 512 MiB | all |
+| Memory the model and the output may take | 1 GiB | all |
+| One decompressed part | 256 MiB | all |
+| Cells | 4,000,000 | `sheets` (the cells written), `docs` (the cells of tables) |
+| Sheets | 4,096 | `sheets` |
+| Slides | 10,000 | `slides` |
+| Shapes | 1,000,000 | `slides` |
+| Paragraphs | 5,000,000 | `docs` |
 
 The `sheets_*`, `slides_*` and `docs_*` fuzz targets run the readers and the
 writers (`docs/FUZZING.md`).
@@ -350,19 +379,24 @@ image, the copy for a candidate and the working buffers) is counted against
 unwind, a panic of the reader on a crafted image is caught and reported in
 `Found::cut`; the feature builds with `panic = "abort"` too.
 
-`qr::search(data, raster, &Settings)` is the entry for a caller that holds its
-limits as options: `raster` is `Some` for a PDF image, which exav-unpack
-describes (its raw samples, or the CCITT or JBIG2 codec still on the bytes,
-`RasterCodec::Jbig2` carrying the globals shared by the images of a
-document), and `qr::wants(head, raster)` says whether to read an object at
-all. It returns `Some(Found { payloads, cut, unread })` for any image `wants`
+`qr::search(name, data, raster, &Settings, &unpack_limits)` is the entry for a
+caller that holds its limits as options (`Settings` also has `max_frames`,
+`max_draw_ops`, `max_pages` and `max_grid_cells`, and `unpack_limits` is the
+`exav_unpack::Limits` that bound what the streams of a PDF decompress to):
+`name` is the object's name, and `raster` is `Some` for a PDF image, which
+exav-unpack describes (its raw samples, or the CCITT or JBIG2 codec still on
+the bytes, `RasterCodec::Jbig2` carrying the globals shared by the images of a
+document). `qr::wants(name, src, raster)`, with `src` a `ByteSource`, says
+whether to read an object at all, from its first 64 bytes and its name. It
+returns `Some(Found { payloads, cut, unread })` for any image `wants`
 accepts: `cut` is a limit, `unread` an image no setting makes readable (it does
 not decode, or a PDF image whose dictionary, color space or predictor is not
 read). It is `None` for a file with the signature of BMP, ICO, PNM, DDS, QOI or
 a bare JPEG XL codestream and no header of it. Feature `raster` (not a
 default; `qr` implies it, and `ccitt` and `jbig2`): `image::from_raster(&Raster,
-&[u8], max_alloc)` gives the grey pixels of a PDF image's samples (PNG
-predictors, 1 to 16 bits, Gray, RGB, CMYK, Indexed, `/Decode`, image masks).
+&[u8], max_alloc)` gives the grey pixels of a PDF image's samples (PNG and
+TIFF predictors, undone by exav-unpack's `Predictor::undo`, 1 to 16 bits,
+Gray, RGB, CMYK, Indexed, `/Decode`, image masks).
 
 ```rust
 use exav_render::qr::{Limits, find};
@@ -590,6 +624,13 @@ The evaluation of surfaces and curves is counted as well as the triangles:
 a file may cost about twenty million evaluations, past which a face is
 drawn flat or left out and counted.
 
+`ifc::open` indexes a file without its geometry and gives a `Props`, whose
+`element(id, &limits)` answers for one element its type, materials, property
+sets and quantities with their units, within `ifc::PropertyLimits` (256 KiB
+of names and values by default, then the lists are cut and say so). Reading
+takes far more memory than answering: the viewer reads a file in one worker,
+stops it, and opens the file in another.
+
 `stl::read` takes binary and ASCII STL (a binary file whose header begins
 with "solid" included), the VisCAM and Materialise facet colours, and
 checks a binary file's declared count against its size.
@@ -604,22 +645,55 @@ PLY. Triangles are not welded; each has the file's normals where it gives
 usable ones, else its own. No dependency: glTF's JSON is read by a small
 reader of its own.
 
-- **OBJ**: `v` (with `r g b`), `vn`, `f` in the `v`, `v/vt`, `v//vn` and
-  `v/vt/vn` forms with negative indices, `g`, `o`, continued lines. Texture
-  coordinates, materials (`usemtl`; an `.mtl` is never opened) and every other
-  statement are ignored; lines, points and curves are counted in
+- **OBJ**: `v` (with `r g b`), `vt`, `vn`, `f` in the `v`, `v/vt`, `v//vn` and
+  `v/vt/vn` forms with negative indices, `g`, `o`, continued lines. Materials:
+  `mtllib` and `usemtl`, with the libraries (`.mtl`: `Kd`, `d` and `Tr`,
+  `map_Kd`) and the images they name given to `obj::read_with` as files, by the
+  names the file writes (`obj::libraries` and `obj::images` list them, in
+  two rounds: the libraries, then their images). A material gives its faces
+  its `Kd` or its `map_Kd` image on the `vt` coordinates, and its opacity; the
+  images are held to `TextureLimits` as glTF's are. A library that is not
+  given is counted in `warnings.libraries_missing` (when the file uses a
+  material), an image that is not in `warnings.textures_unreadable`. Every
+  other statement is ignored; lines, points and curves are counted in
   `warnings.unsupported`.
 - **PLY**: ASCII and binary in either byte order; `x y z`, `nx ny nz`, byte,
   16-bit or float colours; face lists of any count and index type; other
   elements and properties are skipped by type. A file without faces is a
-  point cloud: an error.
+  point cloud: the scene's `points` (and `point_colors`), counted against a
+  limit of their own (`ply::Limits::max_points`), not the triangles'.
 - **glTF**: `.gltf` with base64 `data:` buffers and `.glb`; node trees with
   `matrix` or TRS; triangle primitives with 8, 16 or 32-bit indices,
   `POSITION`, `NORMAL`, `COLOR_0`, strides and sparse accessors; the
-  material's `baseColorFactor` (linear, converted to sRGB). Buffers in other
-  files or at a URL are `Error::External`. Points, lines, strips, fans, Draco
-  and meshopt primitives are counted as unsupported. Textures, animations,
-  skins and morph targets are ignored.
+  material's `baseColorFactor` (linear, converted to sRGB), or the
+  `diffuseFactor` of `KHR_materials_pbrSpecularGlossiness`, plus the
+  `emissiveFactor` (times `KHR_materials_emissive_strength`) of a material
+  with no emissive texture. A node hidden by `KHR_node_visibility` is left
+  out with the nodes below it. A skinned mesh is placed by its joints in the
+  pose the file gives them, two sets of four weights a vertex, the mesh node's
+  own transform ignored, as the specification says; a skin that names a joint
+  which is not a node drops its primitive (`warnings.invalid`). Buffers in
+  other files or at a URL are `Error::External`. Points, lines, strips, fans,
+  Draco and meshopt primitives are counted as unsupported. Materials are
+  read: base colour, emissive, normal, occlusion and metallic-roughness maps
+  (PNG, JPEG, WebP, from the file, a `data:` URI or `external_images`), two
+  texture coordinate sets and `KHR_texture_transform`, the alpha modes,
+  `KHR_materials_unlit` and `doubleSided` (`Material::double_sided`: a
+  material that is not double sided, the default one included, hides the
+  back of its triangles); each image's size is read from its header and
+  checked against `TextureLimits` before it is kept (`read_with_limits`).
+  Animations and morph targets are ignored.
+
+`mesh::measure(&scene)` (also `scene.stats()`) gives a part's figures: its
+area, its volume when every edge is shared by two facets that agree on the
+outside, its pieces, and its open, non-manifold and flipped edges, in the
+units of its coordinates. Points are welded by their coordinates' bits by a
+sort, not a hash, so the work is `n log n` at worst whatever the file; about
+8 bytes a corner beyond the scene's own. The viewer asks for them after the
+model is drawn. Triangles of no area are not drawn and are kept apart in
+`Scene::undrawn`: the figures count them (`Stats::no_area`), and one closes
+an edge that a single triangle with an area has (some writers leave such
+cracks), else it counts for nothing.
 
 Limits, for files that are hostile: polygons of up to 64 corners are
 ear-clipped within 20 million steps in all, the rest are fanned (linear);
@@ -631,3 +705,40 @@ levels of JSON, every accessor and sparse list checked against its view and
 buffer in 64-bit arithmetic before anything is allocated, and the triangles
 looked at, instances of a mesh included, limited to four times the budget (at
 least a million). OBJ and PLY keep the file's axes; glTF is Y up.
+
+## 3MF models
+
+Feature `threemf`; `threemf::read` takes a 3MF package (a ZIP, read by
+exav-unpack's package reader) and `threemf::read_model` the XML of one model
+part, into the same `mesh::Scene`, with `Scene::unit` the unit the file
+states. The XML is read as a stream of events (quick-xml), in place; a DTD is
+refused.
+
+- **Core**: the objects the build items reach, their transforms (a mirror
+  keeps the faces outward), components, base materials and the unit. A
+  component names only an object defined before it, so no file loops.
+- **Materials extension**: colour groups, a colour per triangle corner; and
+  textures (`texture2d`, `texture2dgroup`): an image that is a part of the
+  package (PNG, JPEG or WebP), its tile styles and filter, and the
+  coordinates a triangle's `p1`, `p2` and `p3` name. The triangles of one
+  texture are a batch of their own, with a `mesh::Material` that has the
+  image as its base map. An image that is not in the package, is not an
+  image or is past a limit is counted in `warnings.textures_unreadable` (or
+  the other texture counts), and its triangles are drawn without it.
+- **Production extension**: the `p:path` of an item or of a root component
+  names an object in another model part, read once by the same reader, its
+  unit converted to the root's.
+- Left out and counted in `warnings.unsupported`: composite and multi
+  properties, slices, beam lattices and the other extensions, support
+  objects, and objects of type `other` that a component names (under
+  `threemf::OTHER_OBJECT`; one that a build item names is invalid, as the
+  specification says).
+
+Limits: `Limits::max_part_bytes` (the viewer's `maxExtractedBytes`, 512 MiB
+by default) is what all the model parts may inflate to together;
+`Limits::max_image_bytes` (the viewer's `maxBufferBytes`, 1 GiB) what the
+texture parts may, and `Limits::textures` the decoded size, side and count
+of the images, as for glTF; the
+triangles and vertices of every part share `max_triangles`, and component
+visits a work budget of four times it and a million more, where a component
+bomb stops.

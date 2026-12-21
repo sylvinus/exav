@@ -16,9 +16,12 @@ description = "Standalone signature-database updater for exav: fetch ClamAV-form
 # Deliberately isolated: this is the ONE place a TLS stack (ureq → rustls → ring)
 # enters the tree, kept out of exav-core so the scanning engine stays pure-Rust.
 # ureq bundles webpki-roots, so HTTPS works on a scratch/distroless image with
-# no OS certificate store.
+# no OS certificate store. Without ureq's `rustls` feature, which picks the TLS
+# provider (aws-lc-rs since 3.6, a C library): the agent gets the ring provider
+# of `rustls` instead (see `fetch_into` in `lib.rs`).
 [dependencies]
-ureq = "3"
+ureq = { version = "3", default-features = false, features = ["gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 # Verify a downloaded `.exavdb`'s embedded CRC-32 before installing it, so an
 # interrupted/corrupt download is rejected rather than clobbering a good cache.
 # Same checksum exav-core stamps into the cache.

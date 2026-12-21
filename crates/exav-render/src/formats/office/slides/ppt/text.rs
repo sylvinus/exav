@@ -6,7 +6,12 @@ use super::pp9::{NO_NUMBERING, Pf9};
 use super::records::Rec;
 use super::rt;
 use crate::formats::office::common::bytes::Cur;
+#[cfg(test)]
+use crate::formats::office::common::covering::PROBES;
+use crate::formats::office::common::covering::{Covering, Ends};
+use crate::formats::office::common::key::Key;
 use crate::formats::office::slides::model::*;
+use std::collections::HashMap;
 
 /// Master units (576 per inch) to EMU.
 pub fn mu(v: i32) -> Emu {
@@ -629,6 +634,8 @@ pub fn para_props(pf: &Pf, cf: &Cf, level: u16, ruler: Option<&Ruler>, ctx: &Tex
 /// carries: for each level, its first paragraph's exceptions and its first
 /// character's.
 pub fn overlay_levels(levels: &mut [(Pf, Cf); 5], t: &RawText) {
+    let pf_ends = Ends::new(&mut t.pf_runs.iter().map(|r| r.0 as usize));
+    let cf_ends = Ends::new(&mut t.cf_runs.iter().map(|r| r.0 as usize));
     let mut done = [false; 5];
     let mut start = 0u32;
     let n = t.chars.len() as u32;
@@ -636,12 +643,12 @@ pub fn overlay_levels(levels: &mut [(Pf, Cf); 5], t: &RawText) {
         let end = (start..n)
             .find(|&i| t.chars[i as usize] == 0x0D)
             .unwrap_or(n);
-        if let Some((_, (level, pf))) = run_at_pf(&t.pf_runs, start) {
+        if let Some((_, level, pf)) = t.pf_runs.get(pf_ends.index(start as usize)) {
             let lv = usize::from((*level).min(4));
             if !done[lv] {
                 done[lv] = true;
                 levels[lv].0.overlay(pf);
-                if let Some(cf) = run_at(&t.cf_runs, start) {
+                if let Some(cf) = run_at(&t.cf_runs, &cf_ends, start) {
                     levels[lv].1.overlay(cf);
                 }
             }
@@ -653,27 +660,17 @@ pub fn overlay_levels(levels: &mut [(Pf, Cf); 5], t: &RawText) {
     }
 }
 
-fn run_at_pf(runs: &[(u32, u16, Pf)], at: u32) -> Option<(u32, (&u16, &Pf))> {
-    let mut start = 0u32;
-    for (n, l, p) in runs {
-        if at < start.saturating_add(*n) {
-            return Some((*n, (l, p)));
-        }
-        start = start.saturating_add(*n);
-    }
-    None
+/// The first link of the list, if any, that covers each character.
+fn link_covering(links: &[(u32, u32, Option<Link>)]) -> Covering {
+    Covering::new(links.iter().map(|&(a, b, _)| (u64::from(a), u64::from(b))))
 }
 
-/// The run of `runs` (counts) covering character `at`.
-fn run_at<T>(runs: &[(u32, T)], at: u32) -> Option<&T> {
-    let mut start = 0u32;
-    for (n, v) in runs {
-        if at < start.saturating_add(*n) {
-            return Some(v);
-        }
-        start = start.saturating_add(*n);
-    }
-    runs.last().map(|r| &r.1)
+/// The run of `runs` (counts, `ends` their ends) covering character `at`; the
+/// last when none does.
+fn run_at<'a, T>(runs: &'a [(u32, T)], ends: &Ends, at: u32) -> Option<&'a T> {
+    runs.get(ends.index(at as usize))
+        .or(runs.last())
+        .map(|r| &r.1)
 }
 
 /// The body's paragraphs, every property resolved.
@@ -707,6 +704,14 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
         .iter()
         .map(|(a, b, i)| (*a, *b, (ctx.links)(i)))
         .collect();
+    let pf_ends = Ends::new(&mut pf_runs.iter().map(|r| r.0 as usize));
+    let cf_ends = Ends::new(&mut cf_runs.iter().map(|r| r.0 as usize));
+    let link_at = link_covering(&links);
+    // The first mark at each character.
+    let mut meta_at: HashMap<Key<u32>, usize> = HashMap::new();
+    for (k, m) in t.meta.iter().enumerate() {
+        meta_at.entry(Key::new(m.0)).or_insert(k);
+    }
 
     let mut out = vec![];
     let n = t.chars.len() as u32;
@@ -717,7 +722,7 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
             .find(|&i| t.chars[i as usize] == 0x0D)
             .unwrap_or(n);
         let empty = (0u16, Pf::default());
-        let (level, own_pf) = run_at(&pf_runs, start).unwrap_or(&empty);
+        let (level, own_pf) = run_at(&pf_runs, &pf_ends, start).unwrap_or(&empty);
         let lv = usize::from((*level).min(4));
         let mut pf = ctx.base[lv].0.clone();
         pf.overlay(own_pf);
@@ -725,13 +730,13 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
         // items count runs that share a grouping; one whose number does not
         // match its grouping is ignored.
         if let Some(item) = pp9_seq
-            .get(run_index(&cf_runs, start))
+            .get(cf_ends.index(start as usize))
             .and_then(|&(k, rt9)| (k % 16 == usize::from(rt9)).then(|| t.pp9.get(k)).flatten())
         {
             pf.overlay9(item);
         }
         let mut first_cf = ctx.base[lv].1.clone();
-        if let Some(c) = run_at(&cf_runs, start) {
+        if let Some(c) = run_at(&cf_runs, &cf_ends, start) {
             first_cf.overlay(c);
         }
         let props = para_props(&pf, &first_cf, *level, t.ruler.as_ref(), ctx);
@@ -739,14 +744,12 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
         let mut i = start;
         while i < end {
             let mut cf = ctx.base[lv].1.clone();
-            if let Some(c) = run_at(&cf_runs, i) {
+            if let Some(c) = run_at(&cf_runs, &cf_ends, i) {
                 cf.overlay(c);
             }
             let mut rp = run_props(&cf, ctx);
-            rp.link = links
-                .iter()
-                .find(|(a, b, _)| i >= *a && i < *b)
-                .and_then(|l| l.2.clone());
+            let (format_i, link_i) = (cf_ends.index(i as usize), link_at.at(u64::from(i)));
+            rp.link = link_i.and_then(|k| links[k].2.clone());
             if rp.link.is_some() {
                 rp.underline = Some("sng");
             }
@@ -757,12 +760,11 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
             while j < end {
                 let ch = t.chars[j as usize];
                 if j > i
-                    && (run_index(&cf_runs, j) != run_index(&cf_runs, i)
-                        || link_index(&links, j) != link_index(&links, i))
+                    && (cf_ends.index(j as usize) != format_i || link_at.at(u64::from(j)) != link_i)
                 {
                     break;
                 }
-                if let Some(m) = t.meta.iter().find(|m| m.0 == j) {
+                if let Some(m) = meta_at.get(&Key::new(j)).map(|&k| &t.meta[k]) {
                     if j > i {
                         break;
                     }
@@ -796,7 +798,7 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
             i = j.max(i + 1);
         }
         let mut end_cf = ctx.base[lv].1.clone();
-        if let Some(c) = run_at(&cf_runs, end) {
+        if let Some(c) = run_at(&cf_runs, &cf_ends, end) {
             end_cf.overlay(c);
         }
         out.push(Paragraph {
@@ -810,21 +812,6 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
         start = end + 1;
     }
     out
-}
-
-fn run_index<T>(runs: &[(u32, T)], at: u32) -> usize {
-    let mut start = 0u32;
-    for (k, (n, _)) in runs.iter().enumerate() {
-        if at < start.saturating_add(*n) {
-            return k;
-        }
-        start = start.saturating_add(*n);
-    }
-    runs.len()
-}
-
-fn link_index(links: &[(u32, u32, Option<Link>)], at: u32) -> Option<usize> {
-    links.iter().position(|(a, b, _)| at >= *a && at < *b)
 }
 
 /// Character `i`, a surrogate pair joined; tabs kept, other controls
@@ -1016,5 +1003,117 @@ mod tests {
         );
         assert_eq!(p[0].runs[0].props.bold, Some(true));
         assert_eq!(p[1].runs[0].kind, RunKind::Field("slidenum", "7".into()));
+    }
+
+    /// A text of `PARAGRAPHS` paragraphs of "abc" in which each character has
+    /// a character run, each paragraph a paragraph run, the "b" of every
+    /// second paragraph a link and the "c" of every third a mark. The run, the
+    /// link and the mark of a character are found by a search of the runs or a
+    /// lookup of the position, not by walking the runs or the marks from the
+    /// first for each character: the entries the searches look at, and the
+    /// comparisons of keys, stay a few for each character, where a walk would
+    /// look at runs for each.
+    #[test]
+    fn the_runs_a_character_is_in_are_found_without_a_walk() {
+        use crate::formats::office::common::key::COMPARED;
+        const PARAGRAPHS: u32 = 5_000;
+        let chars: Vec<u16> = (0..PARAGRAPHS)
+            .flat_map(|_| "abc\r".encode_utf16())
+            .collect();
+        let n = chars.len() as u32;
+        let t = RawText {
+            chars,
+            pf_runs: (0..PARAGRAPHS).map(|_| (4, 0, Pf::default())).collect(),
+            cf_runs: (0..n)
+                .map(|i| {
+                    let cf = Cf {
+                        bold: Some(i % 2 == 0),
+                        ..Cf::default()
+                    };
+                    (1, cf)
+                })
+                .collect(),
+            meta: (0..PARAGRAPHS)
+                .filter(|k| k % 3 == 0)
+                .map(|k| (4 * k + 2, Meta::SlideNumber))
+                .collect(),
+            link_info: (0..PARAGRAPHS)
+                .filter(|k| k % 2 == 0)
+                .map(|k| {
+                    let mut info = [0u8; 16];
+                    info[..4].copy_from_slice(&k.to_le_bytes());
+                    (4 * k + 1, 4 * k + 2, info)
+                })
+                .collect(),
+            ..RawText::default()
+        };
+        let fonts = vec![];
+        let scheme = [0u32; 8];
+        let base = <[(Pf, Cf); 5]>::default();
+        let ctx = TextCtx {
+            fonts: &fonts,
+            scheme: &scheme,
+            base: &base,
+            slide_number: 7,
+            footer: "",
+            date: "",
+            links: &|info| {
+                let k = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
+                Some(Link::Url(format!("u{k}")))
+            },
+            bullet_media: &[],
+        };
+        PROBES.with(|c| c.set(0));
+        COMPARED.with(|c| c.set(0));
+        let p = paragraphs(&t, &ctx);
+        // A master's text gives its levels the formatting of its first
+        // character.
+        let mut levels = <[(Pf, Cf); 5]>::default();
+        overlay_levels(&mut levels, &t);
+        assert_eq!(levels[0].1.bold, Some(true));
+        assert_eq!(levels[1].1.bold, None);
+        let (probes, compared) = (PROBES.with(|c| c.get()), COMPARED.with(|c| c.get()));
+        // The text ends on a paragraph mark: an empty paragraph follows.
+        assert_eq!(p.len(), PARAGRAPHS as usize + 1);
+        assert!(p[PARAGRAPHS as usize].runs.is_empty());
+        for (k, para) in p.iter().take(PARAGRAPHS as usize).enumerate() {
+            let k = k as u32;
+            assert_eq!(para.runs.len(), 3, "paragraph {k}");
+            let (a, b, c) = (&para.runs[0], &para.runs[1], &para.runs[2]);
+            assert_eq!(a.kind, RunKind::Text("a".into()));
+            assert_eq!(a.props.bold, Some(true));
+            assert_eq!(a.props.link, None);
+            assert_eq!(b.kind, RunKind::Text("b".into()));
+            assert_eq!(b.props.bold, Some(false));
+            let link = k.is_multiple_of(2).then(|| Link::Url(format!("u{k}")));
+            assert_eq!(b.props.underline.is_some(), link.is_some());
+            assert_eq!(b.props.link, link, "paragraph {k}");
+            assert_eq!(
+                c.kind,
+                if k.is_multiple_of(3) {
+                    RunKind::Field("slidenum", "7".into())
+                } else {
+                    RunKind::Text("c".into())
+                }
+            );
+            assert_eq!(c.props.bold, Some(true));
+        }
+        let marks = u64::from(PARAGRAPHS.div_ceil(3));
+        assert!(
+            compared >= marks,
+            "the count reaches the lookups of marks: {compared}"
+        );
+        assert!(
+            compared <= u64::from(n),
+            "{compared} comparisons for {n} characters"
+        );
+        assert!(
+            probes >= u64::from(n),
+            "the count reaches the searches: {probes}"
+        );
+        assert!(
+            probes <= 128 * u64::from(n),
+            "{probes} entries looked at for {n} characters"
+        );
     }
 }

@@ -265,6 +265,47 @@ pub(crate) fn resize(input: &Gray, xsize: usize, ysize: usize, f: PillowFilter) 
     resample(input, xsize, ysize, f, b)
 }
 
+/// The bytes of the coefficients of one output pixel on `in_size` to `out`:
+/// `ksize` of `f64` and of `i32`.
+fn weights_bytes(in_size: u64, out: u64, f: PillowFilter) -> u64 {
+    // As `Axis::new` has it: the scale is taken in `f32`.
+    let scale = f64::from(in_size as f32) / out as f64;
+    let ksize = ((f.support() * scale.max(1.0)).ceil() as u64)
+        .saturating_mul(2)
+        .saturating_add(1);
+    ksize.saturating_mul(12)
+}
+
+/// What `resample` allocates for an image `w` by `h` to `xs` by `ys` over the
+/// whole of it, not counting the image: the peak, and the size of the result
+/// it returns.
+fn resample_bytes(w: u64, h: u64, xs: u64, ys: u64, f: PillowFilter) -> (u64, u64) {
+    let (mut mid, mut peak) = (0, 0);
+    if xs != w {
+        // `horizontal`: `xs` by at most `h`, and its weights beside it.
+        mid = xs.saturating_mul(h);
+        peak = mid.saturating_add(weights_bytes(w, xs, f));
+    }
+    // `vertical` (or the clone that stands for it): `xs` by `ys`.
+    let out = xs.saturating_mul(ys);
+    let vert = if ys != h { weights_bytes(h, ys, f) } else { 0 };
+    peak = peak.max(mid.saturating_add(out).saturating_add(vert));
+    (peak, out)
+}
+
+/// The bytes [`resize`] allocates, not counting the image.
+pub(crate) fn resize_bytes(w: u64, h: u64, side: u64, f: PillowFilter) -> u64 {
+    if (w, h) == (side, side) {
+        return side * side;
+    }
+    if h > w.saturating_mul(100) && side < h {
+        let (first, kept) = resample_bytes(w, h, w, side, f);
+        let (second, _) = resample_bytes(w, side, side, side, f);
+        return first.max(kept.saturating_add(second));
+    }
+    resample_bytes(w, h, side, side, f).0
+}
+
 /// `rgb2l`: ITU-R 601-2 luma in 16-bit fixed point.
 pub(crate) fn l24(r: u8, g: u8, b: u8) -> u8 {
     ((u32::from(r) * 19595 + u32::from(g) * 38470 + u32::from(b) * 7471 + 0x8000) >> 16) as u8

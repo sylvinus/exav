@@ -574,56 +574,56 @@ impl Entry {
         match self.type_ {
             // TODO check if this could give wrong results
             // at a different endianess of file/computer.
-            Type::BYTE => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::BYTE => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 let mut buf = [0; 1];
                 reader.inner().read_exact(&mut buf)?;
                 Ok(Byte(buf[0]))
             }),
-            Type::SBYTE => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::SBYTE => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(SignedByte(reader.read_i8()?))
             }),
-            Type::SHORT => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::SHORT => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(Short(reader.read_u16()?))
             }),
-            Type::SSHORT => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::SSHORT => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(SignedShort(reader.read_i16()?))
             }),
-            Type::LONG => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::LONG => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(Unsigned(reader.read_u32()?))
             }),
-            Type::SLONG => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::SLONG => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(Signed(reader.read_i32()?))
             }),
-            Type::FLOAT => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::FLOAT => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(Float(reader.read_f32()?))
             }),
-            Type::DOUBLE => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::DOUBLE => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(Double(reader.read_f64()?))
             }),
             Type::RATIONAL => {
-                self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+                self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                     Ok(Rational(reader.read_u32()?, reader.read_u32()?))
                 })
             }
             Type::SRATIONAL => {
-                self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+                self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                     Ok(SRational(reader.read_i32()?, reader.read_i32()?))
                 })
             }
-            Type::LONG8 => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::LONG8 => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(UnsignedBig(reader.read_u64()?))
             }),
-            Type::SLONG8 => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::SLONG8 => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(SignedBig(reader.read_i64()?))
             }),
-            Type::IFD => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::IFD => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(Ifd(reader.read_u32()?))
             }),
-            Type::IFD8 => self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+            Type::IFD8 => self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                 Ok(IfdBig(reader.read_u64()?))
             }),
             Type::UNDEFINED => {
-                self.decode_offset(self.count, bo, bigtiff, limits, reader, |reader| {
+                self.decode_offset(self.count, bo, bigtiff, limits, reader, &|reader| {
                     let mut buf = [0; 1];
                     reader.inner().read_exact(&mut buf)?;
                     Ok(Byte(buf[0]))
@@ -653,18 +653,17 @@ impl Entry {
     }
 
     #[inline]
-    fn decode_offset<R, F>(
+    fn decode_offset<R>(
         &self,
         value_count: u64,
         bo: ByteOrder,
         bigtiff: bool,
         limits: &super::Limits,
         reader: &mut EndianReader<R>,
-        decode_fn: F,
+        decode_fn: &dyn Fn(&mut EndianReader<R>) -> TiffResult<Value>,
     ) -> TiffResult<Value>
     where
         R: Read + Seek,
-        F: Fn(&mut EndianReader<R>) -> TiffResult<Value>,
     {
         let value_count = usize::try_from(value_count)?;
         if value_count > limits.decoding_buffer_size / mem::size_of::<Value>() {

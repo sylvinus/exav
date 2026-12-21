@@ -36,6 +36,8 @@ pub(crate) struct Ctx<'a, 'l> {
     pub code_page: Decoder,
     pub warnings: Vec<Warning>,
     pub warnings_dropped: usize,
+    /// The first limit reached, whatever room `warnings` has.
+    pub limit_reached: Option<String>,
     pub entities: usize,
     entity_limit_hit: bool,
     item_limit_hit: bool,
@@ -51,11 +53,12 @@ pub(crate) struct Ctx<'a, 'l> {
 
 impl<'a> Ctx<'a, '_> {
     pub fn warn(&mut self, kind: WarningKind, message: impl Into<String>) {
+        let message = message.into();
+        if kind == WarningKind::LimitReached && self.limit_reached.is_none() {
+            self.limit_reached = Some(message.clone());
+        }
         if self.warnings.len() < self.limits.max_warnings {
-            self.warnings.push(Warning {
-                kind,
-                message: message.into(),
-            });
+            self.warnings.push(Warning { kind, message });
         } else {
             self.warnings_dropped = self.warnings_dropped.saturating_add(1);
         }
@@ -251,6 +254,7 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
         code_page: Decoder::for_drawing(dwg::Version::R2004.acadver(), code_page).0,
         warnings: Vec::new(),
         warnings_dropped: 0,
+        limit_reached: None,
         entities: 0,
         entity_limit_hit: false,
         item_limit_hit: false,
@@ -307,5 +311,6 @@ pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
 
     drawing.warnings = ctx.warnings;
     drawing.warnings_dropped = ctx.warnings_dropped;
+    drawing.limit_reached = ctx.limit_reached;
     Ok(drawing)
 }

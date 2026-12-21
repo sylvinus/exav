@@ -1,10 +1,28 @@
+import type * as THREE from "three";
+
 import { writable } from "../core/store.js";
 import type { Renderer } from "../core/types.js";
-import { createModelEngine, DEFAULT_MAX_TRIANGLES, DEFAULT_TIMEOUT_MS, modelWarnings, type ModelKind, type ParsedModel } from "./engine.js";
-import { readBuffers } from "./buffers.js";
+import {
+  createModelEngine,
+  DEFAULT_MAX_POINTS,
+  DEFAULT_MAX_TEXTURE_BYTES,
+  DEFAULT_MAX_TEXTURE_SIZE,
+  DEFAULT_MAX_TEXTURES,
+  DEFAULT_MAX_TRIANGLES,
+  DEFAULT_TIMEOUT_MS,
+  modelRequest,
+  modelWarnings,
+  type ModelKind,
+  type ParsedModel,
+} from "./engine.js";
+import { DEFAULT_MAX_BUFFER_BYTES, readBuffers } from "./buffers.js";
 import { parseGround } from "./camera.js";
+import { followFigures } from "./figures.js";
+import { modelInfo } from "./info.js";
 import type { ModelOptions } from "./index.js";
-import { createModelRaster } from "./raster.js";
+import { batchMaterial, createTextures, decodeImages } from "./materials.js";
+import { cloudMesh, pointSize } from "./points.js";
+import { createScene } from "./scene.js";
 
 /**
  * A mid grey rather than white: the ground behind is pale, and a white part
@@ -12,13 +30,16 @@ import { createModelRaster } from "./raster.js";
  */
 const SURFACE = 0x8c97a8;
 
-/** STL is Z up. OBJ and PLY say nothing, and what three.js and Blender write is Y up; glTF is Y up. */
-const Z_UP: Record<Exclude<ModelKind, "ifc">, boolean> = { stl: true, obj: false, ply: false, gltf: false };
+/** STL and 3MF (its specification) are Z up. OBJ and PLY say nothing, and what three.js and Blender write is Y up; glTF is Y up. */
+const Z_UP: Record<Exclude<ModelKind, "ifc">, boolean> = { stl: true, obj: false, ply: false, gltf: false, "3mf": true };
 
-export const rendererFor = (kind: Exclude<ModelKind, "ifc">): Renderer<ModelOptions> => ({
+const KIND_NAMES: Record<Exclude<ModelKind, "ifc">, string> = { stl: "STL", obj: "OBJ", ply: "PLY", gltf: "glTF", "3mf": "3MF" };
+
+/** The renderer of `kind`, its meshes made in the worker `worker` starts (`modelWorker`, or `threemfWorker` for a 3MF). */
+export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worker): Renderer<ModelOptions> => ({
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
-    const engine = createModelEngine();
+    const engine = createModelEngine(worker);
     const disposers: (() => void)[] = [() => engine.destroy()];
     let disposed = false;
     const dispose = () => {
@@ -40,20 +61,60 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">): Renderer<ModelOpti
       const bytes = source.slice();
       const maxTriangles = ctx.options.maxTriangles ?? DEFAULT_MAX_TRIANGLES;
       const timeout = ctx.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-      // A glTF whose buffers are other files finds them among the files
-      // around it, when it has any.
+      // A glTF whose buffers and images are other files finds them among the
+      // files around it, when it has any. So does an OBJ: its material
+      // libraries first, then the images those name.
       let files: { name: string; bytes: ArrayBuffer }[] | undefined;
-      if (kind === "gltf" && ctx.file.tree) {
-        const listed = (await engine.call({ kind, bytes: bytes.slice().buffer as ArrayBuffer, maxTriangles, list: true }, [], timeout)) as { buffers: string[] };
-        files = await readBuffers(ctx.file.tree, listed.buffers, ctx.signal);
+      const maxBufferBytes = ctx.options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
+      const { tree } = ctx.file;
+      if (kind === "gltf" && tree) {
+        const listed = (await engine.call({ kind, bytes: bytes.slice().buffer as ArrayBuffer, maxTriangles, list: true }, [], timeout)) as { files: string[] };
+        files = await readBuffers(tree, listed.files, ctx.signal, maxBufferBytes);
+      }
+      // (An OBJ alone in its tree has nothing to look for: it is not sent for the names.)
+      if (kind === "obj" && tree && tree.paths.some((p) => p !== tree.path)) {
+        // Cloned, not transferred: the model's request needs the bytes again.
+        const named = (await engine.call({ kind, bytes: bytes.buffer as ArrayBuffer, maxTriangles, list: true }, [], timeout)) as { files: string[] };
+        const libraries = await readBuffers(tree, named.files, ctx.signal, maxBufferBytes, false);
+        if (libraries.length) {
+          const wanted = (await engine.call({ kind, bytes: new ArrayBuffer(0), maxTriangles, list: true, files: libraries }, [], timeout)) as { files: string[] };
+          const left = maxBufferBytes - libraries.reduce((n, f) => n + f.bytes.byteLength, 0);
+          // 0 is no limit: what is left of a limit that is spent is not 0.
+          files = [...libraries, ...(await readBuffers(tree, wanted.files, ctx.signal, maxBufferBytes === 0 ? 0 : left > 0 ? left : -1, false))];
+        }
       }
       const model = (await engine.call(
-        { kind, bytes: bytes.buffer as ArrayBuffer, maxTriangles, ...(files?.length && { files }) },
+        modelRequest({
+          kind,
+          bytes: bytes.buffer as ArrayBuffer,
+          maxTriangles,
+          files,
+          maxBufferBytes,
+          maxExtractedBytes: ctx.detector.limits.maxExtractedBytes,
+          maxPoints: ctx.options.maxPoints ?? DEFAULT_MAX_POINTS,
+          maxTextureBytes: ctx.options.maxTextureBytes ?? DEFAULT_MAX_TEXTURE_BYTES,
+          maxTextureSize: ctx.options.maxTextureSize ?? DEFAULT_MAX_TEXTURE_SIZE,
+          maxTextures: ctx.options.maxTextures ?? DEFAULT_MAX_TEXTURES,
+        }),
         [bytes.buffer as ArrayBuffer, ...(files ?? []).map((f) => f.bytes)],
         timeout,
       )) as ParsedModel;
-      engine.destroy();
       if (disposed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
+      // The browser decodes the images the engine let through, at the sizes it said.
+      const images = model.meta.images ?? [];
+      const decoded = images.length ? await decodeImages(images, model.images, ctx.signal) : { bitmaps: [], failed: 0 };
+      const textures = createTextures(three, decoded.bitmaps);
+      disposers.push(textures.dispose);
+      if (disposed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
+      // The figures of the part are the engine's next work, while the model
+      // is built and drawn here: they come into `info` when they are made, and
+      // the engine goes then. Nothing here waits for them.
+      const count = model.indices.length / 3;
+      // A point cloud has no triangle to measure.
+      const cloud = model.points.length > 0;
+      const info = writable(modelInfo(model.meta, count, count > 0 ? "waiting" : undefined, model.points.length / 3));
+      if (count > 0) void followFigures({ engine, kind, meta: model.meta, triangles: count, info, timeoutMs: timeout, stopped: () => disposed || ctx.signal.aborted, done: () => engine.destroy() });
+      else engine.destroy();
       ctx.status({ phase: "loading", step: "render" });
 
       const root = document.createElement("div");
@@ -61,72 +122,113 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">): Renderer<ModelOpti
       host.append(root);
       disposers.push(() => root.remove());
 
-      // The engine's normals: the file's where it gives usable ones, else the
-      // facet's own from the corners (some exporters write zeros in the
-      // file, which would light a mesh black).
-      const geometry = new three.BufferGeometry();
-      geometry.setAttribute("position", new three.BufferAttribute(model.positions, 3));
-      geometry.setAttribute("normal", new three.BufferAttribute(model.normals, 3));
-      geometry.setIndex(new three.BufferAttribute(model.indices, 1));
       // The colours of the file's vertices or facets (STL: VisCAM, SolidView,
-      // Magics), as sRGB bytes.
-      const coloured = (model.meta.batches[0]?.color0 ?? -1) >= 0;
-      if (coloured) {
-        const rgb = new Float32Array(model.colors.length);
+      // Magics) or points, as sRGB bytes.
+      const colours = (bytes: Uint8Array) => {
+        const rgb = new Float32Array(bytes.length);
         const c = new three.Color();
         for (let i = 0; i < rgb.length; i += 3) {
-          c.setRGB(model.colors[i]! / 255, model.colors[i + 1]! / 255, model.colors[i + 2]! / 255, three.SRGBColorSpace);
+          c.setRGB(bytes[i]! / 255, bytes[i + 1]! / 255, bytes[i + 2]! / 255, three.SRGBColorSpace);
           rgb[i] = c.r;
           rgb[i + 1] = c.g;
           rgb[i + 2] = c.b;
         }
-        geometry.setAttribute("color", new three.BufferAttribute(rgb, 3));
+        return new three.BufferAttribute(rgb, 3);
+      };
+      // One geometry for each batch (a cloud is one): views of the engine's
+      // buffers, so nothing is copied. The engine's normals: the file's where
+      // it gives usable ones, else the facet's own from the corners (some
+      // exporters write zeros in the file, which would light a mesh black).
+      const geometries: THREE.BufferGeometry[] = [];
+      const coloured: boolean[] = [];
+      if (cloud) {
+        const geometry = new three.BufferGeometry();
+        geometry.setAttribute("position", new three.BufferAttribute(model.points, 3));
+        coloured.push(model.pointColors.length > 0);
+        if (coloured[0]) geometry.setAttribute("color", colours(model.pointColors));
+        geometries.push(geometry);
+      } else {
+        for (const b of model.meta.batches) {
+          const geometry = new three.BufferGeometry();
+          const { vertex, vertices } = b;
+          geometry.setAttribute("position", new three.BufferAttribute(model.positions.subarray(vertex * 3, (vertex + vertices) * 3), 3));
+          geometry.setAttribute("normal", new three.BufferAttribute(model.normals.subarray(vertex * 3, (vertex + vertices) * 3), 3));
+          // A batch's indices are into its own vertices.
+          geometry.setIndex(new three.BufferAttribute(model.indices.subarray(b.index, b.index + b.indices), 1));
+          coloured.push(b.color0 >= 0);
+          if (b.color0 >= 0) geometry.setAttribute("color", colours(model.colors.subarray(b.color0, b.color0 + vertices * 3)));
+          b.uv?.forEach((at, set) => {
+            if (at >= 0) geometry.setAttribute(set === 0 ? "uv" : `uv${set}`, new three.BufferAttribute(model.uvs[set]!.subarray(at * 2, (at + vertices) * 2), 2));
+          });
+          geometries.push(geometry);
+        }
       }
-      disposers.push(() => geometry.dispose());
+      disposers.push(() => geometries.forEach((g) => g.dispose()));
       // Every CAD application and printer means Z up; three.js means Y.
       const zUp = ctx.options.zUp ?? Z_UP[kind];
-      if (zUp) geometry.rotateX(-Math.PI / 2);
-      geometry.computeBoundingBox();
-      const box = geometry.boundingBox ?? new three.Box3();
+      const box = new three.Box3();
+      for (const g of geometries) {
+        if (zUp) g.rotateX(-Math.PI / 2);
+        g.computeBoundingBox();
+        if (g.boundingBox) box.union(g.boundingBox);
+      }
       const size = box.getSize(new three.Vector3());
       const centre = box.getCenter(new three.Vector3());
       const span = Math.max(size.x, size.y, size.z) || 1;
-      const triangles = model.indices.length / 3;
+      // The sphere around the part, which the camera is fitted to.
+      const radius = size.length() / 2 || span / 2;
 
-      const scene = new three.Scene();
-      const material = new three.MeshStandardMaterial({
-        color: coloured ? 0xffffff : (ctx.options.surface ?? SURFACE),
-        vertexColors: coloured,
-        metalness: 0.15,
-        roughness: 0.55,
-        // A scan is often a surface, not a solid: both sides are seen.
-        side: three.DoubleSide,
-      });
-      disposers.push(() => material.dispose());
-      const mesh = new three.Mesh(geometry, material);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      // On the middle of the floor, so the orbit turns around the part.
-      mesh.position.sub(centre);
-      mesh.position.y += size.y / 2;
-      scene.add(mesh);
+      const surface = ctx.options.surface ?? SURFACE;
+      // A cloud is unlit squares, which cast no shadow.
+      const materials: THREE.Material[] = [];
+      disposers.push(() => materials.forEach((m) => m.dispose()));
+      const drawn: THREE.Object3D[] = cloud
+        ? [cloudMesh(three, geometries[0]!, { size: pointSize(model.points.length / 3, size), coloured: coloured[0]!, color: surface })]
+        : geometries.map((g, i) => {
+            const b = model.meta.batches[i]!;
+            const material = batchMaterial(three, { material: b.material == null ? null : (model.meta.materials?.[b.material] ?? null), coloured: coloured[i]!, surface, textures });
+            materials.push(material);
+            const mesh = new three.Mesh(g, material);
+            // A pane lets the light through.
+            mesh.castShadow = !material.transparent;
+            mesh.receiveShadow = true;
+            return mesh;
+          });
+      if (cloud) {
+        const mesh = drawn[0] as ReturnType<typeof cloudMesh>;
+        materials.push(mesh.material);
+        disposers.push(() => mesh.geometry.dispose());
+      }
+      // The group is the part: it stands on the middle of the floor, so the
+      // orbit turns around the part.
+      const part = new three.Group();
+      part.add(...drawn);
+      part.position.sub(centre);
+      part.position.y += size.y / 2;
 
-      const gl = new three.WebGLRenderer({ antialias: true, alpha: true });
-      disposers.push(() => {
-        gl.dispose();
-        // Give the context back now: a browser holds about sixteen.
-        gl.forceContextLoss();
-        gl.domElement.remove();
+      const view = createScene({
+        three,
+        Controls: OrbitControls,
+        root,
+        file: { name: ctx.file.name, kind: KIND_NAMES[kind] },
+        renderer: { alpha: true, shadows: true, toneMapping: three.ACESFilmicToneMapping, exposure: 0.95 },
+        camera: {
+          near: span / 100,
+          far: span * 100,
+          // From the front, above and to the right, at the distance the fit gives.
+          position: new three.Vector3(0.9, size.y / 2 + 0.8, 1.4),
+          target: new three.Vector3(0, size.y / 2, 0),
+          fitRadius: radius,
+        },
+        // Under the floor is only the back of the shadow catcher.
+        maxPolarAngle: Math.PI / 2 - 0.02,
+        arrowKeys: ctx.options.arrowKeys,
+        keyboard: ctx.options.keyboard,
+        wheel: ctx.options.wheel,
       });
-      gl.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      gl.setClearAlpha(0);
-      gl.shadowMap.enabled = true;
-      // PCFSoftShadowMap is gone since r186.
-      gl.shadowMap.type = three.PCFShadowMap;
-      gl.toneMapping = three.ACESFilmicToneMapping;
-      gl.toneMappingExposure = 0.95;
-      gl.domElement.className = "exav-viewer-model-canvas";
-      root.append(gl.domElement);
+      disposers.push(view.destroy);
+      const { gl, scene } = view;
+      scene.add(part);
 
       // An environment rather than lamps: a part is read by how its faces
       // catch the light. Rendered once into a cube map, nothing fetched.
@@ -162,26 +264,9 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">): Renderer<ModelOpti
       floor.receiveShadow = true;
       scene.add(floor);
 
-      const camera = new three.PerspectiveCamera(45, 1, span / 100, span * 100);
-      camera.position.set(span * 0.9, span * 0.8, span * 1.4);
-      const controls = new OrbitControls(camera, gl.domElement);
-      disposers.push(() => controls.dispose());
-      controls.target.set(0, size.y / 2, 0);
-      // Towards what is under the pointer, not the middle of the model.
-      controls.zoomToCursor = true;
-      controls.enableDamping = true;
-      // Under the floor is only the back of the shadow catcher.
-      controls.maxPolarAngle = Math.PI / 2 - 0.02;
-      controls.update();
-
-      const raster = createModelRaster({
-        three,
-        scene,
-        camera,
-        controls,
-        renderer: gl,
-        frame: { zUp, origin: model.meta.origin, offset: [mesh.position.x, mesh.position.y, mesh.position.z] },
-        sphere: { center: [0, size.y / 2, 0], radius: size.length() / 2 },
+      const raster = view.raster({
+        frame: { zUp, origin: model.meta.origin, offset: [part.position.x, part.position.y, part.position.z] },
+        sphere: { center: [0, size.y / 2, 0], radius },
         // The surface the canvas is drawn over (`--exav-viewer-model-bg`).
         ground: () => {
           const style = getComputedStyle(root);
@@ -204,34 +289,12 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">): Renderer<ModelOpti
         tile: ctx.options.rasterTile,
         supersample: ctx.options.rasterSupersample,
       });
-      disposers.push(raster.destroy);
+      view.start();
 
-      const resize = () => {
-        const { clientWidth, clientHeight } = root;
-        if (!clientWidth || !clientHeight) return;
-        gl.setSize(clientWidth, clientHeight, false);
-        camera.aspect = clientWidth / clientHeight;
-        camera.updateProjectionMatrix();
-      };
-      resize();
-      const observer = new ResizeObserver(resize);
-      observer.observe(root);
-      disposers.push(() => observer.disconnect());
-
-      let frame = 0;
-      const draw = () => {
-        frame = requestAnimationFrame(draw);
-        controls.update();
-        raster.sync();
-        gl.render(scene, camera);
-      };
-      draw();
-      disposers.push(() => cancelAnimationFrame(frame));
-
-      ctx.status(triangles > 0 ? { phase: "ready" } : { phase: "empty" });
+      ctx.status(count > 0 || cloud ? { phase: "ready" } : { phase: "empty" });
       return {
-        controllers: { info: writable({ triangles }), warnings: writable(modelWarnings(model.meta, kind)), pictures: raster.pictures, viewport: raster.viewport },
-        resize,
+        controllers: { info, warnings: writable(modelWarnings(model.meta, kind, decoded.failed)), pictures: raster.pictures, viewport: raster.viewport },
+        resize: view.resize,
         destroy: dispose,
       };
     } catch (error) {

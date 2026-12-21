@@ -13,10 +13,9 @@
 //! is bounds-checked and every arithmetic step avoids overflow so hostile or
 //! truncated input can never panic.
 
-use exav_unpack::pe::Headers;
+use exav_pe_emu::pe::resources::Tree;
+use exav_pe_emu::pe::{Pe, Reading, RvaMap, Window, field, slice_window};
 use serde::{Deserialize, Serialize};
-
-use crate::byte_source::ByteSource;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -258,49 +257,36 @@ fn rd_u32(d: &[u8], off: usize) -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 /// A bounded view over a PE's resource directory tree.
-struct Resources<'a> {
+struct Resources<'a, 'w> {
     data: &'a [u8],
     /// File offset of the resource root (the resource-directory base).
     rbase: usize,
-    /// Maps the RVAs of resource contents to file offsets.
-    headers: Headers,
-    /// Directory entries still to be looked at. A node can list thousands of
+    /// The tree, which places the data of the resources, and counts the
+    /// directory entries still to be looked at: a node can list thousands of
     /// entries that point back at itself, which the depth limit alone leaves
     /// as an exponential walk.
-    entries_left: std::cell::Cell<u32>,
+    tree: Tree<'w, 'a>,
 }
 
 /// The directory entries one icon lookup may visit.
-const MAX_RESOURCE_ENTRIES: u32 = 4096;
+const MAX_RESOURCE_ENTRIES: usize = 4096;
 
-impl<'a> Resources<'a> {
-    fn new(data: &'a [u8], rbase: usize, headers: Headers) -> Self {
+impl<'a, 'w> Resources<'a, 'w> {
+    fn new(data: &'a [u8], window: &'w Window<'a>, rbase: usize, map: RvaMap) -> Self {
         Resources {
             data,
             rbase,
-            headers,
-            entries_left: std::cell::Cell::new(MAX_RESOURCE_ENTRIES),
+            tree: Tree::new(window, map, rbase, MAX_RESOURCE_ENTRIES),
         }
-    }
-
-    /// Spend one entry of the budget; false once it is gone.
-    fn spend(&self) -> bool {
-        let left = self.entries_left.get();
-        self.entries_left.set(left.saturating_sub(1));
-        left > 0
     }
 
     /// First ID-named subdirectory under `dir_abs` whose id equals `want`.
     fn find_id_subdir(&self, dir_abs: usize, want: u16) -> Option<usize> {
-        let named = rd_u16(self.data, dir_abs.checked_add(12)?)? as usize;
-        let ids = rd_u16(self.data, dir_abs.checked_add(14)?)? as usize;
-        let total = named.checked_add(ids)?;
-        for i in named..total {
-            let e = dir_abs.checked_add(16)?.checked_add(i.checked_mul(8)?)?;
-            let id_field = rd_u32(self.data, e)?;
-            let off_field = rd_u32(self.data, e.checked_add(4)?)?;
-            if id_field == want as u32 && off_field & 0x8000_0000 != 0 {
-                return self.rbase.checked_add((off_field & 0x7fff_ffff) as usize);
+        let dir = self.tree.directory_at(dir_abs)?;
+        for i in dir.named..dir.count {
+            let entry = self.tree.entry(dir, i)?;
+            if entry.id == u32::from(want) && entry.is_directory() {
+                return self.tree.subdirectory(entry);
             }
         }
         None
@@ -312,17 +298,14 @@ impl<'a> Resources<'a> {
         if depth > 16 {
             return None;
         }
-        let named = rd_u16(self.data, dir_abs.checked_add(12)?)? as usize;
-        let ids = rd_u16(self.data, dir_abs.checked_add(14)?)? as usize;
-        let total = named.checked_add(ids)?;
-        for i in 0..total {
-            if !self.spend() {
+        let dir = self.tree.directory_at(dir_abs)?;
+        for i in 0..dir.count {
+            if !self.tree.spend() {
                 return None;
             }
-            let e = dir_abs.checked_add(16)?.checked_add(i.checked_mul(8)?)?;
-            let off_field = rd_u32(self.data, e.checked_add(4)?)?;
-            if off_field & 0x8000_0000 != 0 {
-                let sub = self.rbase.checked_add((off_field & 0x7fff_ffff) as usize)?;
+            let entry = self.tree.entry(dir, i)?;
+            if entry.is_directory() {
+                let sub = self.tree.subdirectory(entry)?;
                 if let Some(leaf) = self.first_data_leaf(sub, depth + 1) {
                     return Some(leaf);
                 }
@@ -337,26 +320,20 @@ impl<'a> Resources<'a> {
         if depth > 16 {
             return None;
         }
-        let named = rd_u16(self.data, dir_abs.checked_add(12)?)? as usize;
-        let ids = rd_u16(self.data, dir_abs.checked_add(14)?)? as usize;
-        let total = named.checked_add(ids)?;
-        for i in 0..total {
-            if !self.spend() {
+        let dir = self.tree.directory_at(dir_abs)?;
+        for i in 0..dir.count {
+            if !self.tree.spend() {
                 return None;
             }
-            let e = dir_abs.checked_add(16)?.checked_add(i.checked_mul(8)?)?;
-            let off_field = rd_u32(self.data, e.checked_add(4)?)?;
-            if off_field & 0x8000_0000 != 0 {
-                let sub = self.rbase.checked_add((off_field & 0x7fff_ffff) as usize)?;
+            let entry = self.tree.entry(dir, i)?;
+            if entry.is_directory() {
+                let sub = self.tree.subdirectory(entry)?;
                 if let Some(l) = self.first_data_leaf(sub, depth + 1) {
                     return Some(l);
                 }
             } else {
-                let leaf = self.rbase.checked_add(off_field as usize)?;
-                let crva = rd_u32(self.data, leaf)?;
-                let csize = rd_u32(self.data, leaf.checked_add(4)?)? as usize;
-                let coff = self.headers.rva_to_offset(crva)?;
-                return Some((coff, csize));
+                let leaf = self.tree.leaf(entry)?;
+                return Some((leaf.offset, leaf.size as usize));
             }
         }
         None
@@ -432,7 +409,8 @@ pub fn version_info_anchors(data: &[u8]) -> Vec<u64> {
     /// Cap on entries walked, so a crafted resource cannot spin.
     const MAX_ENTRIES: usize = 256;
 
-    let Some((res, rbase)) = resource_view(data) else {
+    let window = |off: usize, len: usize| slice_window(data, off, len);
+    let Some((res, rbase)) = resource_view(data, &window) else {
         return Vec::new();
     };
     let Some(t16) = res.find_id_subdir(rbase, RT_VERSION) else {
@@ -487,23 +465,28 @@ pub fn version_info_anchors(data: &[u8]) -> Vec<u64> {
 
 /// Shared setup for the resource-tree walkers: read the PE headers, map the
 /// resource directory to a file offset, and build the view over it.
-fn resource_view(data: &[u8]) -> Option<(Resources<'_>, usize)> {
-    let headers = Headers::read(&|off, len| ByteSource::window(data, off, len))?;
+fn resource_view<'a, 'w>(
+    data: &'a [u8],
+    window: &'w Window<'a>,
+) -> Option<(Resources<'a, 'w>, usize)> {
+    let pe = Pe::read(window)?;
     // The resource table is the third data directory.
-    let rsrc = *headers.directories.get(2)?;
+    let rsrc = pe.directory_in_header(field::DIRECTORY_RESOURCE)?;
     if rsrc.address == 0 || rsrc.size == 0 {
         return None;
     }
-    let rbase = headers.rva_to_offset(rsrc.address)?;
+    let map = RvaMap::new(&pe, Reading::Loader);
+    let rbase = map.offset(rsrc.address)?;
     if rbase >= data.len() {
         return None;
     }
-    Some((Resources::new(data, rbase, headers), rbase))
+    Some((Resources::new(data, window, rbase, map), rbase))
 }
 
 /// Parse a PE and return the DIB slices of its first icon group.
 fn pe_icon_dibs(data: &[u8]) -> Vec<&[u8]> {
-    resource_view(data).map_or_else(Vec::new, |(resources, _)| resources.collect_dibs())
+    let window = |off: usize, len: usize| slice_window(data, off, len);
+    resource_view(data, &window).map_or_else(Vec::new, |(resources, _)| resources.collect_dibs())
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,7 +1115,7 @@ fn push_hex(s: &mut String, val: u32, nibbles: usize) {
 /// Encode a metric as its 124-nibble lowercase hex blob (inverse of
 /// [`parse_blob`]). Used by tests and diagnostics.
 #[cfg(test)]
-fn metric_to_hex(m: &IconMetric) -> String {
+pub(crate) fn metric_to_hex(m: &IconMetric) -> String {
     let mut s = String::with_capacity(124);
     push_hex(&mut s, m.side, 2);
     for c in &m.color {
@@ -1366,7 +1349,6 @@ mod tests {
         let at = 0x40 + 24 + 96 + 4 * 8;
         bad[at..at + 4].copy_from_slice(&0x200u32.to_le_bytes());
         bad[at + 4..at + 8].copy_from_slice(&2_409_852_894u32.to_le_bytes());
-        assert!(goblin::pe::PE::parse(&bad).is_err(), "the full parse refuses it");
         assert_eq!(pe_icon_metrics(&bad), want);
     }
 
@@ -1386,9 +1368,21 @@ mod tests {
             d.extend_from_slice(&u32::from(i).to_le_bytes());
             d.extend_from_slice(&(0x8000_0000u32 | 24).to_le_bytes());
         }
-        let start = std::time::Instant::now();
-        assert!(Resources::new(&d, 0, Headers::default()).collect_dibs().is_empty());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // The reads of the tree are counted: about one for each entry it may
+        // visit, the budget of entries being spent. An unbounded walk stops at
+        // twice that instead of going on for hours.
+        let reads = std::cell::Cell::new(0usize);
+        let window = |off: usize, len: usize| {
+            reads.set(reads.get() + 1);
+            assert!(
+                reads.get() <= 2 * MAX_RESOURCE_ENTRIES,
+                "more reads than the entries allow"
+            );
+            slice_window(&d, off, len)
+        };
+        let map = RvaMap::new(&Pe::parse(include_bytes!("../tests/fixtures/pe/icon32.exe")).unwrap(), Reading::Loader);
+        assert!(Resources::new(&d, &window, 0, map).collect_dibs().is_empty());
+        assert!(reads.get() > MAX_RESOURCE_ENTRIES, "the walk was cut by the budget");
     }
 
     fn put_u16(v: &mut Vec<u8>, x: u16) {

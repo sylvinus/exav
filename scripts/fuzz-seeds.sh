@@ -33,7 +33,7 @@ SKIP="crates/exav-unpack/tests/fixtures/rar/ppmd_lzss_conversion.rar"
 
 cd "$ROOT"
 rm -rf "$OUT"
-mkdir -p "$OUT"/{containers,pe,drawing,imagehash,raw_preview,cad_dxf,cad_dwg,ifc,mesh,markdown,visible_text,full_pipeline,seekable,volumes,vdisk,fsimage,installers,rar_walk,lzo,yara,pcre,cvd,database,authenticode,sheets_xls,sheets_ods,sheets_numbers,sheets_text,slides_ppt,slides_odp,slides_odg,slides_vsdx,slides_keynote,docs_doc,docs_odt,docs_rtf,docs_wml,docs_html,docs_pages}
+mkdir -p "$OUT"/{containers,pe,drawing,imagehash,pdf_readers,qr_drawn,raw_preview,cad_dxf,cad_dwg,ifc,mesh,markdown,visible_text,full_pipeline,seekable,volumes,vdisk,fsimage,installers,rar_walk,lzo,yara,pcre,cvd,database,authenticode,sheets_xls,sheets_ods,sheets_numbers,sheets_text,sheets_csv,slides_ppt,slides_odp,slides_odg,slides_vsdx,slides_keynote,docs_doc,docs_odt,docs_rtf,docs_wml,docs_html,docs_pages}
 
 # Tracked files, and new ones not yet committed (but not ignored ones).
 files() { git ls-files -co --exclude-standard -- "$@"; }
@@ -112,6 +112,21 @@ while IFS= read -r f; do
 done < <(
   files 'crates/exav-imagehash/tests/fixtures/img/**' 'fuzz/seeds/imagehash/**' \
     'crates/exav-render/tests/fixtures/images/**' 'crates/exav-viewer/e2e/fixtures/pdf-images/**'
+)
+
+# pdf_readers: every PDF of the repository, the viewer's included.
+while IFS= read -r f; do add "$f" "$OUT/pdf_readers"; done < <(
+  files 'crates/exav-unpack/test_data/pdf/*.pdf' 'crates/exav-unpack/tests/fixtures/pdf/*.pdf' \
+    'crates/exav-core/tests/testdata/*.pdf' 'crates/exav-viewer/demo/examples/files/pdf/*.pdf' \
+    'crates/exav-viewer/e2e/fixtures/pdf-images/*.pdf'
+)
+
+# qr_drawn: those PDFs but the image streams, and the pages exav-render's
+# `qr` tests draw (fuzz/seeds/qr_drawn, written by `write_the_fuzz_seeds`).
+while IFS= read -r f; do add "$f" "$OUT/qr_drawn"; done < <(
+  files 'crates/exav-unpack/test_data/pdf/*.pdf' 'crates/exav-unpack/tests/fixtures/pdf/*.pdf' \
+    'crates/exav-core/tests/testdata/*.pdf' 'crates/exav-viewer/demo/examples/files/pdf/*.pdf' \
+    'fuzz/seeds/qr_drawn/*.pdf'
 )
 
 # raw_preview: exav-render's synthetic camera RAW files (written by their
@@ -398,6 +413,8 @@ d = "crates/exav-render/tests/fixtures/office/sheets/"
 for pick, name in ((0, "sample-2003.xml"), (1, "sample.html"), (2, "sample.slk")):
     open(f"{sys.argv[1]}/{name}", "wb").write(bytes([pick]) + open(d + name, "rb").read())
 PY
+# sheets_csv: the hand-written files, and the demo's CSV and TSV.
+for f in fuzz/seeds/sheets_csv/* crates/exav-viewer/demo/examples/files/text/*.csv crates/exav-viewer/demo/examples/files/text/*.tsv; do add "$f" "$OUT/sheets_csv"; done
 
 # The slides targets: the `slides` fixtures. slides_ppt gets the PPT's
 # `PowerPoint Document` stream, which the target stores in a compound file
@@ -480,6 +497,6 @@ python3 scripts/fuzz-seeds-synth.py "$OUT"
 for t in analyze unpack filetype; do ln -sfn containers "$OUT/$t"; done
 ln -sfn pe "$OUT/pe_emulator"
 
-for d in containers pe drawing imagehash raw_preview cad_dxf cad_dwg ifc mesh markdown visible_text full_pipeline seekable volumes yara pcre cvd database authenticode sheets_xls sheets_ods sheets_numbers sheets_text slides_ppt slides_odp slides_odg slides_vsdx slides_keynote docs_doc docs_odt docs_rtf docs_wml docs_html docs_pages; do
+for d in containers pe drawing imagehash pdf_readers qr_drawn raw_preview cad_dxf cad_dwg ifc mesh markdown visible_text full_pipeline seekable volumes yara pcre cvd database authenticode sheets_xls sheets_ods sheets_numbers sheets_text sheets_csv slides_ppt slides_odp slides_odg slides_vsdx slides_keynote docs_doc docs_odt docs_rtf docs_wml docs_html docs_pages; do
   echo "$d: $(find "$OUT/$d" -type f | wc -l) seeds"
 done

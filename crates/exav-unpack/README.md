@@ -20,7 +20,8 @@ filesystems of disks and partitions (NTFS, FAT, exFAT, ext2/3/4, HFS+, APFS,
 SquashFS, cramfs, romfs, EROFS), Inno Setup installers (read as the zlib-licensed
 innoextract reads them) and InstallShield cabinets (a port of the MIT
 `unshield` C library), both attributed in `NOTICE`, AppleSingle and AppleDouble,
-UPX and other PE packers, and more. The full list is at
+the pictures stored in JPEG, TIFF and camera RAW files (thumbnails, previews,
+pages), UPX and other PE packers, and more. The full list is at
 [exav.org](https://exav.org/unpack/formats/).
 
 A virtual disk, or a raw disk image, larger than the buffer limit is not held:

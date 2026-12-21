@@ -11,6 +11,6 @@ export { ViewerBody, type ViewerBodyHandle, type ViewerBodyProps } from "./Viewe
 export { ViewerDialog, type ViewerDialogItem, type ViewerDialogProps } from "./ViewerDialog.js";
 export { useFullscreen, usePanel, useSession, useStore, type PanelInfo } from "./hooks.js";
 export { reactOverlay } from "./overlay.js";
-export { builtinLanguage, builtinTranslate, MESSAGES, type MessageKey, type Translate } from "./messages.js";
+export { builtinLanguage, builtinTranslate, errorKey, MESSAGES, type MessageKey, type Translate } from "./messages.js";
 export { formatBytes, type ViewerComponents, type ShellProps, type StatusOverlayProps, type PlaceholderProps, type OutlineRailProps, type DrawingRailProps, type SlidePagerProps, type SheetTabsProps, type ArchiveListProps, type ArchiveBackProps, type WarningsProps, type ZoomControlsProps, type DragToggleProps, type FullscreenToggleProps, type PanelToggleProps } from "./parts.js";
 export { TOKENS } from "../core/theme.js";

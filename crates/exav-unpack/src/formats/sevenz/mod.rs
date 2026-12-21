@@ -17,6 +17,28 @@ mod header;
 mod parse;
 
 pub(crate) use entry::walk;
+pub(crate) use header::archive_len;
+
+/// A 7z archive of `n` empty files, whose encoded header decodes to some 50
+/// bytes a file and packs to under one. For the tests of what a header costs.
+#[cfg(test)]
+pub(crate) fn archive_of_empty_files(n: usize) -> Vec<u8> {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+    use std::io::Cursor;
+    let mut sink = Cursor::new(Vec::new());
+    {
+        let mut w = ArchiveWriter::new(&mut sink).unwrap();
+        for i in 0..n {
+            w.push_archive_entry(
+                ArchiveEntry::new_file(&format!("directory/file_{i:06}.txt")),
+                None::<Cursor<Vec<u8>>>,
+            )
+            .unwrap();
+        }
+        w.finish().unwrap();
+    }
+    sink.into_inner()
+}
 
 #[cfg(test)]
 mod tests {
@@ -171,6 +193,33 @@ mod tests {
         );
     }
 
+    /// A scan limit reached while the encrypted header is decoded with a
+    /// password ends the walk as that limit, not as a header no password opens.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn the_scan_limit_reached_in_an_encrypted_header_is_the_limit() {
+        let data = fixture("eicar_mhe.7z");
+        let limits = |max: u64| Limits {
+            max_scanned_bytes: max,
+            scanned_bytes_flag: "--flag",
+            ..Limits::default()
+        };
+        let walk = |max: u64| {
+            let mut budget =
+                Budget::with_passwords(limits(max), vec!["wrong".into(), "secret".into()]);
+            crate::walk::<()>(
+                Format::SevenZip,
+                &data.as_slice(),
+                &mut budget,
+                &mut |_, _, _| None,
+            )
+        };
+        assert!(walk(u64::MAX).is_ok());
+        let hit = walk(4).expect_err("the header decodes to more than 4 bytes");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+    }
+
     /// The same `-mhe` archive with no password is reported encrypted, never a
     /// silent clean.
     #[test]
@@ -249,15 +298,18 @@ mod tests {
     /// for every password up to the right one, with the block decrypted each
     /// time: 7 seconds for these 150 members, and it grows with their number
     /// and with the cycles power the archive asks for. Done once per block, it
-    /// is a fraction of a second.
+    /// is a fraction of a second: the rounds derived are those of one key for
+    /// each password tried.
     #[cfg(feature = "decrypt")]
     #[test]
-    #[cfg_attr(target_family = "wasm", ignore = "timing")]
     fn the_members_of_an_encrypted_solid_block_are_decrypted_once() {
         let data = fixture("aes_solid_many.7z");
-        let t = std::time::Instant::now();
-        let files = extract_entries_pw(&data, &["a", "b", "c", "d", "pw"]);
-        assert!(t.elapsed().as_secs() < 3, "took {:?}", t.elapsed());
+        let words = ["a", "b", "c", "d", "pw"].map(String::from).to_vec();
+        let mut budget = Budget::with_passwords(Limits::default(), words);
+        let entries = extract(Format::SevenZip, &data, &mut budget).expect("extract");
+        assert_eq!(budget.kdf.spent(), (5 << 19) / 16);
+        let files: HashMap<String, Vec<u8>> =
+            entries.into_iter().map(|e| (e.name, e.data)).collect();
         assert_eq!(files.len(), 150);
         for (name, body) in &files {
             let n = name.trim_start_matches('m').trim_end_matches(".txt");
@@ -287,7 +339,8 @@ mod tests {
                 .iter()
                 .all(|e| e.encrypted && e.unsupported.is_some())
         );
-        assert_eq!(budget.kdf.sevenz_spent(), 5 << 19);
+        // Five keys of 2^19 rounds, a sixteenth of a round a unit.
+        assert_eq!(budget.kdf.spent(), (5 << 19) / 16);
     }
 
     /// Without a password an AES archive is still reported encrypted/unsupported.
@@ -345,6 +398,54 @@ mod tests {
             hit.reason.contains("member 'a': 7z: PPMD model memory"),
             "{hit}"
         );
+    }
+
+    /// A folder whose PPMd input is over the object limit is left out as a
+    /// limit, the folder after it is read, and the walk ends with the limit.
+    #[test]
+    fn a_ppmd_input_over_the_object_limit_is_a_limit_and_the_next_folder_is_read() {
+        use sevenz_rust2::encoder_options::PpmdOptions;
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+        use std::io::Cursor;
+        let mut sink = Cursor::new(Vec::new());
+        {
+            let mut w = ArchiveWriter::new(&mut sink).unwrap();
+            w.set_content_methods(vec![PpmdOptions::from_order_memory_size(6, 1 << 16).into()]);
+            let mut x = 1u32;
+            let noise: Vec<u8> = (0..100_000)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (x >> 24) as u8
+                })
+                .collect();
+            w.push_archive_entry(ArchiveEntry::new_file("a"), Some(Cursor::new(noise)))
+                .unwrap();
+            w.set_content_methods(vec![EncoderMethod::COPY.into()]);
+            let copy = b"stored after it".to_vec();
+            w.push_archive_entry(ArchiveEntry::new_file("b"), Some(Cursor::new(copy)))
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let blob = sink.into_inner();
+        let mut budget = Budget::new(Limits {
+            max_buffer_bytes: 70_000,
+            ..Limits::default()
+        });
+        let mut seen = Vec::new();
+        let end = crate::walk::<()>(
+            Format::SevenZip,
+            &blob.as_slice(),
+            &mut budget,
+            &mut |meta, content, b| {
+                let data = content.map(|c| c.into_bytes(meta, b).unwrap().0);
+                seen.push((meta.name.clone(), data));
+                None
+            },
+        );
+        assert_eq!(seen, [("b".to_string(), Some(b"stored after it".to_vec()))]);
+        let hit = end.unwrap_err();
+        assert!(!hit.is_corrupt(), "{hit}");
+        assert!(hit.reason.contains("PPMd input"), "{hit}");
     }
 
     /// Fuzz regressions: crafted 7z headers with absurd stream/file counts must

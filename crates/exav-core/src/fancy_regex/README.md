@@ -87,6 +87,19 @@ the engine.
     (only the `.syntax(...)` call, not the alternation delegate)
   - c3a603c33386b762b473ed7e2dda73ee87ff2850 Pass unicode/bytes-mode syntax config to hard variable lookbehind reverse DFA
     (the same change, for code this copy does not have)
+- A repeated group whose content is repeated is not folded into one iteration
+  when a backreference or a conditional reads it (`optimize.rs`,
+  `optimize_nested_repeats`), PRs
+  [#340](https://github.com/fancy-regex/fancy-regex/pull/340) (0.21.0) and
+  [#346](https://github.com/fancy-regex/fancy-regex/pull/346) (main, not
+  released): `^(?:(\d+)+,)\1$` did not match `12,2`, and `((?(1)a|b)+)+`
+  matched only `b` in `baab`. Both see which iteration the group captured in
+  last, or whether it matched in an earlier one. The pass numbers the groups as
+  it walks and passes the set of groups a backreference or a `(?(N)...)`
+  condition names (PR #346 collects the conditions in the optimizer; its
+  follow-up #347 moves that to the parser). Pinned by
+  `a_group_read_by_a_backreference_or_a_conditional_is_not_folded` in
+  `engine/pcre.rs`.
 
 Not ported: PR #331 (a variable lookbehind with a leading assertion misses
 start positions) and PR #286, the hard variable lookbehind it builds on. A

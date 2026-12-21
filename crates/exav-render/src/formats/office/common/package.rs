@@ -1,113 +1,75 @@
 //! ZIP packages (OpenDocument, OOXML, iWork) read and written within limits.
 
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Why a package part was not read or written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    /// Not a ZIP archive.
-    NotZip(String),
-    /// A member is encrypted.
-    Encrypted,
-    /// A member inflates past the bound, or the output grew past its limit.
-    TooLarge,
-    /// The archive could not be written.
-    Write(String),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::NotZip(e) => write!(f, "not a ZIP package: {e}"),
-            Error::Encrypted => f.write_str("encrypted package member"),
-            Error::TooLarge => f.write_str("package part too large"),
-            Error::Write(e) => write!(f, "writing the package: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
+use super::error::{Error, Result};
+use super::limits::Budget;
+use exav_unpack::package::{NotZip, Package, PartError};
+use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 
 /// What a package is read from: its bytes, or a reader that fetches the
 /// parts asked for.
-pub trait Source: Read + Seek {}
-impl<T: Read + Seek> Source for T {}
+pub use exav_unpack::package::ReadSeek as Source;
 
-/// Opens `reader` as a ZIP archive. The directory is first taken where the
-/// end record says, which reads only the end of the file; the crate's own
-/// search for it, which also finds an archive that something precedes,
-/// reads the whole file from its start, and comes second.
-pub(crate) fn open_zip<R: Read + Seek>(
-    mut reader: R,
-) -> zip::result::ZipResult<zip::ZipArchive<R>> {
-    let config = || zip::read::Config {
-        archive_offset: zip::read::ArchiveOffset::Known(0),
-    };
-    if zip::ZipArchive::with_config(config(), &mut reader).is_ok() {
-        return zip::ZipArchive::with_config(config(), reader);
-    }
-    zip::ZipArchive::new(reader)
-}
+/// Members' names are listed up to this many.
+pub(crate) const MAX_NAMES: usize = 1 << 16;
 
-pub struct Zip<'a> {
-    z: zip::ZipArchive<Box<dyn Source + 'a>>,
+/// A ZIP package read by exav-unpack's package reader.
+pub struct Zip<'a>(Package<'a>);
+
+fn not_zip(e: NotZip) -> Error {
+    Error::NotFormat(format!("not a ZIP package: {e}"))
 }
 
 impl<'a> Zip<'a> {
-    pub fn open(bytes: &'a [u8]) -> Result<Zip<'a>, Error> {
-        Zip::from_source(Box::new(Cursor::new(bytes)))
+    pub fn open(bytes: &'a [u8]) -> Result<Zip<'a>> {
+        Package::from_bytes(bytes).map(Zip).map_err(not_zip)
     }
 
-    pub fn from_source(source: Box<dyn Source + 'a>) -> Result<Zip<'a>, Error> {
-        let z = open_zip(source).map_err(|e| Error::NotZip(e.to_string()))?;
-        Ok(Zip { z })
+    pub fn from_source(source: Box<dyn Source + 'a>) -> Result<Zip<'a>> {
+        Package::from_reader(source).map(Zip).map_err(not_zip)
     }
 
     /// Member names, at most 65536 of them.
     pub fn names(&self) -> Vec<String> {
-        self.z
-            .file_names()
-            .take(1 << 16)
-            .filter_map(|s| s.ok().map(|s| s.to_string()))
-            .collect()
+        self.0.names(MAX_NAMES)
     }
 
     /// The member's size when inflated, as its directory entry says.
-    pub fn size(&mut self, name: &str) -> Option<u64> {
-        self.z.by_name(name).ok().map(|f| f.size())
+    pub fn size(&self, name: &str) -> Option<u64> {
+        self.0.size(name)
     }
 
     /// A member, `None` when absent or unreadable; past `max` bytes, an
-    /// error.
-    pub fn read(&mut self, name: &str, max: u64) -> Result<Option<Vec<u8>>, Error> {
-        let f = match self.z.by_name(name) {
-            Ok(f) => f,
-            Err(zip::result::ZipError::UnsupportedArchive(m))
-                if m == zip::result::ZipError::PASSWORD_REQUIRED =>
-            {
-                return Err(Error::Encrypted);
-            }
-            Err(_) => return Ok(None),
-        };
-        let mut v = Vec::new();
-        if f.take(max + 1).read_to_end(&mut v).is_err() {
-            return Ok(None);
+    /// error. The caller charges the bytes.
+    pub fn read(&mut self, name: &str, max: u64) -> Result<Option<Vec<u8>>> {
+        self.0.read(name, max).map_err(|e| match e {
+            PartError::Encrypted => Error::Encrypted,
+            PartError::TooLarge => Error::TooLarge("a package part"),
+        })
+    }
+
+    /// As [`Zip::read`], the bytes charged to the budget.
+    pub(crate) fn get(
+        &mut self,
+        name: &str,
+        max: u64,
+        budget: &mut Budget,
+    ) -> Result<Option<Vec<u8>>> {
+        let part = self.read(name, max)?;
+        if let Some(v) = &part {
+            budget.alloc(v.len() as u64)?;
         }
-        if v.len() as u64 > max {
-            return Err(Error::TooLarge);
-        }
-        Ok(Some(v))
+        Ok(part)
     }
 }
 
 /// A ZIP archive written to memory, refused past `limit` bytes.
 pub struct PackageWriter {
-    // Declared first: dropped first, so that the limit is lifted before the
-    // writer below is finalized by its own drop.
-    _lift: Lift,
-    z: Option<zip::ZipWriter<Out>>,
+    lift: Lift,
+    z: Option<ZipWriter<Out>>,
 }
 
 /// The output of a ZIP writer, refused past a limit.
@@ -116,11 +78,7 @@ pub(crate) struct Out {
     limit: Arc<AtomicU64>,
 }
 
-/// Lifts its [`Out`]'s limit when dropped. A ZIP writer dropped without being
-/// finished is finalized by the `zip` crate, which says on stderr when it
-/// cannot: and a writer that was refused (past its limit) is the usual one. Its
-/// archive is wanted by no one, so it is let finish its last small write
-/// quietly.
+/// Lifts its [`Out`]'s limit.
 pub(crate) struct Lift(Arc<AtomicU64>);
 
 impl Lift {
@@ -129,12 +87,6 @@ impl Lift {
     /// the limit was about.
     pub(crate) fn lift(&self) {
         self.0.store(u64::MAX, Ordering::Relaxed);
-    }
-}
-
-impl Drop for Lift {
-    fn drop(&mut self) {
-        self.lift();
     }
 }
 
@@ -177,9 +129,9 @@ impl Seek for Out {
 fn werr(e: impl std::fmt::Display) -> Error {
     let s = e.to_string();
     if s.contains("too large") {
-        Error::TooLarge
+        Error::TooLarge("a package part")
     } else {
-        Error::Write(s)
+        Error::Malformed(format!("writing the package: {s}"))
     }
 }
 
@@ -187,35 +139,38 @@ impl PackageWriter {
     pub fn new(limit: u64) -> PackageWriter {
         let (out, lift) = Out::new(0, limit);
         PackageWriter {
-            _lift: lift,
-            z: Some(zip::ZipWriter::new(out)),
+            lift,
+            z: Some(ZipWriter::new(out)),
         }
     }
 
     /// Adds a member, deflated or stored.
-    pub fn put(&mut self, name: &str, data: &[u8], compress: bool) -> Result<(), Error> {
+    pub fn put(&mut self, name: &str, data: &[u8], compress: bool) -> Result<()> {
         let method = if compress {
-            zip::CompressionMethod::Deflated
+            Method::Deflated
         } else {
-            zip::CompressionMethod::Stored
+            Method::Stored
         };
-        let opt = zip::write::SimpleFileOptions::default()
-            .compression_method(method)
-            .compression_level(compress.then_some(6))
-            .last_modified_time(zip::DateTime::default());
+        let opt = FileOptions::default()
+            .method(method)
+            .level(compress.then_some(6));
         let Some(z) = self.z.as_mut() else {
-            return Err(Error::Write("the package is finished".to_string()));
+            return Err(Error::Malformed(
+                "writing the package: the package is finished".to_string(),
+            ));
         };
         z.start_file(name, opt).map_err(werr)?;
         z.write_all(data).map_err(werr)
     }
 
     /// The archive's bytes.
-    pub fn finish(mut self) -> Result<Vec<u8>, Error> {
+    pub fn finish(mut self) -> Result<Vec<u8>> {
         let Some(z) = self.z.take() else {
-            return Err(Error::Write("the package is finished".to_string()));
+            return Err(Error::Malformed(
+                "writing the package: the package is finished".to_string(),
+            ));
         };
-        self._lift.lift();
+        self.lift.lift();
         let out = z.finish().map_err(werr)?;
         Ok(out.into_inner())
     }
@@ -235,8 +190,11 @@ mod tests {
         assert_eq!(z.names().len(), 2);
         assert_eq!(z.read("a.txt", 100).unwrap().unwrap(), b"hello");
         assert_eq!(z.read("missing", 100).unwrap(), None);
-        assert_eq!(z.read("b/c.bin", 100), Err(Error::TooLarge));
-        assert!(matches!(Zip::open(b"nope"), Err(Error::NotZip(_))));
+        assert_eq!(
+            z.read("b/c.bin", 100),
+            Err(Error::TooLarge("a package part"))
+        );
+        assert!(matches!(Zip::open(b"nope"), Err(Error::NotFormat(_))));
         // Bit 0 of the general purpose flags marks a member as encrypted.
         let mut e = bytes.clone();
         for i in 0..e.len().saturating_sub(10) {
@@ -249,6 +207,62 @@ mod tests {
         let mut z = Zip::open(&e).unwrap();
         assert_eq!(z.read("a.txt", 100), Err(Error::Encrypted));
         let mut small = PackageWriter::new(100);
-        assert_eq!(small.put("x", &[1u8; 5000], false), Err(Error::TooLarge));
+        assert_eq!(
+            small.put("x", &[1u8; 5000], false),
+            Err(Error::TooLarge("a package part"))
+        );
+    }
+
+    /// A member marked encrypted is an encrypted document, not a missing
+    /// part, whichever way it is read.
+    #[test]
+    fn an_encrypted_member_read_for_the_budget_is_said_to_be_encrypted() {
+        let mut w = PackageWriter::new(1 << 20);
+        w.put("content.xml", b"<x/>", true).unwrap();
+        let mut bytes = w.finish().unwrap();
+        let mut budget = Budget::new(Default::default());
+        assert_eq!(
+            Zip::open(&bytes)
+                .unwrap()
+                .get("content.xml", 100, &mut budget)
+                .unwrap()
+                .unwrap(),
+            b"<x/>"
+        );
+        assert_eq!(budget.used(), 4);
+        for i in 0..bytes.len().saturating_sub(10) {
+            if bytes[i..].starts_with(b"PK\x03\x04") {
+                bytes[i + 6] |= 1;
+            } else if bytes[i..].starts_with(b"PK\x01\x02") {
+                bytes[i + 8] |= 1;
+            }
+        }
+        assert_eq!(
+            Zip::open(&bytes)
+                .unwrap()
+                .get("content.xml", 100, &mut budget),
+            Err(Error::Encrypted)
+        );
+    }
+
+    /// A part is held in what it takes and a quarter more at most, where
+    /// `read_to_end` doubles its buffer to as much again.
+    #[test]
+    fn a_part_is_held_in_little_more_than_its_length() {
+        let mut w = PackageWriter::new(4 << 20);
+        let part = vec![7u8; (1 << 20) + 1];
+        w.put("p.bin", &part, true).unwrap();
+        let bytes = w.finish().unwrap();
+        let v = Zip::open(&bytes)
+            .unwrap()
+            .read("p.bin", 2 << 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.len(), part.len());
+        assert!(
+            v.capacity() <= part.len() + part.len() / 4,
+            "{}",
+            v.capacity()
+        );
     }
 }

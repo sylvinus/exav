@@ -602,16 +602,76 @@ fn a_real_volume_set_joins_into_its_archive() {
     }
 }
 
+/// The real sets with their last volume not given, or cut inside `noise.bin`:
+/// the member before is whole, and `noise.bin` is what the volumes hold of it.
+/// Not given, it is reported as continuing; cut, it is decoded as far as it
+/// goes, as the member of an archive cut there is.
+#[test]
+fn a_real_volume_set_cut_at_its_end_gives_what_the_volumes_hold() {
+    for parts in [
+        ["set5.part1.rar", "set5.part2.rar", "set5.part3.rar"],
+        ["set4.rar", "set4.r00", "set4.r01"],
+    ] {
+        let vols: Vec<Vec<u8>> = parts
+            .iter()
+            .map(|p| fixture(&format!("../rar_volumes/{p}")))
+            .collect();
+        let join = |last: Option<&[u8]>| {
+            let mut refs: Vec<&[u8]> = vec![&vols[0], &vols[1]];
+            refs.extend(last);
+            let joined = exav_unpack::join_rar_volumes(&refs)
+                .unwrap_or_else(|e| panic!("{}: {e}", parts[0]));
+            members(&joined)
+        };
+        let text = |m: &[Entry]| {
+            m.iter()
+                .find(|x| x.name == "text.txt")
+                .map(|x| (sha256_hex(&x.data), x.unsupported))
+        };
+        // Not given.
+        let got = join(None);
+        assert_eq!(text(&got), Some((TEXT.to_string(), None)), "{}", parts[0]);
+        assert!(
+            got.iter().any(|x| x.name == "noise.bin"
+                && x.unsupported
+                    .is_some_and(|w| w.contains("continues in another volume"))),
+            "{}: {:?}",
+            parts[0],
+            got.iter()
+                .map(|x| (&x.name, x.unsupported))
+                .collect::<Vec<_>>()
+        );
+        // Cut inside the data of `noise.bin`.
+        let cut = &vols[2][..vols[2].len() / 2];
+        let got = join(Some(cut));
+        assert_eq!(text(&got), Some((TEXT.to_string(), None)), "{}", parts[0]);
+        let n = got.iter().find(|x| x.name == "noise.bin").unwrap();
+        assert!(
+            n.unsupported.is_none() && !n.data.is_empty() && n.data.len() < 20000,
+            "{}: {} bytes, {:?}",
+            parts[0],
+            n.data.len(),
+            n.unsupported
+        );
+    }
+}
+
 /// A RAR4 volume of an archive header and an end block that records `number`
 /// as its volume number.
 #[cfg(feature = "rar")]
 fn rar4_volume_numbered(number: u16) -> Vec<u8> {
+    // A block opens with the CRC-16 of the rest of its header.
+    let block = |head: &[u8]| {
+        let crc = (crc32(head) & 0xFFFF) as u16;
+        [crc.to_le_bytes().to_vec(), head.to_vec()].concat()
+    };
     let mut v = b"Rar!\x1a\x07\x00".to_vec();
-    // Archive header: CRC, type 0x73, flags, size 13, and its reserved bytes.
-    v.extend_from_slice(&[0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]);
+    // Archive header: type 0x73, flags, size 13, and its reserved bytes.
+    v.extend(block(&[0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]));
     // End block: type 0x7B, flags EARC_VOLNUMBER, size 9, the number.
-    v.extend_from_slice(&[0, 0, 0x7B, 0x08, 0x00, 9, 0]);
-    v.extend_from_slice(&number.to_le_bytes());
+    let mut end = vec![0x7B, 0x08, 0x00, 9, 0];
+    end.extend_from_slice(&number.to_le_bytes());
+    v.extend(block(&end));
     v
 }
 

@@ -1,7 +1,8 @@
 //! Where a node's content came from, what it is, and how it ends.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{Chain, Read};
+use std::rc::Rc;
 
 use crate::{ByteSource, Format};
 
@@ -49,6 +50,8 @@ pub enum EncodedKind {
     Base64Run,
     /// A `data:` asset of a markup document.
     MarkupAsset,
+    /// A script made by Microsoft's Script Encoder (`#@~^ ... ^#~@`).
+    ScriptBlob,
 }
 
 /// How a node came to be.
@@ -75,6 +78,63 @@ pub enum Origin {
 pub struct StreamCell<'a> {
     head: &'a [u8],
     rest: Cell<Option<&'a mut dyn Read>>,
+    seen: Rc<RefCell<Seen>>,
+    /// Whether what the stream is is told by its end, when it has been read.
+    by_end: bool,
+}
+
+/// What was read of the rest of a stream.
+#[derive(Default)]
+struct Seen {
+    /// The last bytes read, at most `keep`.
+    tail: Vec<u8>,
+    keep: usize,
+    /// Bytes read.
+    read: u64,
+    /// The stream was read to its end.
+    eof: bool,
+    failed: bool,
+}
+
+impl Seen {
+    fn record(&mut self, bytes: &[u8]) {
+        self.read += bytes.len() as u64;
+        if self.keep == 0 {
+            return;
+        }
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > self.keep.saturating_mul(2) {
+            let cut = self.tail.len() - self.keep;
+            self.tail.drain(..cut);
+        }
+    }
+}
+
+/// The rest of a stream read to its end, as the reader that took it left it.
+pub struct StreamEnd {
+    /// The last bytes of the rest.
+    pub tail: Vec<u8>,
+    /// How many bytes the rest had.
+    pub rest_len: u64,
+}
+
+/// The rest of a stream, noting what goes by.
+pub struct Recording<'a> {
+    inner: &'a mut dyn Read,
+    seen: Rc<RefCell<Seen>>,
+}
+
+impl Read for Recording<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.inner.read(buf);
+        let mut seen = self.seen.borrow_mut();
+        match &got {
+            Ok(0) if !buf.is_empty() => seen.eof = true,
+            Ok(n) => seen.record(&buf[..*n]),
+            Err(_) => seen.failed = true,
+        }
+        got
+    }
 }
 
 impl<'a> StreamCell<'a> {
@@ -83,7 +143,22 @@ impl<'a> StreamCell<'a> {
         StreamCell {
             head,
             rest: Cell::new(Some(rest)),
+            seen: Rc::default(),
+            by_end: false,
         }
+    }
+
+    /// The stream, of which the last `keep` bytes are kept as it is read, for
+    /// what it is to be told by its end ([`Self::ended`]).
+    pub fn told_by_its_end(mut self, keep: usize) -> Self {
+        self.seen.borrow_mut().keep = keep;
+        self.by_end = true;
+        self
+    }
+
+    /// Whether what the stream is is told by its end, once it has been read.
+    pub fn is_told_by_its_end(&self) -> bool {
+        self.by_end
     }
 
     /// The bytes already read from the stream, a look at its start.
@@ -92,8 +167,30 @@ impl<'a> StreamCell<'a> {
     }
 
     /// The stream from its start, the first time it is asked for.
-    pub fn take(&self) -> Option<Chain<&'a [u8], &'a mut dyn Read>> {
-        self.rest.take().map(|rest| self.head.chain(rest))
+    pub fn take(&self) -> Option<Chain<&'a [u8], Recording<'a>>> {
+        self.rest.take().map(|rest| {
+            self.head.chain(Recording {
+                inner: rest,
+                seen: self.seen.clone(),
+            })
+        })
+    }
+
+    /// The end of the stream, when it was taken and read to its end without
+    /// an error.
+    pub fn ended(&self) -> Option<StreamEnd> {
+        let mut seen = self.seen.borrow_mut();
+        if !seen.eof || seen.failed {
+            return None;
+        }
+        let keep = seen.keep;
+        let skip = seen.tail.len().saturating_sub(keep);
+        let mut tail = std::mem::take(&mut seen.tail);
+        tail.drain(..skip);
+        Some(StreamEnd {
+            tail,
+            rest_len: seen.read,
+        })
     }
 }
 

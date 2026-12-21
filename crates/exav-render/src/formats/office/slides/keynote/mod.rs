@@ -185,12 +185,10 @@ fn unzip_xml(name: &str, data: Vec<u8>, budget: &mut Budget) -> Result<Vec<u8>> 
     if !(name.ends_with(".gz") || data.starts_with(&[0x1F, 0x8B])) {
         return Ok(data);
     }
-    use std::io::Read;
     let max = budget.limits.max_part;
     let mut out = vec![];
-    let n = flate2::read::MultiGzDecoder::new(&data[..])
-        .take(max + 1)
-        .read_to_end(&mut out)
+    let mut z = flate2::read::MultiGzDecoder::new(&data[..]);
+    let n = exav_unpack::source::read_capped(&mut z, &mut out, max + 1)
         .map_err(|e| Error::Malformed(format!("gzip: {e}")))?;
     if n as u64 > max {
         return Err(Error::TooLarge("a package part"));
@@ -612,6 +610,7 @@ impl<'a> Reader<'a> {
             shapes: out,
             hidden: skipped,
             show_master_shapes: true,
+            notes: Vec::new(),
         })
     }
 }
@@ -656,9 +655,10 @@ mod tests {
         let s = Store::of(&[(9, ty::GROUP, group)]);
         let mut r = reader(&s);
         let mut budget = Budget::new(Limits::default());
-        let t = std::time::Instant::now();
+        shapes::DRAWABLES_READ.with(|c| c.set(0));
         let shape = shapes::drawable(&mut r, 9, 1, &mut budget, 0).unwrap();
-        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+        // The group, and each of the 64 references to it, once.
+        assert_eq!(shapes::DRAWABLES_READ.with(|c| c.get()), 65);
         assert!(shape.is_none());
     }
 
@@ -682,9 +682,10 @@ mod tests {
         let info = W::default().msg(1, W::default()).reference(2, 5);
         let mut r = reader(&s);
         let mut budget = Budget::new(Limits::default());
-        let t = std::time::Instant::now();
+        table::CELLS_MERGED.with(|c| c.set(0));
         let shape = table::table(&mut r, Msg(&info.0), 1, &mut budget).unwrap();
-        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+        // The first of the 16,384 merges takes every cell; the others take none.
+        assert_eq!(table::CELLS_MERGED.with(|c| c.get()), 256 * 256);
         let ShapeKind::Table(t) = shape.unwrap().kind else {
             panic!("not a table");
         };
@@ -705,9 +706,13 @@ mod tests {
         let s = Store::of(&[(9, ty::CHARACTER_STYLE, W::default())]);
         let mut r = reader(&s);
         let mut budget = Budget::new(Limits::default());
-        let t = std::time::Instant::now();
+        text::ENTRIES_LOOKED_AT.with(|c| c.set(0));
         let body = text::body(&mut r, Msg(&storage.0), None, 1, &mut budget).unwrap();
-        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+        // Each entry of the tables is looked at once as the characters go by,
+        // and one more for the end of each lookup: a few looks a character.
+        let looked = text::ENTRIES_LOOKED_AT.with(|c| c.get());
+        assert!(looked > 1 << 17, "the count reaches the cursors: {looked}");
+        assert!(looked <= 4 << 17, "{looked} entries looked at");
         assert_eq!(body.unwrap().paras[0].runs.len(), 1);
     }
 }

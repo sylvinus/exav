@@ -1,8 +1,13 @@
 use crate::*;
 
-/// The dictionary size exav is willing to allocate for an XZ stream. Matches the
-/// decoder's own allocation cap below: one number, not two that can drift.
+/// The dictionary size past which ClamAV alerts on an XZ stream
+/// (`Heuristics.XZ.DicSizeLimit`), and the most the decoder allocates for one,
+/// whatever `--max-object-bytes` is: the decoder takes the size a stream
+/// declares whole.
 pub const XZ_MAX_DICT: u64 = 64 * 1024 * 1024;
+
+/// Why a stream whose dictionary is over [`XZ_MAX_DICT`] is not decoded.
+const DICT_OVER_LIMIT: &str = "xz stream's dictionary is over 64 MiB";
 
 /// Walk an `.xz` file: one member, every stream decoded in turn as it is read.
 pub(crate) fn walk(
@@ -12,7 +17,7 @@ pub(crate) fn walk(
 ) -> Result<Option<()>, LimitHit> {
     use crate::stream::{emit_stream, single_meta};
     budget.count_entry()?;
-    let mut dec = content_reader(src);
+    let mut dec = content_reader(src, budget.limits().max_buffer_bytes);
     emit_stream(
         &single_meta("xz-content", src, None),
         &mut dec,
@@ -110,13 +115,14 @@ const OUT_STEP: usize = 1024;
 /// Concatenated streams need no special handling here: the decoder resets at
 /// each end-of-stream and carries on, so multi-stream files stream like any
 /// other.
-pub(crate) fn content_reader(data: &dyn crate::source::ByteSource) -> XzReader<'_> {
-    XzReader::new(crate::source::Reader::new(data))
+pub(crate) fn content_reader(data: &dyn crate::source::ByteSource, max_index: u64) -> XzReader<'_> {
+    XzReader::new(crate::source::Reader::new(data), max_index)
 }
 
 /// The decoder, built in a function of its own: its tables are about 30 KB,
 /// which the frame of a caller would take for as long as a member is scanned,
-/// once per level of xz inside xz.
+/// once per level of xz inside xz. A stream whose dictionary is over
+/// [`XZ_MAX_DICT`] is refused.
 #[inline(never)]
 fn new_decoder() -> Box<xz4rust::XzDecoder<'static>> {
     Box::new(xz4rust::XzDecoder::with_alloc_dict_size(
@@ -152,9 +158,11 @@ pub(crate) struct XzReader<'a> {
 }
 
 impl<'a> XzReader<'a> {
-    pub(crate) fn new(input: impl std::io::Read + 'a) -> Self {
+    /// A reader of the streams of `input`; the index of one that has no check
+    /// may take at most `max_index` bytes, and its dictionary [`XZ_MAX_DICT`].
+    pub(crate) fn new(input: impl std::io::Read + 'a, max_index: u64) -> Self {
         XzReader {
-            input: super::xz_nocheck::NoCheck::new(input),
+            input: super::xz_nocheck::NoCheck::new(input, max_index),
             inbuf: vec![0; 8192],
             in_pos: 0,
             in_len: 0,
@@ -264,11 +272,59 @@ impl std::io::Read for XzReader<'_> {
                 Err(xz4rust::XzError::NeedsLargerInputBuffer) => {
                     self.in_pos = self.in_len;
                 }
+                Err(xz4rust::XzError::DictionaryTooLarge(_)) => {
+                    return Err(crate::stream::limit_stop_because(DICT_OVER_LIMIT));
+                }
                 // A malformed stream is corruption, not a limit. Surfacing it as
                 // an io error lets the caller report Unscannable without killing
                 // the enclosing container's sibling members.
                 Err(e) => return Err(std::io::Error::other(format!("xz: {e}"))),
             }
         }
+    }
+}
+
+/// `stream`, which has a block header of 20 bytes at offset 12 (as `xz` writes
+/// one with sizes and a LZMA2 filter), declaring the dictionary of LZMA2
+/// property `prop`, with the CRC-32 of the header made again.
+#[cfg(test)]
+pub(crate) fn declaring_dict_prop(stream: &[u8], prop: u8) -> Vec<u8> {
+    let mut out = stream.to_vec();
+    out[19] = prop;
+    let mut crc = !0u32;
+    for &b in &out[12..28] {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    out[28..32].copy_from_slice(&(!crc).to_le_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// A stream made by `xz -9`, which declares a dictionary of 64 MiB.
+    const NINE: &[u8] = include_bytes!("../../tests/fixtures/real_xz_stream.xz");
+
+    /// The dictionary a stream may declare is 64 MiB, whatever the bound given
+    /// for its index (`--max-object-bytes`), and a stream over it is a limit,
+    /// not damage.
+    #[test]
+    fn a_dictionary_is_bounded_at_64_mib_and_one_over_is_a_limit() {
+        let read = |stream: &[u8], max_index: u64| {
+            let mut out = Vec::new();
+            XzReader::new(stream, max_index)
+                .read_to_end(&mut out)
+                .map(|_| out)
+        };
+        assert!(!read(NINE, 1 << 20).unwrap().is_empty());
+        // Property 29 is 96 MiB.
+        let err = read(&declaring_dict_prop(NINE, 29), 256 << 20).unwrap_err();
+        assert!(crate::is_budget_overflow(&err), "{err}");
+        assert!(err.to_string().contains("64 MiB"), "{err}");
     }
 }

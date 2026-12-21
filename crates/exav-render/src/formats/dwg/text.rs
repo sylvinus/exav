@@ -205,6 +205,16 @@ pub fn wrap_line(line: &str, max_cap: f64, f: &Metrics) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
+thread_local!(static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// The character at `at`, in constant time. Tests count the steps it takes.
+fn char_at(chars: &[char], at: usize) -> Option<char> {
+    #[cfg(test)]
+    STEPS.with(|n| n.set(n.get() + 1));
+    chars.get(at).copied()
+}
+
 /// Break a line of styled runs to a box `max_cap` cap heights wide.
 ///
 /// The break points are decided on the line as a whole, then the runs are cut
@@ -231,12 +241,7 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
         return as_lines(
             wrap_line(&spans[0].text, max_cap, f)
                 .into_iter()
-                .map(|text| {
-                    vec![Span {
-                        text,
-                        ..spans[0].clone()
-                    }]
-                })
+                .map(|text| vec![spans[0].restyled(text)])
                 .collect(),
         );
     }
@@ -260,7 +265,8 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
     for wrapped in wrap_line(&flat, max_cap, f) {
         let count = wrapped.chars().count();
         // wrap_line only ever drops spaces at a break, so walk past them.
-        while at < owner.len() && flat_chars.get(at) == Some(&' ') && !wrapped.starts_with(' ') {
+        while at < owner.len() && char_at(&flat_chars, at) == Some(' ') && !wrapped.starts_with(' ')
+        {
             at += 1;
         }
         let mut runs: Vec<Span> = Vec::new();
@@ -268,10 +274,7 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
             let i = owner.get(at + k).copied().unwrap_or(spans.len() - 1);
             match runs.last_mut() {
                 Some(last) if last.same_style(&spans[i]) => last.text.push(c),
-                _ => runs.push(Span {
-                    text: c.to_string(),
-                    ..spans[i].clone()
-                }),
+                _ => runs.push(spans[i].restyled(c.to_string())),
             }
         }
         at += count;
@@ -485,6 +488,24 @@ impl Span {
             && self.tracking == other.tracking
             && self.stack.is_none()
             && other.stack.is_none()
+    }
+
+    /// This run's style around `text`. Not `..self.clone()`, which copies this
+    /// run's whole text for each line cut from it.
+    pub fn restyled(&self, text: String) -> Span {
+        Span {
+            text,
+            color: self.color,
+            face: self.face,
+            height: self.height,
+            underline: self.underline,
+            overline: self.overline,
+            strike: self.strike,
+            width: self.width,
+            oblique: self.oblique,
+            tracking: self.tracking,
+            stack: self.stack.clone(),
+        }
     }
 }
 
@@ -779,12 +800,29 @@ pub fn mtext_layout(attachment: u8, line_count: usize, height: f64, spacing: f64
 /// Serialise runs into the wire format: fixed records plus a UTF-8 string blob.
 ///
 /// Record layout, little-endian, `TEXT_RECORD_BYTES` each:
-/// `f32 x, y, ux, uy, vx, vy | u32 rgba, attr, strOffset | u16 strLen | u8 hAlign, vAlign | u32 order | u8 face | u8 padding | u16 clip`
+/// `f32 x, y, ux, uy, vx, vy | u32 rgba, attr, strOffset | u16 strLen | u8 hAlign, vAlign | u32 order | u8 face | u8 searchOnly | u16 clip`
+#[cfg(test)]
 pub fn encode(runs: &[TextRun], origin: [f64; 2]) -> (Vec<u8>, Vec<u8>) {
-    let mut records = Vec::with_capacity(runs.len() * TEXT_RECORD_BYTES);
+    encode_with_search(runs, &[], origin)
+}
+
+/// [`encode`], then the `searched` runs: text drawn as strokes, which the
+/// page cannot lay out as glyphs but can search. Their records have
+/// `searchOnly` 1 and are not drawn.
+pub fn encode_with_search(
+    runs: &[TextRun],
+    searched: &[TextRun],
+    origin: [f64; 2],
+) -> (Vec<u8>, Vec<u8>) {
+    let all = runs.len() + searched.len();
+    let mut records = Vec::with_capacity(all * TEXT_RECORD_BYTES);
     let mut blob: Vec<u8> = Vec::new();
 
-    for r in runs {
+    for (r, search_only) in runs
+        .iter()
+        .map(|r| (r, false))
+        .chain(searched.iter().map(|r| (r, true)))
+    {
         let bytes = r.text.as_bytes();
         // A single run longer than u16 is pathological; clamp on a char
         // boundary so the blob stays valid UTF-8.
@@ -808,11 +846,11 @@ pub fn encode(runs: &[TextRun], origin: [f64; 2]) -> (Vec<u8>, Vec<u8>) {
         records.push(r.v_align as u8);
         records.extend_from_slice(&r.order.to_le_bytes());
         records.push(r.face.to_byte());
-        records.push(0);
+        records.push(u8::from(search_only));
         records.extend_from_slice(&r.clip.to_le_bytes());
     }
 
-    debug_assert_eq!(records.len(), runs.len() * TEXT_RECORD_BYTES);
+    debug_assert_eq!(records.len(), all * TEXT_RECORD_BYTES);
     (records, blob)
 }
 
@@ -1017,14 +1055,23 @@ mod wrapping {
     /// Each wrapped line looked up the character at its start by counting from
     /// the start of the text: a long paragraph in several runs was quadratic.
     #[test]
-    #[cfg_attr(target_family = "wasm", ignore = "timing")]
     fn a_long_paragraph_of_several_runs_is_wrapped_in_linear_time() {
         let f = fixed();
-        let raw = format!("{{\\C7;{}}}{}", "ab ".repeat(40_000), "cd ".repeat(40_000));
-        let lines = mtext_spans(&raw);
-        let t = std::time::Instant::now();
-        let wrapped = wrap_spans(&lines[0], box_for(5), &f);
-        assert!(t.elapsed().as_millis() < 500, "took {:?}", t.elapsed());
+        let paragraph =
+            |words: usize| format!("{{\\C7;{}}}{}", "ab ".repeat(words), "cd ".repeat(words));
+        // The steps of the character lookups, counted rather than timed: linear
+        // is a ratio of 2 for twice the words, the quadratic step this guards
+        // against 4.
+        let counted = |raw: &str| {
+            let lines = mtext_spans(raw);
+            STEPS.with(|n| n.set(0));
+            let wrapped = wrap_spans(&lines[0], box_for(5), &f);
+            (STEPS.with(std::cell::Cell::get), wrapped)
+        };
+        let (half, _) = counted(&paragraph(40_000));
+        let (whole, wrapped) = counted(&paragraph(80_000));
+        assert!(half > 0, "no lookup was counted");
+        assert!(whole * 2 < half * 5, "{whole} steps against {half}");
         // Five characters to a line holds "ab ab" and "cd cd": one word is
         // always left over to the next line's start.
         assert!(wrapped.len() > 30_000, "{} lines", wrapped.len());

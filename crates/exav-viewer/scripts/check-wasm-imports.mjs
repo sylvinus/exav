@@ -13,6 +13,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { baseName, MODULES, maxPages } from "./wasm-modules.mjs";
 
 // wasm-bindgen's plumbing, names without their hash suffix: `__wbg_Error` is
 // `new Error(message)`, which `JsError::new` makes; the rest is how it
@@ -21,24 +22,8 @@ const BINDGEN = ["glue.__wbg_Error", "glue.__wbg___wbindgen_throw", "glue.__wbin
 
 /** Per module (file name without `.wasm` and a bundler's hash): what it may import, and why. */
 export const LISTS = {
-  // This package's: pure computation on the bytes handed in.
-  exav_viewer_image_bg: { imports: BINDGEN, why: "exav-render's image decoders" },
-  exav_viewer_dwg_bg: { imports: BINDGEN, why: "exav-render's DWG and DXF engine" },
-  // `parseGltfWith` takes the names of a glTF's buffer files as an array of
-  // strings: wasm-bindgen reads each and drops the reference it made.
-  exav_viewer_model_bg: {
-    imports: [...BINDGEN, "glue.__wbg___wbindgen_string_get", "glue.__wbindgen_object_drop_ref"],
-    why: "exav-render's IFC, STL and glTF meshes",
-  },
-  exav_viewer_text_bg: { imports: BINDGEN, why: "exav-unpack's rule for reading a file as text, exav-render's Markdown reader and its JSON, XML and diff lines" },
-  exav_viewer_sheets_bg: { imports: BINDGEN, why: "exav-render's XLS, ODS and Numbers converter" },
-  exav_viewer_slides_bg: { imports: BINDGEN, why: "exav-render's PPT, ODP, Keynote and ODG converter" },
-  exav_viewer_docs_bg: { imports: BINDGEN, why: "exav-render's DOC, ODT and RTF converter" },
-  exav_viewer_table_bg: { imports: BINDGEN, why: "exav-render's CSV reader and XLSX writer" },
-  // `names` and `contentTypes` hand an array of strings out, which wasm-bindgen builds in JS.
-  exav_viewer_sniff_bg: { imports: [...BINDGEN, "glue.__wbindgen_generic"], why: "exav's detection of what a file is, exav-unpack's ZIP reader for a ZIP's central directory" },
-  exav_viewer_pdf_jpx_bg: { imports: BINDGEN, why: "the JPEG 2000 decoder given to pdf.js" },
-  exav_viewer_pdf_jbig2_bg: { imports: BINDGEN, why: "the JBIG2 and CCITT decoder given to pdf.js" },
+  // This package's (scripts/wasm-modules.mjs): pure computation on the bytes handed in.
+  ...Object.fromEntries(MODULES.map((m) => [`${baseName(m)}_bg`, { imports: [...BINDGEN, ...(m.imports ?? [])], why: m.why }])),
   exav_unpack_wasm_bg: {
     imports: [
       ...BINDGEN,
@@ -81,20 +66,8 @@ export const LISTS = {
   qcms_bg: { imports: [...BINDGEN, "glue.__wbg_copy_result"], why: "pdf.js's ICC engine (qcms)" },
 };
 
-/** The most pages (64 KiB) this package's modules may grow to: scripts/build-wasm.sh's caps. */
-export const MEMORY_CAPS = {
-  exav_viewer_image_bg: 16384,
-  exav_viewer_dwg_bg: 32768,
-  exav_viewer_model_bg: 49152,
-  exav_viewer_text_bg: 4096,
-  exav_viewer_sheets_bg: 32768,
-  exav_viewer_slides_bg: 32768,
-  exav_viewer_docs_bg: 32768,
-  exav_viewer_table_bg: 4096,
-  exav_viewer_sniff_bg: 4096,
-  exav_viewer_pdf_jpx_bg: 16384,
-  exav_viewer_pdf_jbig2_bg: 16384,
-};
+/** The most pages (64 KiB) this package's modules may grow to: the caps scripts/build-wasm.sh sets. */
+export const MEMORY_CAPS = Object.fromEntries(MODULES.map((m) => [`${baseName(m)}_bg`, maxPages(m)]));
 
 /** pdf.js's decoders this package replaces: shipped empty, so that they fail to compile. */
 const EMPTY = new Set(["openjpeg.wasm", "jbig2.wasm"]);

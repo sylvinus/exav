@@ -27,7 +27,9 @@
 //! can be opened), a longer one is searched as it is read, and a container in
 //! it, which cannot be opened without seeking in it, is written to an
 //! anonymous temporary file in [`Options::spill_dir`] and opened from there,
-//! or reported unreadable when there is none. A line longer than the bound is
+//! or, when there is none or it has no room, opened over the member decoded
+//! again from its start where a read needs it (what is decoded again counts
+//! toward [`Limits::max_scanned_bytes`]). A line longer than the bound is
 //! reported unreadable.
 //!
 //! ## Members that cannot be read are reported
@@ -39,12 +41,14 @@
 //! lies to you. The CLI prints them to stderr and sets a distinct exit code.
 //!
 //! ```no_run
+//! use std::io::Write;
 //! use exav_grep::{Matcher, Searcher, Options};
 //! let matcher = Matcher::fixed("password", false)?;
 //! let mut searcher = Searcher::new(matcher, Options::default());
+//! let mut out = std::io::stdout().lock();
+//! // A path and a line are bytes: `write_to` writes them as they are.
 //! searcher.search_path(std::path::Path::new("backup.zip"), &mut |ev| {
-//!     println!("{ev}");
-//!     true
+//!     ev.write_to(&mut out).and_then(|()| out.write_all(b"\n")).is_ok()
 //! })?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -63,8 +67,10 @@ use exav_unpack::source::{Reader, open_source};
 use exav_unpack::spill::{DirSpill, Spill};
 use exav_unpack::tree::{
     Content, Cx, End, Flow, Hold, Large, Node, PathStyle, Reason, Reasons, Root, Typed, Typing,
-    Visitor, Walk, Walker,
+    Visitor, Walk, Walker, path_bytes,
 };
+#[cfg(feature = "qr")]
+use exav_unpack::tree::{DeriveKind, Ended};
 use exav_unpack::{Budget, ByteSource, Limits, Raster};
 
 /// Bytes read at a time when a file or a member is searched as a stream.
@@ -80,6 +86,14 @@ const KIND_PROBE: usize = 64 << 10;
 /// Separator between a container and a member in a reported path, mirroring the
 /// convention `7z`/`unzip` tooling uses so the output is greppable in turn.
 pub const NESTING_SEP: char = '!';
+
+/// `label` and the name of what is below it: `label!name`.
+#[cfg(any(feature = "text", feature = "qr"))]
+fn below(label: &[u8], name: &str) -> Vec<u8> {
+    let mut sep = [0; 4];
+    let sep = NESTING_SEP.encode_utf8(&mut sep).as_bytes();
+    [label, sep, name.as_bytes()].concat()
+}
 
 /// What to search for. Fixed strings are searched literally (no escaping
 /// surprises); regex patterns compile on the linear-time `regex` engine, so a
@@ -156,8 +170,8 @@ pub struct Options {
     /// Pixels an image may have for its QR codes to be read, `None` for any;
     /// a larger one is reported unreadable.
     pub max_qr_pixels: Option<u64>,
-    /// Milliseconds the reading of one image's QR codes may take, `None` for
-    /// any; one cut short is reported unreadable.
+    /// Milliseconds the reading of the QR codes of one frame of an image may
+    /// take, `None` for any; one cut short is reported unreadable.
     pub max_qr_millis: Option<u64>,
     /// QR codes read in one image, `None` for all; an image with more is
     /// reported unreadable.
@@ -168,6 +182,20 @@ pub struct Options {
     /// Groups of three finder patterns tried as a QR code in one image,
     /// `None` for all; an image with more is reported unreadable.
     pub max_qr_grids: Option<u64>,
+    /// Frames or entries read from one image file that holds several (a GIF,
+    /// an animated PNG or WebP, an ICO), `None` for all; a file with more is
+    /// reported unreadable.
+    pub max_qr_frames: Option<u64>,
+    /// Shapes (the polygons they are made of) kept of one page of a PDF read
+    /// for the codes it draws, `None` for all; a page with more is reported
+    /// unreadable.
+    pub max_qr_draw_ops: Option<u64>,
+    /// Pages of one PDF whose drawing is read for codes, `None` for all; a
+    /// file with more is reported unreadable.
+    pub max_qr_pages: Option<u64>,
+    /// Cells (squares of a module's size) of the grid a drawn code is read in,
+    /// `None` for any; a larger grid is reported unreadable.
+    pub max_qr_grid_cells: Option<u64>,
     /// Where a container inside a member over
     /// [`Limits::max_buffer_bytes`] is written so that it can be opened: an
     /// anonymous temporary file in this directory, deleted when its search
@@ -203,10 +231,14 @@ impl Default for Options {
             max_qr_codes: None,
             max_qr_finders: None,
             max_qr_grids: None,
+            max_qr_frames: None,
+            max_qr_draw_ops: None,
+            max_qr_pages: None,
+            max_qr_grid_cells: None,
             spill_dir: None,
             max_spill_bytes: None,
             object_cache_bytes: exav_unpack::source::CACHE_BYTES as u64,
-            object_cache_block_bytes: 1 << 20,
+            object_cache_block_bytes: exav_unpack::source::BLOCK_SIZE as u64,
         }
     }
 }
@@ -223,14 +255,75 @@ impl Options {
     }
 }
 
+/// Whether this build reads the codes the pages of a PDF draw.
+fn reads_drawn_pages() -> bool {
+    #[cfg(feature = "qr")]
+    return exav_render::qr::READS_DRAWN_PAGES;
+    #[cfg(not(feature = "qr"))]
+    false
+}
+
+/// A PDF read once for its words and for the codes its pages draw: whichever
+/// of the two searches comes first reads it (the codes', with `--qr`), the
+/// other takes its part.
+#[derive(Default)]
+struct PdfRead {
+    #[cfg(all(feature = "qr", feature = "text"))]
+    document: Option<exav_render::text::Document>,
+}
+
+impl PdfRead {
+    /// The codes the pages of the PDF `data` draw, when it is one and this
+    /// build reads them; `raster` is for a picture, never a PDF.
+    #[cfg(feature = "qr")]
+    fn read(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        raster: Option<&Raster>,
+        searcher: &Searcher,
+    ) -> Option<exav_render::qr::Found> {
+        #[cfg(feature = "text")]
+        if raster.is_none() {
+            if self.document.is_none() {
+                self.document = exav_render::text::document(
+                    name,
+                    data,
+                    searcher.text_cap(data),
+                    &searcher.opts.limits,
+                    &searcher.qr_settings(),
+                );
+            }
+            return self.document.as_ref().map(|d| d.codes.clone());
+        }
+        let _ = (name, data, raster, searcher);
+        None
+    }
+
+    /// The text of the PDF the codes' search read, once.
+    #[cfg(feature = "text")]
+    fn take_visible(&mut self) -> Option<exav_render::text::Visible> {
+        #[cfg(feature = "qr")]
+        return self.document.take().map(|d| d.visible);
+        #[cfg(not(feature = "qr"))]
+        None
+    }
+}
+
 /// One result of the search.
+///
+/// A path is bytes: the name of a file on disk is not required to be UTF-8,
+/// and neither is a line. [`Event::write_to`] writes them as they are;
+/// `Display` shows U+FFFD for what is not valid UTF-8.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
     /// A matching line.
     Match {
-        /// Nesting path, e.g. `a.zip!b.tar!c.txt`.
-        path: String,
+        /// Nesting path, e.g. `a.zip!b.tar!c.txt`. The file on disk is named
+        /// by its bytes (`exav_unpack::tree::path_bytes`); the names of
+        /// members are text.
+        path: Vec<u8>,
         /// 1-based line number within the member.
         line_no: usize,
         /// The line itself, without its terminator. Raw bytes: a member is not
@@ -240,7 +333,7 @@ pub enum Event {
     /// A context line around a match (`-A`/`-B`), never itself a match.
     Context {
         /// Nesting path of the member the line came from.
-        path: String,
+        path: Vec<u8>,
         /// 1-based line number within the member.
         line_no: usize,
         /// The line itself, without its terminator.
@@ -249,13 +342,13 @@ pub enum Event {
     /// A member matched but its content is binary, so no line is shown.
     BinaryMatch {
         /// Nesting path of the member that matched.
-        path: String,
+        path: Vec<u8>,
     },
     /// A member exists but could not be read. **Not** the same as "no matches":
     /// this is content the search did not see.
     Unreadable {
         /// Nesting path of the member that could not be read.
-        path: String,
+        path: Vec<u8>,
         /// Why it could not be read, in the words of the layer that failed,
         /// with the characters that could change how an output reads written
         /// `_`, as in a name: a reason can quote a member's name.
@@ -264,7 +357,7 @@ pub enum Event {
     /// The payload of a QR code ([`Options::qr_only`]).
     Qr {
         /// Nesting path of the image the code is in.
-        path: String,
+        path: Vec<u8>,
         /// 1-based number of the code among those read in the image.
         index: usize,
         /// The payload, as text (invalid UTF-8 replaced). Shown with the
@@ -275,48 +368,72 @@ pub enum Event {
     },
 }
 
-impl fmt::Display for Event {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Event {
+    /// Write the event as the commands print it, without a line terminator:
+    /// the path and the line as the bytes they are, not as text.
+    pub fn write_to(&self, out: &mut dyn io::Write) -> io::Result<()> {
         match self {
             Event::Match {
                 path,
                 line_no,
                 line,
             } => {
-                write!(f, "{path}:{line_no}:{}", String::from_utf8_lossy(line))
+                out.write_all(path)?;
+                write!(out, ":{line_no}:")?;
+                out.write_all(line)
             }
             Event::Context {
                 path,
                 line_no,
                 line,
             } => {
-                write!(f, "{path}-{line_no}-{}", String::from_utf8_lossy(line))
+                out.write_all(path)?;
+                write!(out, "-{line_no}-")?;
+                out.write_all(line)
             }
-            Event::BinaryMatch { path } => write!(f, "Binary file {path} matches"),
+            Event::BinaryMatch { path } => {
+                out.write_all(b"Binary file ")?;
+                out.write_all(path)?;
+                out.write_all(b" matches")
+            }
             Event::Unreadable { path, reason } => {
-                write!(f, "exav-grep: {path}: could not read ({reason})")
+                out.write_all(b"exav-grep: ")?;
+                out.write_all(path)?;
+                write!(out, ": could not read ({reason})")
             }
             Event::Qr {
                 path,
                 index,
                 payload,
             } => {
-                write!(f, "{path}:{index}:")?;
+                out.write_all(path)?;
+                write!(out, ":{index}:")?;
+                let mut shown = String::with_capacity(payload.len());
                 for c in payload.chars() {
                     match c {
-                        '\\' => f.write_str("\\\\")?,
-                        '\n' => f.write_str("\\n")?,
-                        '\r' => f.write_str("\\r")?,
-                        '\t' => f.write_str("\\t")?,
+                        '\\' => shown.push_str("\\\\"),
+                        '\n' => shown.push_str("\\n"),
+                        '\r' => shown.push_str("\\r"),
+                        '\t' => shown.push_str("\\t"),
                         c if exav_unpack::tree::unsafe_to_show(c) => {
-                            write!(f, "\\u{{{:x}}}", u32::from(c))?
+                            let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
                         }
-                        c => f.write_char(c)?,
+                        c => shown.push(c),
                     }
                 }
-                Ok(())
+                out.write_all(shown.as_bytes())
             }
         }
+    }
+}
+
+impl fmt::Display for Event {
+    /// What [`Event::write_to`] writes, with U+FFFD for the bytes that are not
+    /// valid UTF-8.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut bytes = Vec::new();
+        self.write_to(&mut bytes).map_err(|_| fmt::Error)?;
+        f.write_str(&String::from_utf8_lossy(&bytes))
     }
 }
 
@@ -377,6 +494,8 @@ impl Searcher {
     /// A searcher of the QR codes in images and nothing else, over the same
     /// walk: each payload is an [`Event::Qr`], and `opts` is used as given
     /// except for [`Options::qr`], [`Options::qr_only`] and [`Options::text`].
+    /// A message is read by its parts, and a page or a flat XML Office file by
+    /// the images in its text, as the scanner reads them.
     /// An image that does not decode, or that a limit stopped, is an
     /// [`Event::Unreadable`] and counts in [`Self::unreadable_count`];
     /// [`Self::matched_count`] counts the images with a code.
@@ -412,12 +531,12 @@ impl Searcher {
     /// size. A pseudo-file that is not a regular file is reported rather than
     /// read.
     pub fn search_path(&mut self, path: &Path, sink: Sink) -> std::io::Result<bool> {
-        let label = path.display().to_string();
+        let label = path_bytes(path);
         let meta = std::fs::metadata(path)?;
         if !meta.is_file() {
             self.unreadable += 1;
             return Ok(sink(Event::Unreadable {
-                path: label,
+                path: label.into_owned(),
                 reason: "not a regular file".to_string(),
             }));
         }
@@ -432,19 +551,26 @@ impl Searcher {
     }
 
     /// Search an in-memory buffer under `label`.
-    pub fn search_bytes(&mut self, label: &str, data: &[u8], sink: Sink) -> bool {
+    pub fn search_bytes(&mut self, label: &[u8], data: &[u8], sink: Sink) -> bool {
         self.search_source(label, &data, sink)
     }
 
     /// Search any readable-at-an-offset source under `label`. A read that
     /// failed is reported unreadable, never taken for the end of the data.
-    fn search_source(&mut self, label: &str, src: &dyn ByteSource, sink: Sink) -> bool {
+    fn search_source(&mut self, label: &[u8], src: &dyn ByteSource, sink: Sink) -> bool {
         let mut shown = |ev| sink(shown_reason(ev));
         let sink: Sink = &mut shown;
         let mut budget = Budget::new(self.opts.limits.clone());
         budget.passwords = self.opts.passwords.clone();
-        // Only the QR search reads the pixels of a PDF image.
-        budget.set_rasters(cfg!(feature = "qr") && self.opts.qr);
+        budget.set_object_cache_bytes(self.opts.object_cache_bytes);
+        // Only the QR search reads the pixels of a PDF image, and, in a build
+        // that reads what the pages of a PDF draw, the pictures inline in
+        // their content.
+        let qr = cfg!(feature = "qr") && self.opts.qr;
+        budget.set_rasters(qr);
+        budget.set_inline_images_read(qr && reads_drawn_pages());
+        // A message's lines that no part holds are searched with its parts.
+        budget.set_unheld_lines(!self.opts.qr_only);
         let spill = self.spill.clone();
         let walk = Walk {
             hold: Hold {
@@ -462,14 +588,19 @@ impl Searcher {
             second_readings: true,
         };
         let walker = Walker::new(walk, &Typing::WALK);
+        // The walk names its root with text, which is what says what kind of
+        // document it is; the label that is reported keeps its bytes.
+        let root_name = String::from_utf8_lossy(label);
         let mut grep = Grep {
             s: self,
             sink,
             stopped: false,
+            root: label,
+            root_name: &root_name,
         };
         walker.run(
             Root {
-                name: label,
+                name: &root_name,
                 source: src,
             },
             &mut budget,
@@ -480,7 +611,7 @@ impl Searcher {
         if go && let Some(e) = src.read_error() {
             self.unreadable += 1;
             return sink(Event::Unreadable {
-                path: label.to_string(),
+                path: label.to_vec(),
                 reason: format!("read failed: {e}"),
             });
         }
@@ -492,36 +623,62 @@ impl Searcher {
         usize::try_from(self.opts.limits.max_buffer_bytes).unwrap_or(usize::MAX)
     }
 
+    /// How far the text of `data` is made: four times the object and a share
+    /// of the object limit (64 KiB at the default), within what a buffer
+    /// holds.
+    #[cfg(feature = "text")]
+    fn text_cap(&self, data: &[u8]) -> usize {
+        exav_unpack::text_cap(data.len(), &self.opts.limits)
+    }
+
+    /// What the options say of reading QR codes.
+    #[cfg(feature = "qr")]
+    fn qr_settings(&self) -> exav_render::qr::Settings {
+        exav_render::qr::Settings {
+            max_pixels: self.opts.max_qr_pixels,
+            max_millis: self.opts.max_qr_millis,
+            max_codes: self.opts.max_qr_codes,
+            max_finders: self.opts.max_qr_finders,
+            max_grids: self.opts.max_qr_grids,
+            max_frames: self.opts.max_qr_frames,
+            max_draw_ops: self.opts.max_qr_draw_ops,
+            max_pages: self.opts.max_qr_pages,
+            max_grid_cells: self.opts.max_qr_grid_cells,
+            max_buffer_bytes: self.opts.limits.max_buffer_bytes,
+        }
+    }
+
     /// Search a leaf: its QR codes under `--qr` when it is an image, its text
     /// under `--text` when it has one, else its bytes. `name` is its own name,
     /// which says what kind of document it is; `raster` says how to read its
     /// bytes as pixels when they are raw samples.
     fn search_leaf(
         &mut self,
-        label: &str,
+        label: &[u8],
         name: &str,
         raster: Option<&Raster>,
         src: &dyn ByteSource,
         sink: Sink,
     ) -> bool {
+        let mut pdf = PdfRead::default();
         #[cfg(feature = "qr")]
-        if !self.search_qr(label, raster, src, sink) {
+        if !self.search_qr(label, name, raster, src, sink, &mut pdf) {
             return false;
         }
         if self.opts.qr_only {
             return true;
         }
         #[cfg(feature = "text")]
-        if let Some(go) = self.text_of(label, name, src, sink) {
+        if let Some(go) = self.text_of(label, name, src, sink, &mut pdf) {
             return go;
         }
-        let _ = (name, raster);
+        let _ = (name, raster, &mut pdf);
         self.search_lines(label, src, sink)
     }
 
     /// Say that `path` could not be read, and why.
     #[cfg(feature = "qr")]
-    fn unreadable_at(&mut self, path: String, reason: String, sink: Sink) -> bool {
+    fn unreadable_at(&mut self, path: Vec<u8>, reason: String, sink: Sink) -> bool {
         self.unreadable += 1;
         sink(Event::Unreadable { path, reason })
     }
@@ -536,40 +693,43 @@ impl Searcher {
     #[cfg(feature = "qr")]
     fn search_qr(
         &mut self,
-        label: &str,
+        label: &[u8],
+        name: &str,
         raster: Option<&Raster>,
         src: &dyn ByteSource,
         sink: Sink,
+        pdf: &mut PdfRead,
     ) -> bool {
         if !self.opts.qr {
             return true;
         }
         let only = self.opts.qr_only;
         let path = match only {
-            true => label.to_string(),
-            false => format!("{label}{NESTING_SEP}qr"),
+            true => label.to_vec(),
+            false => below(label, "qr"),
         };
-        if !exav_render::qr::wants(&src.window(0, 64), raster) {
+        if !exav_render::qr::wants(name, src, raster) {
             return true;
         }
         let cap = self.cap();
         let Some(data) = src.materialize(cap) else {
-            let reason = format!("QR codes: an image over the {cap}-byte limit");
+            let reason = format!("QR codes: an image or a PDF over the {cap}-byte limit");
             return self.unreadable_at(path, reason, sink);
         };
-        let Some(found) = exav_render::qr::search(
-            &data,
-            raster,
-            &exav_render::qr::Settings {
-                max_pixels: self.opts.max_qr_pixels,
-                max_millis: self.opts.max_qr_millis,
-                max_codes: self.opts.max_qr_codes,
-                max_finders: self.opts.max_qr_finders,
-                max_grids: self.opts.max_qr_grids,
-                max_buffer_bytes: self.opts.limits.max_buffer_bytes,
-            },
-        ) else {
-            return true;
+        let found = match pdf.read(name, &data, raster, self) {
+            Some(found) => found,
+            None => {
+                let Some(found) = exav_render::qr::search(
+                    name,
+                    &data,
+                    raster,
+                    &self.qr_settings(),
+                    &self.opts.limits,
+                ) else {
+                    return true;
+                };
+                found
+            }
         };
         if only {
             self.matched += usize::from(!found.payloads.is_empty());
@@ -603,10 +763,11 @@ impl Searcher {
     #[cfg(feature = "text")]
     fn text_of(
         &mut self,
-        label: &str,
+        label: &[u8],
         name: &str,
         src: &dyn ByteSource,
         sink: Sink,
+        pdf: &mut PdfRead,
     ) -> Option<bool> {
         if !self.opts.text {
             return None;
@@ -616,10 +777,10 @@ impl Searcher {
         }
         let cap = self.cap();
         match src.materialize(cap) {
-            Some(data) => self.search_text(label, name, &data, sink),
+            Some(data) => self.search_text(label, name, &data, sink, pdf),
             None => {
                 self.unreadable += 1;
-                let path = format!("{label}{NESTING_SEP}text");
+                let path = below(label, "text");
                 let reason = format!(
                     "visible text: {} bytes, over the {cap}-byte limit",
                     src.len()
@@ -631,7 +792,7 @@ impl Searcher {
 
     /// Line-match the bytes of `src`: in place when it is in memory, else as
     /// they are read.
-    fn search_lines(&mut self, label: &str, src: &dyn ByteSource, sink: Sink) -> bool {
+    fn search_lines(&mut self, label: &[u8], src: &dyn ByteSource, sink: Sink) -> bool {
         if let Some(data) = src.as_slice() {
             return self.search_one(label, data, sink);
         }
@@ -643,7 +804,7 @@ impl Searcher {
                 self.unreadable += 1;
                 let reason = format!("read failed: {e}");
                 sink(Event::Unreadable {
-                    path: label.to_string(),
+                    path: label.to_vec(),
                     reason,
                 })
             }
@@ -657,15 +818,20 @@ impl Searcher {
     /// searched instead). A text cut short is reported unreadable, as a
     /// member that failed part way is.
     #[cfg(feature = "text")]
-    fn search_text(&mut self, label: &str, name: &str, data: &[u8], sink: Sink) -> Option<bool> {
-        let cap = usize::try_from(self.opts.limits.max_buffer_bytes).unwrap_or(usize::MAX);
-        let cap = data
-            .len()
-            .saturating_mul(4)
-            .saturating_add(64 << 10)
-            .min(cap);
-        let visible = exav_render::text::visible_text(name, data, cap, &self.opts.limits)?;
-        let path = format!("{label}{NESTING_SEP}text");
+    fn search_text(
+        &mut self,
+        label: &[u8],
+        name: &str,
+        data: &[u8],
+        sink: Sink,
+        pdf: &mut PdfRead,
+    ) -> Option<bool> {
+        let cap = self.text_cap(data);
+        let visible = match pdf.take_visible() {
+            Some(visible) => visible,
+            None => exav_render::text::visible_text(name, data, cap, &self.opts.limits)?,
+        };
+        let path = below(label, "text");
         if let Some(why) = &visible.unreadable {
             // A document of a kind that has text whose text could not be
             // taken out: said, and its bytes are searched instead.
@@ -682,12 +848,15 @@ impl Searcher {
         // where it is: `book.xls!text/sheet "Budget"`; what comes before the
         // first section, and a document of one block, is `!text`.
         let mut at = 0;
-        let mut parts: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+        let mut parts: Vec<(Vec<u8>, std::ops::Range<usize>)> = Vec::new();
         for (section, range) in &visible.sections {
             if range.start > at {
                 parts.push((path.clone(), at..range.start));
             }
-            parts.push((format!("{path}/{section}"), range.clone()));
+            parts.push((
+                [path.as_slice(), b"/", section.as_bytes()].concat(),
+                range.clone(),
+            ));
             at = range.end;
         }
         if at < visible.text.len() || parts.is_empty() {
@@ -703,14 +872,18 @@ impl Searcher {
             self.unreadable += 1;
             return Some(sink(Event::Unreadable {
                 path,
-                reason: format!("visible text cut at {cap} bytes"),
+                reason: format!(
+                    "visible text cut at {cap} bytes (four times the document and a share of \
+                     --max-object-bytes), or more than {} links in it (--max-page-links)",
+                    self.opts.limits.max_page_links
+                ),
             }));
         }
         Some(true)
     }
 
     /// Line-match a single object's bytes.
-    fn search_one(&mut self, path: &str, data: &[u8], sink: Sink) -> bool {
+    fn search_one(&mut self, path: &[u8], data: &[u8], sink: Sink) -> bool {
         // A cursor over memory cannot fail.
         self.search_reader(path, &mut io::Cursor::new(data), sink)
             .unwrap_or(true)
@@ -719,7 +892,7 @@ impl Searcher {
     /// Line-match a stream, holding a line at a time (and the lines of
     /// `-B` context). `Err` is a read error: every line read before it has
     /// been matched. `Ok(false)` is the sink asking to stop.
-    fn search_reader(&mut self, path: &str, r: &mut dyn Read, sink: Sink) -> io::Result<bool> {
+    fn search_reader(&mut self, path: &[u8], r: &mut dyn Read, sink: Sink) -> io::Result<bool> {
         let mut lines = Lines::new(path, self.cap());
         let mut buf = vec![0u8; READ];
         let mut probe = Vec::new();
@@ -901,9 +1074,23 @@ struct Grep<'a, 'b> {
     sink: Sink<'b>,
     /// The sink asked to stop.
     stopped: bool,
+    /// The label of the object walked, as given, and the text the walk knows
+    /// it by.
+    root: &'b [u8],
+    root_name: &'b str,
 }
 
 impl Grep<'_, '_> {
+    /// The label of the node at `path`: the root as it was given, then the
+    /// names of the members below it.
+    fn label_of(&self, path: &exav_unpack::tree::Path<'_>) -> Vec<u8> {
+        let nested = path.render(PathStyle::Nested);
+        match nested.strip_prefix(self.root_name) {
+            Some(below) => [self.root, below.as_bytes()].concat(),
+            None => nested.into_bytes(),
+        }
+    }
+
     /// Run a search with the sink, noting when it asks to stop: nothing more
     /// is given to it after that.
     fn with<R>(&mut self, search: impl FnOnce(&mut Searcher, Sink<'_>) -> R) -> R {
@@ -920,11 +1107,32 @@ impl Grep<'_, '_> {
     }
 
     /// Say that `path` could not be read, and why.
-    fn unreadable(&mut self, path: String, reason: String) {
+    fn unreadable(&mut self, path: Vec<u8>, reason: String) {
         self.with(|s, sink| {
             s.unreadable += 1;
             sink(Event::Unreadable { path, reason })
         });
+    }
+
+    /// Under the QR-only search, the images a page or a flat XML Office
+    /// document carries in its text (a `data:` URI, a base64 element body), as
+    /// the scanner reads them: each is searched as a node below the page.
+    #[cfg(feature = "qr")]
+    fn page_images(&mut self, node: &Node<'_>, src: &dyn ByteSource, cx: &mut Cx<'_>) {
+        if !self.s.opts.qr_only || !exav_unpack::has_markup_assets(&src.window(0, 4096)) {
+            return;
+        }
+        match cx
+            .derived(&node.path, node.depth, src, DeriveKind::MarkupAssets, self)
+            .ended
+        {
+            Ended::Complete => {}
+            Ended::Stopped(()) => self.stopped = true,
+            Ended::Limit(hit) => {
+                let label = self.label_of(&node.path);
+                self.unreadable(label, hit.reason);
+            }
+        }
     }
 
     /// Go on with the next node, or stop if the sink asked to.
@@ -950,49 +1158,51 @@ impl Grep<'_, '_> {
 
     /// What is said of a member once its bytes have been searched: what its
     /// container says of it, and that its decoding failed part way.
-    fn after(&mut self, node: &Node<'_>, label: &str, failed_reading: bool) {
+    fn after(&mut self, node: &Node<'_>, label: &[u8], failed_reading: bool) {
         if let Some(reason) = node.meta.and_then(Reason::of_member) {
-            self.unreadable(label.to_string(), reason.text);
+            self.unreadable(label.to_vec(), reason.text);
         }
         if failed_reading || matches!(node.end, End::Damaged(_)) {
             self.unreadable(
-                label.to_string(),
+                label.to_vec(),
                 "member failed to decode part way".to_string(),
             );
         }
     }
 
     /// Search a member too long to hold as it is read.
-    fn search_stream(&mut self, node: &Node<'_>, label: &str, name: &str) -> bool {
+    fn search_stream(&mut self, node: &Node<'_>, label: &[u8], name: &str) -> bool {
         let Content::Stream(cell) = &node.content else {
             return false;
         };
         let head = cell.head();
         let kind = &head[..head.len().min(KIND_PROBE)];
         let cap = node.hold();
+        // Lines of a message are text, never a document or a picture.
+        let lines_only = node.meta.is_some_and(|m| m.unheld_lines);
         #[cfg(feature = "text")]
-        if self.s.opts.text && exav_render::text::wants(name, &kind) {
+        if !lines_only && self.s.opts.text && exav_render::text::wants(name, &kind) {
             self.unreadable(
-                format!("{label}{NESTING_SEP}text"),
+                below(label, "text"),
                 format!("visible text: over the {cap}-byte limit"),
             );
         }
         #[cfg(feature = "qr")]
-        if self.s.opts.qr && exav_render::image::Format::detect(kind).is_some() {
+        if !lines_only && self.s.opts.qr && exav_render::qr::wants(name, &kind, None) {
             let path = match self.s.opts.qr_only {
-                true => label.to_string(),
-                false => format!("{label}{NESTING_SEP}qr"),
+                true => label.to_vec(),
+                false => below(label, "qr"),
             };
             self.unreadable(
                 path,
-                format!("QR codes: an image over the {cap}-byte limit"),
+                format!("QR codes: an image or a PDF over the {cap}-byte limit"),
             );
         }
         // Nothing but the QR codes is read, and this one is not held.
         if self.s.opts.qr_only {
             return false;
         }
-        let _ = (name, kind, cap);
+        let _ = (name, kind, cap, lines_only);
         let Some(mut stream) = cell.take() else {
             return false;
         };
@@ -1013,7 +1223,7 @@ impl Visitor<()> for Grep<'_, '_> {
         if self.stopped {
             return Flow::Stop(());
         }
-        let label = node.path.render(PathStyle::Nested);
+        let label = self.label_of(&node.path);
         let name = node.path.name().raw;
         // A container too large to hold and with nowhere to be written is
         // reported, not searched as the bytes of a file.
@@ -1064,8 +1274,16 @@ impl Visitor<()> for Grep<'_, '_> {
             }
             Typed::Plain | Typed::Unchecked(_) => {
                 let raster = node.meta.and_then(|m| m.raster.as_ref());
-                self.with(|s, sink| s.search_leaf(&label, name, raster, src, sink));
+                match node.meta.is_some_and(|m| m.unheld_lines) {
+                    // Lines of a message are text, never a document or a picture.
+                    true => self.with(|s, sink| s.search_lines(&label, src, sink)),
+                    false => self.with(|s, sink| s.search_leaf(&label, name, raster, src, sink)),
+                };
                 self.after(node, &label, false);
+                #[cfg(feature = "qr")]
+                if !self.stopped {
+                    self.page_images(node, src, cx);
+                }
                 match (self.stopped, node.format()) {
                     (true, _) => Flow::Stop(()),
                     // The walk says why it could not be told what it is.
@@ -1077,7 +1295,7 @@ impl Visitor<()> for Grep<'_, '_> {
     }
 
     fn reason(&mut self, at: &exav_unpack::tree::Path<'_>, reason: &Reason) {
-        self.unreadable(at.render(PathStyle::Nested), reason.text.clone());
+        self.unreadable(self.label_of(at), reason.text.clone());
     }
 
     fn leave(
@@ -1090,24 +1308,30 @@ impl Visitor<()> for Grep<'_, '_> {
         if self.stopped {
             return Flow::Stop(());
         }
-        let label = node.path.render(PathStyle::Nested);
-        if let Some(src) = node.source()
-            && !self.s.opts.qr_only
-        {
-            if members == 0 {
-                // Nothing came back at all: the format was recognised but the
-                // walker yielded no entries, so the bytes themselves are the
-                // only content there is to look at.
-                self.with(|s, sink| s.search_lines(&label, src, sink));
-            } else {
-                // A container with text of its own (a PDF, a drawing) is
-                // searched as that too, besides its members.
-                #[cfg(feature = "text")]
-                {
-                    let name = node.path.name().raw;
-                    self.with(|s, sink| s.text_of(&label, name, src, sink));
+        let label = self.label_of(&node.path);
+        if let Some(src) = node.source() {
+            let name = node.path.name().raw;
+            let mut pdf = PdfRead::default();
+            // What a container draws (the pages of a PDF) has codes of its own,
+            // besides the pictures that are its members.
+            #[cfg(feature = "qr")]
+            if self.s.opts.qr && exav_render::qr::draws_pages(name, src) {
+                self.with(|s, sink| s.search_qr(&label, name, None, src, sink, &mut pdf));
+            }
+            if !self.s.opts.qr_only {
+                if members == 0 {
+                    // Nothing came back at all: the format was recognised but the
+                    // walker yielded no entries, so the bytes themselves are the
+                    // only content there is to look at.
+                    self.with(|s, sink| s.search_lines(&label, src, sink));
+                } else {
+                    // A container with text of its own (a PDF, a drawing) is
+                    // searched as that too, besides its members.
+                    #[cfg(feature = "text")]
+                    self.with(|s, sink| s.text_of(&label, name, src, sink, &mut pdf));
                 }
             }
+            let _ = (name, &mut pdf);
         }
         self.after(node, &label, false);
         self.flow()
@@ -1116,7 +1340,7 @@ impl Visitor<()> for Grep<'_, '_> {
 
 /// Where a line search is, between chunks.
 struct Lines {
-    path: String,
+    path: Vec<u8>,
     /// Lines completed so far.
     n: usize,
     /// The line being read, when it is not whole in the chunk.
@@ -1141,9 +1365,9 @@ struct Lines {
 }
 
 impl Lines {
-    fn new(path: &str, max_line: usize) -> Self {
+    fn new(path: &[u8], max_line: usize) -> Self {
         Lines {
-            path: path.to_string(),
+            path: path.to_vec(),
             n: 0,
             partial: Vec::new(),
             max_line,
@@ -1167,9 +1391,10 @@ fn strip_cr(line: &[u8]) -> &[u8] {
     }
 }
 
-/// A NUL byte in the first 8 KiB: the conventional binary-file heuristic.
+/// A NUL byte in the first [`BINARY_PROBE`] bytes: the conventional
+/// binary-file heuristic.
 fn looks_binary(data: &[u8]) -> bool {
-    data.iter().take(8192).any(|&b| b == 0)
+    data.iter().take(BINARY_PROBE).any(|&b| b == 0)
 }
 
 #[cfg(test)]
@@ -1177,7 +1402,24 @@ mod tests {
     use super::*;
     use exav_unpack::source::BlockCache;
 
+    /// A NUL in the first 8192 bytes makes the data binary; one after does not.
+    #[test]
+    fn the_binary_probe_is_the_first_8192_bytes() {
+        let nul_at = |n: usize| {
+            let mut d = vec![b'a'; 16384];
+            d[n] = 0;
+            d
+        };
+        assert!(looks_binary(&nul_at(8191)));
+        assert!(!looks_binary(&nul_at(8192)));
+    }
+
     fn collect(matcher: Matcher, opts: Options, label: &str, data: &[u8]) -> Vec<Event> {
+        collect_bytes(matcher, opts, label.as_bytes(), data)
+    }
+
+    /// Like `collect`, under a label that is bytes.
+    fn collect_bytes(matcher: Matcher, opts: Options, label: &[u8], data: &[u8]) -> Vec<Event> {
         let mut out = Vec::new();
         let mut s = Searcher::new(matcher, opts);
         s.search_bytes(label, data, &mut |e| {
@@ -1264,7 +1506,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(m, vec![("a.zip!notes.txt".to_string(), 2)]);
+        assert_eq!(m, vec![(b"a.zip!notes.txt".to_vec(), 2)]);
     }
 
     #[test]
@@ -1279,8 +1521,29 @@ mod tests {
         );
         assert!(
             ev.iter().any(|e| matches!(e, Event::Match { path, .. }
-                if path == "outer.zip!inner.zip!deep.txt")),
+                if path == b"outer.zip!inner.zip!deep.txt")),
             "got {ev:?}"
+        );
+    }
+
+    /// A label is bytes: the name of the file leads the path of its members as
+    /// it was given, and the event writes it, and the line, as they are.
+    #[test]
+    fn a_label_that_is_not_utf8_is_kept_as_bytes() {
+        let z = zip_of(&[("notes.txt", b"hello caf\xe9\n")]);
+        let matcher = Matcher::fixed("hello", false).unwrap();
+        let ev = collect_bytes(matcher, Options::default(), b"caf\xe9.zip", &z);
+        let [first @ Event::Match { path, .. }] = ev.as_slice() else {
+            panic!("got {ev:?}");
+        };
+        assert_eq!(path, b"caf\xe9.zip!notes.txt");
+        let mut out = Vec::new();
+        first.write_to(&mut out).unwrap();
+        assert_eq!(out, b"caf\xe9.zip!notes.txt:1:hello caf\xe9");
+        // `Display` is text.
+        assert_eq!(
+            first.to_string(),
+            "caf\u{fffd}.zip!notes.txt:1:hello caf\u{fffd}"
         );
     }
 
@@ -1309,7 +1572,7 @@ mod tests {
             Options::default(),
         );
         let mut evs = Vec::new();
-        s.search_bytes("a.zip", &v, &mut |e| {
+        s.search_bytes(b"a.zip", &v, &mut |e| {
             evs.push(e);
             true
         });
@@ -1383,7 +1646,7 @@ mod tests {
         );
         assert!(
             ev.iter()
-                .any(|e| matches!(e, Event::Match { path, .. } if path == "a.zip")),
+                .any(|e| matches!(e, Event::Match { path, .. } if path == b"a.zip")),
             "got {ev:?}"
         );
     }
@@ -1510,7 +1773,7 @@ mod tests {
             }
         });
         let mut ev = Vec::new();
-        s.search_bytes("f", b"\0\0\0 needle \n needle again\0", &mut |e| {
+        s.search_bytes(b"f", b"\0\0\0 needle \n needle again\0", &mut |e| {
             ev.push(e);
             true
         });
@@ -1582,7 +1845,7 @@ mod tests {
         data.extend_from_slice(b"needle\n");
         let mut s = Searcher::new(Matcher::fixed("needle", false).unwrap(), capped(1024));
         let mut ev = Vec::new();
-        s.search_bytes("f", &data, &mut |e| {
+        s.search_bytes(b"f", &data, &mut |e| {
             ev.push(e);
             true
         });
@@ -1610,7 +1873,7 @@ mod tests {
         let cache = BlockCache::with_sizes(std::io::Cursor::new(data.clone()), 512, 8192).unwrap();
         let mut s = Searcher::new(Matcher::fixed("needle", false).unwrap(), capped(64 << 10));
         let mut ev = Vec::new();
-        s.search_source("log", &cache, &mut |e| {
+        s.search_source(b"log", &cache, &mut |e| {
             ev.push(e);
             true
         });
@@ -1645,14 +1908,14 @@ mod tests {
         let z = zip_indexed(&[("big.txt", &log_of(10_000))]);
         let mut s = Searcher::new(Matcher::fixed("needle", false).unwrap(), capped(64 << 10));
         let mut ev = Vec::new();
-        s.search_bytes("a.zip", &z, &mut |e| {
+        s.search_bytes(b"a.zip", &z, &mut |e| {
             ev.push(e);
             true
         });
         assert!(
             ev.iter()
                 .any(|e| matches!(e, Event::Match { path, line_no, .. }
-                if path == "a.zip!big.txt" && *line_no == 10_001)),
+                if path == b"a.zip!big.txt" && *line_no == 10_001)),
             "got {ev:?}"
         );
         assert_eq!(s.unreadable_count(), 0, "got {ev:?}");
@@ -1681,22 +1944,24 @@ mod tests {
         zip_indexed(&[("inner.gz", &gzip_of(&inner))])
     }
 
+    /// With no spill, the container is opened over the member decoded again
+    /// where a read needs it, and its members searched.
     #[test]
-    fn a_container_over_the_limit_inside_a_member_is_reported_not_opened() {
+    fn a_container_over_the_limit_inside_a_member_is_opened_by_decoding_it_again() {
         let outer = zip_in_gzip_in_zip();
         let mut s = Searcher::new(Matcher::fixed("needle", false).unwrap(), capped(64 << 10));
         let mut ev = Vec::new();
-        s.search_bytes("o.zip", &outer, &mut |e| {
+        s.search_bytes(b"o.zip", &outer, &mut |e| {
             ev.push(e);
             true
         });
-        assert!(shown(&ev).is_empty(), "got {ev:?}");
         assert!(
             ev.iter()
-                .any(|e| matches!(e, Event::Unreadable { path, reason }
-                if path == "o.zip!inner.gz!gzip-content" && reason.contains("container"))),
+                .any(|e| matches!(e, Event::Match { path, line_no, .. }
+                if path == b"o.zip!inner.gz!gzip-content!deep.txt" && *line_no == 10_001)),
             "got {ev:?}"
         );
+        assert_eq!(s.unreadable_count(), 0, "got {ev:?}");
     }
 
     /// A directory of its own under the system's temporary one.
@@ -1716,14 +1981,14 @@ mod tests {
         opts.spill_dir = Some(dir.clone());
         let mut s = Searcher::new(Matcher::fixed("needle", false).unwrap(), opts);
         let mut ev = Vec::new();
-        s.search_bytes("o.zip", &outer, &mut |e| {
+        s.search_bytes(b"o.zip", &outer, &mut |e| {
             ev.push(e);
             true
         });
         assert!(
             ev.iter()
                 .any(|e| matches!(e, Event::Match { path, line_no, .. }
-                if path == "o.zip!inner.gz!gzip-content!deep.txt" && *line_no == 10_001)),
+                if path == b"o.zip!inner.gz!gzip-content!deep.txt" && *line_no == 10_001)),
             "got {ev:?}"
         );
         assert_eq!(s.unreadable_count(), 0, "got {ev:?}");
@@ -1732,9 +1997,10 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
-    /// A container that would pass the spill budget is reported, and says so.
+    /// A container that would pass the spill budget is opened over the member
+    /// decoded again, and nothing is left in the spill directory.
     #[test]
-    fn a_container_past_the_spill_budget_is_reported() {
+    fn a_container_past_the_spill_budget_is_opened_by_decoding_it_again() {
         let outer = zip_in_gzip_in_zip();
         let dir = spill_dir("budget");
         let mut opts = capped(64 << 10);
@@ -1742,17 +2008,18 @@ mod tests {
         opts.max_spill_bytes = Some(100 << 10);
         let mut s = Searcher::new(Matcher::fixed("needle", false).unwrap(), opts);
         let mut ev = Vec::new();
-        s.search_bytes("o.zip", &outer, &mut |e| {
+        s.search_bytes(b"o.zip", &outer, &mut |e| {
             ev.push(e);
             true
         });
-        assert!(shown(&ev).is_empty(), "got {ev:?}");
         assert!(
             ev.iter()
-                .any(|e| matches!(e, Event::Unreadable { path, reason }
-                if path == "o.zip!inner.gz!gzip-content" && reason.contains("spill budget"))),
+                .any(|e| matches!(e, Event::Match { path, line_no, .. }
+                if path == b"o.zip!inner.gz!gzip-content!deep.txt" && *line_no == 10_001)),
             "got {ev:?}"
         );
+        assert_eq!(s.unreadable_count(), 0, "got {ev:?}");
+        assert_eq!(s.spill.as_ref().unwrap().in_use(), 0);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir(&dir).unwrap();
     }
@@ -1762,7 +2029,7 @@ mod tests {
     fn run(opts: Options, label: &str, data: &[u8], pattern: &str) -> (Vec<Event>, Searcher) {
         let mut s = Searcher::new(Matcher::fixed(pattern, false).unwrap(), opts);
         let mut ev = Vec::new();
-        s.search_bytes(label, data, &mut |e| {
+        s.search_bytes(label.as_bytes(), data, &mut |e| {
             ev.push(e);
             true
         });
@@ -1772,7 +2039,9 @@ mod tests {
     fn unreadable(ev: &[Event]) -> Vec<(&str, &str)> {
         ev.iter()
             .filter_map(|e| match e {
-                Event::Unreadable { path, reason } => Some((path.as_str(), reason.as_str())),
+                Event::Unreadable { path, reason } => {
+                    Some((std::str::from_utf8(path).unwrap(), reason.as_str()))
+                }
                 _ => None,
             })
             .collect()
@@ -1781,7 +2050,9 @@ mod tests {
     fn matches(ev: &[Event]) -> Vec<(&str, usize)> {
         ev.iter()
             .filter_map(|e| match e {
-                Event::Match { path, line_no, .. } => Some((path.as_str(), *line_no)),
+                Event::Match { path, line_no, .. } => {
+                    Some((std::str::from_utf8(path).unwrap(), *line_no))
+                }
                 _ => None,
             })
             .collect()
@@ -1864,7 +2135,7 @@ mod tests {
         let cache = BlockCache::with_sizes(std::io::Cursor::new(outer), 4096, 64 << 10).unwrap();
         let mut s = Searcher::new(Matcher::fixed("needle", false).unwrap(), capped(64 << 10));
         let mut ev = Vec::new();
-        s.search_source("o.zip", &cache, &mut |e| {
+        s.search_source(b"o.zip", &cache, &mut |e| {
             ev.push(e);
             true
         });
@@ -1887,10 +2158,12 @@ mod tests {
         installer[record + 16..record + 21].copy_from_slice(&[0, 0, 0, 0, 1]);
         let z = zip_indexed(&[("disk.gz", &gzip_of(&installer))]);
         let (ev, _) = run(capped(64 << 10), "a.zip", &z, "needle");
+        // It is opened, as the installer it is, over the member decoded
+        // again; its reader says what it does not read.
         assert!(
             unreadable(&ev).iter().any(|(path, reason)| {
-                *path == "a.zip!disk.gz!gzip-content"
-                    && reason.ends_with("it is a container, and its members were not examined")
+                *path == "a.zip!disk.gz!gzip-content!ishield-msi"
+                    && reason.starts_with("InstallShield installer")
             }),
             "{ev:?}"
         );
@@ -1898,7 +2171,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_longer_than_detection_reaches_is_searched_and_said_not_checked() {
+    fn a_member_longer_than_detection_reaches_is_searched_and_told_by_its_end() {
         let mut text = log_of(200_000);
         assert!(text.len() > 4 << 20);
         text.extend_from_slice(b"the needle again\n");
@@ -1911,11 +2184,10 @@ mod tests {
                 ("a.zip!big.gz!gzip-content", 200_002)
             ]
         );
-        let said = unreadable(&ev);
-        assert_eq!(said.len(), 1, "{ev:?}");
-        assert_eq!(said[0].0, "a.zip!big.gz!gzip-content");
-        assert!(said[0].1.ends_with("was not checked"), "{}", said[0].1);
-        assert_eq!(s.unreadable_count(), 1);
+        // Read to its end, it is told by its end: not a container, and
+        // nothing is left to say.
+        assert!(unreadable(&ev).is_empty(), "{ev:?}");
+        assert_eq!(s.unreadable_count(), 0);
     }
 
     // Row 15: bytes of a member a reader could only partly decode are
@@ -2117,5 +2389,216 @@ mod tests {
             matches!(ev[0], Event::Match { .. } | Event::BinaryMatch { .. }),
             "{ev:?}"
         );
+    }
+
+    /// A message with a text part and an attachment of base64, which decodes
+    /// to `hello SECRETWORD inside`.
+    const MAIL: &str = "From: alice@example.com\r\nTo: bob@example.com\r\n\
+        Subject: quarterly report\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\npreamble\r\n\
+        --B1\r\nContent-Type: text/plain\r\n\r\nplain body line\r\n\
+        --B1\r\nContent-Type: application/octet-stream\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\n\
+        aGVsbG8gU0VDUkVUV09SRCBpbnNpZGUK\r\n--B1--\r\n";
+
+    /// The lines found, as (path, line number, line), in order of the path.
+    fn found(ev: &[Event]) -> Vec<(String, usize, String)> {
+        let mut out: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                Event::Match {
+                    path,
+                    line_no,
+                    line,
+                } => Some((
+                    String::from_utf8_lossy(path).into_owned(),
+                    *line_no,
+                    String::from_utf8_lossy(line).into_owned(),
+                )),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_word_in_a_base64_attachment_of_a_message_is_found() {
+        let (ev, _) = run(Options::default(), "a.eml", MAIL.as_bytes(), "SECRETWORD");
+        assert_eq!(
+            found(&ev),
+            [(
+                "a.eml!email-part-2".to_string(),
+                1,
+                "hello SECRETWORD inside".to_string()
+            )]
+        );
+    }
+
+    /// Every line of a message that no part holds is searched as `headers`,
+    /// numbered as in the message: its header block, the headers of each part,
+    /// the delimiters and the text around the parts. What a part holds is
+    /// found in it, not a second time there.
+    #[test]
+    fn the_lines_of_a_message_that_no_part_holds_are_found_once_as_headers() {
+        let any = Matcher::regex(".", false).unwrap();
+        let ev = collect(any, Options::default(), "a.eml", MAIL.as_bytes());
+        let line = |path: &str, n: usize, text: &str| (path.to_string(), n, text.to_string());
+        let mut want = vec![
+            line("a.eml!headers", 1, "From: alice@example.com"),
+            line("a.eml!headers", 2, "To: bob@example.com"),
+            line("a.eml!headers", 3, "Subject: quarterly report"),
+            line("a.eml!headers", 4, "MIME-Version: 1.0"),
+            line(
+                "a.eml!headers",
+                5,
+                "Content-Type: multipart/mixed; boundary=\"B1\"",
+            ),
+            line("a.eml!headers", 7, "preamble"),
+            line("a.eml!headers", 8, "--B1"),
+            line("a.eml!headers", 9, "Content-Type: text/plain"),
+            line("a.eml!headers", 12, "--B1"),
+            line(
+                "a.eml!headers",
+                13,
+                "Content-Type: application/octet-stream",
+            ),
+            line("a.eml!headers", 14, "Content-Transfer-Encoding: base64"),
+            line("a.eml!headers", 17, "--B1--"),
+            line("a.eml!email-part-1", 1, "plain body line"),
+            line("a.eml!email-part-2", 1, "hello SECRETWORD inside"),
+        ];
+        want.sort();
+        assert_eq!(found(&ev), want);
+    }
+
+    /// The header lines of a part, which no part holds, are found by what they
+    /// say, as the file name of an attachment, at their line of the mail; and a
+    /// message attached to a message has lines of its own, numbered from its
+    /// first line.
+    #[test]
+    fn a_header_of_a_part_is_found_at_its_line_of_the_mail() {
+        let mail = "From: a@x.example\nContent-Type: multipart/mixed; boundary=B\n\n--B\n\
+            Content-Type: application/zip\n\
+            Content-Disposition: attachment; filename=\"invoice.exe\"\n\n\
+            body\n--B\nContent-Type: message/rfc822\n\nFrom: c@x.example\n\
+            Subject: filename=inner\n\nattached\n--B--\n";
+        let any = Matcher::regex("filename=", false).unwrap();
+        let ev = collect(any, Options::default(), "a.eml", mail.as_bytes());
+        let line = |path: &str, n: usize, text: &str| (path.to_string(), n, text.to_string());
+        let mut want = vec![
+            line(
+                "a.eml!headers",
+                6,
+                "Content-Disposition: attachment; filename=\"invoice.exe\"",
+            ),
+            line("a.eml!email-part-2/headers", 2, "Subject: filename=inner"),
+        ];
+        want.sort();
+        assert_eq!(found(&ev), want);
+    }
+
+    /// A mailbox of two messages, the second with a base64 attachment that
+    /// holds `hello SECRETWORD inside`.
+    fn mbox_of_two() -> String {
+        let mut mbox = String::from(
+            "From a@x.example Mon Jan  1 00:00:00 2024\nFrom: a@x.example\nSubject: first\n\n\
+             body one\n\n",
+        );
+        mbox.push_str(
+            "From b@y.example Mon Jan  1 00:00:01 2024\nFrom: b@y.example\nSubject: second\n\
+             MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=Q\n\n--Q\n\
+             Content-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\n\
+             aGVsbG8gU0VDUkVUV09SRCBpbnNpZGUK\n--Q--\n",
+        );
+        mbox
+    }
+
+    /// A mailbox held in memory is read message by message too, as one past
+    /// the buffer limit is: the attachment of the second message is found.
+    #[test]
+    fn a_mailbox_in_memory_is_searched_message_by_message() {
+        let any = Matcher::regex("SECRETWORD|Subject", false).unwrap();
+        let ev = collect(any, Options::default(), "m.mbox", mbox_of_two().as_bytes());
+        let line = |path: &str, n: usize, text: &str| (path.to_string(), n, text.to_string());
+        let mut want = vec![
+            line("m.mbox!mbox-0/headers", 3, "Subject: first"),
+            line("m.mbox!mbox-1/headers", 3, "Subject: second"),
+            line("m.mbox!mbox-1/email-part-1", 1, "hello SECRETWORD inside"),
+        ];
+        want.sort();
+        assert_eq!(found(&ev), want);
+    }
+
+    /// A line of a message's text that starts with `From ` does not end the
+    /// message unless a message follows: the attachment after it is found in
+    /// the message it belongs to, and the real separator after it still
+    /// starts the next.
+    #[test]
+    fn a_from_line_in_the_text_of_a_message_does_not_split_a_mailbox() {
+        let mut mbox = String::from(
+            "From a@x.example Mon Jan  1 00:00:00 2024\nFrom: a@x.example\nSubject: first\n\
+             MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=Q\n\n--Q\n\
+             Content-Type: text/plain\n\nplain\nFrom the start of the year\n--Q\n\
+             Content-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\n\
+             aGVsbG8gU0VDUkVUV09SRCBpbnNpZGUK\n--Q--\n\n",
+        );
+        mbox.push_str(mbox_of_two().split_once("body one\n\n").unwrap().1);
+        let any = Matcher::regex("SECRETWORD|From the start", false).unwrap();
+        let ev = collect(any, Options::default(), "m.mbox", mbox.as_bytes());
+        let line = |path: &str, n: usize, text: &str| (path.to_string(), n, text.to_string());
+        let mut want = vec![
+            line(
+                "m.mbox!mbox-0/email-part-1",
+                2,
+                "From the start of the year",
+            ),
+            line("m.mbox!mbox-0/email-part-2", 1, "hello SECRETWORD inside"),
+            line("m.mbox!mbox-1/email-part-1", 1, "hello SECRETWORD inside"),
+        ];
+        want.sort();
+        assert_eq!(found(&ev), want);
+    }
+
+    /// A mailbox past the buffer limit is read message by message, each with
+    /// its own header block.
+    #[test]
+    fn a_mailbox_is_searched_message_by_message_with_the_headers_of_each() {
+        let mbox = mbox_of_two();
+        // A file over the limit is read where it lies, which is how a
+        // mailbox is split.
+        let path = std::env::temp_dir().join(format!("exav-grep-mbox-{}.mbox", std::process::id()));
+        std::fs::write(&path, mbox.as_bytes()).unwrap();
+        let any = Matcher::regex("SECRETWORD|Subject", false).unwrap();
+        let mut s = Searcher::new(any, capped(100));
+        let mut ev = Vec::new();
+        let r = s.search_path(&path, &mut |e| {
+            ev.push(e);
+            true
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(r.unwrap());
+        let at = path.display();
+        let line = |path: String, n: usize, text: &str| (path, n, text.to_string());
+        let mut want = vec![
+            line(format!("{at}!mbox-0/headers"), 3, "Subject: first"),
+            line(format!("{at}!mbox-1/headers"), 3, "Subject: second"),
+            line(
+                format!("{at}!mbox-1/email-part-1"),
+                1,
+                "hello SECRETWORD inside",
+            ),
+        ];
+        want.sort();
+        assert_eq!(found(&ev), want);
+    }
+
+    /// A script with a `From:` line is the text it is. Its first line is
+    /// shaped as a header, which the sniffing alone would take for a message's.
+    #[test]
+    fn a_script_with_a_from_line_is_not_taken_for_a_message() {
+        let script = b"#!/bin/sh:\nFrom: a@b\nTo: c@d\nSubject: x\nMIME-Version: 1.0\n\necho hi\n";
+        let (ev, _) = run(Options::default(), "run.sh", script, "From: a@b");
+        assert_eq!(matches(&ev), [("run.sh", 2)]);
     }
 }

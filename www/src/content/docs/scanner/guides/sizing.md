@@ -33,14 +33,24 @@ to the machine ([where they come from](#where-the-4-gib-goes)):
 |---|---|---|---|
 | `--workers` | 2 | Scans at once | The memory left after the database, shared between them |
 | `--max-process-bytes` | 818M | Everything one scan holds, as address space | (4096 MiB − a third kept for the system − the 1094 MiB database) / 2 workers |
-| `--max-object-bytes` | 204M | The largest object held whole; a larger one is read through a block cache or a spill file | A quarter of the scan's memory: matching may also need an image decoded from the object and its grey copy, each as large again |
-| `--max-extracted-bytes` | 311M | What formats that decode a member whole have produced, added up over the scan | What is left after those two copies, a 16 MiB lowercase copy and a tenth to spare: 818 − 2 × 204 − 16 − 82 |
+| `--max-object-bytes` | 204M | The largest object held whole; a larger one is read through a block cache or a spill file | A quarter of the scan's memory: the hash of an image may also take twice as much again, for its pixels, their grey copy and the resize |
+| `--max-extracted-bytes` | 311M | What formats that decode a member whole have produced, added up over the scan | What is left after that and the object, a 16 MiB lowercase copy and a tenth to spare: 818 − 2 × 204 − 16 − 82 |
 | `--max-bytecode-memory-bytes` | 204M | What one run of a bytecode signature holds | A quarter of the scan's memory |
 | `--object-cache-bytes` | 32M | The block cache of each object read in place | The default; an eighth of the scan's memory at most. More fetches an object less often |
 | `--spill-threshold-bytes` | 16M | What a stream holds in RAM before it goes to disk | The default; each connection holds this much |
 
 exav checks each of them against the machine at startup and only ever lowers
 one that does not fit, never raises one.
+
+If memory still runs out, the kernel kills a worker first: each one sets its
+own `oom_score_adj` to 1000 on Linux. The supervisor replaces it and only the
+scan it held is lost. This holds under Docker and systemd, where the kernel
+kills the process with the largest score. It does not hold on Kubernetes with
+cgroup v2: the kubelet sets `memory.oom.group` on each container, so unless its
+`singleProcessOOMKill` setting is `true`, an OOM kills every process of the
+container. The pod restarts and every scan in flight is lost. There, the
+worker's own memory cap (`--max-process-bytes`, set as `RLIMIT_AS`) is what
+keeps the kernel out of it.
 
 The disk settings come from the 40 GB. The spill directory must exist (exav
 refuses to start otherwise) and be writable by the daemon. The packaged unit
@@ -68,6 +78,27 @@ exav: prefork daemon: 2 workers; per-job limits: wall 120s, mem 818 MiB, cpu 120
 
 In a container, the RAM exav divides is the container's memory limit, not the
 host's.
+
+A scan is never given less than 256 MiB. When the sum above comes to less (a
+small container, a large database, several workers), the first line gives the
+share the sum came to and says that each worker gets the 256 MiB floor. The
+pool may then hold more than the machine can back, and a second line says so
+when the workers' 256 MiB each, plus the database, pass the memory there is:
+
+```text
+exav: per-job memory 2048 MiB x 64 workers exceeds what this host can back; the share would be 100 MiB (two thirds of RAM, less the 512 MiB shared database, over the workers), under the 256 MiB floor, so each worker gets 256 MiB. ...
+exav: 64 workers x 256 MiB per job, plus the 512 MiB database, is more than the 4096 MiB of memory this host or container has; the kernel may kill workers when the jobs use it. ...
+```
+
+Use `--workers` (`EXAV_WORKERS`) with fewer workers, or in a container a CPU
+limit, which lowers the default count, or more memory.
+
+The job's time limit, `--max-scan-secs` (120 s), starts when the worker has read
+the command, so the time a client takes to send an `INSTREAM` counts. A slow
+client is answered `LIMITS-EXCEEDED`, and a stream of the 4G that
+`--max-spill-bytes` allows here needs a client sending about 34 MiB a second to
+arrive within it. An ICAP object is received in full before a worker takes it, so
+its upload is not counted.
 
 ## Where the 4 GiB goes
 
@@ -100,11 +131,34 @@ database plus what the scans use (the `Pss` line of `/proc/<pid>/smaps_rollup`
 shows each process's share).
 
 Within one scan's 818 MiB, the second line of the log divides again. One
-object may take a quarter, 204 MiB, because matching it may also need an image
-decoded from it and that image's grey copy, each as large again. What the scan
-holds in all is what is left after those two copies, a 16 MiB lowercase copy
+object may take a quarter, 204 MiB, because the hash of an image may also take
+twice as much again beside it, for the pixels, their grey copy and the resize.
+What the scan holds in all is what is left after that, a 16 MiB lowercase copy
 used for case-insensitive matching, and a tenth to spare:
 818 − 2 × 204 − 16 − 82 = 311 MiB.
+
+### Photos in a container
+
+The hash behind `fuzzy_img#` signatures decodes an image within twice
+`--max-object-bytes`, and at most 512 MiB of pixels, which is as far as ClamAV
+decodes; a larger image has no hash and is `OK` unless something else is found.
+At the defaults, with ClamAV's database (1212 MiB of address space), 3 workers
+and a container whose memory limit is the one in the first column, the object
+limit is lowered to what a scan can hold, and an 8-bit RGB photo (3 bytes a
+pixel) fits when its pixels are within the figure of the fourth column:
+
+| Container memory | A scan gets | One object | Pixels hashed | A baseline JPEG up to |
+|---|---|---|---|---|
+| 2 GB | 256 MiB (the least a scan is given) | 64 MiB | 128 MiB | 44 megapixels |
+| 4 GB | 506 MiB | 126 MiB | 252 MiB | 88 megapixels |
+| 8 GB | 1416 MiB | 256 MiB (the default; a quarter of the scan would allow 354) | 512 MiB | 178 megapixels |
+
+A baseline JPEG of 24 megapixels (72 MB of pixels) is hashed in a 2 GB
+container. A progressive JPEG also holds its DCT coefficients while it is
+decoded, which are counted with the pixels, so with 4:2:0 sampling it takes
+about half as many megapixels; a 16-bit RGB PNG, which takes 6 bytes a pixel and
+a grey copy, fewer than half as many. A picture past what fits is
+`LIMITS-EXCEEDED`, naming `--max-object-bytes`, unless something is found.
 
 ## What this host scans, and what to change to scan more
 
@@ -114,7 +168,7 @@ by kind of input:
 | Input | Scanned in full | Past that | To go further |
 |---|---|---|---|
 | A file on disk, an `http(s)://` object | Any size. Up to 204 MiB it is held whole; larger, it is read through a 32 MiB block cache | A PE, ELF or .NET file is not parsed, so the signatures and rules on its structure are not evaluated, and PDF and the other [formats read whole](/scanner/reference/formats/#size-what-is-read-as-it-goes-and-what-is-read-whole) are not opened. Either is `LIMITS-EXCEEDED` if nothing is found | `--workers 1` gives a scan 1637 MiB, and one object 409 MiB. Beyond that, more RAM |
-| Members of ZIP, tar, 7z, CAB, ISO, the compressors and the other formats decoded as read | Each member up to 4 GiB: held up to 204 MiB, and past that written to disk. All of them together up to 10 GiB fed to the matcher | A member over 4 GiB has only its first 204 MiB scanned, `LIMITS-EXCEEDED` unless they hold a detection. An archive past 10 GiB is scanned as far as that | `--max-spill-bytes` (disk for one member), `--max-total-spill-bytes` (disk for all of a process's), `--max-matcher-bytes` (the 10 GiB, a time bound) |
+| Members of ZIP, tar, 7z, CAB, ISO, the compressors and the other formats decoded as read | Each member up to 4 GiB: held up to 204 MiB, and past that written to disk. All of them together up to 10 GiB fed to the matcher | A member over 4 GiB, or one the spill has no room for, is not written: it is decoded again from its start for each read that goes back, and what is decoded again counts toward the 10 GiB. An archive past 10 GiB is scanned as far as that | `--max-spill-bytes` (disk for one member), `--max-total-spill-bytes` (disk for all of a process's), `--max-matcher-bytes` (the 10 GiB, a time bound) |
 | Members that have to be decoded whole: encrypted ZIP members, encrypted RAR archives, the OLE streams the macro checks read, PDF streams, installers, files HFS+ and APFS store compressed | 311 MiB added up over one scan, 204 MiB in one object | `LIMITS-EXCEEDED`, naming the limit | `--workers 1` raises them to 640 MiB and 409 MiB; `--max-process-bytes` sets the memory a scan gets. `--max-extracted-bytes` and `--max-object-bytes` only lower what that memory allows |
 | A stream: `INSTREAM`, an ICAP body, stdin | The first 4 GiB, 16 MiB of it in RAM and the rest on disk | The first 4 GiB is scanned and the stream is `LIMITS-EXCEEDED` | `--max-spill-bytes`, `--max-total-spill-bytes` and the disk under `--spill-dir` |
 | A bytecode signature | 204 MiB held by one run | The run stops, the scan says so | `--max-bytecode-memory-bytes`, itself capped at a quarter of a scan's memory |
@@ -201,30 +255,41 @@ with the member: 270 MB is one 204 MiB object and the block caches.
 ## Adding ICAP
 
 An `icap://` listener next to the clamd one runs in one more child process,
-sharing the same database. It scans in threads, one per connection (up to 100 by
-default), with no `--max-scan-secs` and no `RLIMIT_AS` (see
-[Limits](/scanner/reference/limits/)). Each scan may hold what a worker's scan may (311
-MiB here), plus up to `--spill-threshold-bytes` of buffered body. Most scans hold
-far less, but the worst case is that times the number of connections, so on a
-4 GiB machine bound them with `?max-connections=` on the address:
+sharing the same database. The child holds the connections and receives the
+objects, and the scans are the workers', as clamd's are: ICAP is inside the
+memory model above, and the pool never scans more at once than it has workers
+(2 here). A scan holds what a worker's scan may (311 MiB here), under the same
+`--max-process-bytes` and `--max-scan-secs`. A request that finds both workers
+busy waits for one (`?queue-secs=`, 30 s by default), then gets a `503`.
+
+What the child holds is the bodies it is receiving: up to
+`--spill-threshold-bytes` (16 MiB) for each connection that is sending an
+object, in RAM, and the rest on disk. That is up to `?max-connections=` times 16
+MiB, 1.6 GiB at the default of 100 connections, in a process the figures above
+do not count. On a 4 GiB machine, set `?max-connections=` to what can be spared
+and take it from the workers' share: 16 connections hold at most 256 MiB, which
+leaves (4096 − 1365 − 1094 − 256) / 2 = 690 MiB for each worker, and the limits
+that follow from it (a quarter of it for one object, and so on, [as
+above](#where-the-4-gib-goes)):
 
 ```sh
 exav --listen /run/clamav/clamd.ctl \
-     --listen 'icap://0.0.0.0:1344?max-connections=4' \
+     --listen 'icap://0.0.0.0:1344?max-connections=16' \
      -d /var/lib/exav/official.exavdb \
      --workers 2 \
-     --max-process-bytes 818M \
-     --max-object-bytes 204M \
-     --max-extracted-bytes 311M \
-     --max-bytecode-memory-bytes 204M \
+     --max-process-bytes 690M \
+     --max-object-bytes 172M \
+     --max-extracted-bytes 261M \
+     --max-bytecode-memory-bytes 172M \
      --object-cache-bytes 32M \
      --spill-threshold-bytes 16M \
      --spill-dir /var/cache/exav \
      --max-spill-bytes 4G --max-total-spill-bytes 12G
 ```
 
-The only way to lower what one scan holds is a smaller `--max-process-bytes`,
-which applies to the workers too.
+A lower `--spill-threshold-bytes` spills sooner and holds less in the child, at
+the price of a temporary file for more objects. A connection past the 16 gets a
+`503`.
 
 ## If it is still too much
 

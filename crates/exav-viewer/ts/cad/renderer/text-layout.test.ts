@@ -14,6 +14,7 @@ function record(opts: {
   hAlign?: number
   vAlign?: number
   clip?: number
+  searchOnly?: boolean
   x?: number
   u?: [number, number]
   v?: [number, number]
@@ -36,6 +37,7 @@ function record(opts: {
   v.setUint8(39, opts.vAlign ?? 0)
   v.setUint32(40, 1, true) // order
   v.setUint8(44, opts.faceByte)
+  v.setUint8(45, opts.searchOnly ? 1 : 0)
   v.setUint16(46, opts.clip ?? 0, true)
   return buf
 }
@@ -85,6 +87,21 @@ describe('layoutText frames', () => {
     expect(y(0, 3)).toBe(-1)
     // MIDDLE: from the descenders' bottom (-0.25) to the capitals' top (1).
     expect(y(4, 0)).toBe(-0.375)
+  })
+})
+
+describe('a record that is only for the search', () => {
+  // Stroke text: its lines are among the strokes, and the record is drawn by no one.
+  const strings = encode('ABC')
+  const records = concat(
+    record({ strOffset: 0, strLen: 1, faceByte: 0 }),
+    record({ strOffset: 1, strLen: 2, faceByte: 7, searchOnly: true }),
+  )
+
+  it('is not laid out as glyphs, its characters not asked of the atlas, its face not loaded', () => {
+    expect(quads(layoutText(records, strings, unitAtlas)).length).toBe(1)
+    expect(glyphsNeeded(records, strings)).toEqual([{ faceByte: 0, ch: 'A' }])
+    expect([...facesUsed(records)]).toEqual([0])
   })
 })
 

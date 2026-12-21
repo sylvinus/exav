@@ -6,6 +6,8 @@
 use std::io::Cursor;
 
 use exav_core::{ScanOptions, Scanner, Verdict, analyze, loader, scan_seekable};
+#[cfg(feature = "all-formats")]
+use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 use md5::{Digest, Md5};
 
 /// What a thunk of [`pe`] holds.
@@ -670,9 +672,8 @@ fn a_tlsh_line_for_an_installer_executable_over_the_size_an_object_is_held_at() 
     let seen = verdict(&none, &autoit);
     assert!(matches!(seen, Verdict::LimitsExceeded { .. }), "{seen:?}");
 
-    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let deflated = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+    let deflated = FileOptions::default().method(Method::Deflated);
     z.start_file("a.txt", deflated).unwrap();
     z.write_all(b"a member of the self-extractor, nothing more")
         .unwrap();
@@ -687,6 +688,65 @@ fn a_tlsh_line_for_an_installer_executable_over_the_size_an_object_is_held_at() 
     );
 }
 
+/// The imports of the executable of an installer over the size an object is
+/// held at are read from its image before the members are walked, and the
+/// image is not read again after them.
+#[cfg(feature = "all-formats")]
+#[test]
+fn the_image_of_an_installer_executable_is_read_once_for_its_imports() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct Counting(Cursor<Vec<u8>>, Arc<AtomicU64>);
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    impl Seek for Counting {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+    let libs: [(&str, &[Imp]); 1] = [("K.DLL", &[Name("A", 0), Name("B", 0)])];
+    let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+    z.start_file("a.bin", FileOptions::default().method(Method::Stored))
+        .unwrap();
+    z.write_all(&(0..512 << 10).map(|i| (i % 251) as u8).collect::<Vec<_>>())
+        .unwrap();
+    let mut sfx = pe_filled(false, &libs, 3 << 20);
+    sfx.extend((0..1000).map(|i| (i % 251) as u8));
+    sfx.extend_from_slice(&z.finish().unwrap().into_inner());
+    let hashed = "k.a,k.b";
+    let sig = db(&[(
+        "a.imp",
+        &format!("{}:{}:Sig.Imp\n", md5_of(hashed), hashed.len()),
+    )]);
+    assert_eq!(
+        found(&sig, &sfx, &ScanOptions::default()).as_deref(),
+        Some("Sig.Imp"),
+        "held in memory"
+    );
+    let mut small = ScanOptions::default();
+    small.limits.max_buffer_bytes = 3 << 20 | 256 << 10;
+    small.object_cache_block_bytes = 16 << 10;
+    small.object_cache_bytes = 256 << 10;
+    let read = Arc::new(AtomicU64::new(0));
+    let reader = Counting(Cursor::new(sfx.clone()), read.clone());
+    let seen = scan_seekable(&sig, reader, sfx.len() as u64, &small).expect("scan");
+    assert!(
+        matches!(&seen.verdict, Verdict::Infected { signature, .. } if signature == "Sig.Imp"),
+        "{:?}",
+        seen.verdict
+    );
+    let passes = read.load(Ordering::Relaxed) as f64 / sfx.len() as f64;
+    // The image is most of the object, and a second read of it is another
+    // 0.8 of a pass.
+    assert!(passes <= 4.0, "read {passes:.2} times over");
+}
+
 /// A detection in a member of the installer is reported before its
 /// executable's `tlsh:` line.
 #[cfg(feature = "all-formats")]
@@ -694,9 +754,8 @@ fn a_tlsh_line_for_an_installer_executable_over_the_size_an_object_is_held_at() 
 fn a_member_of_an_installer_is_found_before_its_tlsh_line() {
     use std::io::Write;
     let member = b"a member of the self-extractor, nothing more";
-    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let deflated = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+    let deflated = FileOptions::default().method(Method::Deflated);
     z.start_file("a.txt", deflated).unwrap();
     z.write_all(member).unwrap();
     let mut sfx = two_hashes().remove(0).1;
@@ -749,9 +808,8 @@ fn a_member_of_an_installer_is_found_before_its_executable() {
     use std::io::Write;
     let member = b"a member of the self-extractor, nothing more";
     let archive = |content: &[u8]| {
-        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let deflated = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+        let deflated = FileOptions::default().method(Method::Deflated);
         z.start_file("a.txt", deflated).unwrap();
         z.write_all(content).unwrap();
         z.finish().unwrap().into_inner()
@@ -869,7 +927,8 @@ mod yara {
     }
 
     /// The descriptors that can be read are listed, as libyara lists them,
-    /// and one of them finds the file; one that does not is UNSCANNABLE.
+    /// and one of them finds the file. A descriptor that neither yara-x nor the
+    /// Windows loader can read is skipped, and the scan stays clean.
     #[test]
     fn the_pe_module_lists_the_descriptors_that_can_be_read() {
         let f = second_library_unreadable();
@@ -883,12 +942,9 @@ mod yara {
         let hit = rule("pe.number_of_imports == 2 and pe.imports(\"gdi32.dll\", \"BitBlt\")");
         assert_eq!(found(&hit, &f, &opts).as_deref(), Some("YARA.R"));
         let miss = rule("pe.imports(\"user32.dll\") == 1");
-        match analyze(&miss, &f, &opts).verdict {
-            Verdict::Unscannable { reason } => {
-                assert!(reason.contains("import table"), "{reason}")
-            }
-            other => panic!("expected UNSCANNABLE, got {other:?}"),
-        }
+        assert_eq!(analyze(&miss, &f, &opts).verdict, Verdict::Clean);
+        let skipped = rule("pe.imports(\"user32.dll\") == 0 and pe.imports(\"kernel32.dll\") == 1");
+        assert_eq!(found(&skipped, &f, &opts).as_deref(), Some("YARA.R"));
     }
 
     /// Two descriptors for one library are two imports, as libyara counts them.

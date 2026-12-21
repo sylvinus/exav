@@ -6,11 +6,567 @@ follow [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-20
+
+A viewer that draws 3D models with their materials and textures and opens 3MF,
+Apple Pages and camera RAW files; ZIP, PE and ELF files read by readers of
+exav's own, so that YARA's `pe`, `elf` and `dotnet` modules give yara-x's
+values and more packed programs are unpacked; large files read where they lie
+in more formats; and limits that were fixed in the code made settings, named by
+the scan that reaches them. The dependency tree is smaller, and more of what a
+scan could not read in full ends with a verdict that says so.
+
+### Highlights
+
+- **Every limit is a setting, and a scan names the one it reached.** New:
+  `--max-yara-steps`, `--max-pe-stub-steps`, `--max-pe-idle-steps`,
+  `--max-bytecode-steps`, `--max-kdf-rounds`, `--max-page-links` and the
+  `--max-qr-*` bounds. The limits readers kept inside (xar, xz, DMG,
+  SquashFS, EROFS, rpm, NTFS and ext runs, the entries of ARC, ZOO,
+  InstallShield and WIM) follow `--max-object-bytes`, `--max-members` and the
+  cache settings.
+- **Large files read where they lie, in more formats.** RAR archives with
+  encrypted members or headers, NSIS, AutoIt and UPX data, the stubs of packed
+  programs, encrypted Office packages and mailboxes are read in place past
+  `--max-object-bytes`, and a compressed member that no spill file takes is
+  scanned whole.
+- **ZIP, PE, ELF, HMAC and PBKDF2 read by exav's own code**: `zip`, `goblin`,
+  `scroll`, `plain`, `hmac`, `pbkdf2`, `cmov` and `ctutils` are out of the
+  tree.
+- **YARA agrees with yara-x on damaged files too.** The `pe`, `elf` and
+  `dotnet` modules give its values, with the constants and functions they
+  lacked.
+- **More packed programs unpacked**: Petite, FSG, NsPack, Exe32pack, programs
+  packed twice, UPX's LZMA method on Windows programs and UPX on Linux AArch64.
+- **QR codes in more places** (`--qr`): the codes a PDF's pages draw, every
+  frame of an animation or icon file, and light-on-dark codes. JPEG, TIFF and
+  camera RAW files are containers: their thumbnails, pages and previews are
+  members that signatures, YARA and `--qr` reach.
+- **The viewer draws models with their materials and textures** (glTF, OBJ,
+  3MF), opens 3MF files and PLY point clouds, shows a Part panel and the
+  properties of an IFC element, finds text in drawings, takes the keyboard on
+  its canvases and develops camera RAW files from their sensor data.
+- **ICAP scans run in the worker pool**, as clamd's do, `icap://` alone
+  included: each scan has a worker's memory and time limits, one that crashes
+  is answered with the block page and its connection stays open, and a busy
+  pool answers `503` after `?queue-secs=`.
+- **Formats and daemon**: Inno Setup 6.4.2 to 7.1.0 installers, 3MF models,
+  Apple Pages files, and the parts of a mail in `exav-unpack` and `exav-grep`;
+  the daemon listens on several addresses of a protocol and serves
+  `GET /healthz` and a Prometheus `GET /metrics`.
+- **Released files hold no path of the machine that built them**, and a gate
+  refuses a release that does.
+
+### Breaking changes
+
+- ICAP: `icap://` alone starts the worker pool, as `clamd://` does, so a scan
+  that ran without a limit stops at `--max-scan-secs` (120 s) and
+  `--max-process-bytes`, and the memory of the host is divided between the
+  workers. `--workers threads` keeps the one process.
+- Defaults: `--max-hole-bytes` is 10G, not 64G (so is
+  `exav_unpack::Limits::default()`; exav-unpack's own command keeps 64G), as the
+  holes of a sparse file in a filesystem image cost the matcher what the same
+  bytes of data cost; exav-unpack's cache block `source::BLOCK_SIZE`, the default
+  of its `--object-cache-block-bytes`, is 1 MiB, not 64 KiB
+  (`@exav/unpack-wasm` keeps 64 KiB); the emulator's budget for one packed
+  executable is 1,000,000,000 instructions, not 120,000,000, and its idle window
+  64,000,000, not 8,000,000; the viewer's `archive()` takes 20,000 members, not
+  5,000.
+- exav-pe-emu: `--ticks` is replaced by `--max-pe-stub-steps` and
+  `--max-pe-idle-steps`, and `EmuLimits::default()` has a budget of
+  1,000,000,000, not 200,000,000.
+- Libraries: PE files are read by `exav_pe_emu::pe` and `exav_unpack::pe` is
+  gone; `exav_unpack::tree::Typing::scanner` is `Typing::messages` and
+  `Typing::flash`; in exav-grep `Event`'s `path` is bytes and `search_bytes`
+  takes its label as bytes; `exav_render::qr::wants` and `search` take the
+  object's name (`search` also the unpack limits) and
+  `exav_render::markdown::visible_text` the bound on links;
+  `exav_core::phishing::scan_complete` takes the most allow-list lookups, and
+  `exav_core::bytecode::exec::WriteLimits` has a `frame`.
+- Output: the scan totals in the daemon's log are labelled `daemon` (ICAP alone
+  wrote `icap`: a log reader matching `exav: icap: SCANSTATS` now matches
+  `exav: daemon: SCANSTATS`); a mailbox's members are named
+  `mbox-K/email-part-N`; `--detect packed` names a UPX file the UPX reader
+  could not unpack `Heuristics.Packed.UPX` (it was `Heuristics.Packed.upx`);
+  exav-grep and exav-qr write a file name or a matching line that is not UTF-8
+  as its own bytes, where they wrote U+FFFD.
+- Exit statuses and verdicts: `exav-unpack -r` on an archive inside another
+  whose own bytes were decoded only in part is an error, as without `-r`; a
+  RAR block header that does not parse ends the walk with an error after the
+  members before it (`exav-unpack` prints it and exits 2), where a
+  `rar-damaged-header` member was listed; a ZIP member that decodes in full but
+  whose CRC disagrees no longer makes the scan `PARTIAL`.
+- Viewer: frame protocol 9 (it was 7), so the page and the frame must come from
+  the same release. The 3D, IFC and DWG/DXF canvases take the keyboard focus
+  and the arrow keys: `arrows: "dialog"` on `ViewerDialog` gives Left and Right
+  back to the dialog, `arrowKeys: "vertical"` leaves them to the page, and
+  `keyboard: false` makes a canvas take no key.
+- `qr` is a default feature of `exav` and `exav-grep`: `cargo install
+  exav-grep` installs `exav-qr` too, and the binaries grow by about 0.5 MB
+  (`exav`) and 2.3 MB (`exav-grep`). `--qr` is still off unless given.
+
 ### Added
 
-- exav.org/project/stats/: the figures of each release, from speed and
-  memory against `clamscan` to lines of Rust, dependencies, `unsafe`, tests,
-  formats and sizes, written by `scripts/stats.py`.
+- Limits, each with its `EXAV_*` variable and `off`, that were fixed in the
+  code, in exav, exav-grep and exav-qr unless said: `--max-yara-steps` (the
+  steps the conditions of the YARA rules may take in one scan, 20,000,000, also
+  under `--clamav-compat`; exav only; `ScanOptions::max_yara_steps`),
+  `--max-pe-stub-steps` (the instructions the emulator may run for one packed
+  executable, 1,000,000,000) and `--max-pe-idle-steps` (how long its stub may go
+  without writing a new page, 64,000,000), also in exav-pe-emu
+  (`exav_unpack::Limits::max_pe_stub_steps` and `max_pe_idle_steps`),
+  `--max-bytecode-steps` (1,000,000,000 instructions for one bytecode
+  signature's run; exav only), `--max-kdf-rounds` (4,194,304 PBKDF2 rounds of
+  password derivation for the whole scan; 7z and RAR 3 count a sixteenth of
+  their rounds, and AES ZIP derivations count too), `--max-page-links` (4,096
+  links of one document for the phishing check), `--max-page-assets` (exav-grep
+  and exav-qr; exav had it), and for `--qr` `--max-qr-frames` (64),
+  `--max-qr-draw-ops` (2,000,000 shapes to a page), `--max-qr-pages` (32 pages
+  to a file) and `--max-qr-grid-cells` (4,000,000 cells to a grid).
+- exav-grep and exav-qr take the limits their walk applied with no flag:
+  `--max-hole-bytes`, `--max-matcher-bytes` and `--max-pe-emulation-steps`, and
+  in exav-qr `--max-members` and `--max-compression-ratio`. exav-unpack takes
+  `--max-hole-bytes` (`EXAV_MAX_HOLE_BYTES`), as `@exav/unpack-wasm` takes
+  `maxHoleBytes`. exav-qr takes `--passwords`, and exav-grep and exav-qr take
+  `--passwords-from`, `EXAV_PASSWORDS` and `EXAV_PASSWORDS_FROM`.
+- Inno Setup installers made with 6.4.2 to 7.1.0 are opened and their files
+  scanned (they ended `PARTIAL`); one whose setup data is encrypted (6.5's
+  `Encryption=full`) is reported password protected.
+- JPEG, TIFF and camera RAW files are containers: the Exif thumbnail, the
+  multi-picture index and the pictures stored inside or after a JPEG, the
+  pages, sub-images and previews of a TIFF and every preview of a RAW file are
+  members, so signatures, YARA, image hashes and `--qr` reach them. They are
+  not opened under `--clamav-compat`.
+- `--qr`, `exav-qr` and `exav-grep --qr` read every frame of a GIF, an animated
+  PNG or WebP and every entry of an ICO or CUR file, up to `--max-qr-frames`
+  (a file with more is `PARTIAL`; they read only the first frame and the
+  largest icon before), codes drawn light on a dark ground, and, in a build with
+  the PDF text reader (`visible-text-pdf`; `text-pdf` for exav-grep and
+  exav-qr), the codes the pages of a PDF draw (`exav_unpack::text::extract_drawn`
+  gives each page's `Scene`). What they do not examine makes the scan `PARTIAL` and
+  `exav-qr` exit 3: a PDF that does not open with the empty password, a soft
+  mask or a shading over what may be a code, a layer hidden by default, Type 3
+  glyphs or tiling patterns nested more than 16 deep, an inline picture that
+  does not decode (in a build without the PDF text reader, any inline picture),
+  and the frames of a JPEG XL animation and the pages of a JBIG2 file after the
+  first.
+- `--detect phishing` judges a PDF's links by the text under them (the page
+  text under a URI link's rectangle; `visible-text-pdf`, and `exav-grep --text`
+  with `text-pdf`). The PDF text reader reads a PDF encrypted with an empty
+  user or owner password. The speaker notes of PPT, ODP and flat ODP
+  presentations are in their text view after their slide, a DXF drawing's
+  hyperlinks (`PE_URL` extended data) in its text view and the phishing check,
+  and an XDP in UTF-16 is typed XDP and its embedded PDF read.
+- `exav-unpack` lists and extracts a mail's parts, and exav-grep searches them
+  with the attachments decoded (both took a mail for text). exav-grep also
+  searches the lines of a message that no part holds (its header block, the
+  headers of each part, the delimiters) as a part of their own,
+  `mail.eml!headers`, and `mail.eml!email-part-1/headers` for an attached
+  message; `exav-grep --qr` reads a mail's pictures. `Budget::set_unheld_lines`
+  makes the readers hand those lines over (`MemberMeta::unheld_lines`).
+- Daemon: `--listen` names several addresses of one protocol (a Unix socket and
+  a TCP port for clamd, two ICAP ports with their own `?service=` and options)
+  and refuses the same socket given twice. `--listen-health http://host:port`
+  serves `GET /healthz` and a Prometheus `GET /metrics` with the counters of
+  `STATS`, and takes several addresses.
+- A partition table inside a partition too large to hold is walked in place,
+  and a streamOptimized VMDK is read through its grain tables.
+- Viewer, models: glTF materials and textures (base colour, emissive, normal,
+  occlusion and metallic-roughness maps, texture coordinates and
+  `KHR_texture_transform`, alpha modes, `KHR_materials_unlit`, the colour of
+  `KHR_materials_pbrSpecularGlossiness`, `KHR_node_visibility`, skinned meshes
+  placed by their joints); OBJ materials (`Kd`, `map_Kd`, `d` or `Tr`, from the
+  `.mtl` files and images among the files around the model); 3MF models
+  (`threemf()` from `@exav/viewer/model`, also inside a ZIP: build, transforms,
+  components, materials, colour groups, textures and the production extension,
+  with what is left out counted, and a WebAssembly module of its own); PLY files
+  without faces, drawn as points up to `maxPoints` (20,000,000). New options on
+  the model plugins and in `options.model` of the sandboxed viewer, `0` for
+  none: `maxBufferBytes` (the most bytes the buffer files of a `.gltf` may come
+  to, 1 GiB; it was fixed), `maxTextureBytes` (256 MiB of decoded pixels),
+  `maxTextureSize` (8,192 pixels a side; a larger texture is scaled down) and
+  `maxTextures` (512); each ends in a warning, with the model drawn.
+  exav-render has the readers: `threemf`, `gltf::read_with_limits`,
+  `obj::read_with`, `ply::read_with`, `Scene::materials` and `images`,
+  `TextureLimits`.
+- Viewer, a Part panel and the `info` controller for STL, OBJ, PLY, glTF and
+  3MF give size, surface, volume of a closed solid, pieces, and open, shared or
+  flipped edges (millimetres for STL, metres for glTF, the file's own unit for
+  3MF, none for OBJ and PLY), after the model is shown (`info.figures` is 0
+  while they are made, 1, or -1 when they could not be). A tapped IFC element
+  shows its GlobalId, type, materials, property sets and quantities in the side
+  panel (`Selection.details`; `ifc({ maxPropertyBytes })`, 256 KiB, bounds what
+  the file may say of one element; `exav_render::ifc::open` and `Props`).
+- Viewer, controls: the model, IFC and DWG/DXF canvases take the keyboard focus,
+  with a focus ring and an accessible name (arrows turn a model or move a
+  drawing, `+`, `-` and `0` zoom and reset). `ViewerDialog`'s `arrows`
+  (`"canvas"`, the default, or `"dialog"`), `arrowKeys` (`"vertical"` leaves Left
+  and Right to the page), `wheel` (`"zoom"`, the default, `"pan"` or `"page"`;
+  also on `image()`) and `keyboard: false`, on the plugins and in
+  `sandbox.options`, choose who gets which keys. DWG and DXF drawings have a find
+  box (`controllers.find`, `maxFindHits`, 10,000).
+- Viewer: Apple Pages 5 and later open (`pages()` from `@exav/viewer/office`);
+  a camera RAW file whose embedded preview is a thumbnail (under 1,024 pixels)
+  or missing is developed from its sensor data at half size
+  (`exav_render::image::raw::develop`, within `maxDecodeBytes`); a Markdown
+  `mailto:` link opens the mail program (`confirmLink` is given it);
+  `text({ kinds, extensions })` chooses the kinds of text that open;
+  `converter` takes one word for every format or one for each (`{ doc: "exav",
+  odt: "external" }`), and a file one converter cannot read goes on to the
+  other; `errorKey(code)` from `@exav/viewer` and `@exav/viewer/react` gives an
+  error's message key.
+- Sandboxed viewer: a host page whose Content-Security-Policy refuses the frame
+  fails the session at once, naming the origin to add, where it waited for
+  `startTimeoutMs`; the host pings the frame and fails the session when a ping
+  stays unanswered for `frameTimeoutMs` (30,000 ms, `0` for none);
+  `maxMessageBytes` (32 MiB), `maxMessageItems` (250,000),
+  `maxMessagesPerSecond` (2,000) and `maxItemsPerSecond` (500,000) bound what the
+  frame sends, and `maxTextChars`, `maxPathChars`, `maxUrlChars`, `maxListItems`,
+  `maxHighlights` and `maxWarnings` bound each field (`0` turns one off).
+- Released files hold no path of the machine that built them (the 0.0.3 npm
+  packages named a home directory): the checkout and the cargo and rustup homes
+  are mapped to `/exav`, `/cargo` and `/rustup`, and
+  `scripts/check-build-paths.py` refuses a crate, binary, archive, npm tarball
+  or chart that holds one. The npm packages are published from the tarballs the
+  release workflow builds (`@exav/viewer` added).
+- exav.org/project/stats/ gives the figures of each release. exav.org/formats/
+  says for each of the 130 formats where its detection looks and how, and links
+  its specification, or the best public description of it, for 100 of them.
+
+### Changed
+
+- **The workers are the kernel's first choice when memory runs out**, so the
+  supervisor, the ICAP front and the updater outlive the OOM killer. The
+  systemd unit sets `OOMPolicy=continue`, which keeps the service up when one
+  worker is killed.
+- **ICAP scans run in the worker pool, with its limits.** `icap://` alone
+  starts the pool (`--max-scan-secs`, which was refused for it, and
+  `--max-process-bytes` apply to every scan), and next to a `clamd://` address
+  ICAP shares its workers. A scan stopped at its time limit is
+  `LIMITS-EXCEEDED`; the upload of an object is not part of that time. A
+  request that finds every worker busy waits up to `?queue-secs=` (30 s), and a
+  connection past `?max-connections=`, which was closed without a word, is
+  answered `503`; both are counted in `STATS` and `/metrics`.
+- **`--max-regex-steps` counts per MiB of the object**, as `--max-matcher-steps`
+  does: 2,000,000 by default, at least 100 million (an object under 50 MiB
+  counts as 50 MiB), so a large PDF is no longer `LIMITS-EXCEEDED` for its size
+  alone. A number set for 0.0.3 now means per MiB.
+- **The start log says when the workers pass the memory.** With many CPUs and
+  little memory, the 256 MiB minimum per worker plus the database can pass the
+  host's or container's memory: the line on the per-job memory now says when
+  the minimum applies, and another says the pool is too big, naming
+  `--workers` and a CPU limit.
+- **Signature updates are checked every 2 hours.** `--update-interval-secs`
+  defaulted to 24 hours; the 300 s default with `--db-url` and the 60 s floor
+  are unchanged. A `403` or `429` answer to the validator check ends the check
+  instead of being followed by a download request.
+- **The image and the chart probe a health listener.** The image sets
+  `EXAV_LISTEN_HEALTH=clamd://127.0.0.1:3311` and the chart `probes.healthListen`
+  to the same, so `exav --ping` answers while every worker is busy and a loaded
+  container or pod is no longer marked unhealthy.
+- **Large files.** A compressed member past `--max-object-bytes` that no spill
+  file takes (`--spill-dir off`, or past `--max-spill-bytes` or
+  `--max-total-spill-bytes`) is scanned whole, where only its first
+  `--max-object-bytes` were: its container is read a second time and a read
+  that goes back decodes the member again, with at most two decoders alive; what
+  is decoded again counts toward `--max-matcher-bytes`. RAR has one reader, which
+  reads archives with encrypted members or headers and RAR5 file copies and hard
+  links in place at any size. NSIS, AutoIt and UPX data, a PE packer's stub, an
+  encrypted Office package and email are read where they lie or as they are in
+  memory, and a mailbox message by message, whatever the size. A decrypted OOXML
+  package is marked encrypted, as a decrypted legacy stream is, for
+  `--alert-encrypted` and `.cdb` `IsEncrypted`, and a message nested past
+  `--max-unpack-depth` alerts `Heuristics.Limits.Exceeded.MaxRecursion` under
+  `--alert-exceeds-max`.
+- **Limits fixed inside readers follow the settings**, and a reached one names
+  its flag and ends the scan `LIMITS-EXCEEDED` unless something is found: the
+  xar table of contents, the xz index, a DMG run, SquashFS and EROFS listings,
+  an rpm header, an Office metafile, the ZIP encryption probe and
+  omitted-member search and the runs of an NTFS or ext file follow
+  `--max-object-bytes` (most were 16 to 64 MiB); the entries of an ARC, ZOO,
+  InstallShield or WIM follow `--max-members`; the virtual disk and DMG caches
+  follow `--object-cache-bytes`; a bytecode run's extraction buffer follows
+  `--max-bytecode-memory-bytes`; the office converters the scan runs for text,
+  and the emulator's memory, follow `--max-object-bytes`; the normalised script
+  view is cut at a quarter of it (64 MiB at the default, it was 32 MiB), and
+  `--qr` decodes an image up to it (it stopped at 512 MiB whatever the setting;
+  image hashes keep ClamAV's 512 MiB). A DMG's
+  decoded runs, and what an archive reader decodes and does not hand over (a
+  cabinet's gap before a file, the rest of an email part, an NSIS stream that is
+  not taken, the encoded header of a 7z), count toward `--max-matcher-bytes` as
+  it is decoded, so an archive of thousands of small files reaches the limit
+  sooner. The LZMA dictionary of 7z, ZIP method 14, NSIS, SWF, EGG, Inno, lzip,
+  `.lzma` files, EROFS and SquashFS may always reach 64 MiB, and more up to
+  `--max-object-bytes`; the xz dictionary keeps its own 64 MiB, and one over it
+  inside a ZIP, xar, disk image or SquashFS is `LIMITS-EXCEEDED`. An lzip, `.lzma`
+  or EROFS stream that declares more than that and decodes past it is
+  `LIMITS-EXCEEDED`, naming `--max-object-bytes` (lzip allowed what a member
+  declared up to 512 MiB, `.lzma` and SquashFS 128 MiB, EROFS no more than the
+  object limit); one that ends within it is read whatever it declares, so a
+  SquashFS block that declares 128 MiB or more and makes a few KiB is read.
+- **Memory bounds that were constants follow `--max-object-bytes`**: the
+  backtracking stack of a PCRE subsignature, the sets of positions the
+  body-signature verifier can still reach, a bytecode function's frame and
+  what a bytecode program fills in one go, the room a document's text has
+  beyond four times its size, a picture of a PDF read for its text, and in a
+  drawing the entities (8,000,000 at most before, whatever the setting), the
+  items of one entity, one string and the warnings kept have their old values
+  at its default and grow and shrink in proportion to it; `off` lifts them.
+  The phishing allow-list lookups of one document follow `--max-page-links`.
+  A reason names the flag and the value reached. Nesting bounds (a bytecode program's call depth, links nested one
+  inside another, tables, shapes and runs of an older Word document) stay
+  fixed.
+- A bzip2 file of several streams (what `pbzip2` writes) is decoded once: each
+  stream says where it ends and the next starts there, where the streams were
+  decoded first to be told apart, which no limit counted. The streams after a
+  damaged one are read, and a stream that is not read to its end is reported.
+  A bzip2 file no longer takes memory in proportion to its size as it is
+  decoded (the decoder kept every compressed byte it had read).
+- **A scan that stops short says why**, where it said "scan budget exhausted,
+  signature search incomplete" or that a bound of the reader had cut the text:
+  a limit names its flag, a fixed bound says what it is, and the rest say what
+  happened. A YARA search that cannot finish ends the scan `LIMITS-EXCEEDED`
+  unless a rule matched, and names the rule and pattern or module (`YARA rule R:
+  pattern $a has more than 1,000,000 matches`, `YARA module pe: the object is
+  past --max-object-bytes`); a YARA rule that does not parse says where (`parse
+  error at line L, column C: <message>`). A scan that stops before trying every
+  password on a RAR, 7z, AES ZIP or encrypted disk image member ends
+  `LIMITS-EXCEEDED` naming `--max-kdf-rounds` unless something is found (it was
+  `PASSWORD-PROTECTED`, and a disk image said "wrong password");
+  `--alert-encrypted` still names the member. Links past `--max-page-links` end
+  the scan `LIMITS-EXCEEDED`, naming it.
+- **ZIP, PE, ELF, HMAC and PBKDF2 are read by exav's own code.** ZIP archives
+  (the central directory, the members it omits, ZipCrypto, WinZip AES) and the
+  office packages are read, and the converters' packages written, without the
+  `zip` crate: a ZIP whose end record points elsewhere than its directory is
+  scanned with the end record's bytes as the file holds them, and a member the
+  directory names whose local header is not where it says is `UNSCANNABLE`. The
+  PKZIP 1.x methods (Shrink, Reduce, Implode) are decoded as they are read,
+  whatever the size. PE files are read by one reader, `exav_pe_emu::pe` (no
+  dependencies, no `unsafe`; exav-pe-emu builds it without the emulator, behind
+  the default `emu` feature), shared by the scanner, YARA's `pe` and `dotnet`
+  modules, Authenticode, the icon hash, the unpackers and the emulator, and
+  headers and sections are placed as clamscan and yara-x place them. ELF
+  headers, an image's layout and end and YARA's `elf` module read through
+  `exav_unpack::elf`, on the `elf` crate. HMAC and PBKDF2 (AES ZIP, RAR5,
+  encrypted disk images) are checked against the vectors of RFCs 2202, 4231,
+  6070 and 7914. The scanner and the Office converters share the readers
+  `officeart`, `ppt`, `fib`, `xml`, `charset` and `raw` of exav-unpack, and a
+  converter reads XML as the scanner's text view does.
+- **YARA's `pe`, `elf` and `dotnet` modules give yara-x's values**, compared
+  with yara-x on damaged, crafted and intact files. `elf` takes dynamic symbols
+  from the `SHT_DYNSYM` section, defines `osabi`, symbol `visibility` and all
+  its constants, and keeps the rest of the module defined when a table is
+  missing or damaged. `dotnet` reads damaged assemblies as yara-x 1.25 does, and
+  `dotnet.field_offsets` and `dotnet.resources[].offset` are file offsets.
+  `pe.sections[].full_name` is the long name the COFF string table holds,
+  `pe.sections[].name` and `pe.section_index()` keep a NUL inside a name (they
+  cut the name there), and an
+  import or export table that neither yara-x nor the Windows loader can read
+  gives what yara-x gives and the scan goes on (it was `UNSCANNABLE`). `.len()`
+  on a module array, `elf.import_md5()` and `elf.telfhash()` compile and give
+  yara-x's values, and the 82 constants of yara-x 1.25 that `pe` lacked and the
+  11 `SHF_*` of `elf` are defined: a rule that named one did not compile.
+- **Packers.** Petite, FSG and NsPack files are unpacked by running their stubs,
+  as other packers are, and the emulator follows Exe32pack and PECompact to
+  their program, resolves imports by ordinal from every system DLL, runs
+  exception handlers as Windows does, and writes an import table into the PEs it
+  dumps, so rules on imports reach them. A packed program linked with
+  page-aligned sections (Yoda's Crypter) is sent to the emulator, and one packed
+  twice is unpacked layer by layer. A stub that runs out of its budget ends the scan
+  `LIMITS-EXCEEDED` unless something is found, and what it rebuilt is still
+  scanned; so does one stopped by the idle window, unless it had written every
+  page of the sections it was filling. A build without the `pe-emu` feature
+  reports these files `UNSCANNABLE`, and the reason of a VMProtect, Themida or
+  Enigma executable says that the functions it virtualizes cannot be recovered
+  and that the rest of the image was not unpacked.
+- A ZIP, RAR or CHM signature inside an executable makes it a self-extractor only
+  when the header after it checks out, as for 7z, CAB and ARJ; a CHM after an
+  executable's image is opened, and the archive after an ELF's last segment or
+  section, the `CABINET` resource of IExpress and the `SCRIPT` resource of
+  AutoIt are found wherever the file puts them. A UPX-packed DOS program is
+  reported `UNSCANNABLE`, where it was scanned as a plain file. Script Encoder
+  scripts (`#@~^`) are decoded wherever they lie in any text, whatever
+  `--decode` says.
+- `exav-unpack -r` and exav-grep tell a member decoded as it is read and longer
+  than `--max-object-bytes` by its end once it was read to its end: a container
+  is decoded again and opened. `exav_unpack::extract`, and `extract` and
+  `extractAll` of `@exav/unpack-wasm`, list a member over `--max-object-bytes`
+  as unsupported, with no bytes and the reason, and go on, where they ended at
+  it.
+- Word 2003 XML tracked changes are shown as DOC's are (the deleted text struck
+  through and the inserted text underlined, in dark red; the deleted text was
+  left out), in the document's text for the scan too.
+- Daemon: the `daemon listening on` and `health listener on` lines name the
+  address bound (a listener given port 0 says the port it got), and the scan
+  totals of `--metrics-secs` are written once for the whole daemon (a pool with
+  clamd addresses only wrote none, and one with two ICAP addresses wrote them
+  twice).
+- Viewer: the STL, OBJ, PLY and glTF viewer draws only when something changed,
+  as the IFC one did; IFC elements the file gives no colour are drawn in their
+  class's colour; the text view and a Markdown link's target hide the
+  left-to-right, right-to-left and Arabic letter marks (U+200E, U+200F,
+  U+061C), as names already did.
+- The image hash of `fuzzy_img#` signatures is faster, with the same hashes: a
+  scan of a JPEG photo takes about a third less time, and of a screenshot PNG
+  about two thirds less.
+- Dependencies: hayro 0.9 for PDF text, with hayro-jpeg2000 0.5, hayro-jbig2 0.4
+  and hayro-ccitt 0.5 (the viewer shows more of a damaged JPEG 2000 or JBIG2
+  file, a JBIG2 file of several pages shows its first page, and text drawn in
+  the clipping mode is part of a PDF's text); `yara-x-parser` 1.25.0, which
+  refuses a YARA condition that nests operators about 100 deep, as yara-x 1.25
+  does; `serde_json` 1.0.157; the viewer's `terser` 5.51.4 (an advisory).
+  `base64` is built without its SIMD engines and `delharc` without its
+  `assert_unchecked` hints (LHA decodes 5 to 15 percent slower).
+- HTTPS (the `http` features and `exav-update`) stays on `ring` with ureq 3.6
+  and later, which would take aws-lc-rs: no aws-lc in the build.
+
+### Fixed
+
+- **A scan that kills its process no longer drops every ICAP connection.** A
+  worker killed or out of memory during an ICAP scan answers that request with
+  the block page and leaves its connection open; before, the process that held
+  all of them was the one killed (40 objects of 100 MB at once in a 4 GB
+  container).
+- **A `SIGHUP` or `SIGUSR2` sent while the daemon was starting could end it.**
+  A log rotation during a restart could; both are handled from the start now.
+- **Part of a file not read is said, not `OK`.** Now reported, with the reason,
+  where the scan said nothing or read it as damage: an older Word document
+  nested more than 64 levels deep and a drawing that reached a limit after its
+  first thousand warnings (`LIMITS-EXCEEDED`); a PDF value nested deeper than
+  the parser reads (`UNSCANNABLE`, naming the object); a xar table of contents,
+  the entries of a WIM (past 200,000, now `--max-members`), a document's links
+  past `--max-page-links`, an rpm header, a SquashFS listing, the runs of an ext
+  file, an xz dictionary, an EROFS cluster and a 7z PPMd input past their
+  limits; a base64 archive or program in a text, and a `data:` URI, element body
+  or encoded script in a page, larger than `--max-object-bytes`; a packed
+  program whose stub does not fit the emulator's memory.
+- **Read as the program that opens it.** A PDF is encrypted when the trailer its
+  last `startxref` names says so, an encrypted PDF 1.5 with object streams is no
+  longer `PARTIAL`, and PDF objects, numbers and streams follow pdf.js. A PDF
+  whose encryption dictionary a damaged object hides from the walk over its
+  objects is decrypted, as pdf.js decrypts it, and read as a plain file too
+  when only a walk by the object headers finds that dictionary; reading the
+  trailers of a damaged PDF no longer takes time quadratic in its size. A 7z
+  with no sub-streams info is read as 7-Zip reads it, and with an encrypted
+  header and several passwords the one whose header has the CRC the archive
+  gives it is taken. A RAR set whose last volume is cut short or missing is read
+  as far as its volumes go, a RAR5 header over 2 MiB, the format's maximum, is
+  damaged, and a member cut by the end of its archive gives every byte its
+  present input decodes to; an LZMA stream cut short does the same in lzip, EGG,
+  NSIS, Inno, EROFS, squashfs, SWF and UPX. A ZIP member the directory leaves
+  out is found wherever it lies. A file whose header is `{\rt`, which clamscan
+  types as RTF, has its embedded objects extracted. An XDP whose PDF chunk is in
+  a CDATA section or has a comment is read as XML (it was `UNSCANNABLE`), and a
+  compiled terminfo entry is no longer taken for a truncated ARC archive. The
+  normalised script of a page's `script` elements is written as clamscan writes
+  it, so that signatures written on clamscan's view match.
+- **Packed executables.** A UPX-packed PE is no longer read as a self-extractor
+  because two bytes of its compressed data look like an archive header, and the
+  same holds for every runtime packer: the image is unpacked, and an archive
+  after it is read as well. UPX's LZMA method on Windows programs (32 and
+  64-bit), a UPX PE with data appended and a UPX-packed Linux AArch64 program
+  are unpacked in full, equal to what `upx -d` writes. A self-extractor whose
+  stub is packed with UPX is read as UPX as well as an archive, and a stub that
+  does not unpack makes the scan `PARTIAL`, naming it. Delphi programs are no
+  longer taken for packed, and under `--detect packed` a packer whose stub an
+  emulation budget cut before it recovered anything is reported
+  (`Heuristics.Packed.<name>`).
+- **What follows an archive is scanned.** What follows the end of an archive
+  (ZIP, 7z, RAR, CAB) or of an installer's data (NSIS, AutoIt, Inno Setup,
+  InstallShield) inside a self-extractor or a packed program is carved, as what
+  follows an executable's image is, and an archive carved out of a file ends at
+  its own end record (of ZIPs stored one after another, each held the members of
+  those after it).
+- **Verdicts.** An archive whose walk stopped at a limit or at damage after an
+  encrypted member is `PASSWORD-PROTECTED`, as when the walk completes, and a
+  limit reported as found (`--partial-as limits-exceeded=found`) wins over
+  password protection and a stop at damage. `ScanOptions::structured_cc_count`
+  or `structured_ssn_count` at `Some(0)` made every text a detection: 0 is 1, as
+  in clamscan. SpreadsheetML and flat OpenDocument files are typed as what they
+  are, and an OpenDocument spreadsheet with no table is an empty workbook, not
+  damage. A PCRE signature with a nested repeat around a group that a
+  backreference or a conditional reads (`^(?:(\d+)+,)\1$`) matched wrongly.
+- **YARA modules as yara-x 1.25 gives them.** A crafted ELF made `elf` build
+  every symbol and dynamic entry it held and names as long as the file: they
+  stop at 200,000 symbols of a table, 10,000 entries, 1,024 bytes of a section's
+  name, 4,096 of a symbol's and 32 MiB of names in all (a scan that reaches one
+  is `LIMITS-EXCEEDED`), and what is not UTF-8 in a name is U+FFFD.
+  `pe.sections[].full_name` stops at 1,024 bytes, `dotnet.guids` at 16 GUIDs
+  and a `dotnet` table at 15,000 rows; a scan that reaches one of these, or
+  the 16,384 imports `pe` lists, is `LIMITS-EXCEEDED` too.
+- **Time and memory.** An MTEXT paragraph of several runs (DWG, DXF) and a
+  Numbers table's merges took time that grew with the square of their size
+  (160,000 words: 1.4 s, now 54 ms). So did Office files with very many
+  footnotes (Word 2003 XML), hyperlinks, pictures, headers and footers, Word 6
+  autonumbers, DOC sections or floating shapes, PowerPoint text runs, ODS data
+  validations, ODT section breaks, sheet column styles and drawing positions,
+  Excel hyperlink tooltips, conditional formats or sheet names, Visio master
+  shapes, and the conditional comments of Word and Excel web pages: each is now
+  found through an index. An ODT master page is read once, and the sections
+  that use it share the notes, bookmarks and list numbers its headers and
+  footers make (one footnote where there was one for each section). An object
+  past `--max-object-bytes` is searched for the literals of signatures with an
+  unbounded gap, the patterns of YARA rules and the normalised views of text,
+  HTML and scripts in the one read that sweeps it, where each had a read of its
+  own (a 64 MiB file scanned with the ClamAV database through an 8 MiB object
+  cache read 62 GiB in 17 s, and reads 136 MiB in 1.9 s now); a PE past the
+  limit is read once, not in turn for the engine, the icons and YARA's modules;
+  a body an HTTP server sends whole is scanned where the transfer put it (a
+  200 MiB body peaked at 409 MiB, 209 MiB now).
+- **The daemon.** A FIFO, socket or device named as the path answers `Not
+  supported file type ERROR` as clamd does (it answered `OK`). `CONTSCAN`,
+  `MULTISCAN`, `ALLMATCHSCAN` and `SCAN` of a directory write each file's line as
+  it is done, so `--max-scan-secs` no longer loses them, and `ALLMATCHSCAN` lists
+  every signature an archive matches on each part's lines, as `--all-matches`
+  does. The path of those commands is bytes on Unix, as in clamd: a file whose
+  name is not UTF-8 is scanned and named by its bytes in every reply and `--log`
+  line, and `--connect` sends and prints bytes too. `FILDES` scans the one
+  descriptor that came with it (two or more are answered `No file descriptor
+  received. ERROR`, and one sent with no command, with another command or after
+  a finished `FILDES` is a `PROTOCOL ERROR`, as in clamd). A panic while
+  scanning a streamed file answers `ERROR` and the connection goes on, and reads
+  `scan failed (internal error)` in the clamd listener, ICAP and the command
+  line. A pool worker out of descriptors or memory waits and accepts again, and
+  a socket named both in `--listen` and in `--listen-health` is refused. The
+  command line sending a split archive to the daemon (`EXINSTREAM MULTI`) parsed
+  its reply with `serde_json` 1.0.154, where a deeply nested reply could
+  overflow the stack (RUSTSEC-2026-0650): it uses 1.0.157.
+- **QR codes, exav-unpack and file names.** The check that decides whether an
+  object is read for codes asks the decoder's dispatch, so camera RAW files with
+  a signature of their own (CR3, CRW, RAF, ORF, RW2, X3F, MRW), BigTIFF, cursor
+  and Targa files are read. The QR reader had panics that an image could reach,
+  which a build with `panic = "abort"` does not contain: each now gives no code.
+  The bzip2 decoder no longer panics on a read into an empty buffer.
+  `exav-unpack -x` wrote a tar hard link as an empty file: it is a hard link to
+  its target's file (`MemberMeta::hard_link`). A file name that is not UTF-8 on
+  the command line made exav, exav-unpack, exav-pe-emu, exav-imagehash and
+  exav-wasm panic at start: the name is opened as given, and `--spill-dir` and
+  `EXAV_SPILL_DIR` take such a directory name in exav, exav-grep, exav-qr and
+  exav-unpack (any other `EXAV_*` variable of exav-unpack that is not UTF-8 is an
+  error).
+- **The viewer.** A file read from an address whose server compresses its
+  answers (GitHub Pages does) could reach its engine cut or garbled: range
+  requests stay out of the browser's cache, and a compressed answer to one is
+  not taken as the bytes asked for. With pdf.js 6.5, inside the peer range,
+  every CCITT, JBIG2 and JPEG 2000 image of a PDF was dropped. A ZIP of 5,001 to
+  20,000 members passed the detection and was refused by the archive view; CCITT
+  Group 3 fax TIFF files open; the CAD view and the pictures of a drawing were
+  blank in WebKit's Linux build; a Word document's pages are drawn one at a
+  time. A PowerPoint 95 file whose character runs count past 4 billion
+  characters stopped the viewer's converter.
+- **The sandboxed frame.** One name past its limit dropped every control of the
+  message: the frame cuts its names to fit. An address longer than the frame
+  takes (2,048 characters) ended in an error: the host reads the file instead. A
+  refused `open` or `replace` is answered, a second `ready` is ignored, the host
+  no longer needs `AbortSignal.any` (Safari 17.4), closes every picture and port
+  a message did not ask for, and ends the session with `HANDLER_FAILED` when
+  handling a message throws.
+- **The image hash of a very wide image took memory far past its decode.** The
+  resize now counts against `--max-object-bytes` with the decoded pixels, and
+  past it the scan is `LIMITS-EXCEEDED`. An image is now hashed up to twice
+  `--max-object-bytes` of pixels (512 MiB at the default, as ClamAV), so a
+  24 MP photo is hashed in a 2 GB container.
 
 ## [0.0.3] - 2026-11-18
 

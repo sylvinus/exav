@@ -6,13 +6,20 @@ mod props;
 mod table;
 mod text;
 
-use crate::formats::office::common::odf::{Attrs, Props, Styles};
+use crate::formats::office::common::key::Key;
+use crate::formats::office::common::odf::{self, Attrs, Props, Styles};
 use crate::formats::office::common::package::Zip;
 use crate::formats::office::common::xml::{self, Node};
 use crate::formats::office::docs::error::{Error, Result};
 use crate::formats::office::docs::limits::Budget;
 use crate::formats::office::docs::model::*;
 use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+thread_local! {
+    /// The master pages read on this thread, for the tests that count them.
+    static MASTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Scope {
@@ -53,6 +60,13 @@ pub(crate) struct Odt<'a> {
     pub annotation_ends: HashSet<String>,
     pub annotation_ids: HashMap<String, u32>,
     pub cur_master: String,
+    /// The master pages of the styles, in order.
+    masters: Vec<&'a Node>,
+    /// The first master page of each name, by its place in `masters`.
+    master_at: HashMap<Key<&'a str>, usize>,
+    /// The section each master page gave when it was read, by its place in
+    /// `masters`, for those read.
+    master_read: HashMap<usize, Section>,
     pub pending_break: bool,
     pub depth: u32,
     pub image_cache: HashMap<String, Option<usize>>,
@@ -138,6 +152,9 @@ fn convert(
         annotation_ends: HashSet::new(),
         annotation_ids: HashMap::new(),
         cur_master: String::new(),
+        masters: vec![],
+        master_at: HashMap::new(),
+        master_read: HashMap::new(),
         pending_break: false,
         depth: 0,
         image_cache: HashMap::new(),
@@ -146,6 +163,7 @@ fn convert(
         note_level: 0,
     };
     o.load(styles_root, content_root);
+    o.index_masters();
     o.build_styles();
     let body = content_root
         .child("office:body")
@@ -153,6 +171,7 @@ fn convert(
         .ok_or_else(|| Error::NotFormat("no text body".into()))?;
     o.collect_annotation_ends(body);
     o.body(body)?;
+    o.charge_styles()?;
     o.doc.settings.even_and_odd_headers = o.even_odd;
     Ok(o.doc)
 }
@@ -267,7 +286,8 @@ impl<'a> Odt<'a> {
         let mut cur = Some(name.to_string());
         let mut named: Option<String> = None;
         while let Some(n) = cur.take() {
-            if chain.len() > 32 {
+            // An automatic style met again (its own parent) ends the chain.
+            if chain.len() > 32 || chain.contains(&n) {
                 break;
             }
             let Some(def) = self.styles().get(family, &n) else {
@@ -325,22 +345,31 @@ impl<'a> Odt<'a> {
                 cur = def.parent.clone();
             }
         }
+        let base = self.base_size(family, named.as_deref());
         a.style = named.map(|n| self.style_id(family, &n));
         a.master = master.filter(|m| !m.is_empty());
         a.list_style = list_style.filter(|l| !l.is_empty());
         a.break_after = props.get("paragraph/fo:break-after") == Some("page");
-        let base = self.base_size(family, name);
         let rpr = props::run_props(&props, self.styles(), base);
         a.rpr = rpr;
         a.tabs = tabs;
         a.props = props;
         self.applied.insert(key, a.clone());
+        // Over the limit, the budget refuses what comes next, and the end of
+        // the conversion asks again.
+        let _ = self.charge_styles();
         a
     }
 
-    /// The font size (half points) percentages of `family`'s style refer to.
-    fn base_size(&self, family: &str, name: &str) -> u32 {
-        let p = self.styles().resolve(family, Some(name));
+    /// Charges the memory the resolved styles took to the budget.
+    fn charge_styles(&mut self) -> Result<()> {
+        self.b.alloc(self.cs.take_charge() + self.ms.take_charge())
+    }
+
+    /// The font size (half points) the percentages of a style refer to: the
+    /// size of its parent (the default style when it has none).
+    fn base_size(&self, family: &str, parent: Option<&str>) -> u32 {
+        let p = self.styles().resolve(family, parent);
         p.pt("text/fo:font-size")
             .map(|v| (v * 2.0) as u32)
             .filter(|v| *v > 0)
@@ -355,7 +384,7 @@ impl<'a> Odt<'a> {
             .get("paragraph")
             .cloned()
             .unwrap_or_default();
-        let dp = Props(dflt);
+        let dp = Props::from(dflt);
         let mut rpr = props::run_props(&dp, &self.cs, 24);
         if rpr.size.is_none() {
             rpr.size = Some(24);
@@ -385,8 +414,27 @@ impl<'a> Odt<'a> {
             let parent = def.parent.clone();
             let next = def.next.clone();
             let children = def.children.clone();
-            let props = Props(def.props.clone());
+            let mut raw = def.props.clone();
             let id = self.style_id(&family, &name);
+            // Named styles keep raw properties and the consumer inherits
+            // through `based_on`; a percentage margin is the one value that
+            // needs the parent's, so it is written as a length here.
+            if family == "paragraph" {
+                let own = Props::from(raw.clone());
+                let resolved = self.cs.resolve(&family, Some(&name));
+                for side in ["left", "right", "top", "bottom"] {
+                    let key = format!("paragraph/fo:margin-{side}");
+                    if own
+                        .margin("paragraph", side)
+                        .and_then(odf::percent)
+                        .is_some()
+                        && let Some(v) = resolved.get(&key).filter(|v| odf::percent(v).is_none())
+                    {
+                        raw.push((key, v.to_string()));
+                    }
+                }
+            }
+            let props = Props::from(raw);
             let display = def_attrs
                 .iter()
                 .find(|a| a.0 == "style:display-name")
@@ -409,13 +457,16 @@ impl<'a> Odt<'a> {
                 },
                 kind,
             );
+            let base = self.base_size(&family, parent.as_deref());
             st.based_on = parent.map(|p| self.style_id(&family, &p));
             st.next = next.map(|p| self.style_id(&family, &p));
-            let base = self.base_size(&family, &name);
             st.rpr = props::run_props(&props, &self.cs, base);
             if kind == StyleKind::Paragraph {
                 st.ppr = props::para_props(&props, false);
-                let left = props.twips("paragraph/fo:margin-left").unwrap_or(0);
+                let left = props
+                    .margin("paragraph", "left")
+                    .and_then(crate::formats::office::common::odf::twips)
+                    .unwrap_or(0);
                 st.ppr.tabs = props::tabs(&children, left);
                 if let Some(l) = def_attrs
                     .iter()
@@ -462,41 +513,71 @@ impl<'a> Odt<'a> {
         }
     }
 
-    fn default_master(&self) -> String {
-        let masters = self.styles_root.child("office:master-styles");
-        let first = masters.and_then(|m| m.all("style:master-page").next());
-        if let Some(m) = masters.and_then(|m| {
-            m.all("style:master-page")
-                .find(|p| p.attr("style:name") == Some("Standard"))
-        }) {
-            return m.attr("style:name").unwrap_or("Standard").to_string();
+    /// Lists the master pages and where each name first is.
+    fn index_masters(&mut self) {
+        let root: &'a Node = self.styles_root;
+        self.masters = root
+            .child("office:master-styles")
+            .map(|m| m.all("style:master-page").collect())
+            .unwrap_or_default();
+        for (i, m) in self.masters.iter().enumerate() {
+            if let Some(name) = m.attr("style:name") {
+                self.master_at.entry(Key::new(name)).or_insert(i);
+            }
         }
-        first
-            .and_then(|m| m.attr("style:name"))
+    }
+
+    fn default_master(&self) -> String {
+        let named = self
+            .master_at
+            .get(&Key::new("Standard"))
+            .and_then(|&i| self.masters[i].attr("style:name"));
+        named
+            .or_else(|| self.masters.first().and_then(|m| m.attr("style:name")))
             .unwrap_or("Standard")
             .to_string()
     }
 
-    /// The section a master page defines.
+    /// The section a master page defines. A master page is read once, for the
+    /// first section that uses it. A later section that uses it is a copy of
+    /// that section: it shares the notes, comments, bookmarks and list
+    /// instances the read made, and counts against the limits as the blocks of
+    /// its headers and footers.
     fn section_of(&mut self, master: &str) -> Result<Section> {
+        let at = self
+            .master_at
+            .get(&Key::new(master))
+            .copied()
+            .or_else(|| (!self.masters.is_empty()).then_some(0));
+        let Some(at) = at else {
+            return Ok(Section {
+                width: 11906,
+                height: 16838,
+                ..Section::default()
+            });
+        };
+        if let Some(s) = self.master_read.get(&at) {
+            for hf in [&s.headers, &s.footers] {
+                for blocks in [&hf.default, &hf.even, &hf.first].into_iter().flatten() {
+                    self.b.copied(blocks)?;
+                }
+            }
+            return Ok(s.clone());
+        }
+        let s = self.read_master(self.masters[at])?;
+        self.master_read.insert(at, s.clone());
+        Ok(s)
+    }
+
+    /// The section a master page defines, read from it.
+    fn read_master(&mut self, node: &Node) -> Result<Section> {
+        #[cfg(test)]
+        MASTERS_READ.with(|c| c.set(c.get() + 1));
         let mut s = Section {
             width: 11906,
             height: 16838,
             ..Section::default()
         };
-        let node = self
-            .styles_root
-            .child("office:master-styles")
-            .and_then(|m| {
-                m.all("style:master-page")
-                    .find(|p| p.attr("style:name") == Some(master))
-            })
-            .or_else(|| {
-                self.styles_root
-                    .child("office:master-styles")
-                    .and_then(|m| m.all("style:master-page").next())
-            });
-        let Some(node) = node else { return Ok(s) };
         let layout = node
             .attr("style:page-layout-name")
             .and_then(|l| self.ms.page_layouts.get(l))
@@ -664,6 +745,7 @@ impl<'a> Odt<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::office::docs::limits::Limits;
 
     #[test]
     fn style_names_are_decoded() {
@@ -672,5 +754,343 @@ mod tests {
         assert_eq!(decode_name("plain"), "plain");
         assert_eq!(decode_name("a_zz_b"), "a_zz_b");
         assert_eq!(decode_name("_20"), "_20");
+    }
+
+    /// The first paragraph of a flat document whose automatic styles are
+    /// `styles`: a paragraph of style "C" holding one run.
+    fn paragraph_of(styles: &str) -> Para {
+        let x = format!(
+            r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:mimetype="application/vnd.oasis.opendocument.text"><office:automatic-styles>{styles}</office:automatic-styles><office:body><office:text><text:p text:style-name="C">x</text:p></office:text></office:body></office:document>"#
+        );
+        let mut b = Budget::new(Limits::default());
+        let d = read_fodt(x.as_bytes(), &mut b).unwrap();
+        d.body
+            .iter()
+            .find_map(|b| match b {
+                Block::Para(p) => Some(p.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn first_run(p: &Para) -> &Run {
+        p.content
+            .iter()
+            .find_map(|i| match i {
+                Inline::Run(r) => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_shorthand_of_a_style_replaces_the_sides_of_its_parent() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:paragraph-properties fo:border-left="2pt solid #ff0000" fo:border-top="2pt solid #ff0000"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:paragraph-properties fo:border="1pt solid #0000ff" fo:border-top="1pt solid #00ff00"/></style:style>"##,
+        );
+        let b = &p.props.borders;
+        let color = |s: &Option<Border>| s.as_ref().map(|b| b.color);
+        // The style's own side stays, the others are its shorthand.
+        assert_eq!(color(&b.top), Some(Color::Rgb(0x00FF00)));
+        assert_eq!(color(&b.left), Some(Color::Rgb(0x0000FF)));
+        assert_eq!(color(&b.right), Some(Color::Rgb(0x0000FF)));
+    }
+
+    #[test]
+    fn the_nearer_style_gives_the_colour_whichever_way() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:text-properties style:use-window-font-color="true"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:text-properties fo:color="#ff0000"/></style:style>"##,
+        );
+        assert_eq!(first_run(&p).props.color, Some(Color::Rgb(0xFF0000)));
+    }
+
+    #[test]
+    fn a_percentage_size_is_taken_of_the_size_of_the_parent_style() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:text-properties fo:font-size="20pt"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:text-properties fo:font-size="50%"/></style:style>"##,
+        );
+        assert_eq!(first_run(&p).props.size, Some(20));
+    }
+
+    #[test]
+    fn a_margin_shorthand_gives_the_four_margins_and_replaces_the_sides_of_the_parent() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:paragraph-properties fo:margin-left="2cm" fo:margin-top="2cm"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:paragraph-properties fo:margin="1cm" fo:margin-top="3cm"/></style:style>"##,
+        );
+        let p = &p.props;
+        // The style's own side stays, the others are its shorthand.
+        assert_eq!(p.space_before, Some(1701));
+        assert_eq!(p.ind_left, Some(567));
+        assert_eq!(p.ind_right, Some(567));
+        assert_eq!(p.space_after, Some(567));
+    }
+
+    #[test]
+    fn a_margin_percentage_is_taken_of_the_margin_of_the_parent_style() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:paragraph-properties fo:margin-left="2cm"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:paragraph-properties fo:margin="50%"/></style:style>"##,
+        );
+        assert_eq!(p.props.ind_left, Some(567));
+        // No margin to take it of: a percentage gives no margin.
+        assert_eq!(p.props.ind_right, None);
+    }
+
+    #[test]
+    fn a_margin_percentage_of_a_named_style_is_taken_of_the_margin_of_its_parent() {
+        let x = r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:mimetype="application/vnd.oasis.opendocument.text"><office:styles><style:style style:name="P" style:family="paragraph"><style:paragraph-properties fo:margin-left="2cm"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:paragraph-properties fo:margin="50%"/></style:style></office:styles><office:body><office:text><text:p>x</text:p></office:text></office:body></office:document>"#;
+        let mut b = Budget::new(Limits::default());
+        let d = read_fodt(x.as_bytes(), &mut b).unwrap();
+        let c = d.styles.iter().find(|s| s.name == "C").unwrap();
+        assert_eq!(c.ppr.ind_left, Some(567));
+        // No margin to take it of: a percentage gives no margin.
+        assert_eq!(c.ppr.ind_right, None);
+    }
+
+    #[test]
+    fn a_font_family_of_the_asian_script_replaces_the_font_face_of_the_parent() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:text-properties style:font-name-asian="Mincho"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:text-properties style:font-family-asian="Gothic"/></style:style>"##,
+        );
+        assert_eq!(
+            first_run(&p).props.fonts.east_asia.as_deref(),
+            Some("Gothic")
+        );
+    }
+
+    #[test]
+    fn a_complex_script_percentage_size_is_taken_of_the_size_of_the_parent_style() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:text-properties style:font-size-complex="20pt"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:text-properties style:font-size-complex="50%"/></style:style>"##,
+        );
+        assert_eq!(first_run(&p).props.size_cs, Some(20));
+    }
+
+    #[test]
+    fn the_underline_attributes_go_together() {
+        let underline = |parent: &str, child: &str| {
+            let p = paragraph_of(&format!(
+                r##"<style:style style:name="P" style:family="paragraph"><style:text-properties {parent}/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:text-properties {child}/></style:style>"##
+            ));
+            first_run(&p).props.underline
+        };
+        // A style drops the parent's type.
+        assert_eq!(
+            underline(
+                r#"style:text-underline-style="solid" style:text-underline-type="double""#,
+                r#"style:text-underline-style="solid""#
+            ),
+            Some("single")
+        );
+        // A type drops the parent's style, and with it the line.
+        assert_eq!(
+            underline(
+                r#"style:text-underline-style="solid""#,
+                r#"style:text-underline-type="double""#
+            ),
+            None
+        );
+        // A colour alone keeps the parent's line and changes its colour.
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:text-properties style:text-underline-style="solid" style:text-underline-color="#ff0000"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:text-properties style:text-underline-color="#0000ff"/></style:style>"##,
+        );
+        let r = &first_run(&p).props;
+        assert_eq!(r.underline, Some("single"));
+        assert_eq!(r.underline_color, Some(Color::Rgb(0x0000FF)));
+    }
+
+    #[test]
+    fn the_line_through_attributes_go_together() {
+        let p = paragraph_of(
+            r##"<style:style style:name="P" style:family="paragraph"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="double"/></style:style><style:style style:name="C" style:family="paragraph" style:parent-style-name="P"><style:text-properties style:text-line-through-style="solid"/></style:style>"##,
+        );
+        let r = &first_run(&p).props;
+        assert_eq!(r.strike, Some(true));
+        assert_eq!(r.dstrike, None);
+    }
+
+    /// A master page whose footer holds a footnote is read once like any
+    /// other: the sections that use it refer to the one note it made.
+    #[test]
+    fn a_master_page_that_makes_a_note_is_read_once_and_its_sections_share_it() {
+        let x = r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:mimetype="application/vnd.oasis.opendocument.text"><office:automatic-styles><style:style style:name="A" style:family="paragraph" style:master-page-name="Noted"/><style:style style:name="B" style:family="paragraph" style:master-page-name="Plain"/></office:automatic-styles><office:master-styles><style:master-page style:name="Noted"><style:footer><text:p>f<text:note text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>n</text:p></text:note-body></text:note></text:p></style:footer></style:master-page><style:master-page style:name="Plain"><style:header><text:p>h</text:p></style:header></style:master-page></office:master-styles><office:body><office:text>__BODY__</office:text></office:body></office:document>"#;
+        let body: String = (0..10)
+            .map(|i| {
+                format!(
+                    r#"<text:p text:style-name="{}">x</text:p>"#,
+                    ["A", "B"][i % 2]
+                )
+            })
+            .collect();
+        let mut budget = Budget::new(Limits::default());
+        MASTERS_READ.with(|c| c.set(0));
+        let d = read_fodt(x.replace("__BODY__", &body).as_bytes(), &mut budget).unwrap();
+        // The notes the footers refer to, in the order of the sections.
+        let refs: Vec<u32> = d
+            .body
+            .iter()
+            .filter_map(|b| match b {
+                Block::Para(p) => p.section.as_deref(),
+                _ => None,
+            })
+            .filter_map(|s| s.footers.default.as_ref())
+            .flatten()
+            .filter_map(|b| match b {
+                Block::Para(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.content)
+            .filter_map(|i| match i {
+                Inline::Run(r) => Some(r),
+                _ => None,
+            })
+            .flat_map(|r| &r.items)
+            .filter_map(|i| match i {
+                RunItem::FootnoteRef(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refs, [1, 1, 1, 1, 1]);
+        assert_eq!(d.footnotes.len(), 1);
+        // Each master page once, for the five sections of the first and the
+        // five of the second.
+        assert_eq!(MASTERS_READ.with(|c| c.get()), 2);
+    }
+
+    /// 10,000 paragraphs that switch between two of 5,000 master pages, so
+    /// that each ends a section: a master page is found by a lookup of its
+    /// name and read once, and each section after the first of a master is a
+    /// copy of it that counts against the limits as its headers read again
+    /// would (a paragraph each). A scan of the master pages for each section
+    /// compares keys for each of them, and a read for each section shows in
+    /// the count of master pages read.
+    #[test]
+    fn a_master_page_is_read_once_for_the_sections_that_use_it() {
+        use crate::formats::office::common::key::COMPARED;
+        const MASTERS: usize = 5_000;
+        const PARAGRAPHS: usize = 10_000;
+        let mut masters: String = (0..MASTERS - 2)
+            .map(|i| {
+                format!(
+                    r#"<style:master-page style:name="M{i}" style:page-layout-name="L1"><style:header><text:p>unused</text:p></style:header></style:master-page>"#
+                )
+            })
+            .collect();
+        masters += r#"<style:master-page style:name="Portrait" style:page-layout-name="L1"><style:header><text:p>first</text:p></style:header></style:master-page><style:master-page style:name="Landscape" style:page-layout-name="L2"><style:header><text:p>second</text:p></style:header></style:master-page>"#;
+        let body: String = (0..PARAGRAPHS)
+            .map(|i| format!(r#"<text:p text:style-name="P{}">x</text:p>"#, i % 2))
+            .collect();
+        let x = format!(
+            r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:mimetype="application/vnd.oasis.opendocument.text"><office:automatic-styles><style:page-layout style:name="L1"><style:page-layout-properties fo:page-width="20cm" fo:page-height="30cm"/></style:page-layout><style:page-layout style:name="L2"><style:page-layout-properties fo:page-width="29.7cm" fo:page-height="21cm" style:print-orientation="landscape"/></style:page-layout><style:style style:name="P0" style:family="paragraph" style:master-page-name="Portrait"/><style:style style:name="P1" style:family="paragraph" style:master-page-name="Landscape"/></office:automatic-styles><office:master-styles>{masters}</office:master-styles><office:body><office:text>{body}</office:text></office:body></office:document>"#
+        );
+        let header_text = |s: &Section| -> String {
+            let Some(blocks) = &s.headers.default else {
+                return String::new();
+            };
+            blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Para(p) => Some(p),
+                    _ => None,
+                })
+                .flat_map(|p| &p.content)
+                .filter_map(|i| match i {
+                    Inline::Run(r) => Some(r),
+                    _ => None,
+                })
+                .flat_map(|r| &r.items)
+                .filter_map(|t| match t {
+                    RunItem::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut budget = Budget::new(Limits::default());
+        MASTERS_READ.with(|c| c.set(0));
+        COMPARED.with(|c| c.set(0));
+        let d = read_fodt(x.as_bytes(), &mut budget).unwrap();
+        let (read, compared) = (MASTERS_READ.with(|c| c.get()), COMPARED.with(|c| c.get()));
+        assert_eq!(d.body.len(), PARAGRAPHS);
+        // Each paragraph but the last ends the section of its master page;
+        // the last one's is the document's.
+        for (i, block) in d.body.iter().enumerate() {
+            let Block::Para(p) = block else { panic!("{i}") };
+            let (width, header) = if i % 2 == 0 {
+                (11339, "first")
+            } else {
+                (16838, "second")
+            };
+            if i + 1 < PARAGRAPHS {
+                let s = p
+                    .section
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("no section {i}"));
+                assert_eq!((s.width, header_text(s).as_str()), (width, header), "{i}");
+            } else {
+                assert!(p.section.is_none());
+                assert_eq!(
+                    (d.section.width, header_text(&d.section).as_str()),
+                    (width, header)
+                );
+            }
+        }
+        // The master pages that were used, once each.
+        assert_eq!(read, 2, "{read} master pages read");
+        // A paragraph of the header for each section, and one for each
+        // paragraph of the body.
+        assert_eq!(budget.paragraphs, 2 * PARAGRAPHS as u64);
+        assert!(
+            compared >= PARAGRAPHS as u64,
+            "the count reaches the lookups: {compared}"
+        );
+        assert!(
+            compared <= 4 * (PARAGRAPHS + MASTERS) as u64,
+            "{compared} comparisons for {PARAGRAPHS} sections of {MASTERS} master pages"
+        );
+    }
+
+    /// What a copy of the headers and footers of a master page counts against
+    /// the limits is what reading them counted: the same paragraphs, table
+    /// cells and memory, the text of two text boxes included, one of them in a
+    /// link.
+    #[test]
+    fn a_copy_of_a_master_page_counts_what_its_read_counted() {
+        let frame = |text: &str| {
+            format!(
+                r#"<draw:frame text:anchor-type="as-char" svg:width="2cm" svg:height="1cm"><draw:text-box>{text}</draw:text-box></draw:frame>"#
+            )
+        };
+        let blocks = format!(
+            r##"<text:p>head <text:span>bold</text:span></text:p><table:table><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell><text:p>b</text:p><text:p>c</text:p></table:table-cell></table:table-row></table:table><text:p>{}</text:p><text:p><text:a xlink:href="#x">{}</text:a></text:p>"##,
+            frame("<text:p>t1</text:p><text:p>t2</text:p>"),
+            frame("<text:p>u</text:p>"),
+        );
+        // The same document, the one paragraph of its body in the master
+        // page with no header or in the one with the header and the footer.
+        let read = |master: &str| {
+            let x = format!(
+                r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" office:mimetype="application/vnd.oasis.opendocument.text"><office:automatic-styles><style:style style:name="P" style:family="paragraph" style:master-page-name="{master}"/></office:automatic-styles><office:master-styles><style:master-page style:name="Empty"/><style:master-page style:name="Heads"><style:header>{blocks}</style:header><style:footer>{blocks}</style:footer></style:master-page></office:master-styles><office:body><office:text><text:p text:style-name="P">x</text:p></office:text></office:body></office:document>"#
+            );
+            let mut budget = Budget::new(Limits::default());
+            let d = read_fodt(x.as_bytes(), &mut budget).unwrap();
+            (d, budget)
+        };
+        let (_, empty) = read("Empty");
+        let (d, heads) = read("Heads");
+        let mut copy = Budget::new(Limits::default());
+        for hf in [&d.section.headers, &d.section.footers] {
+            for blocks in [&hf.default, &hf.even, &hf.first].into_iter().flatten() {
+                copy.copied(blocks).unwrap();
+            }
+        }
+        // Nine paragraphs and two cells in each of the header and the footer.
+        assert_eq!((copy.paragraphs, copy.cells), (18, 4));
+        assert_eq!(
+            (copy.paragraphs, copy.cells, copy.used()),
+            (
+                heads.paragraphs - empty.paragraphs,
+                heads.cells - empty.cells,
+                heads.used() - empty.used()
+            )
+        );
     }
 }

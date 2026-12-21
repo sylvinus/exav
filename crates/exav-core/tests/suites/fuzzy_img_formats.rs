@@ -95,3 +95,76 @@ fn jpeg_2000_and_jbig2_are_graphics_outside_clamav_compat() {
         }
     }
 }
+
+/// A 128 by 128 gradient as a PNG of 8-bit RGB (49,152 bytes of pixels) or of
+/// 16-bit RGB (98,304).
+fn gradient_png(sixteen_bit: bool) -> Vec<u8> {
+    use image::{DynamicImage, ImageBuffer, ImageFormat};
+    let img = if sixteen_bit {
+        DynamicImage::ImageRgb16(ImageBuffer::from_fn(128, 128, |x, y| {
+            image::Rgb([(x * 512) as u16, (y * 512) as u16, 32768])
+        }))
+    } else {
+        DynamicImage::ImageRgb8(ImageBuffer::from_fn(128, 128, |x, y| {
+            image::Rgb([(x * 2) as u8, (y * 2) as u8, 128])
+        }))
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// The hash of an image is made within twice `--max-object-bytes` for its
+/// pixels, their grey copy where one is made beside them, and the resize; one
+/// that does not fit is `LIMITS-EXCEEDED`, and one that fits is found by its
+/// `fuzzy_img#` signature.
+#[test]
+fn an_image_is_hashed_within_twice_the_object_limit() {
+    let hash = |png: &[u8]| {
+        exav_imagehash::Hasher::new(exav_imagehash::Preset::ClamAv)
+            .hash(png)
+            .unwrap()
+            .to_string()
+    };
+    let verdict = |png: &[u8], max_object_bytes: u64| {
+        let db = scanner(&format!(
+            "Test.Fuzzy;Engine:150-255,Target:0;0;fuzzy_img#{}",
+            hash(png)
+        ));
+        let mut opts = ScanOptions::default();
+        opts.limits.max_buffer_bytes = max_object_bytes;
+        analyze(&db, png, &opts).verdict
+    };
+    let says = "the image hash needs the object within --max-object-bytes and its decoded pixels, with their grey copy and resize, within twice --max-object-bytes";
+    // 8-bit RGB is greyed in place: its 49,152 bytes of pixels are the whole
+    // charge (the resize needs less), past a limit of 32,768 and within twice
+    // it.
+    let rgb8 = gradient_png(false);
+    assert!(rgb8.len() < 24575, "the file is {} bytes", rgb8.len());
+    for (limit, found) in [(32768, true), (24576, true), (24575, false)] {
+        match verdict(&rgb8, limit) {
+            Verdict::Infected { signature, .. } => {
+                assert!(found, "{limit}");
+                assert_eq!(signature, "Test.Fuzzy");
+            }
+            Verdict::LimitsExceeded { reason } => {
+                assert!(!found, "{limit}");
+                assert_eq!(reason, says);
+            }
+            other => panic!("{limit}: {other:?}"),
+        }
+    }
+    // 16-bit RGB is greyed into a new buffer, which counts with the pixels:
+    // 98,304 and 16,384 bytes, and the 147,456 of the strip it is converted
+    // by: 262,144 in all. Its pixels alone fit twice a limit of 65,536.
+    let rgb16 = gradient_png(true);
+    assert!(rgb16.len() < 65536, "the file is {} bytes", rgb16.len());
+    match verdict(&rgb16, 65536) {
+        Verdict::LimitsExceeded { reason } => assert_eq!(reason, says),
+        other => panic!("{other:?}"),
+    }
+    match verdict(&rgb16, 131072) {
+        Verdict::Infected { signature, .. } => assert_eq!(signature, "Test.Fuzzy"),
+        other => panic!("{other:?}"),
+    }
+}

@@ -4,6 +4,8 @@ import { createInspector, createOfficer, createSniffer } from "./sniff-engine.js
 import { createSourceReader, type FilePart, type OwnedSourceReader } from "./source.js";
 import { writable } from "./store.js";
 import type {
+  BuiltinErrorCode,
+  BuiltinFormat,
   Controllers,
   FormatId,
   FormatPlugin,
@@ -18,7 +20,7 @@ import type {
 } from "./types.js";
 
 /** The error code each built-in format reports under, for its message. */
-const ERROR_CODES: Record<string, ViewerError["code"]> = {
+const FORMAT_ERROR_CODES: Record<BuiltinFormat, BuiltinErrorCode> = {
   pdf: "pdf",
   image: "image",
   dwg: "drawing",
@@ -30,6 +32,7 @@ const ERROR_CODES: Record<string, ViewerError["code"]> = {
   rtf: "office",
   doc: "office",
   odt: "office",
+  pages: "office",
   ppt: "office",
   odp: "office",
   keynote: "office",
@@ -51,6 +54,7 @@ const ERROR_CODES: Record<string, ViewerError["code"]> = {
   obj: "model",
   ply: "model",
   gltf: "model",
+  "3mf": "model",
   video: "media",
   audio: "media",
   archive: "archive",
@@ -58,7 +62,7 @@ const ERROR_CODES: Record<string, ViewerError["code"]> = {
 
 /** A format no built-in plugin handles (none at all, or a host's own) is "file". */
 export function errorCode(format: FormatId | null): ViewerError["code"] {
-  return (format && ERROR_CODES[format]) || "file";
+  return (format && Object.hasOwn(FORMAT_ERROR_CODES, format) && FORMAT_ERROR_CODES[format as BuiltinFormat]) || "file";
 }
 
 function isAbort(error: unknown, signal: AbortSignal): boolean {

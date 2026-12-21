@@ -4,6 +4,9 @@
 
 /// (function id, name, argument count when it is fixed, else -1), sorted by id.
 /// Ids with the 0x8000 bit are the command equivalents of Excel 4.0 macros.
+/// The names are those of [MS-XLS] 2.5.198.17 Ftab, the argument counts those
+/// of OpenOffice.org's documentation of the Excel file format, 3.11. Edited by
+/// hand.
 #[rustfmt::skip]
 const FUNCTIONS: &[(u16, &str, i8)] = &[
     (0, "COUNT", -1),

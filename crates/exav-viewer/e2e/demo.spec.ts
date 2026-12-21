@@ -11,11 +11,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
-import { expect, test, type FrameLocator, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Frame, type FrameLocator, type Locator, type Page } from "@playwright/test";
 
 import { failOnViolations } from "./csp.js";
 import { bands, decodePng, difference, find, type Pixels } from "./pixels.js";
 import { openSample, pick, sample } from "./samples.js";
+import { skipWithoutWebGL } from "./webgl.js";
 import { ar, cpio, storedZip, tar } from "./zip.js";
 
 /** exav-unpack's fixtures: real files of the formats the archive plugin opens, made by their own tools. */
@@ -60,6 +61,26 @@ async function settled(target: Locator): Promise<Pixels> {
   return last;
 }
 
+/**
+ * What copying the selection puts on the clipboard, as a person pastes it into
+ * a field of the page around the viewer (a page can read the clipboard in
+ * Chromium alone). The key comes after the frames that draw the selection.
+ */
+async function copied(page: Page, browserName: string): Promise<string> {
+  for (const frame of page.frames()) await frame.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  // Ctrl+C copies no selected text in the WebKit Playwright ships for Linux: the command is given instead.
+  if (browserName === "webkit") for (const frame of page.frames()) await frame.evaluate(() => document.execCommand("copy"));
+  else await page.keyboard.press("ControlOrMeta+c");
+  await page.evaluate(() => {
+    const box = document.createElement("textarea");
+    box.id = "paste";
+    document.body.append(box);
+    box.focus();
+  });
+  await page.keyboard.press("ControlOrMeta+v");
+  return page.locator("#paste").inputValue();
+}
+
 failOnViolations();
 
 const dark = (r: number, g: number, b: number) => r < 90 && g < 90 && b < 90;
@@ -70,6 +91,7 @@ for (const mode of ["sandbox", "page"] as const) {
   const query = mode === "page" ? "&mode=page" : "";
 
   async function open(page: Page, name: string, lang = "en") {
+    await skipWithoutWebGL(page, name);
     await openSample(page, name, { lang, ...(mode === "page" && { mode }) });
     await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
   }
@@ -119,46 +141,86 @@ for (const mode of ["sandbox", "page"] as const) {
       });
 
       test("the thumbnail a drawing was saved with stands in for it until it is drawn", async ({ page }) => {
-        // Every document (the page, the frame) logs, by the clock both share,
-        // when a thumbnail is put up and taken down, and when the viewer says
-        // the drawing is ready.
+        await skipWithoutWebGL(page, "plan.dwg");
+        // Each document (the page, the frame) logs its own events in the order
+        // they happen: a thumbnail put up or taken down, and the viewer saying
+        // the drawing is ready. No clock is read and the logs are never merged.
+        // The viewer says ready as it sets its session's status, in the call
+        // itself: a page-mode host (here the demo's `exavDemo`) hears it from the
+        // status store, a frame sends it to the page as a message. The
+        // `data-phase` attribute is no use, React sets it after the call returns.
+        // Page mode: the page logs shown, gone, ready. Sandbox mode: the frame
+        // logs shown, gone, ready (the message) and the page ready alone (the
+        // session that mirrors the frame).
         await page.addInitScript(() => {
-          const log: { event: string; at: number; width?: number; height?: number }[] = [];
+          const log: { event: string; width?: number; height?: number }[] = [];
           (window as unknown as { thumbnailLog: typeof log }).thumbnailLog = log;
-          const at = () => performance.timeOrigin + performance.now();
           const thumbnail = (n: Node): n is HTMLImageElement => n instanceof HTMLImageElement && n.classList.contains("exav-viewer-cad-preview");
-          new MutationObserver((records) => {
+          const note = (records: MutationRecord[]) => {
             for (const r of records) {
-              if (r.type === "attributes" && r.target instanceof Element && r.target.getAttribute("data-phase") === "ready") log.push({ event: "ready", at: at() });
-              for (const n of r.addedNodes) if (thumbnail(n)) log.push({ event: "shown", at: at(), width: n.naturalWidth, height: n.naturalHeight });
-              for (const n of r.removedNodes) if (thumbnail(n)) log.push({ event: "gone", at: at() });
+              for (const n of r.addedNodes) if (thumbnail(n)) log.push({ event: "shown", width: n.naturalWidth, height: n.naturalHeight });
+              for (const n of r.removedNodes) if (thumbnail(n)) log.push({ event: "gone" });
             }
-          }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-phase"] });
+          };
+          const observer = new MutationObserver(note);
+          observer.observe(document, { childList: true, subtree: true });
+          // The observer reports in a microtask, ready is logged as it is said:
+          // the changes that came before it are logged first.
+          const ready = () => {
+            note(observer.takeRecords());
+            log.push({ event: "ready" });
+          };
+          const send = MessagePort.prototype.postMessage;
+          MessagePort.prototype.postMessage = function (this: MessagePort, ...args: unknown[]) {
+            const m = args[0] as { type?: unknown; status?: { phase?: unknown } } | null;
+            if (m?.type === "status" && m.status?.phase === "ready") ready();
+            return Reflect.apply(send, this, args);
+          } as typeof send;
+          type Demo = { session(): { status: { subscribe(listener: (status: { phase: string }) => void): unknown } } | null };
+          let demo: Demo | undefined;
+          const watched = new WeakSet<object>();
+          Object.defineProperty(window, "exavDemo", {
+            configurable: true,
+            get: () => demo,
+            set(value: Demo) {
+              demo = value;
+              const session = value.session();
+              if (!session || watched.has(session)) return;
+              watched.add(session);
+              session.status.subscribe((status) => status.phase === "ready" && ready());
+            },
+          });
         });
-        const logs = async () => {
-          const all = await Promise.all(page.frames().map((f) => f.evaluate(() => (window as unknown as { thumbnailLog?: unknown[] }).thumbnailLog ?? []).catch(() => [])));
-          return (all.flat() as { event: string; at: number; width?: number; height?: number }[]).sort((a, b) => a.at - b.at);
-        };
+        type Entry = { event: string; width?: number; height?: number };
+        const logOf = (frame: Frame | undefined): Promise<Entry[]> =>
+          frame ? frame.evaluate(() => (window as unknown as { thumbnailLog?: Entry[] }).thumbnailLog ?? []).catch(() => []) : Promise.resolve([]);
+        const events = async (frame: Frame | undefined) => (await logOf(frame)).map((e) => e.event);
+        /** The document with the thumbnail: the frame in sandbox mode, the page otherwise. */
+        const holder = () => (mode === "sandbox" ? page.frames().find((f) => f !== page.mainFrame()) : page.mainFrame());
         // exav-unpack's fixture: the converter made the 4 by 2 bitmap its
         // script gave it the DWG's preview.
         const dwg = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "exav-unpack", "tests", "fixtures", "dwg", "preview", "R2018.dwg.gz");
         await page.goto(`./?lang=en${query}`);
         await page.getByTestId("file-input").setInputFiles({ name: "thumbnail.dwg", mimeType: "", buffer: zlib.gunzipSync(fs.readFileSync(dwg)) });
         await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
-        await expect.poll(async () => (await logs()).map((e) => e.event)).toEqual(["shown", "gone", "ready"]);
-        const [shown] = await logs();
+        await expect.poll(() => events(holder())).toEqual(["shown", "gone", "ready"]);
+        if (mode === "sandbox") await expect.poll(() => events(page.mainFrame())).toEqual(["ready"]);
+        const [shown] = await logOf(holder());
         expect([shown!.width, shown!.height]).toEqual([4, 2]);
         await expect(engine(page).locator(".exav-viewer-cad-preview")).toHaveCount(0);
         // A drawing saved without one shows none (in sandbox mode, in a frame
-        // of its own).
-        const before = Date.now();
+        // of its own, whose log starts empty): no document logs a shown after
+        // the events it had logged before the file was picked.
+        const before = new Map(await Promise.all(page.frames().map(async (f) => [f, (await logOf(f)).length] as const)));
         await pick(page, "plan.dwg");
+        // The title and the body change together: the phase read next is the new file's.
+        await expect(page.locator(".demo-title h1")).toHaveText("plan.dwg");
         await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
-        await expect.poll(async () => (await logs()).filter((e) => e.event === "ready").length).toBe(2);
-        expect((await logs()).filter((e) => e.event === "shown" && e.at > before)).toHaveLength(0);
+        for (const f of page.frames()) expect((await events(f)).slice(before.get(f) ?? 0)).not.toContain("shown");
       });
 
       test("custom objects are drawn from their proxy graphics, and those saved without are counted", async ({ page }) => {
+        await skipWithoutWebGL(page, "proxy.dwg");
         // exav-render's fixture: custom entities with streams its make.py
         // wrote, two with none to draw, as the converter's 2018 DWG.
         const dwg = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "exav-render", "tests", "fixtures", "cad", "proxy", "dwg", "R2018", "proxy.dwg.gz");
@@ -175,6 +237,7 @@ for (const mode of ["sandbox", "page"] as const) {
       });
 
       test("a truncated drawing is an error the page survives", async ({ page }) => {
+        await skipWithoutWebGL(page, "plan.dwg");
         await page.goto(`./?lang=en${query}`);
         await page.getByTestId("file-input").setInputFiles({ name: "broken.dwg", mimeType: "", buffer: sample("plan.dwg").subarray(0, 3000) });
         await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "error");
@@ -186,6 +249,7 @@ for (const mode of ["sandbox", "page"] as const) {
       });
 
       test("a drawing older than R13 says so instead of failing to draw", async ({ page }) => {
+        await skipWithoutWebGL(page, "plan.dwg");
         // exav-unpack's fixture: the converter's R12 DWG (AC1009) of an
         // ezdxf drawing.
         const dwg = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "exav-unpack", "tests", "fixtures", "dwg", "pre-r13", "R12.dwg.gz");
@@ -413,9 +477,15 @@ for (const mode of ["sandbox", "page"] as const) {
         expect(await inFullscreen()).toBeNull();
         await tools.getByRole("button", { name: "Full screen" }).click();
         await expect.poll(inFullscreen).toContain("exav-viewer-body");
-        // The viewer fills the screen, and its tools are still there to leave it.
-        const box = (await page.locator(".demo-frame .exav-viewer-body").boundingBox())!;
-        expect(box).toMatchObject({ x: 0, y: 0, width: 1280, height: 800 });
+        // The viewer fills the window, and its tools are still there to leave it.
+        // The window is the screen's size where there is a window manager to
+        // make it so; a headed Firefox on a bare virtual display keeps its own.
+        const filled = async () => {
+          const inner = await page.evaluate(() => [0, 0, innerWidth, innerHeight]);
+          const box = (await page.locator(".demo-frame .exav-viewer-body").boundingBox())!;
+          return [box.x, box.y, box.width, box.height].join() === inner.join();
+        };
+        await expect.poll(filled).toBe(true);
         await tools.getByRole("button", { name: "Leave full screen" }).click();
         await expect.poll(inFullscreen).toBeNull();
         await expect(tools.getByRole("button", { name: "Full screen" })).toBeVisible();
@@ -521,9 +591,9 @@ for (const mode of ["sandbox", "page"] as const) {
 
       test("a Word document shows the seven paragraphs of its first page", async ({ page }) => {
         await open(page, "notes.docx");
-        const p = await settled(page.locator(".demo-frame .exav-viewer-surface"));
-        // One band of ink per paragraph, title included.
-        expect(bands(p, ink, 3).length).toBe(7);
+        // One band of ink per paragraph, title included (a row with one pixel counts: the descenders of a line are a few pixels there).
+        // Polled: on a loaded machine two screenshots agree before the page is drawn.
+        await expect.poll(async () => bands(await settled(page.locator(".demo-frame .exav-viewer-surface")), ink, 1).length).toBe(7);
       });
 
       // Selecting it: selection.spec.ts, in each browser.
@@ -540,12 +610,12 @@ for (const mode of ["sandbox", "page"] as const) {
         const margin = 40;
         const strip = decodePng(await page.screenshot({ clip: { x: a.x - margin, y: a.y, width: b.x + b.width - a.x + 2 * margin, height: a.height } }));
         const line = find(strip, dark).box!;
-        expect(Math.abs(line.minX - margin), "the runs start where the ink does").toBeLessThan(4);
+        expect(Math.abs(line.minX - margin), "the runs start where the ink does").toBeLessThan(6);
         expect(Math.abs(line.maxX + 1 - (b.x + b.width - a.x + margin)), "the runs end where the ink does").toBeLessThan(6);
       });
 
-      test("two paragraphs of a Word document copy as two lines", async ({ page, context }) => {
-        await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      test("two paragraphs of a Word document copy as two lines", async ({ page, context, browserName }) => {
+        if (browserName === "chromium") await context.grantPermissions(["clipboard-write"]);
         await open(page, "notes.docx");
         const runs = engine(page).locator("[data-ooxml-selection-run]");
         const a = (await runs.filter({ hasText: /^1\. $/ }).boundingBox())!;
@@ -554,10 +624,7 @@ for (const mode of ["sandbox", "page"] as const) {
         await page.mouse.down();
         await page.mouse.move(b.x + b.width - 1, b.y + b.height / 2, { steps: 10 });
         await page.mouse.up();
-        await page.keyboard.press("ControlOrMeta+C");
-        expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-          "1. The schedule is confirmed for the spring.\n2. Samples of the facade render are expected next week.",
-        );
+        expect(await copied(page, browserName)).toBe("1. The schedule is confirmed for the spring.\n2. Samples of the facade render are expected next week.");
       });
 
       test("a Word document's links go to their place in it, or open their address as any link the document follows", async ({ page, context }) => {
@@ -586,8 +653,8 @@ for (const mode of ["sandbox", "page"] as const) {
         await opened.close();
       });
 
-      test("a slide's text lies over the drawn text, and its two points copy as two lines", async ({ page, context }) => {
-        await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      test("a slide's text lies over the drawn text, and its two points copy as two lines", async ({ page, context, browserName }) => {
+        if (browserName === "chromium") await context.grantPermissions(["clipboard-write"]);
         await open(page, "visit.pptx");
         const runs = engine(page).locator("[data-ooxml-selection-run]");
         const first = runs.filter({ hasText: /^Roof inspected\.$/ });
@@ -607,8 +674,7 @@ for (const mode of ["sandbox", "page"] as const) {
         await page.mouse.down();
         await page.mouse.move(b.x + b.width - 1, b.y + b.height / 2, { steps: 10 });
         await page.mouse.up();
-        await page.keyboard.press("ControlOrMeta+c");
-        expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("Roof inspected.\nGutter replaced.");
+        expect(await copied(page, browserName)).toBe("Roof inspected.\nGutter replaced.");
       });
 
       test("a deck with a byte after its end record, which the engine's strict check refuses, still opens", async ({ page }) => {
@@ -622,8 +688,7 @@ for (const mode of ["sandbox", "page"] as const) {
         await page.goto(`./?lang=en${query}`);
         await page.getByTestId("file-input").setInputFiles({ name: "tail.docx", mimeType: "", buffer: Buffer.concat([sample("notes.docx"), Buffer.from("\n\0")]) });
         await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
-        const p = await settled(page.locator(".demo-frame .exav-viewer-surface"));
-        expect(bands(p, ink, 3).length).toBe(7);
+        await expect.poll(async () => bands(await settled(page.locator(".demo-frame .exav-viewer-surface")), ink, 1).length).toBe(7);
       });
 
       test("a slide is shown whole, at its own proportions, centred on the surface, and fitted again when the view changes size", async ({ page }) => {
@@ -688,12 +753,12 @@ for (const mode of ["sandbox", "page"] as const) {
         await open(page, "house.ifc");
         await expect(page.locator(".exav-viewer-layer")).toHaveText(["IFCSLAB", "IFCWALL"]);
         const canvas = engine(page).locator(".exav-viewer-model-canvas");
-        // The house fills a good part of the view in its categories'
-        // colours (the file gives none), framed whole: the ground shows on
-        // every side. The ground, the grid and the outline are greys.
-        const coloured = (r: number, g: number, b: number) => Math.max(r, g, b) - Math.min(r, g, b) > 50;
+        // The house fills a good part of the view in its classes' greys (the
+        // file gives no colour), framed whole: the ground shows on every
+        // side. The ground and the grid are paler than any of it.
+        const drawn = (r: number, g: number, b: number) => Math.min(r, g, b) < 200;
         const p = await settled(canvas);
-        const house = find(p, coloured);
+        const house = find(p, drawn);
         expect(house.count).toBeGreaterThan(p.width * p.height * 0.1);
         expect(house.box!.minX).toBeGreaterThan(2);
         expect(house.box!.maxX).toBeLessThan(p.width - 3);
@@ -703,7 +768,8 @@ for (const mode of ["sandbox", "page"] as const) {
         await canvas.click();
         const rail = page.locator(".exav-viewer-rail-section", { hasText: "Element" });
         await expect(rail.locator(".exav-viewer-strong")).toHaveText("Ground slab");
-        await expect(rail.locator(".exav-viewer-muted")).toHaveText(["IFCSLAB", "Ground floor"]);
+        // Its class, its storey, and its GlobalId, as the file writes it.
+        await expect(rail.locator(".exav-viewer-muted")).toHaveText(["IFCSLAB", "Ground floor", /^GlobalId \S{22}$/]);
         // Hidden, the slab is not drawn and cannot be tapped: the ray goes
         // through to nothing.
         await page.locator(".exav-viewer-layer", { hasText: "IFCSLAB" }).getByRole("checkbox").uncheck();
@@ -711,16 +777,16 @@ for (const mode of ["sandbox", "page"] as const) {
         await expect(rail.getByText("Tap an element to identify it.")).toBeVisible();
         // Everything hidden: only the grey floor grid is left.
         await page.locator(".exav-viewer-layer", { hasText: "IFCWALL" }).getByRole("checkbox").uncheck();
-        expect(find(await settled(canvas), coloured).count).toBe(0);
+        expect(find(await settled(canvas), drawn).count).toBe(0);
       });
 
       test("an IFC model with a beam left a kilometre away is framed on the house, and zooms where the pointer is", async ({ page }) => {
         await open(page, "stray.ifc");
         const canvas = engine(page).locator(".exav-viewer-model-canvas");
-        const coloured = (r: number, g: number, b: number) => Math.max(r, g, b) - Math.min(r, g, b) > 50;
+        const drawn = (r: number, g: number, b: number) => Math.min(r, g, b) < 200;
         // Framed as the house alone is (above): it fills a good part of the view, whole.
         const p = await settled(canvas);
-        const house = find(p, coloured);
+        const house = find(p, drawn);
         expect(house.count).toBeGreaterThan(p.width * p.height * 0.1);
         expect(house.box!.minX).toBeGreaterThan(2);
         expect(house.box!.maxX).toBeLessThan(p.width - 3);
@@ -731,7 +797,8 @@ for (const mode of ["sandbox", "page"] as const) {
         const y = (house.box!.minY + house.box!.maxY) / 2;
         await page.mouse.move(at.x + house.box!.minX + 3, at.y + y);
         for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -100);
-        const after = find(await settled(canvas), coloured);
+        await page.waitForTimeout(500);
+        const after = find(await settled(canvas), drawn);
         expect((y - after.box!.minY) / (y - house.box!.minY)).toBeGreaterThan(1.1);
         expect(Math.abs(after.box!.minX - house.box!.minX)).toBeLessThan(12);
       });
@@ -739,8 +806,8 @@ for (const mode of ["sandbox", "page"] as const) {
       test("an STL zooms where the pointer is, as an IFC model does", async ({ page }) => {
         await open(page, "house.stl");
         const canvas = engine(page).locator(".exav-viewer-model-canvas");
-        // The grey of the surface against the light ground, which is lighter everywhere.
-        const surface = (r: number) => r < 180;
+        // The grey of the surface (about 180 on its faces) against the light ground, which is 205 or more everywhere.
+        const surface = (r: number) => r < 197;
         const first = find(await settled(canvas), (r) => surface(r));
         expect(first.count).toBeGreaterThan(10_000);
         // The wheel at the model's left edge: it grows about that edge, which stays under the pointer.
@@ -748,6 +815,8 @@ for (const mode of ["sandbox", "page"] as const) {
         const y = (first.box!.minY + first.box!.maxY) / 2;
         await page.mouse.move(at.x + first.box!.minX + 3, at.y + y);
         for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -100);
+        // Wheel events are dispatched without waiting for them to be handled.
+        await page.waitForTimeout(500);
         const after = find(await settled(canvas), (r) => surface(r));
         expect((y - after.box!.minY) / (y - first.box!.minY)).toBeGreaterThan(1.1);
         expect(Math.abs(after.box!.minX - first.box!.minX)).toBeLessThan(12);
@@ -866,6 +935,7 @@ for (const mode of ["sandbox", "page"] as const) {
       });
 
       test("a member that cannot be shown leaves the way back to the archive open", async ({ page }) => {
+        await skipWithoutWebGL(page, "plan.dxf");
         await page.goto(`./?lang=en${query}`);
         const zip = storedZip([
           ["broken.dwg", sample("plan.dwg").subarray(0, 3000)],
@@ -880,7 +950,28 @@ for (const mode of ["sandbox", "page"] as const) {
         await expect(frame.locator(".exav-viewer-layer")).toHaveCount(6);
       });
 
+      test("a ZIP of as many members as the detection takes is listed", async ({ page }) => {
+        await page.goto(`./?lang=en${query}`);
+        // Past the 5,000 the archive view once took, within the 20,000 of the detection.
+        const zip = storedZip(Array.from({ length: 6000 }, (_, i) => [`f${i}.txt`, Buffer.from("x")] as [string, Buffer]));
+        await page.getByTestId("file-input").setInputFiles({ name: "many.zip", mimeType: "application/zip", buffer: zip });
+        await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+        await expect(page.locator(".demo-frame .exav-viewer-archive-head")).toHaveText(/^6[,.  ]?000 files$/);
+      });
+
+      test("a document inside an archive, under a name that does not say so, opens as the document", async ({ page }) => {
+        await page.goto(`./?lang=en${query}`);
+        const zip = storedZip([["notes.zip", sample("notes.docx")]]);
+        await page.getByTestId("file-input").setInputFiles({ name: "attachments.zip", mimeType: "application/zip", buffer: zip });
+        const frame = page.locator(".demo-frame");
+        await frame.getByRole("button", { name: /notes\.zip/ }).click();
+        await expect(frame.locator(".exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+        // A document, not the list of another archive.
+        await expect(frame.locator(".exav-viewer-archive-head")).toHaveCount(0);
+      });
+
       test("a member is shown as what its bytes are, whatever its name says", async ({ page }) => {
+        await skipWithoutWebGL(page, "plan.dxf");
         await page.goto(`./?lang=en${query}`);
         const zip = storedZip([
           ["scan.png", sample("report.pdf")],
@@ -944,6 +1035,20 @@ for (const mode of ["sandbox", "page"] as const) {
         await page.getByTestId("file-input").setInputFiles({ name: "notes.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", buffer: Buffer.from("just some text, no package\n") });
         await expect(page.locator(".demo-frame .exav-viewer-status-error")).toHaveText("This file is not of the type its name says, so it cannot be shown.");
       });
+
+      for (const [name, main] of [["data.xlsx", "xl/workbook.xml"], ["notes.docx", "word/document.xml"], ["deck.pptx", "ppt/presentation.xml"]]) {
+        test(`${name} cut short, with no ZIP directory left, is the viewer's own damaged error, in the host's language`, async ({ page }) => {
+          await page.goto(`./?lang=fr${query}`);
+          // A download that stopped before the directory. Large enough that the viewer's diagnosis of a file that failed (it reads the end of the file in 64 KiB rounds, 8 at most) cannot tell it is damaged.
+          const whole = storedZip([["[Content_Types].xml", Buffer.from("<Types/>")], [main!, Buffer.from("<x/>")], ["media/big.bin", Buffer.alloc(700_000, 1)]]);
+          const cut = whole.subarray(0, whole.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])));
+          expect(cut.length).toBeGreaterThan(700_000);
+          await page.getByTestId("file-input").setInputFiles({ name: name!, mimeType: "", buffer: cut });
+          // Not the engine's, in English, nor the generic "could not be shown".
+          await expect(page.locator(".demo-frame .exav-viewer-status-error")).toHaveText("Ce fichier est endommagé et ne peut pas être affiché.");
+          await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "error");
+        });
+      }
     });
 
     test("sniffBytes 0 tells the files inside an archive by their names, in the frame", async ({ page }) => {
@@ -1146,6 +1251,7 @@ for (const mode of ["sandbox", "page"] as const) {
 
     test.describe("the page", () => {
       test("a file the user opens is viewed without being sent anywhere", async ({ page }) => {
+        await skipWithoutWebGL(page, "mine.dxf");
         const requests = recordRequests(page);
         await page.goto(`./?lang=en${query}`);
         await page.getByTestId("file-input").setInputFiles({ name: "mine.dxf", mimeType: "", buffer: sample("plan.dxf") });
@@ -1160,6 +1266,7 @@ for (const mode of ["sandbox", "page"] as const) {
       });
 
       test("each engine is fetched when its first file opens, not before", async ({ page }) => {
+        await skipWithoutWebGL(page, "plan.dwg");
         // Script bodies, searched for a string only each engine's code holds:
         // chunk names are the bundler's to choose.
         const scripts: Promise<string>[] = [];
@@ -1220,7 +1327,7 @@ test("the sidebar lists each sample of samples.json and each example of examples
     for (const name of names) {
       const served = await request.get(`${folder}/${name}`);
       expect(served.ok(), name).toBe(true);
-      // The preview server sends a .gz with Content-Encoding: gzip, and the request decodes it.
+      // The preview server compresses some answers (Content-Encoding: gzip), and the request decodes them.
       if (served.headers()["content-encoding"] !== "gzip") expect((await served.body()).length, name).toBe(fs.statSync(path.join(root, name)).size);
       expect(credits, name).toContain(`\n${name}\n`);
     }

@@ -138,7 +138,8 @@ fn fields(rest: &str) -> Vec<String> {
 }
 
 /// One of the formats an `F` record gives a cell, row or column.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, Eq)]
+#[cfg_attr(not(test), derive(Hash, PartialEq))]
 struct Fmt {
     numfmt: Option<String>,
     align: Option<&'static str>,
@@ -147,6 +148,54 @@ struct Fmt {
     shade: bool,
     borders: [bool; 4],
     font: Option<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The formats compared on this thread, for the tests that count them.
+    static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`Fmt`]'s hash, written out with its equality below, which counts each
+/// comparison: in tests the two are by hand, over the same fields.
+#[cfg(test)]
+impl std::hash::Hash for Fmt {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Fmt {
+            numfmt,
+            align,
+            bold,
+            italic,
+            shade,
+            borders,
+            font,
+        } = self;
+        std::hash::Hash::hash(&(numfmt, align, bold, italic, shade, borders, font), state);
+    }
+}
+
+/// [`Fmt`]'s equality, counting each comparison.
+#[cfg(test)]
+impl PartialEq for Fmt {
+    fn eq(&self, other: &Fmt) -> bool {
+        COMPARED.with(|c| c.set(c.get() + 1));
+        let Fmt {
+            numfmt,
+            align,
+            bold,
+            italic,
+            shade,
+            borders,
+            font,
+        } = self;
+        *numfmt == other.numfmt
+            && *align == other.align
+            && *bold == other.bold
+            && *italic == other.italic
+            && *shade == other.shade
+            && *borders == other.borders
+            && *font == other.font
+    }
 }
 
 impl Fmt {

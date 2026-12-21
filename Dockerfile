@@ -14,7 +14,8 @@ ARG BIN_SOURCE=build
 # The only paths it writes, besides a file a flag names (--log, --build-db), so
 # a `--read-only` root filesystem works once they are volumes or tmpfs:
 #   /var/lib/exav  signatures, a pulled .exavdb, the updater's temp files
-#   /tmp           objects too large to hold in RAM while scanned (spill)
+#   /tmp           objects too large to hold in RAM while scanned (spill),
+#                  and the worker pool's private socket when ICAP is served
 #   /run/exav      the Unix socket, when EXAV_LISTEN names one there
 # The first and last are owned by 65532 in the image, so a new named volume
 # mounted there starts with that owner. A bind mount keeps the host's owner.
@@ -103,6 +104,15 @@ VOLUME ["/var/lib/exav"]
 # environment variable a flag on the command line can override. Listening on all
 # interfaces is what makes a published port reachable.
 ENV EXAV_LISTEN=clamd://0.0.0.0:3310
+# A health listener on the loopback address, for the HEALTHCHECK below. It
+# answers `PING` without waiting for a scan worker, so a daemon with every
+# worker busy still reads as healthy. It is not published and not part of the
+# protocol surface: nothing outside the container can reach it. Runs that do not
+# serve (a one-shot scan, `--build-db`, a `--connect` client, an updater with an
+# empty `EXAV_LISTEN`) ignore it without a word, as they ignore `EXAV_LISTEN`.
+# `-e EXAV_LISTEN_HEALTH=` turns it off, and `--ping` then probes the scan
+# listener again.
+ENV EXAV_LISTEN_HEALTH=clamd://127.0.0.1:3311
 # clamd-compatible service port (publish with -p 127.0.0.1:3310:3310: the clamd
 # protocol has no authentication).
 EXPOSE 3310
@@ -124,21 +134,29 @@ EXPOSE 3310
 # EXPOSE is documentation, not a listener: see the ICAP guide for the env vars.
 EXPOSE 1344
 
-# `--ping` reads the same `EXAV_LISTEN` the daemon did (the health check
-# inherits the container's environment, not its command line), so it follows the
-# configuration instead of assuming it. A check pinned to `clamd://…:3310` calls
-# a healthy daemon dead the moment that variable moves the port or asks for ICAP
-# instead, and an orchestrator restarts the container for it.
+# `--ping` reads the same environment the daemon did (the health check inherits
+# the container's environment, not its command line), so it follows the
+# configuration instead of assuming it. It probes the health listener of
+# `EXAV_LISTEN_HEALTH` above. With that variable empty it probes the scan
+# listener of `EXAV_LISTEN` instead (clamd first), and a check pinned to
+# `clamd://…:3310` would call a healthy daemon dead the moment that variable
+# moves the port or asks for ICAP.
+#
+# Why the health listener and not the scan listener: a clamd worker takes one
+# job at a time and answers a `PING` between jobs, so with every worker in a
+# long scan the ping waits, times out, and a busy daemon is marked unhealthy and
+# restarted. The health listener waits for no worker.
 #
 # It is one exchange in whatever protocol the listener speaks (`PING` on clamd,
-# `OPTIONS` on ICAP), not a bare TCP connect: a daemon that accepts and then
+# `OPTIONS` on ICAP), not a bare TCP connect: a listener that accepts and then
 # answers nothing is exactly what this is for.
 #
 # `/exav` is the probe because the image is distroless: no shell, no curl.
 #
-# Unhealthy while the daemon is still waiting for signatures, deliberately: it
-# is not serving then, and saying otherwise sends traffic somewhere that cannot
-# answer. Raise --start-period when signatures come from a slow sidecar.
+# Unhealthy while the daemon is still waiting for signatures or loading them,
+# deliberately: the health listener is bound after the load, so the connection
+# is refused until then, and the daemon is not serving. Raise --start-period
+# when signatures come from a slow sidecar.
 #
 # It answers for the daemon this image defaults to, so a container given a
 # different job (`--build-db`, a `--connect` client, a one-shot scan) reports
@@ -146,6 +164,10 @@ EXPOSE 1344
 # the check cannot tell that from a daemon that died. Those runs are short and
 # exit on their own, so this is cosmetic under `docker run`; pass
 # `--no-healthcheck` if a supervisor would act on it.
+#
+# What it does not see: the health listener runs beside the workers, so a pool
+# whose workers all crash or hang still answers. A worker past its time limit
+# is killed and replaced by the daemon, which is what bounds a stuck scan.
 #
 # HEALTHCHECK is a Docker extension of the image config, not part of the OCI
 # spec. The field survives in an OCI image, and Docker reads it, but podman

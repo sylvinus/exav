@@ -5,10 +5,14 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { openSample, pick } from "./samples.js";
+import { needsWebGL } from "./webgl.js";
+
+needsWebGL();
 
 declare global {
   interface Window {
     live: () => { workers: number; contexts: number };
+    built: () => number;
   }
 }
 
@@ -17,11 +21,13 @@ test.beforeEach(async ({ page }) => {
   // terminated, and every WebGL context not yet lost.
   await page.addInitScript(() => {
     const workers = new Set<Worker>();
+    let built = 0;
     const Native = window.Worker;
     window.Worker = class extends Native {
       constructor(url: string | URL, options?: WorkerOptions) {
         super(url, options);
         workers.add(this);
+        built++;
       }
       override terminate() {
         workers.delete(this);
@@ -36,6 +42,7 @@ test.beforeEach(async ({ page }) => {
       return context;
     } as typeof getContext;
     window.live = () => ({ workers: workers.size, contexts: contexts.filter((c) => !c.isContextLost()).length });
+    window.built = () => built;
   });
 });
 
@@ -71,4 +78,35 @@ test("walking through drawings and models leaves one context and no stray worker
   await show(page, /report\.pdf/);
   const after5 = await page.evaluate(() => window.live());
   expect(after5).toEqual(after1);
+});
+
+test("an IFC model reads in one engine, stopped once the model is shown, and keeps its file in another while it is open, to say what the file holds of what is tapped", async ({ page }) => {
+  await openSample(page, "report.pdf", { mode: "page" });
+  await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+  await pick(page, "props.ifc", "house.stl", "report.pdf");
+  await show(page, /report\.pdf/);
+  const before = await page.evaluate(() => window.live());
+  const built = () => page.evaluate(() => window.built());
+
+  // An STL: its one engine reads it and measures it, whatever else a file's
+  // opening makes (its detection).
+  const stl = await built();
+  await show(page, /house\.stl/);
+  const forAnStl = (await built()) - stl;
+  await show(page, /report\.pdf/);
+
+  const ifc = await built();
+  await show(page, /props\.ifc/);
+  // Tapped, the slab is asked about: the engine that opened the file answers.
+  await page.locator(".demo-frame .exav-viewer-model-canvas").click();
+  await expect(page.locator(".exav-viewer-rail-section", { hasText: "Element" })).toContainText("Pset_SlabCommon");
+  // One engine more than for an STL was made: the one that read the file, and
+  // the one that holds it. Only the second is left.
+  expect((await built()) - ifc).toBe(forAnStl + 1);
+  expect((await page.evaluate(() => window.live())).workers).toBe(before.workers + 1);
+
+  // The next file replaces it: the engine, with the file it keeps, is stopped.
+  await show(page, /house\.stl/);
+  await show(page, /report\.pdf/);
+  expect(await page.evaluate(() => window.live())).toEqual(before);
 });

@@ -56,10 +56,13 @@ export const ENGINES: Readonly<Record<string, Engine>> = {
   },
   media: { formats: ["video", "audio"] },
   three: { formats: [], entries: ["node_modules/three/"], notices: ["three"] },
-  // The meshes of IFC, STL, OBJ, PLY and glTF are made in one worker.
+  // The meshes of IFC, STL, OBJ, PLY and glTF are made in one worker, those of
+  // a 3MF in another, with the ZIP and XML readers that no other model needs.
   meshes: { formats: [], files: ["model.worker.js", "exav_viewer_model_bg.wasm"] },
+  meshes3mf: { formats: [], files: ["threemf.worker.js", "exav_viewer_threemf_bg.wasm"] },
   ifc: { formats: ["ifc"], needs: ["three", "meshes"], entries: ["ts/ifc/"] },
-  model: { formats: ["stl", "obj", "ply", "gltf"], needs: ["three", "meshes"], entries: ["ts/model/"] },
+  model: { formats: ["stl", "obj", "ply", "gltf"], needs: ["three", "meshes"], entries: ["ts/model/models.ts"] },
+  model3mf: { formats: ["3mf"], needs: ["three", "meshes3mf"], entries: ["ts/model/threemf.ts"] },
   // exav's detection of what a file is, which tells the host what a file is
   // and an archive's members, and exav-unpack's ZIP reader, which the Office
   // page asks where a DOCX or a PPTX ends and how large it is: one module, in
@@ -81,7 +84,7 @@ export const ENGINES: Readonly<Record<string, Engine>> = {
   },
   sheets: { formats: ["xls", "ods", "numbers"], needs: ["convert", "xlsx"], shows: ["xlsx"], files: ["sheets.worker.js", "exav_viewer_sheets_bg.wasm"] },
   slides: { formats: ["ppt", "odp", "keynote", "odg", "visio"], needs: ["convert", "pptx"], shows: ["pptx"], files: ["slides.worker.js", "exav_viewer_slides_bg.wasm"] },
-  docs: { formats: ["rtf", "doc", "odt"], needs: ["convert", "docx"], shows: ["docx"], files: ["docs.worker.js", "exav_viewer_docs_bg.wasm"] },
+  docs: { formats: ["rtf", "doc", "odt", "pages"], needs: ["convert", "docx"], shows: ["docx"], files: ["docs.worker.js", "exav_viewer_docs_bg.wasm"] },
   text: { formats: ["text"], entries: ["ts/text/"], files: ["text.worker.js", "exav_viewer_text_bg.wasm"] },
   archive: {
     formats: ["archive"],

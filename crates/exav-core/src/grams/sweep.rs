@@ -51,18 +51,28 @@ pub(crate) fn sweep<H: ByteSource + ?Sized>(
     hay: &H,
     f: &mut impl FnMut(usize, u32, usize, usize, usize) -> bool,
 ) -> bool {
-    sweep_fed(g, active, hay, None, f)
+    sweep_fed(g, active, hay, None, None, f)
 }
+
+/// What [`sweep_fed`] tells of each window it swept: `(at, window, end)`.
+pub(crate) type Window<'a> = dyn FnMut(usize, &[u8], usize) + 'a;
 
 /// [`sweep`], handing every byte it reads of `hay` to `tap` as well, once and
 /// in order: those it skips inside a run of one byte included. A sweep that
 /// `f` stops, or an index with nothing in it, leaves the rest of `hay` unread
 /// and unfed.
+///
+/// `after(at, w, end)` is called once a window `w` that starts at `at` has
+/// been swept and `f` has heard of its anchors, `end` being where the next
+/// window starts: past `w`, and past the run of one byte `w` ended in. The
+/// windows touch, but for those runs. It is not called for the window `f`
+/// stopped in.
 pub(crate) fn sweep_fed<H: ByteSource + ?Sized>(
     g: &Grams,
     active: &[bool],
     hay: &H,
     mut tap: Option<&mut Fed>,
+    mut after: Option<&mut Window<'_>>,
     f: &mut impl FnMut(usize, u32, usize, usize, usize) -> bool,
 ) -> bool {
     if g.is_empty() {
@@ -77,8 +87,12 @@ pub(crate) fn sweep_fed<H: ByteSource + ?Sized>(
         if let Some(t) = tap.as_deref_mut() {
             t.feed(sw.next, &buf);
         }
-        if !sw.feed(sw.next, &buf, tap.as_deref_mut(), f) {
+        let at = sw.next;
+        if !sw.feed(at, &buf, tap.as_deref_mut(), f) {
             return false;
+        }
+        if let Some(a) = after.as_deref_mut() {
+            a(at, &buf, sw.next);
         }
     }
     true

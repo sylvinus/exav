@@ -531,6 +531,13 @@ fn storage_text(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The cells the merges have been written to on this thread, for the tests
+    /// that count them.
+    pub(super) static CELLS_MERGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A table as a shape, `None` when it has no cells or is too large.
 pub fn table(
     r: &mut Reader,
@@ -763,6 +770,8 @@ pub fn table(
             continue;
         }
         left -= area;
+        #[cfg(test)]
+        CELLS_MERGED.with(|c| c.set(c.get() + area));
         for rw in r1..=r2 {
             for col in c1..=c2 {
                 let cell = &mut table.rows[rw as usize].cells[col as usize];

@@ -9,6 +9,7 @@ import type { Store } from "../core/store.js";
 import type {
   ArchiveController,
   DragController,
+  FindController,
   FormatId,
   GroundController,
   LayersController,
@@ -23,11 +24,15 @@ import type {
   ZoomController,
 } from "../core/types.js";
 import { folderOf } from "../archive/names.js";
+import { errorKey } from "../core/messages.js";
 import { shownName } from "../core/names.js";
 import { useViewerContext } from "./context.js";
 import { useFullscreen, usePanel, useStore, type PanelInfo } from "./hooks.js";
 import { ArrowLeft, ChevronLeft, ChevronRight, Close, FileIcon, FolderIcon, FullscreenExitIcon, FullscreenIcon, Hand, LayersIcon, ListIcon, Minus, PanelClose, Plus, ResetIcon, Spinner, TextCursor } from "./icons.js";
 import type { MessageKey } from "./messages.js";
+import { ElementDetailsView } from "./element-details.js";
+import { FindBox } from "./find-box.js";
+import { PartInfo } from "./part-info.js";
 
 type Overridable<P> = ComponentType<P & { Default: ComponentType<P> }>;
 
@@ -56,6 +61,12 @@ export interface DrawingRailProps {
   layouts?: LayoutsController;
   ground?: GroundController;
   selection?: Store<Selection | null>;
+  /** DWG and DXF: the search of the drawing's text. */
+  find?: FindController;
+  /** STL, OBJ, PLY and glTF: the part's size, surface, volume and edges. */
+  info?: Store<Record<string, number>>;
+  /** What `info`'s units depend on. */
+  format?: FormatId | null;
 }
 export interface SlidePagerProps {
   pages: PagesController;
@@ -152,7 +163,7 @@ function Shell({ open, onClose, title, width, children }: ShellProps) {
 // ── Status ───────────────────────────────────────────────────────────────────
 
 function statusMessage(status: Status, format: FormatId | null, t: (k: MessageKey, v?: Record<string, string | number>) => string): { text: string; tone: "busy" | "error" | "plain" } | null {
-  const model = format === "ifc" || format === "stl" || format === "obj" || format === "ply" || format === "gltf";
+  const model = format === "ifc" || format === "stl" || format === "obj" || format === "ply" || format === "gltf" || format === "3mf";
   switch (status.phase) {
     case "ready":
       return null;
@@ -171,7 +182,7 @@ function statusMessage(status: Status, format: FormatId | null, t: (k: MessageKe
       return { text: t("empty_model"), tone: "plain" };
     case "error": {
       const code = status.error.code;
-      const key = code === "pdf" ? "error" : (`error_${code}` as MessageKey);
+      const key = errorKey(code);
       // A host's own code, which its table does not word: the generic message, not the key.
       const worded = t(key);
       return { text: status.error.message ?? (worded === key ? t("error_file") : worded), tone: "error" };
@@ -257,16 +268,21 @@ function formatElevation(metres: number): string {
   return `${metres > 0 ? "+" : ""}${text} m`;
 }
 
-function DrawingRail({ layers, storeys, layouts, ground, selection }: DrawingRailProps) {
+function DrawingRail({ layers, storeys, layouts, ground, selection, find, info, format }: DrawingRailProps) {
   const { t } = useViewerContext();
   const layerState = useStore(layers);
   const storeyState = useStore(storeys);
   const layoutState = useStore(layouts);
   const groundState = useStore(ground);
   const selected = useStore(selection);
+  const infoState = useStore(info);
   const categories = layerState?.kind === "categories";
+  // A model of one part (STL, OBJ, PLY, glTF) has only its figures.
+  const part = info && !layers && !layouts && !storeys;
   return (
-    <Rail title={t(categories ? "model_panel" : "drawing_panel")} hideLabel={t("panel_hide")} icon={<LayersIcon />}>
+    <Rail title={t(categories ? "model_panel" : part ? "part_panel" : "drawing_panel")} hideLabel={t("panel_hide")} icon={<LayersIcon />}>
+      {find && <FindBox find={find} />}
+      {info && infoState && infoState.triangles !== undefined && infoState.triangles + (infoState.points ?? 0) > 0 && <PartInfo info={infoState} format={format} />}
       {layouts && layoutState && layoutState.items.length > 1 && (
         <div className="exav-viewer-rail-section">
           <p className="exav-viewer-rail-label">{t("layouts")}</p>
@@ -303,6 +319,7 @@ function DrawingRail({ layers, storeys, layouts, ground, selection }: DrawingRai
                   {shownName(selected.storey)}
                 </p>
               )}
+              <ElementDetailsView selection={selected} />
             </>
           ) : (
             <p className="exav-viewer-faint">{t("selection_none")}</p>

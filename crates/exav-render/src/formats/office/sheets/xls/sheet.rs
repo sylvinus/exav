@@ -4,6 +4,7 @@ use super::formula;
 use super::stream::{self, Rec};
 use super::{Globals, SplitReader, cf, chart, escher, rich_value};
 use crate::formats::office::common::bytes::{Cur, u16_at};
+use crate::formats::office::common::key::Key;
 use crate::formats::office::sheets::error::Result;
 use crate::formats::office::sheets::limits::Budget;
 use crate::formats::office::sheets::model::*;
@@ -20,7 +21,7 @@ struct Shared {
 
 /// A drawing object (OBJ record) and what follows it.
 pub(crate) struct Obj {
-    pub id: u16,
+    pub id: Key<u16>,
     pub kind: u16,
     /// A text box's or note's text (TXO).
     pub text: Option<String>,
@@ -151,7 +152,9 @@ pub(crate) fn read_sheet(
     let mut ixfe: Option<u16> = None;
     let mut objs: Vec<Obj> = vec![];
     let mut notes: Vec<(u32, u32, Option<u16>, String, bool)> = vec![];
-    let mut cfs: Vec<cf::Pending> = vec![];
+    let mut cfs = cf::Formats::default();
+    // The last hyperlink with each top left cell: where a tooltip goes.
+    let mut link_at: HashMap<Key<(u32, u32)>, usize> = HashMap::new();
     let mut drawing: Vec<u8> = vec![];
     let mut defcolwidth: Option<u16> = None;
     let mut stdwidth: Option<u16> = None;
@@ -649,6 +652,7 @@ pub(crate) fn read_sheet(
                 if let Some(h) = read_hlink(&r.data)
                     && sheet.hyperlinks.len() < 1 << 16
                 {
+                    link_at.insert(Key::new((h.range.r1, h.range.c1)), sheet.hyperlinks.len());
                     sheet.hyperlinks.push(h);
                 }
             }
@@ -660,11 +664,8 @@ pub(crate) fn read_sheet(
                 c.u16();
                 let n = r.data.len().saturating_sub(10) / 2;
                 let t = formula::read_chars(&mut c, n, true);
-                if let Some(h) = sheet
-                    .hyperlinks
-                    .iter_mut()
-                    .rev()
-                    .find(|h| h.range.r1 == r1 && h.range.c1 == c1)
+                if let Some(&i) = link_at.get(&Key::new((r1, c1)))
+                    && let Some(h) = sheet.hyperlinks.get_mut(i)
                 {
                     h.tooltip = Some(t.trim_end_matches('\0').to_string());
                 }
@@ -683,7 +684,7 @@ pub(crate) fn read_sheet(
                     let kind = c.u16();
                     let id = c.u16();
                     objs.push(Obj {
-                        id,
+                        id: Key::new(id),
                         kind,
                         text: None,
                         chart: None,
@@ -700,7 +701,7 @@ pub(crate) fn read_sheet(
                     }
                     let anchor = (!c.short).then(|| biff_anchor(v));
                     objs.push(Obj {
-                        id,
+                        id: Key::new(id),
                         kind,
                         text: None,
                         chart: None,
@@ -762,7 +763,7 @@ pub(crate) fn read_sheet(
     }
     sheet.cond_formats = cf::finish(cfs);
     // The first object of each id.
-    let mut by_id: HashMap<u16, &Obj> = HashMap::new();
+    let mut by_id: HashMap<Key<u16>, &Obj> = HashMap::new();
     for o in &objs {
         by_id.entry(o.id).or_insert(o);
     }
@@ -772,7 +773,7 @@ pub(crate) fn read_sheet(
             Some(id) => (
                 text_or_author,
                 by_id
-                    .get(&id)
+                    .get(&Key::new(id))
                     .and_then(|o| o.text.clone())
                     .unwrap_or_default(),
             ),

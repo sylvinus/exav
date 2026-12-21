@@ -195,13 +195,15 @@ pub(crate) struct Globals {
     palette: Vec<u32>,
     sst: Vec<Value>,
     blips: Vec<escher::Blip>,
+    /// The most a metafile of the picture store may inflate to.
+    max_metafile: u64,
     xf_style: HashMap<u32, u32>,
     active: usize,
     first_tab: usize,
 }
 
 impl Globals {
-    fn new(ver: u8) -> Globals {
+    fn new(ver: u8, max_metafile: u64) -> Globals {
         Globals {
             book: Book::new(ver),
             date1904: false,
@@ -216,6 +218,7 @@ impl Globals {
             },
             sst: vec![],
             blips: vec![],
+            max_metafile,
             xf_style: HashMap::new(),
             active: 0,
             first_tab: 0,
@@ -492,7 +495,7 @@ pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
         read_biff4w(&recs, &mut wb, budget)?;
     } else if ver <= 4 {
         // A worksheet file: globals and cells in one substream.
-        let mut g = Globals::new(ver);
+        let mut g = Globals::new(ver, budget.limits.max_part);
         for r in &recs {
             globals_record(&mut g, r);
         }
@@ -517,7 +520,7 @@ pub(crate) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Workbook> {
 /// BIFF4W: a workspace whose sheets are each a BIFF4 worksheet stream after
 /// a SHEETHDR record.
 fn read_biff4w(recs: &[Rec], wb: &mut Workbook, budget: &mut Budget) -> Result<()> {
-    let mut g0 = Globals::new(4);
+    let mut g0 = Globals::new(4, budget.limits.max_part);
     let mut i = 1;
     let mut names = vec![];
     while i < recs.len() {
@@ -532,7 +535,7 @@ fn read_biff4w(recs: &[Rec], wb: &mut Workbook, budget: &mut Budget) -> Result<(
             if wb.sheets.len() >= budget.limits.max_sheets as usize {
                 return Err(Error::TooLarge("sheets"));
             }
-            let mut g = Globals::new(4);
+            let mut g = Globals::new(4, budget.limits.max_part);
             g.book.codepage = g0.book.codepage;
             for r in &recs[start..end] {
                 globals_record(&mut g, r);
@@ -575,7 +578,7 @@ fn substream_end(recs: &[Rec], start: usize) -> usize {
 }
 
 fn read_workbook(ver: u8, recs: &[Rec], wb: &mut Workbook, budget: &mut Budget) -> Result<()> {
-    let mut g = Globals::new(ver);
+    let mut g = Globals::new(ver, budget.limits.max_part);
     let mut i = 1;
     while i < recs.len() && recs[i].id != 0x000A {
         globals_record(&mut g, &recs[i]);
@@ -1050,7 +1053,7 @@ fn globals_record(g: &mut Globals, r: &Rec) {
                 g.sst.push(v);
             }
         }
-        0x00EB => g.blips.extend(escher::blips(&r.data)),
+        0x00EB => g.blips.extend(escher::blips(&r.data, g.max_metafile)),
         // WINDOW1: the active tab (BIFF5 on).
         0x003D if ver >= 5 => {
             g.active = u16_at(&r.data, 10) as usize;

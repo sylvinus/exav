@@ -7,8 +7,10 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { failOnViolations } from "./csp.js";
 import { decodePng, difference, find, type Pixels } from "./pixels.js";
 import { openSample, sample } from "./samples.js";
+import { needsWebGL } from "./webgl.js";
 
 failOnViolations();
+needsWebGL();
 
 interface Info {
   width: number;
@@ -85,6 +87,9 @@ async function shot(target: Locator): Promise<Pixels> {
 /** Two screenshots in a row that agree: the canvas has settled. */
 async function settled(target: Locator): Promise<Pixels> {
   // A zoom scales the canvas as drawn until it pauses: its box is not its own.
+  // WebKit gives the page the wheel after `mouse.wheel` has returned: let it
+  // arrive, or a screenshot of the canvas is taken at the zoom's scale.
+  await target.page().waitForTimeout(200);
   await expect.poll(() => target.evaluate((e) => (e as HTMLElement).style.transform)).toBe("");
   let last = await shot(target);
   for (let i = 0; i < 20; i++) {
@@ -639,11 +644,12 @@ test.describe("resources", () => {
     expect((await contexts(page)).live).toBe(0);
   });
 
-  test("the visible canvas keeps no drawing buffer", async ({ page }) => {
+  test("the visible canvas keeps no drawing buffer, except in WebKit on Linux, which shows it blank without one", async ({ page, browserName }) => {
+    const kept = browserName === "webkit" && process.platform === "linux";
     const canvas = await open(page, "cad-colours.dxf");
-    expect(await canvas.evaluate((c: HTMLCanvasElement) => c.getContext("webgl2")!.getContextAttributes()!.preserveDrawingBuffer)).toBe(false);
+    expect(await canvas.evaluate((c: HTMLCanvasElement) => c.getContext("webgl2")!.getContextAttributes()!.preserveDrawingBuffer)).toBe(kept);
     await raster(page, 1, { longEdge: 200 });
-    expect(await canvas.evaluate((c: HTMLCanvasElement) => c.getContext("webgl2")!.getContextAttributes()!.preserveDrawingBuffer)).toBe(false);
+    expect(await canvas.evaluate((c: HTMLCanvasElement) => c.getContext("webgl2")!.getContextAttributes()!.preserveDrawingBuffer)).toBe(kept);
   });
 });
 

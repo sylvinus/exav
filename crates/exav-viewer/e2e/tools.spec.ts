@@ -3,8 +3,10 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { openSample } from "./samples.js";
+import { skipWithoutWebGL } from "./webgl.js";
 
 async function open(page: Page, mode: "page" | "sandbox") {
+  await skipWithoutWebGL(page, "plan.dwg");
   await openSample(page, "plan.dwg", mode === "page" ? { mode } : {});
   await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
 }

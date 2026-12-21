@@ -538,8 +538,18 @@ fn nested_zip(s: &Scratch) -> PathBuf {
     s.write("o.zip", &zip_indexed(&[("inner.gz", &gzip_of(&inner))]))
 }
 
+/// What `--max-matcher-bytes` lets a search of `nested_zip` feed: more than
+/// the inner zip opened through a spill file takes (three times its size),
+/// less than it takes decoded again with blocks of `SMALL_BLOCKS`: the search
+/// for the end of the zip passes over its front, which is then decoded again
+/// from the start to be read (under three blocks it would be kept whole).
+const FOR_A_SPILL: &str = "1250K";
+const SMALL_BLOCKS: &str = "16K";
+
 /// A container in a member over `--max-object-bytes` is opened through a spill
-/// file, and the sizes of both flags take the suffixes their help gives.
+/// file, and the sizes of both flags take the suffixes their help gives. A
+/// budget under the inner zip leaves it decoded again, which costs more of
+/// `--max-matcher-bytes` than a spill file does.
 #[test]
 fn the_size_flags_take_suffixes_and_off() {
     let s = Scratch::new("sizes");
@@ -551,6 +561,10 @@ fn the_size_flags_take_suffixes_and_off() {
             "needle",
             "--max-object-bytes",
             "64K",
+            "--max-matcher-bytes",
+            FOR_A_SPILL,
+            "--object-cache-block-bytes",
+            SMALL_BLOCKS,
             "--max-total-spill-bytes",
             spill,
             f,
@@ -562,10 +576,11 @@ fn the_size_flags_take_suffixes_and_off() {
             stderr(&o)
         );
         assert!(stdout(&o).contains("o.zip!inner.gz!gzip-content!deep.txt:10001:"));
+        assert!(stderr(&o).is_empty(), "{spill}: {}", stderr(&o));
     }
-    // A budget under the inner zip: reported, not opened, and the suffix is
-    // what sets its size.
-    let o = run(&[
+    // A budget under the inner zip: it is decoded again, which is more than
+    // the matcher bytes allow, and the suffix is what sets the budget's size.
+    let args = [
         "-F",
         "needle",
         "--max-object-bytes",
@@ -573,13 +588,193 @@ fn the_size_flags_take_suffixes_and_off() {
         "--max-total-spill-bytes",
         "100K",
         f,
-    ]);
-    assert_eq!(code(&o), 3, "{}", stderr(&o));
-    assert!(stderr(&o).contains("spill budget"), "{}", stderr(&o));
+    ];
+    let o = run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("o.zip!inner.gz!gzip-content!deep.txt:10001:"));
+    assert!(stderr(&o).is_empty(), "{}", stderr(&o));
+    let tight = ["--max-matcher-bytes", FOR_A_SPILL];
+    let blocks = ["--object-cache-block-bytes", SMALL_BLOCKS];
+    let o = run(&[&args[..6], &tight, &blocks, &[f]].concat());
+    assert!(stderr(&o).contains("--max-matcher-bytes"), "{}", stderr(&o));
     // The limit of what is held is read the same way: `off` holds it all.
     let o = run(&["-F", "needle", "--max-object-bytes", "off", f]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(stdout(&o).contains("o.zip!inner.gz!gzip-content!deep.txt:10001:"));
+}
+
+/// A spill directory whose name is not UTF-8 is accepted, by flag and by
+/// variable, and the inner container is opened through a file there.
+// Linux only: macOS refuses a directory name that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_spill_dir_that_is_not_utf8_is_accepted() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = Scratch::new("spillbytes");
+    let f = nested_zip(&s);
+    let dir = s.path().join(std::ffi::OsStr::from_bytes(b"sp\xe9"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = [
+        "-F",
+        "needle",
+        "--max-object-bytes",
+        "64K",
+        "--max-matcher-bytes",
+        FOR_A_SPILL,
+        "--object-cache-block-bytes",
+        SMALL_BLOCKS,
+    ];
+    let go = |flag: bool| {
+        let mut c = Command::new(BIN);
+        for var in LIMIT_VARS {
+            c.env_remove(var);
+        }
+        c.args(base);
+        if flag {
+            c.arg("--spill-dir").arg(&dir);
+        } else {
+            c.env("EXAV_SPILL_DIR", &dir);
+        }
+        c.arg(&f).output().expect("spawn exav-grep")
+    };
+    for flag in [true, false] {
+        let o = go(flag);
+        assert_eq!(code(&o), 0, "flag {flag}: {}", stderr(&o));
+        assert!(stdout(&o).contains("o.zip!inner.gz!gzip-content!deep.txt:10001:"));
+        assert!(stderr(&o).is_empty(), "flag {flag}: {}", stderr(&o));
+    }
+    // Without a place to spill the inner zip is decoded again, which costs
+    // more of the matcher bytes than a file does, so the directory is what
+    // lets the same run be within them.
+    let o = run(&[
+        "-F",
+        "needle",
+        "--max-object-bytes",
+        "64K",
+        "--max-matcher-bytes",
+        FOR_A_SPILL,
+        "--object-cache-block-bytes",
+        SMALL_BLOCKS,
+        "--spill-dir",
+        "off",
+        f.to_str().unwrap(),
+    ]);
+    assert!(stderr(&o).contains("--max-matcher-bytes"), "{}", stderr(&o));
+}
+
+/// `off` turns the spill directory off in any case, as it does every limit.
+/// The directory is made in the working directory of the run, under the name
+/// the flag would otherwise be taken for.
+#[test]
+fn the_spill_dir_off_is_read_in_any_case() {
+    let s = Scratch::new("spilloff");
+    let f = nested_zip(&s);
+    std::fs::create_dir(s.path().join("OFF")).unwrap();
+    for off in ["off", "OFF", "Off"] {
+        let mut c = Command::new(BIN);
+        for var in LIMIT_VARS {
+            c.env_remove(var);
+        }
+        let o = c
+            .current_dir(s.path())
+            .args([
+                "-F",
+                "needle",
+                "--max-object-bytes",
+                "64K",
+                "--max-matcher-bytes",
+                FOR_A_SPILL,
+                "--object-cache-block-bytes",
+                SMALL_BLOCKS,
+                "--spill-dir",
+                off,
+            ])
+            .arg(&f)
+            .output()
+            .expect("spawn exav-grep");
+        assert!(
+            stderr(&o).contains("--max-matcher-bytes"),
+            "--spill-dir {off}: {}",
+            stderr(&o)
+        );
+    }
+}
+
+/// A run of `args` on `path`, which is not necessarily UTF-8.
+#[cfg(target_os = "linux")]
+fn run_path(args: &[&str], path: &Path) -> Output {
+    let mut c = Command::new(BIN);
+    for var in LIMIT_VARS {
+        c.env_remove(var);
+    }
+    c.args(args).arg(path).output().expect("spawn exav-grep")
+}
+
+#[cfg(target_os = "linux")]
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The name of a file that is not UTF-8, and the line of a match in it, are
+/// written as their bytes: in the list of `-l` and in front of a line. Only
+/// Linux makes such a file: macOS refuses the name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_name_that_is_not_utf8_is_written_as_its_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let s = Scratch::new("namebytes");
+    let file = s.path().join(OsStr::from_bytes(b"caf\xe9.txt"));
+    std::fs::write(&file, b"hello caf\xe9 world\n").unwrap();
+    let name = file.as_os_str().as_bytes();
+
+    let o = run_path(&["-l", "hello"], &file);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(o.stdout, [name, b"\n"].concat());
+
+    let o = run_path(&["hello"], &file);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(o.stdout, [name, b":1:hello caf\xe9 world\n"].concat());
+}
+
+/// The name of an archive that is not UTF-8 leads the path of its members as
+/// bytes, and so does it in what is said of one that cannot be read, and in
+/// what is said of a directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_not_utf8_leads_the_nesting_path_and_the_messages() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let s = Scratch::new("nestbytes");
+    let zip = s.path().join(OsStr::from_bytes(b"caf\xe9.zip"));
+    std::fs::write(&zip, zip_of(&[("notes.txt", b"hello\n")])).unwrap();
+    let o = run_path(&["hello"], &zip);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(
+        o.stdout,
+        [zip.as_os_str().as_bytes(), b"!notes.txt:1:hello\n"].concat()
+    );
+
+    let broken = s.path().join(OsStr::from_bytes(b"br\xe9.zip"));
+    std::fs::write(&broken, zip_with_undecodable_member()).unwrap();
+    let o = run_path(&["anything"], &broken);
+    assert_eq!(code(&o), 3, "{}", stderr(&o));
+    let said = [
+        b"exav-grep: ".as_slice(),
+        broken.as_os_str().as_bytes(),
+        b"!x.bin: could not read",
+    ]
+    .concat();
+    assert!(has(&o.stderr, &said), "{}", stderr(&o));
+
+    let dir = s.path().join(OsStr::from_bytes(b"d\xe9"));
+    std::fs::create_dir(&dir).unwrap();
+    let o = run_path(&["anything"], &dir);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    let said = [dir.as_os_str().as_bytes(), b": is a directory (use -r)"].concat();
+    assert!(has(&o.stderr, &said), "{}", stderr(&o));
 }
 
 /// Each limit has a variable, named as the scanner names it, that does what
@@ -612,6 +807,11 @@ fn a_limit_is_read_from_its_variable_and_the_flag_wins() {
         (0, "after.txt", b"the needle\n", 11),
     ]);
     let ratio = s.write("ratio.zip", &ratio);
+    // An ext4 volume holding a sparse file of 48 MiB, mostly holes.
+    let sparse = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../exav-unpack/tests/fixtures/fs/ext4_sparse.img.gz"
+    );
     let (nested, two, spill, pdf, ratio) = (
         nested.to_str().unwrap(),
         two.to_str().unwrap(),
@@ -622,12 +822,36 @@ fn a_limit_is_read_from_its_variable_and_the_flag_wins() {
     // The variable, its value, the flag that says the same, the arguments it
     // is tried with, and a flag that undoes it.
     type Case<'a> = (&'a str, &'a str, [&'a str; 2], Vec<&'a str>, [&'a str; 2]);
-    let cases: [Case; 7] = [
+    let cases: [Case; 9] = [
+        (
+            "EXAV_MAX_MATCHER_BYTES",
+            "4",
+            ["--max-matcher-bytes", "4"],
+            vec!["-F", "needle", two],
+            ["--max-matcher-bytes", "off"],
+        ),
+        (
+            "EXAV_MAX_HOLE_BYTES",
+            "1M",
+            ["--max-hole-bytes", "1M"],
+            vec!["-F", "needle", sparse],
+            ["--max-hole-bytes", "off"],
+        ),
         (
             "EXAV_MAX_OBJECT_BYTES",
             "64K",
             ["--max-object-bytes", "64K"],
-            vec!["-F", "needle", "--spill-dir", "off", nested],
+            vec![
+                "-F",
+                "needle",
+                "--max-matcher-bytes",
+                FOR_A_SPILL,
+                "--object-cache-block-bytes",
+                SMALL_BLOCKS,
+                "--spill-dir",
+                "off",
+                nested,
+            ],
             ["--max-object-bytes", "off"],
         ),
         (
@@ -641,14 +865,34 @@ fn a_limit_is_read_from_its_variable_and_the_flag_wins() {
             "EXAV_SPILL_DIR",
             "off",
             ["--spill-dir", "off"],
-            vec!["-F", "needle", "--max-object-bytes", "64K", nested],
+            vec![
+                "-F",
+                "needle",
+                "--max-object-bytes",
+                "64K",
+                "--max-matcher-bytes",
+                FOR_A_SPILL,
+                "--object-cache-block-bytes",
+                SMALL_BLOCKS,
+                nested,
+            ],
             ["--spill-dir", spill],
         ),
         (
             "EXAV_MAX_TOTAL_SPILL_BYTES",
             "100K",
             ["--max-total-spill-bytes", "100K"],
-            vec!["-F", "needle", "--max-object-bytes", "64K", nested],
+            vec![
+                "-F",
+                "needle",
+                "--max-object-bytes",
+                "64K",
+                "--max-matcher-bytes",
+                FOR_A_SPILL,
+                "--object-cache-block-bytes",
+                SMALL_BLOCKS,
+                nested,
+            ],
             ["--max-total-spill-bytes", "off"],
         ),
         (

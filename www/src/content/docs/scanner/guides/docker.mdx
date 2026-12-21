@@ -75,17 +75,25 @@ docker run -d -p 127.0.0.1:3310:3310 -e EXAV_WORKERS=8 -v exav-db:/var/lib/exav 
 ```
 
 exav divides the container's memory limit (`--memory`), not the host's RAM,
-between its workers; see [Sizing a server](/scanner/guides/sizing/).
+between its workers; see [Sizing a server](/scanner/guides/sizing/). The
+default is one worker per CPU the container may use, so with a small
+`--memory` and many CPUs the workers at their 256 MiB minimum plus the
+database can pass the limit. The start log then says `exav: 64 workers x 256
+MiB per job, plus the 512 MiB database, is more than the 4096 MiB of memory
+this host or container has`: set `EXAV_WORKERS`, or `--cpus` to limit the CPUs.
+
+If the container still runs out of memory, the kernel kills the process with
+the largest `oom_score_adj`. Each worker sets its own to 1000, so it is a
+worker, and the supervisor replaces it.
 
 ## Health
 
 The image's `HEALTHCHECK` runs `exav --ping`: one exchange in the listener's
 protocol (`PING` on clamd, `OPTIONS` on ICAP), so it fails on a daemon that
 accepts connections and then answers nothing, which a bare TCP probe would call
-healthy. It reads the same `EXAV_LISTEN` the daemon did, so moving the port or
-serving ICAP through that variable needs no change to the check. It cannot see
-a `--listen` given on the container's command line. It also works against any
-daemon:
+healthy. It reads the same environment the daemon did, so moving the port or
+serving ICAP through `EXAV_LISTEN` needs no change to the check. It also works
+against any daemon:
 
 ```sh
 docker exec exav /exav --ping                       # what this container serves
@@ -93,11 +101,22 @@ exav --ping --connect clamd://scanner.internal:3310 # from anywhere
 ```
 
 Under the worker pool the scan listener answers a `PING` when a worker is free,
-which under heavy load can be after the check's timeout. To have the check
-answered whatever the workers are doing, add a health listener
-(`EXAV_LISTEN_HEALTH=clamd://127.0.0.1:3311`); `exav --ping` then probes it
-instead, and the command of the check does not change. See
+which under heavy load can be after the check's timeout, and a daemon that is
+only busy would be marked unhealthy. So the image also sets
+`EXAV_LISTEN_HEALTH=clamd://127.0.0.1:3311`, a health listener that waits for no
+worker. `exav --ping` probes it when the environment names one, so the command
+of the check does not change, and it answers while every worker is busy. It is
+on the container's loopback address, so nothing outside can reach it and there
+is no port to publish. It sits beside whatever the daemon serves, so a
+`--listen` on the container's command line is covered too, which the check could
+not see before. Run with `-e EXAV_LISTEN_HEALTH=` to turn the listener off, and
+the check then probes the scan listener of `EXAV_LISTEN`. Give a scan listener
+a port other than 3311: the same address in both is refused at start. See
 [the health listener](/scanner/reference/cli/#health-listener).
+
+The health listener runs beside the workers, so it also answers while they are
+all stuck. A scan past its time limit is killed by the daemon, which is what
+ends a stuck worker.
 
 `HEALTHCHECK` is a Docker extension of the image configuration, not part of the
 OCI spec. Docker honours it. Podman reads it only from an image published with
@@ -128,8 +147,12 @@ startupProbe:                  # the time it takes to load the signatures
   failureThreshold: 30
 ```
 
-A container is unhealthy while it waits for signatures, since it is not serving
-then. The image's start period is 60 seconds. If signatures come from a slow
+Kubernetes keeps the image's environment, so the exec probes above ask the
+health listener too.
+
+A container is unhealthy while it waits for signatures or loads them, since it
+is not serving then: the health listener is bound after the load, and nothing
+answers before. The image's start period is 60 seconds. If signatures come from a slow
 sidecar, or the container loads raw `.cvd` files (as the built-in updater does;
 see [what it costs](/scanner/guides/prebuilt-database/#what-it-costs)), raise it
 (`--health-start-period` on `docker run`, `start_period` in Compose) so the
@@ -163,7 +186,7 @@ refuses to serve (unless `--allow-no-db` / `EXAV_ALLOW_NO_DB=1`, for testing).
     URL a mirror, expanded to `main`/`daily`/`bytecode.cvd`) or to exact feed
     URLs; they merge, e.g. `EXAV_SIG_SOURCES=https://clamav-mirror.internal/`.
     The container fetches on start and every `EXAV_UPDATE_INTERVAL_SECS` after
-    that. Needs the `http-update` build (the default image). It is a plain HTTPS
+    that (2 hours by default). Needs the `http-update` build (the default image). It is a plain HTTPS
     fetch with no signature verification, so trust the mirror. Cisco's
     `database.clamav.net` serves only `freshclam` and `cvdupdate`: run a mirror
     with `cvdupdate` (`cvd serve`) and point exav at it.
@@ -221,6 +244,12 @@ docker run -d -p 127.0.0.1:1344:1344 -e EXAV_LISTEN=icap://0.0.0.0:1344 \
   -v exav-db:/var/lib/exav ghcr.io/sylvinus/exav
 ```
 
+ICAP alone runs the worker pool too, so its scans have the pool's limits
+(`EXAV_MAX_SCAN_SECS`, `EXAV_MAX_PROCESS_BYTES`) and the container's memory is
+divided between the workers as for clamd: see [Sizing a server](/scanner/guides/sizing/#adding-icap).
+`EXAV_WORKERS=threads` keeps one process with no per-scan limit. A request that
+finds every worker busy waits up to `?queue-secs=` (30 s), then gets a `503`.
+
 See the [ICAP guide](/scanner/guides/icap/) for the verdict mapping and the settings.
 
 ## User and volumes
@@ -237,7 +266,7 @@ It writes to three paths, and otherwise only to a file a flag names
 | Path | What exav writes there | When |
 |---|---|---|
 | `/var/lib/exav` | Signatures `--auto-update` fetches, a pulled `.exavdb`, and the temp file each is written to before it is renamed into place | Whenever it fetches; a sidecar setup only reads it |
-| `/tmp` | An object past `--spill-threshold-bytes` (16M) while it is scanned. Each file is unlinked as soon as it is created. `EXAV_SPILL_DIR` moves it | Whenever such an object arrives |
+| `/tmp` | An object past `--spill-threshold-bytes` (16M) while it is scanned. Each file is unlinked as soon as it is created. `EXAV_SPILL_DIR` moves it. With an `icap://` address, also the worker pool's private socket, in a directory only the container's user can enter, which `TMPDIR` moves | Whenever such an object arrives; the socket at start, while ICAP is served |
 | `/run/exav` | The Unix socket | Only when `EXAV_LISTEN` names a socket there |
 
 ### Ownership
@@ -359,7 +388,7 @@ services:
   updater:                    # writes the shared volume, doesn't scan
     <<: *hardening
     image: ghcr.io/sylvinus/exav:latest
-    command: ["--auto-update", "--update-interval-secs", "43200"]
+    command: ["--auto-update"]
     environment:
       EXAV_LISTEN: ""         # the image's default listener, switched off
       EXAV_SIG_SOURCES: "${EXAV_SIG_SOURCES:?set EXAV_SIG_SOURCES to one or more signature sources you trust}"

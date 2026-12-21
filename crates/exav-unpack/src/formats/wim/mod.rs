@@ -61,10 +61,6 @@ const DEFAULT_CHUNK: u32 = 32768;
 const DENTRY_NAME_LEN_OFF: usize = 100;
 const DENTRY_NAME_OFF: usize = 102;
 
-/// Walk guards, both reported when hit.
-const MAX_RESOURCES: usize = 65536;
-const MAX_DENTRIES: usize = 200_000;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
     None,
@@ -290,8 +286,9 @@ fn read_resource(
     res: &Resource,
     codec: Codec,
     chunk_size: u32,
-    max_buffer: u64,
-) -> Result<Vec<u8>, &'static str> {
+    budget: &mut Budget,
+) -> Result<Vec<u8>, NotRead> {
+    let max_buffer = budget.limits().max_buffer_bytes;
     let compressed = res.flags & RESOURCE_COMPRESSED != 0;
     let size = if compressed {
         res.original_size
@@ -299,13 +296,34 @@ fn read_resource(
         res.size_in_wim
     };
     if size > max_buffer {
-        return Err("WIM resource exceeds max-buffer");
+        return Err(NotRead::Unreadable);
     }
-    let mut reader = open_resource(src, res, codec, chunk_size, max_buffer)?;
+    let mut reader =
+        open_resource(src, res, codec, chunk_size, max_buffer).map_err(|_| NotRead::Unreadable)?;
     let mut out = Vec::new();
-    crate::source::read_capped(&mut reader, &mut out, size.saturating_add(1))
-        .map_err(|_| "WIM resource did not decode")?;
+    // What a compressed resource decodes to is charged to the scan as it goes:
+    // it is decoded to be read and handed to no one.
+    let read = if compressed {
+        let mut charged = crate::stream::Charging::new(&mut reader, budget);
+        let read = crate::source::read_capped(&mut charged, &mut out, size.saturating_add(1));
+        if let Some(hit) = charged.take_hit() {
+            return Err(NotRead::Limit(hit));
+        }
+        read
+    } else {
+        crate::source::read_capped(&mut reader, &mut out, size.saturating_add(1))
+    };
+    read.map_err(|_| NotRead::Unreadable)?;
     Ok(out)
+}
+
+/// Why [`read_resource`] gave no bytes.
+enum NotRead {
+    /// The resource is past what is held, outside the image or does not
+    /// decode: it costs names, not content.
+    Unreadable,
+    /// The scan limit was reached decoding it.
+    Limit(LimitHit),
 }
 
 /// A resource's bytes, hashed as they are read: at the end they are the
@@ -392,13 +410,16 @@ pub(crate) fn walk(
         );
     };
     let listed = table_len.checked_div(TABLE_ENTRY_LEN).unwrap_or(0);
+    // Resources and directory entries are walked up to `--max-members`; the
+    // walk reports it when it stops.
+    let max_members = usize::try_from(budget.limits().max_members).unwrap_or(usize::MAX);
     let table = src.window(
         table_at,
-        listed.min(MAX_RESOURCES).saturating_mul(TABLE_ENTRY_LEN),
+        listed.min(max_members).saturating_mul(TABLE_ENTRY_LEN),
     );
 
     let mut resources: Vec<Resource> = Vec::new();
-    for i in 0..listed.min(MAX_RESOURCES) {
+    for i in 0..listed.min(max_members) {
         let o = i.saturating_mul(TABLE_ENTRY_LEN);
         let mut r = resource_header(&table, o);
         if let Some(h) = crate::bytes::at(&table, o.saturating_add(30), HASH_LEN) {
@@ -406,12 +427,12 @@ pub(crate) fn walk(
         }
         resources.push(r);
     }
-    if listed > MAX_RESOURCES {
+    if listed > max_members {
         budget.count_entry()?;
         if let Some(r) = report(
-            format!("<wim-resources-beyond-{MAX_RESOURCES}>"),
+            format!("<wim-resources-beyond-{max_members}>"),
             0,
-            "too many WIM resources to enumerate them all",
+            "too many WIM resources to enumerate them all (--max-members)",
             budget,
             &mut *visit,
         )? {
@@ -427,8 +448,15 @@ pub(crate) fn walk(
         .iter()
         .filter(|r| r.flags & RESOURCE_METADATA != 0)
     {
-        if let Ok(meta) = read_resource(src, res, codec, chunk_size, max_buffer) {
-            collect_names(&meta, &mut names);
+        match read_resource(src, res, codec, chunk_size, budget) {
+            Ok(meta) if !collect_names(&meta, &mut names, max_members) => {
+                budget.skip(format_args!(
+                    "WIM directory has more than {max_members} entries (--max-members), \
+                     the names of the rest are not read"
+                ));
+            }
+            Err(NotRead::Limit(hit)) => return Err(hit),
+            _ => {}
         }
     }
 
@@ -499,12 +527,16 @@ pub(crate) fn walk(
 
 /// Walk the metadata resource's directory tree, mapping each file's SHA-1 to its
 /// path. Anything unparseable costs a name, never content, so this is
-/// deliberately forgiving.
-fn collect_names(meta: &[u8], out: &mut HashMap<[u8; HASH_LEN], String>) {
+/// deliberately forgiving. False when the walk stopped at `max_dentries`.
+fn collect_names(
+    meta: &[u8],
+    out: &mut HashMap<[u8; HASH_LEN], String>,
+    max_dentries: usize,
+) -> bool {
     // The security table comes first: its own length, rounded up to 8.
     let sec_len = le_u32(meta, 0) as usize;
     let Some(root) = sec_len.checked_next_multiple_of(8) else {
-        return;
+        return true;
     };
     let mut stack = vec![(root, String::new())];
     let mut walked = 0usize;
@@ -512,8 +544,8 @@ fn collect_names(meta: &[u8], out: &mut HashMap<[u8; HASH_LEN], String>) {
     while let Some((mut off, prefix)) = stack.pop() {
         loop {
             walked = walked.saturating_add(1);
-            if walked > MAX_DENTRIES {
-                return;
+            if walked > max_dentries {
+                return false;
             }
             let len = crate::bytes::to_usize(le_u64(meta, off));
             if len < DENTRY_NAME_OFF || len > meta.len().saturating_sub(off) {
@@ -562,6 +594,7 @@ fn collect_names(meta: &[u8], out: &mut HashMap<[u8; HASH_LEN], String>) {
             off = off.saturating_add(padded);
         }
     }
+    true
 }
 
 /// XPRESS Huffman (`MS-XCA` §2.2), the lighter of the two classic WIM codecs.
@@ -775,5 +808,113 @@ mod xpress {
             }
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Format, Limits};
+
+    /// An uncompressed image of one metadata resource with `files` files, none
+    /// with a name.
+    fn image(files: usize) -> Vec<u8> {
+        const DENTRY: usize = 104;
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&8u32.to_le_bytes());
+        meta.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..files {
+            let mut d = [0u8; DENTRY];
+            d[..8].copy_from_slice(&(DENTRY as u64).to_le_bytes());
+            meta.extend_from_slice(&d);
+        }
+        meta.extend_from_slice(&[0; 8]);
+        let table_at = 208usize;
+        let meta_at = table_at + TABLE_ENTRY_LEN;
+        let mut head = vec![0u8; table_at];
+        head[..8].copy_from_slice(b"MSWIM\0\0\0");
+        head[48..55].copy_from_slice(&(TABLE_ENTRY_LEN as u64).to_le_bytes()[..7]);
+        head[56..64].copy_from_slice(&(table_at as u64).to_le_bytes());
+        let mut entry = vec![0u8; TABLE_ENTRY_LEN];
+        entry[..7].copy_from_slice(&(meta.len() as u64).to_le_bytes()[..7]);
+        entry[7] = RESOURCE_METADATA;
+        entry[8..16].copy_from_slice(&(meta_at as u64).to_le_bytes());
+        entry[16..24].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        [head, entry, meta].concat()
+    }
+
+    /// An image of one metadata resource of `original` bytes (a whole number of
+    /// 32 KiB chunks) that is flagged compressed, its chunks stored as they
+    /// are (a chunk that does not shrink is), the header naming a codec.
+    fn compressed_image(original: usize) -> Vec<u8> {
+        const CHUNK: usize = 32 * 1024;
+        assert_eq!(original % CHUNK, 0);
+        let chunks = original / CHUNK;
+        let mut body = Vec::new();
+        for i in 1..chunks {
+            body.extend_from_slice(&(i.saturating_mul(CHUNK) as u32).to_le_bytes());
+        }
+        body.extend_from_slice(&vec![0u8; original]);
+        let table_at = 208usize;
+        let meta_at = table_at + TABLE_ENTRY_LEN;
+        let mut head = vec![0u8; table_at];
+        head[..8].copy_from_slice(b"MSWIM\0\0\0");
+        head[16..20].copy_from_slice(&FLAG_COMPRESS_XPRESS.to_le_bytes());
+        head[48..55].copy_from_slice(&(TABLE_ENTRY_LEN as u64).to_le_bytes()[..7]);
+        head[56..64].copy_from_slice(&(table_at as u64).to_le_bytes());
+        let mut entry = vec![0u8; TABLE_ENTRY_LEN];
+        entry[..7].copy_from_slice(&(body.len() as u64).to_le_bytes()[..7]);
+        entry[7] = RESOURCE_METADATA | RESOURCE_COMPRESSED;
+        entry[8..16].copy_from_slice(&(meta_at as u64).to_le_bytes());
+        entry[16..24].copy_from_slice(&(original as u64).to_le_bytes());
+        [head, entry, body].concat()
+    }
+
+    /// A metadata resource is decoded for the names and handed to no one: a
+    /// compressed one is charged to the scan as it is decoded, and ends the
+    /// walk as the limit where the scan has less. One that is not compressed
+    /// is read, not decoded, and is not charged.
+    #[test]
+    fn a_compressed_metadata_resource_is_charged_as_it_is_decoded() {
+        let blob = compressed_image(1 << 20);
+        let run = |blob: &[u8], max: u64| {
+            let mut budget = Budget::new(Limits {
+                max_scanned_bytes: max,
+                scanned_bytes_flag: "--flag",
+                ..Limits::default()
+            });
+            let end = crate::walk::<()>(Format::Wim, &blob, &mut budget, &mut |_, _, _| None);
+            (end, budget.scanned.get())
+        };
+        let (end, charged) = run(&blob, u64::MAX);
+        assert!(end.is_ok(), "{end:?}");
+        assert_eq!(charged, 1 << 20);
+        let (end, under) = run(&blob, 100_000);
+        let hit = end.expect_err("the resource is decoded past the scan limit");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+        // Within a chunk or two of the limit, not at the end of the resource.
+        assert!(under < 100_000 + 64 * 1024, "{under}");
+        let (end, charged) = run(&image(500), u64::MAX);
+        assert!(end.is_ok(), "{end:?}");
+        assert_eq!(charged, 0);
+    }
+
+    fn walk_all(blob: &[u8], max_members: u64) -> Result<Option<()>, LimitHit> {
+        let limits = Limits {
+            max_members,
+            ..Limits::default()
+        };
+        let mut budget = Budget::new(limits);
+        crate::walk::<()>(Format::Wim, &blob, &mut budget, &mut |_, _, _| None)
+    }
+
+    #[test]
+    fn names_past_the_limit_end_the_walk_with_it() {
+        assert!(walk_all(&image(500), 1000).unwrap().is_none());
+        let hit = walk_all(&image(1005), 1000).unwrap_err();
+        assert!(!hit.is_corrupt(), "{}", hit.reason);
+        assert!(hit.reason.contains("names"), "{}", hit.reason);
+        assert!(hit.reason.contains("--max-members"), "{}", hit.reason);
     }
 }

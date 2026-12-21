@@ -51,3 +51,18 @@ describe("a ZIP the frame reads at an address", () => {
     expect(await sniffed(ask("x.zip", { kind: "head", head: part, size: docx.length }), sniffInWorker, null, officeInWorker)).toBe("archive");
   });
 });
+
+describe("a file of text", () => {
+  const head = (s: string) => text(s).buffer as ArrayBuffer;
+  const says = (name: string, options: SniffMessage["text"], type = "") =>
+    sniffed({ ...ask(name, { kind: "head", head: head("hello\n"), size: 6 }), file: { name, type, path: name }, ...(options && { text: options }) }, sniffInWorker, null);
+
+  it("is text by every name of the registry, unless the host chose the kinds and extensions", async () => {
+    expect(await says("a.json", undefined)).toBe("text");
+    expect(await says("a.json", { kinds: ["plain", "markdown"] })).toBeNull();
+    expect(await says("run.py", { kinds: ["plain", "markdown"], extensions: [".txt", ".md"] })).toBeNull();
+    expect(await says("a.log", { kinds: ["plain"], extensions: [".txt"] })).toBeNull();
+    expect(await says("notes.txt", { kinds: ["plain"], extensions: [".txt"] }, "text/plain")).toBe("text");
+    expect(await says("a.md", { kinds: ["plain", "markdown"], extensions: [".txt", ".md"] }, "text/markdown")).toBe("text");
+  });
+});

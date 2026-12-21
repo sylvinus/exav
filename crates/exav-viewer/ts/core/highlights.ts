@@ -12,6 +12,8 @@ export const MAX_HIGHLIGHTS = 1000;
 export const MAX_HIGHLIGHT_RECTS = 1000;
 /** Longest quote looked for. */
 export const MAX_HIGHLIGHT_TEXT = 16_384;
+/** Longest query of a drawing's text search, in characters. */
+export const MAX_FIND_QUERY = 256;
 
 /** Time the search may take before the page gets a turn. */
 const SLICE_MS = 12;

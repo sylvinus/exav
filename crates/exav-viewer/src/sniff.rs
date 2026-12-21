@@ -108,6 +108,19 @@ pub fn office_kinds(bytes: &[u8], names: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// What a file is to the converter `converter` (`sheets`, `slides` or `docs`),
+/// as exav-render's `detect` of that converter says it: the id of the format
+/// it converts the file from (`xls`, `fods`, `rtf`, `key`...), `xlsx`, `pptx`
+/// or `docx` for a package the viewer shows as it is, "" for neither. `bytes`
+/// and `names` are those of `officeKinds`; the rest of the rules read at most
+/// `HEAD` bytes of `bytes`.
+#[wasm_bindgen(js_name = officeFormat)]
+pub fn office_format(converter: &str, bytes: &[u8], names: &[u8]) -> String {
+    office::office_format(converter, bytes, &unpack_names(names))
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// What the reader made of a ZIP's last bytes, for the formats it may be.
 #[wasm_bindgen]
 pub struct ZipOffice {

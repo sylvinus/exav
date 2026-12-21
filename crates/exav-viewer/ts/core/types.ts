@@ -1,4 +1,5 @@
 import type { Store } from "./store.js";
+import type { ARCHIVE_REFUSALS, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "./vocab.js";
 
 /** A rectangle in fractions of a page (0..1). */
 export interface Region {
@@ -20,6 +21,7 @@ export type BuiltinFormat =
   | "rtf"
   | "doc"
   | "odt"
+  | "pages"
   | "ppt"
   | "odp"
   | "keynote"
@@ -43,6 +45,7 @@ export type BuiltinFormat =
   | "obj"
   | "ply"
   | "gltf"
+  | "3mf"
   | "video"
   | "audio"
   | "archive";
@@ -258,7 +261,11 @@ export interface Detector {
     signal?: AbortSignal,
     tail?: (length: number) => Promise<{ bytes: Uint8Array; size: number } | null>,
   ): Promise<FormatId | null>;
-  /** `detectFile` for a file known by its name alone: an archive member. */
+  /**
+   * `detectFile` for a file known by its name alone: an archive member. When
+   * `head` is the whole file, its end is read from it, so a ZIP is told by
+   * its directory too.
+   */
   detectBytes(name: string, head: Uint8Array, size?: number, signal?: AbortSignal): Promise<FormatId | null>;
   /**
    * The content type exav's detection gives the start of a file, or "" when
@@ -342,6 +349,7 @@ export type Capability =
   | "ground"
   | "selection"
   | "info"
+  | "find"
   | "image-surface"
   | "nested"
   | "media"
@@ -431,19 +439,7 @@ export interface RendererHandle {
  * order and a plugin goes through those it has: the engine's download, say,
  * only the first time.
  */
-export type LoadStep =
-  /** The file's bytes arrive. */
-  | "file"
-  /** The engine's code and data arrive: an external converter's, tens of MB. */
-  | "engine"
-  /** The engine starts. */
-  | "start"
-  /** The document is read. */
-  | "read"
-  /** It is converted to what is shown. */
-  | "convert"
-  /** What is shown is drawn. */
-  | "render";
+export type LoadStep = (typeof LOAD_STEPS)[number];
 
 export type Status =
   /**
@@ -465,7 +461,7 @@ export type Status =
   | { phase: "error"; error: ViewerError };
 
 /** The codes the built-in plugins report; a plugin of the host may use its own. */
-export type BuiltinErrorCode = "pdf" | "image" | "image_no_preview" | "drawing" | "drawing_version" | "office" | "needs_converter" | "media" | "model" | "archive" | "text" | "text_binary" | "damaged" | "wrong_type" | "too_large" | "too_compressed" | "too_many_entries" | "file";
+export type BuiltinErrorCode = (typeof ERROR_CODES)[number];
 
 export interface ViewerError {
   /**
@@ -505,6 +501,8 @@ export interface Controllers {
   ground?: GroundController;
   selection?: Store<Selection | null>;
   info?: Store<Record<string, number>>;
+  /** DWG and DXF: a search of the drawing's text. */
+  find?: FindController;
   image?: ImageSurface;
   archive?: ArchiveController;
   media?: MediaController;
@@ -628,10 +626,64 @@ export interface LayoutsController
   select(id: string): Promise<void>;
 }
 
+/**
+ * DWG and DXF: what the search for `query` found among the text the drawing
+ * draws in an outline font. `current` is the hit the view is on, 0-based, or
+ * -1 for none. `capped`: there were more hits than were looked for, which the
+ * plugin's `maxFindHits` sets.
+ */
+export interface FindState {
+  query: string;
+  count: number;
+  current: number;
+  capped: boolean;
+}
+
+/**
+ * Case, accents, spaces and punctuation do not count (as in the PDF find). The
+ * view goes to the first hit, in reading order, and `next` and `prev` go on
+ * round the hits.
+ */
+export interface FindController extends Store<FindState> {
+  /** The search of the layout shown; an empty query clears it. */
+  setQuery(query: string): void;
+  next(): void;
+  prev(): void;
+}
+
 export interface GroundController extends Store<"light" | "dark"> {
   /** Never fetches the file again, and keeps the layers hidden. */
   set(ground: "light" | "dark"): void;
   readonly colors: { light: string; dark: string };
+}
+
+/** IFC: one property or quantity of an element, as the file states it: the file's own text, never markup. */
+export interface PropertyEntry {
+  name: string;
+  value: string;
+  /** The symbol of its unit; empty for none. */
+  unit: string;
+}
+
+/** IFC: a property set (`IfcPropertySet`) or a quantity set (`IfcElementQuantity`) of an element or of its type. */
+export interface PropertySet {
+  name: string;
+  /** A quantity set, else a property set. */
+  quantities: boolean;
+  /** The set is its type's, not the element's own. */
+  fromType: boolean;
+  items: readonly PropertyEntry[];
+}
+
+/** IFC: what the file says of an element beyond where it is. Every string is the file's own text. */
+export interface ElementDetails {
+  /** The element's type object (`IfcWallType`): its class as the file writes it, and its name. */
+  type: { class: string; name: string } | null;
+  materials: readonly string[];
+  /** The element's own sets, then its type's. */
+  sets: readonly PropertySet[];
+  /** There was more than the plugin's `maxPropertyBytes` of names and values: the lists are cut. */
+  truncated: boolean;
 }
 
 /** IFC: the element last tapped. */
@@ -640,6 +692,14 @@ export interface Selection {
   category: string;
   /** The storey (or other spatial element) that contains it. */
   storey?: string;
+  /** IFC: its GlobalId, when the file gives one. */
+  globalId?: string;
+  /**
+   * IFC: what the file says of it: "waiting" while the engine reads it,
+   * "unavailable" when it could not (the engine stopped, or kept no file).
+   * Absent for a selection that has none to ask for.
+   */
+  details?: ElementDetails | "waiting" | "unavailable";
 }
 
 export interface ArchiveMember {
@@ -663,7 +723,7 @@ export interface ArchiveController
      */
     opened: { member: ArchiveMember; file: ViewerFile; session: Session } | null;
     /** Why the last member did not open, as a message key. */
-    refused: { key: "archive_no_reader" | "archive_failed_member" | "archive_member_encrypted" | "archive_member_unsupported" } | null;
+    refused: { key: (typeof ARCHIVE_REFUSALS)[number] } | null;
   }> {
   open(index: number): Promise<void>;
   /** Back to the list; frees the member. */
@@ -724,7 +784,7 @@ export interface SheetsController
  * - "camera": a 3D camera.
  * - "frame": the whole picture (video): no region.
  */
-export type RegionSpace = "page" | "pixels" | "drawing" | "camera" | "frame";
+export type RegionSpace = (typeof REGION_SPACES)[number];
 
 /** A rectangle: `RegionSpace` "page", "pixels" or "drawing" regions. */
 export interface RasterRect {

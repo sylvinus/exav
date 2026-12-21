@@ -5,12 +5,30 @@
 //! `translation`, `rotation` and `scale`), the meshes' triangle primitives
 //! with their `POSITION`, `NORMAL`, `COLOR_0` and indices (8, 16 or 32 bits),
 //! positions and normals as floats or as small integers (what
-//! `KHR_mesh_quantization` says the node's scale restores), sparse accessors, and the material's `baseColorFactor`, which with
-//! `COLOR_0` colours the vertices. Coordinates are returned as written: glTF
-//! is Y up, in metres.
+//! `KHR_mesh_quantization` says the node's scale restores), sparse accessors,
+//! and the material's colour, which with `COLOR_0` colours the vertices: the
+//! `baseColorFactor` (or, with `KHR_materials_pbrSpecularGlossiness`, the
+//! `diffuseFactor`), plus the `emissiveFactor` (times
+//! `KHR_materials_emissive_strength`) of a material with no map. Coordinates
+//! are returned as written: glTF is Y up, in metres.
 //!
-//! Ignored: textures, animations, skins, morph targets, cameras, lights, the
-//! alpha of a colour, and every extension. Primitives drawn as points, lines,
+//! The triangles of a material that is more than a colour (a map, `MASK` or
+//! `BLEND` alpha, `KHR_materials_unlit`) are a batch of their own, with the
+//! texture coordinates its maps use, and the scene's `materials` and
+//! `images` say how to dress it (see the `material` module for what is read
+//! of a material). The images are PNG, JPEG or WebP from a buffer view, a
+//! `data:` URI or one of the files given, held to the [`TextureLimits`] by
+//! their headers; none is decoded here.
+//!
+//! A node with `"KHR_node_visibility": {"visible": false}` and the nodes
+//! below it are left out. A node with a skin is placed as the specification
+//! says: by its joints, as they stand in the file (the rest pose), each
+//! vertex by the weighted sum of its joints' world matrix times inverse bind
+//! matrix, and the node's own transform ignored. Two sets of joints and
+//! weights are read, eight influences a vertex.
+//!
+//! Ignored: animations, morph targets, cameras, lights, vertex alpha, and
+//! every extension not named here. Primitives drawn as points, lines,
 //! strips or fans, or compressed (`KHR_draco_mesh_compression`,
 //! `EXT_meshopt_compression`), are counted in `warnings.unsupported`. A
 //! primitive whose accessors do not fit the buffers is dropped and counted
@@ -23,6 +41,7 @@
 //! mesh included, are limited to a multiple of the triangle budget.
 
 mod json;
+mod material;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -31,7 +50,7 @@ use std::rc::Rc;
 
 use json::Value;
 
-use super::mesh::Scene;
+use super::mesh::{Scene, TextureLimits, UV_SETS};
 use super::soup::{Corner, Soup};
 
 /// Why a file was not read.
@@ -114,6 +133,14 @@ fn normal_matrix(m: &Mat, det: f64) -> [f64; 9] {
     .map(|v| v / det)
 }
 
+/// The determinant of the matrix's upper 3x3.
+fn det3(m: &Mat) -> f64 {
+    m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9])
+        + m[8] * (m[1] * m[6] - m[2] * m[5])
+}
+
+const IDENTITY3: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
 fn rotate(n: &[f64; 9], v: [f64; 3]) -> [f64; 3] {
     [
         n[0] * v[0] + n[1] * v[1] + n[2] * v[2],
@@ -186,22 +213,57 @@ pub fn external_buffers(bytes: &[u8]) -> Result<Vec<String>, Error> {
         .collect())
 }
 
-/// [`read`], with the contents of buffer files: each `(uri, bytes)` is
-/// the buffer whose `uri` is that, as written.
+/// The files the document's images are in, as it writes them, in the order
+/// of the images: those with a URI that is not a `data:` one, once each.
+/// [`read_with`] is given what they hold.
+pub fn external_images(bytes: &[u8]) -> Result<Vec<String>, Error> {
+    let (root, _) = document(bytes)?;
+    let mut out: Vec<String> = Vec::new();
+    for uri in root
+        .get("images")
+        .map_or(&[][..], Value::array)
+        .iter()
+        .filter_map(|i| i.get("uri").and_then(Value::str))
+        .filter(|u| !u.starts_with("data:"))
+    {
+        if !out.iter().any(|o| o == uri) {
+            out.push(uri.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// [`read`], with the contents of the files the buffers and the images are
+/// in: each `(uri, bytes)` is the file whose `uri` is that, as written. The
+/// images are held to the default [`TextureLimits`].
 pub fn read_with(
     bytes: &[u8],
     max_triangles: usize,
     files: &[(&str, &[u8])],
 ) -> Result<Scene, Error> {
+    read_with_limits(bytes, max_triangles, files, &TextureLimits::default())
+}
+
+/// [`read_with`], with the limits the images of the model are held to.
+pub fn read_with_limits(
+    bytes: &[u8],
+    max_triangles: usize,
+    files: &[(&str, &[u8])],
+    textures: &TextureLimits,
+) -> Result<Scene, Error> {
     let (root, bin) = document(bytes)?;
     let mut doc = Doc {
         buffers: buffers(&root, bin, files)?,
+        files,
+        table: material::Table::with_room(textures.max_bytes),
         root: &root,
         floats: HashMap::new(),
         indices: HashMap::new(),
         soup: Soup::new(max_triangles),
         unsupported: BTreeMap::new(),
         done: false,
+        parents: None,
+        worlds: HashMap::new(),
         work: 0,
         max_work: (max_triangles as u64)
             .saturating_mul(WORK_FACTOR)
@@ -211,11 +273,13 @@ pub fn read_with(
     let invalid = doc.soup.invalid;
     let triangles = doc.soup.triangles();
     let unsupported = std::mem::take(&mut doc.unsupported);
+    let table = std::mem::take(&mut doc.table);
     let mut scene = doc.soup.finish();
     if triangles == 0 && invalid > 0 && scene.warnings.truncated == 0 {
         return Err(Error::Invalid("no mesh can be drawn"));
     }
     scene.warnings.unsupported = unsupported;
+    table.all.dress(&mut scene, textures);
     Ok(scene)
 }
 
@@ -439,14 +503,25 @@ impl Run<'_> {
 struct Doc<'a> {
     root: &'a Value,
     buffers: Vec<Buffer<'a>>,
+    /// The files given, for the images that are in one.
+    files: &'a [(&'a str, &'a [u8])],
+    /// The materials and images met so far.
+    table: material::Table,
     floats: HashMap<usize, Rc<Vec<f32>>>,
     indices: HashMap<usize, Rc<Vec<u32>>>,
     soup: Soup,
     unsupported: BTreeMap<String, u32>,
     done: bool,
+    /// The parent of each node, once a skin needs a joint's place.
+    parents: Option<Vec<Option<usize>>>,
+    /// World matrices of the nodes asked for (joints and their parents).
+    worlds: HashMap<usize, Mat>,
     work: u64,
     max_work: u64,
 }
+
+/// Sets of joints and weights read for a skinned vertex, four influences each.
+const SKIN_SETS: usize = 2;
 
 /// What a primitive draws with.
 struct Prim {
@@ -457,7 +532,47 @@ struct Prim {
     indices: Option<Rc<Vec<u32>>>,
     /// Linear, from the material.
     factor: [f32; 3],
+    /// Linear, added to the colour.
+    emissive: [f32; 3],
+    /// What it is drawn with (an index into the scene's materials), and the
+    /// sets of texture coordinates that material's maps use.
+    material: Option<u32>,
+    sets: u8,
+    /// `TEXCOORD_n`, of the sets in `sets` the primitive has.
+    uv: [Option<Rc<Vec<f32>>>; UV_SETS],
+    /// `JOINTS_n` and `WEIGHTS_n`, four per vertex, for a node with a skin.
+    skin: Vec<SkinSet>,
 }
+
+/// `JOINTS_n` and `WEIGHTS_n` of a primitive, four influences a vertex.
+type SkinSet = (Rc<Vec<f32>>, Rc<Vec<f32>>);
+
+/// A joint's matrix for a skinned vertex: its world matrix times its inverse
+/// bind matrix, and what carries a normal along.
+struct Joint {
+    m: Mat,
+    normals: [f64; 9],
+    det: f64,
+}
+
+/// Where a primitive's vertices go.
+enum Place {
+    /// The node's world matrix.
+    Rigid {
+        world: Mat,
+        normals: [f64; 9],
+        det: f64,
+    },
+    /// The joints: `slots` says, for each influence of each set (the layout
+    /// of the weights), which of `joints` it is, or `u32::MAX` for none.
+    Skinned {
+        joints: Vec<Joint>,
+        slots: Vec<Vec<u32>>,
+    },
+}
+
+/// Joints of one skin. A joint index is at most a `u16`'s.
+const MAX_JOINTS: usize = 1 << 16;
 
 fn optional(v: Option<&Value>) -> Result<usize, Error> {
     v.map_or(Ok(0), |v| v.usize().ok_or(Error::Invalid("offset")))
@@ -557,6 +672,7 @@ impl<'a> Doc<'a> {
             Some("VEC2") => 2,
             Some("VEC3") => 3,
             Some("VEC4") => 4,
+            Some("MAT4") => 16,
             _ => return Err(Error::Invalid("accessor type")),
         };
         let comp = a
@@ -687,7 +803,7 @@ impl<'a> Doc<'a> {
     }
 
     /// A primitive's data; `None` where it is not drawn here.
-    fn prim(&mut self, p: &Value) -> Result<Option<Prim>, Error> {
+    fn prim(&mut self, p: &Value, skinned: bool) -> Result<Option<Prim>, Error> {
         let mode = match p.get("mode") {
             Some(m) => m.usize().ok_or(Error::Invalid("mode"))?,
             None => 4,
@@ -729,61 +845,229 @@ impl<'a> Doc<'a> {
             Some(i) => Some(self.index_list(i.usize().ok_or(Error::Invalid("indices"))?)?),
             None => None,
         };
-        let factor = p
-            .get("material")
-            .and_then(Value::usize)
-            .and_then(|m| self.list("materials").get(m))
-            .and_then(|m| m.get("pbrMetallicRoughness"))
-            .and_then(|m| m.get("baseColorFactor"))
-            .and_then(|f| f.numbers(4))
-            .map_or([1.0; 3], |f| [f[0] as f32, f[1] as f32, f[2] as f32]);
+        let resolved = self.resolve(p.get("material").and_then(Value::usize));
+        // A set another count of vertices has is left out.
+        let uv = std::array::from_fn(|set| {
+            (resolved.sets >> set & 1 == 1)
+                .then(|| attribute(&format!("TEXCOORD_{set}")))
+                .flatten()
+                .and_then(|i| self.floats(i, &[2]).ok())
+                .map(|(uv, _)| uv)
+                .filter(|uv| uv.len() / 2 == vertices)
+        });
+        // Joints and weights, for a node with a skin; a set that does not
+        // fit the vertices drops the primitive.
+        let mut skin = Vec::new();
+        for set in 0..SKIN_SETS {
+            if !skinned {
+                break;
+            }
+            let (Some(j), Some(w)) = (
+                attribute(&format!("JOINTS_{set}")),
+                attribute(&format!("WEIGHTS_{set}")),
+            ) else {
+                break;
+            };
+            let (joints, _) = self.floats(j, &[4])?;
+            let (weights, _) = self.floats(w, &[4])?;
+            if joints.len() / 4 != vertices || weights.len() / 4 != vertices {
+                return Err(Error::Invalid("joints and weights"));
+            }
+            skin.push((joints, weights));
+        }
         Ok(Some(Prim {
             position,
             normal,
             color,
             indices,
-            factor,
+            factor: resolved.factor,
+            emissive: resolved.emissive,
+            material: resolved.id,
+            sets: resolved.sets,
+            uv,
+            skin,
         }))
     }
 
-    /// Triangulates the primitives of a mesh under `world`.
-    fn mesh(&mut self, mesh: usize, world: &Mat) -> Result<(), Error> {
+    /// The parent of each node, as the `children` say.
+    fn parent_of(&mut self, node: usize) -> Option<usize> {
+        let nodes = self.list("nodes");
+        self.parents
+            .get_or_insert_with(|| {
+                let mut parents = vec![None; nodes.len()];
+                for (i, n) in nodes.iter().enumerate() {
+                    for c in n.get("children").map_or(&[][..], Value::array) {
+                        if let Some(c) = c.usize().filter(|&c| c < nodes.len()) {
+                            parents[c].get_or_insert(i);
+                        }
+                    }
+                }
+                parents
+            })
+            .get(node)
+            .copied()
+            .flatten()
+    }
+
+    /// The world matrix of a node, whether or not the scene reaches it.
+    fn world_of(&mut self, node: usize) -> Result<Mat, Error> {
+        let nodes = self.list("nodes");
+        let mut chain = Vec::new();
+        let mut at = Some(node);
+        let mut world = IDENTITY;
+        while let Some(n) = at {
+            if let Some(w) = self.worlds.get(&n) {
+                world = *w;
+                break;
+            }
+            // A cycle in the parents is a chain without an end.
+            if chain.len() > MAX_DEPTH {
+                return Err(Error::Invalid("nodes nested too deep"));
+            }
+            chain.push(n);
+            at = self.parent_of(n);
+        }
+        for n in chain.into_iter().rev() {
+            let node = nodes.get(n).ok_or(Error::Invalid("node index"))?;
+            world = mul(&world, &Self::local(node)?);
+            self.worlds.insert(n, world);
+        }
+        Ok(world)
+    }
+
+    /// Where a skinned primitive's vertices go: its joints' matrices, for the
+    /// joints that carry a weight.
+    fn skinned(&mut self, skin: usize, prim: &Prim) -> Result<Place, Error> {
+        let bad = Error::Invalid("skin");
+        let skin = self.list("skins").get(skin).ok_or(bad.clone())?;
+        let nodes = skin.get("joints").map_or(&[][..], Value::array);
+        if nodes.len() > MAX_JOINTS {
+            return Err(bad);
+        }
+        let inverse = match skin.get("inverseBindMatrices") {
+            Some(a) => {
+                let (m, _) = self.floats(a.usize().ok_or(bad.clone())?, &[16])?;
+                if m.len() / 16 < nodes.len() {
+                    return Err(bad);
+                }
+                Some(m)
+            }
+            None => None,
+        };
+        let vertices = prim.position.len() / 3;
+        let mut known: HashMap<usize, u32> = HashMap::new();
+        let mut joints: Vec<Joint> = Vec::new();
+        let mut slots = Vec::new();
+        for (j, w) in &prim.skin {
+            let mut set = vec![u32::MAX; vertices * 4];
+            for (k, slot) in set.iter_mut().enumerate() {
+                let (index, weight) = (j[k], w[k]);
+                if weight.is_nan() || weight <= 0.0 {
+                    continue;
+                }
+                if index < 0.0 || index.fract() != 0.0 || index as usize >= nodes.len() {
+                    return Err(bad);
+                }
+                let index = index as usize;
+                if let Some(&s) = known.get(&index) {
+                    *slot = s;
+                    continue;
+                }
+                let node = nodes[index].usize().ok_or(bad.clone())?;
+                let mut m = self.world_of(node)?;
+                if let Some(inverse) = &inverse {
+                    let b: Mat = std::array::from_fn(|i| f64::from(inverse[index * 16 + i]));
+                    m = mul(&m, &b);
+                }
+                let det = det3(&m);
+                let normals = if det.is_finite() && det != 0.0 {
+                    normal_matrix(&m, det)
+                } else {
+                    IDENTITY3
+                };
+                *slot = joints.len() as u32;
+                known.insert(index, *slot);
+                joints.push(Joint { m, normals, det });
+            }
+            slots.push(set);
+        }
+        Ok(Place::Skinned { joints, slots })
+    }
+
+    /// What a failed read of a primitive's data comes to: `None` to go on
+    /// with the next one, an error for a file the reader cannot give.
+    fn skip<T>(&mut self, read: Result<T, Error>) -> Result<Option<T>, Error> {
+        match read {
+            Ok(v) => Ok(Some(v)),
+            Err(Error::External) => Err(Error::External),
+            Err(Error::Unsupported(what)) => {
+                self.unsupported(what);
+                Ok(None)
+            }
+            Err(_) => {
+                self.soup.invalid = self.soup.invalid.saturating_add(1);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Triangulates the primitives of a mesh under `world`, or, for a node
+    /// with a `skin`, by the skin's joints.
+    fn mesh(&mut self, mesh: usize, world: &Mat, skin: Option<usize>) -> Result<(), Error> {
         let primitives = self
             .list("meshes")
             .get(mesh)
             .ok_or(Error::Invalid("mesh index"))?
             .get("primitives")
             .map_or(&[][..], Value::array);
-        let det = world[0] * (world[5] * world[10] - world[6] * world[9])
-            - world[4] * (world[1] * world[10] - world[2] * world[9])
-            + world[8] * (world[1] * world[6] - world[2] * world[5]);
-        if !det.is_finite() {
-            self.soup.invalid = self.soup.invalid.saturating_add(1);
-            return Ok(());
+        let det = det3(world);
+        // A skinned primitive is not placed by the node's matrix.
+        if skin.is_none() {
+            if !det.is_finite() {
+                self.soup.invalid = self.soup.invalid.saturating_add(1);
+                return Ok(());
+            }
+            // Scaled to nothing: nothing to draw.
+            if det == 0.0 {
+                return Ok(());
+            }
         }
-        // Scaled to nothing: nothing to draw.
-        if det == 0.0 {
-            return Ok(());
-        }
-        let normals = normal_matrix(world, det);
         for p in primitives {
             if !self.charge(1) {
                 break;
             }
-            let prim = match self.prim(p) {
-                Ok(Some(prim)) => prim,
-                Ok(None) => continue,
-                Err(Error::External) => return Err(Error::External),
-                Err(Error::Unsupported(what)) => {
-                    self.unsupported(what);
-                    continue;
-                }
-                Err(_) => {
-                    self.soup.invalid = self.soup.invalid.saturating_add(1);
-                    continue;
-                }
+            let read = self.prim(p, skin.is_some());
+            let Some(Some(prim)) = self.skip(read)? else {
+                continue;
             };
             let vertices = prim.position.len() / 3;
+            let place = match skin {
+                Some(s) if !prim.skin.is_empty() => {
+                    if !self.charge(vertices as u64) {
+                        break;
+                    }
+                    let read = self.skinned(s, &prim);
+                    let Some(place) = self.skip(read)? else {
+                        continue;
+                    };
+                    place
+                }
+                _ => {
+                    if !det.is_finite() {
+                        self.soup.invalid = self.soup.invalid.saturating_add(1);
+                        continue;
+                    }
+                    if det == 0.0 {
+                        continue;
+                    }
+                    Place::Rigid {
+                        world: *world,
+                        normals: normal_matrix(world, det),
+                        det,
+                    }
+                }
+            };
+            self.soup.material(prim.material, prim.sets);
             let total = prim.indices.as_ref().map_or(vertices, |i| i.len()) / 3 * 3;
             let corner = |i: u32| -> Option<Corner> {
                 let i = i as usize;
@@ -791,15 +1075,42 @@ impl<'a> Doc<'a> {
                     return None;
                 }
                 let v = &prim.position[i * 3..i * 3 + 3];
-                let p = apply(world, [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]);
-                let n = prim.normal.as_ref().map(|n| {
+                let v = [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
+                let normal = prim.normal.as_ref().map(|n| {
                     let n = &n[i * 3..i * 3 + 3];
-                    rotate(
-                        &normals,
-                        [f64::from(n[0]), f64::from(n[1]), f64::from(n[2])],
-                    )
-                    .map(|v| v as f32)
+                    [f64::from(n[0]), f64::from(n[1]), f64::from(n[2])]
                 });
+                let (p, n) = match &place {
+                    Place::Rigid { world, normals, .. } => {
+                        (apply(world, v), normal.map(|n| rotate(normals, n)))
+                    }
+                    Place::Skinned { joints, slots } => {
+                        let (mut p, mut n, mut sum) = ([0.0; 3], [0.0; 3], 0.0);
+                        for (set, (_, weights)) in prim.skin.iter().enumerate() {
+                            for k in 0..4 {
+                                let slot = slots[set][i * 4 + k];
+                                if slot == u32::MAX {
+                                    continue;
+                                }
+                                let w = f64::from(weights[i * 4 + k]);
+                                let joint = &joints[slot as usize];
+                                let moved = apply(&joint.m, v);
+                                let turned = normal.map(|n| rotate(&joint.normals, n));
+                                for c in 0..3 {
+                                    p[c] += w * moved[c];
+                                    n[c] += w * turned.map_or(0.0, |t| t[c]);
+                                }
+                                sum += w;
+                            }
+                        }
+                        // No joint holds the vertex: it stays where it is.
+                        if sum > 0.0 {
+                            (p.map(|c| c / sum), normal.map(|_| n))
+                        } else {
+                            (v, normal)
+                        }
+                    }
+                };
                 let mut linear = prim.factor;
                 let mut coloured = linear != [1.0; 3];
                 if let Some((c, w)) = &prim.color {
@@ -808,11 +1119,46 @@ impl<'a> Doc<'a> {
                     }
                     coloured = true;
                 }
+                if prim.emissive != [0.0; 3] {
+                    for (l, e) in linear.iter_mut().zip(prim.emissive) {
+                        *l = (*l + e).min(1.0);
+                    }
+                    coloured = true;
+                }
+                let uv = std::array::from_fn(|set| {
+                    prim.uv[set]
+                        .as_ref()
+                        .map_or([0.0; 2], |uv| [uv[i * 2], uv[i * 2 + 1]])
+                });
                 Some(Corner {
                     p: p.map(|v| v as f32),
-                    n,
+                    n: n.map(|v| v.map(|c| c as f32)),
                     c: coloured.then(|| linear.map(srgb)),
+                    uv,
                 })
+            };
+            // Whether the primitive turns the triangles inside out: a
+            // mirror, or the joint that holds the vertex most.
+            let mirrored = |i: u32| -> bool {
+                let i = i as usize;
+                match &place {
+                    Place::Rigid { det, .. } => *det < 0.0,
+                    Place::Skinned { joints, slots } => {
+                        let mut lead = (0.0f32, None);
+                        for (set, (_, weights)) in prim.skin.iter().enumerate() {
+                            for k in 0..4 {
+                                let slot = slots[set].get(i * 4 + k).copied();
+                                let w = weights.get(i * 4 + k).copied().unwrap_or(0.0);
+                                if let Some(s) = slot.filter(|&s| s != u32::MAX)
+                                    && w > lead.0
+                                {
+                                    lead = (w, Some(s));
+                                }
+                            }
+                        }
+                        lead.1.is_some_and(|s| joints[s as usize].det < 0.0)
+                    }
+                }
             };
             let mut at = 0;
             while at < total {
@@ -824,8 +1170,11 @@ impl<'a> Doc<'a> {
                     None => [at as u32, at as u32 + 1, at as u32 + 2],
                 };
                 at += 3;
-                // A mirror turns the triangles inside out.
-                let t = if det < 0.0 { [t[0], t[2], t[1]] } else { t };
+                let t = if mirrored(t[0]) {
+                    [t[0], t[2], t[1]]
+                } else {
+                    t
+                };
                 let [Some(a), Some(b), Some(c)] = t.map(corner) else {
                     self.soup.invalid = self.soup.invalid.saturating_add(1);
                     continue;
@@ -965,15 +1314,25 @@ impl<'a> Doc<'a> {
                 return Err(Error::Invalid("nodes nested too deep"));
             }
             let world = mul(&parent, &Self::local(node)?);
+            // A hidden node hides what is below it.
+            if node
+                .get("extensions")
+                .and_then(|e| e.get("KHR_node_visibility"))
+                .and_then(|v| v.get("visible"))
+                .is_some_and(|v| matches!(v, Value::Bool(false)))
+            {
+                continue;
+            }
             if let Some(m) = node.get("mesh") {
                 let m = m.usize().ok_or(Error::Invalid("mesh index"))?;
+                let skin = node.get("skin").and_then(Value::usize);
                 let name = node
                     .get("name")
                     .or_else(|| self.list("meshes").get(m).and_then(|m| m.get("name")))
                     .and_then(Value::str)
                     .unwrap_or("");
                 self.soup.begin(name);
-                self.mesh(m, &world)?;
+                self.mesh(m, &world, skin)?;
             }
             stack.push(Frame {
                 node: Some(index),

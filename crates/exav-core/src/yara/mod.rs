@@ -63,6 +63,8 @@ mod matcher;
 #[cfg(feature = "yara")]
 #[allow(dead_code)]
 mod modules;
+#[cfg(all(test, feature = "yara"))]
+pub(crate) use modules::scan_cut;
 #[cfg(feature = "yara")]
 #[allow(dead_code)]
 mod scanner;
@@ -77,6 +79,12 @@ pub(crate) use feed::{YaraFeed, YaraPass};
 /// engine.
 #[cfg(not(feature = "yara"))]
 pub(crate) type YaraPass = ();
+
+/// A PE's bytes for the modules that parse one, from a caller that holds them
+/// already: all of the object, or its image when it is too large to hold
+/// (what [`crate::pe::image_in`] gives), and `None` when that does not fit.
+/// Only called for an object that starts with `MZ`.
+pub(crate) type PeBytes<'a> = &'a dyn Fn() -> Option<std::borrow::Cow<'a, [u8]>>;
 #[cfg(feature = "yara")]
 pub use error::{Error, Result};
 #[cfg(feature = "yara")]
@@ -285,6 +293,7 @@ impl YaraDb {
             false,
             &crate::engine::WholeLimits::NONE,
             None,
+            None,
         )
     }
 
@@ -302,9 +311,10 @@ impl YaraDb {
 
     /// As [`Self::scan`], over an object that need not be held in memory.
     /// `whole.materialize` is the largest such object read whole where a
-    /// regex or a module needs it so, and `whole.regex_steps` what a regexp
-    /// pattern's searches may do. `pass` is what a read of the object found
-    /// of the patterns, when it was made already.
+    /// regex or a module needs it so, and `whole.regex_steps` the steps per MiB
+    /// of the object that a regexp pattern's searches may make. `pass` is what a read of the object found
+    /// of the patterns, when it was made already. `pe_bytes` is where the PE
+    /// modules take the object's bytes from, when the caller holds them.
     #[cfg(feature = "yara")]
     pub(crate) fn scan_source(
         &self,
@@ -313,6 +323,7 @@ impl YaraDb {
         carved: bool,
         whole: &crate::engine::WholeLimits,
         pass: Option<YaraPass>,
+        pe_bytes: Option<PeBytes>,
     ) -> Vec<String> {
         let Some(rules) = self.rules() else {
             return Vec::new();
@@ -327,10 +338,42 @@ impl YaraDb {
                 scanner.set_global("extension", ext);
             }
         }
-        let results = scanner.scan_source(src, whole, pass);
+        let results = scanner.scan_source(src, whole, pass, pe_bytes);
         // A condition that ran out of steps evaluated to undefined, and one
         // that saw part of a pattern's matches or no module values may be
         // wrong, so a rule may have failed to match for that reason alone.
+        if let Some((rule, pattern)) = results.capped {
+            crate::engine::mark_search_cut(|| {
+                format!(
+                    "YARA rule {rule}: pattern {pattern} has more than {} matches",
+                    crate::engine::grouped(matcher::MAX_MATCHES)
+                )
+            });
+        }
+        if let Some(rule) = results.spent_by {
+            crate::engine::mark_search_cut(|| {
+                format!("YARA rule {rule}: condition ran out of --max-yara-steps")
+            });
+        }
+        if let Some(reason) = results.module_cut {
+            crate::engine::mark_search_cut(|| reason);
+        }
+        if let Some(((rule, pattern), why)) = results.regex_cut {
+            crate::engine::mark_search_cut(|| match why {
+                matcher::RegexCut::Steps => {
+                    format!("YARA rule {rule}: pattern {pattern} ran out of --max-regex-steps")
+                }
+                matcher::RegexCut::Whole => format!(
+                    "YARA rule {rule}: pattern {pattern} needs the object read whole, which is \
+                     past --max-object-bytes"
+                ),
+            });
+        }
+        if results.unread {
+            crate::engine::mark_search_cut(|| {
+                "a YARA search could not read all of the object".into()
+            });
+        }
         if results.steps_exhausted || !results.complete {
             crate::engine::mark_scan_truncated();
         }
@@ -355,6 +398,7 @@ impl YaraDb {
         _carved: bool,
         _whole: &crate::engine::WholeLimits,
         _pass: Option<YaraPass>,
+        _pe_bytes: Option<PeBytes>,
     ) -> Vec<String> {
         Vec::new()
     }
@@ -571,6 +615,31 @@ mod tests {
         }
     }
 
+    /// `.len()` and the functions of the `elf` module are in the blob too.
+    #[test]
+    fn compiled_blob_keeps_len_and_the_elf_hashes() {
+        const ELF: &[u8] = include_bytes!("../../tests/testdata/tiny_elf64");
+        let mut db = YaraDb::new();
+        db.extend_from_text(
+            r#"
+            import "elf"
+            rule len_and_hashes {
+                condition:
+                    elf.sections.len() == 3 and not defined elf.telfhash()
+                    and elf.import_md5() == "d41d8cd98f00b204e9800998ecf8427e"
+            }
+            "#,
+            true,
+        );
+        db.finalize();
+        let bytes = rmp_serde::to_vec(&db).expect("encode YaraDb");
+        let reloaded: YaraDb = rmp_serde::from_slice(&bytes).expect("decode YaraDb");
+        assert!(reloaded.compiled_blob.is_some());
+        for d in [db, reloaded] {
+            assert_eq!(first(&d, ELF, None).as_deref(), Some("YARA.len_and_hashes"));
+        }
+    }
+
     /// If the blob version does not match this build, the loader must ignore the
     /// stale blob and recompile from source, never misreading it or going silent.
     #[test]
@@ -654,6 +723,99 @@ mod tests {
         assert_eq!(
             first(&db, b"....keepme....", None).as_deref(),
             Some("YARA.good_rule")
+        );
+    }
+
+    /// An object past the limit that starts as a PE does, read by the `pe`
+    /// module, leaves its values missing and the scan says which module and
+    /// why. Held whole, it leaves nothing to say.
+    /// An object that says it is `len` bytes long and gives only the bytes it
+    /// holds, as a source whose read failed does.
+    struct Short {
+        held: Vec<u8>,
+        len: usize,
+    }
+
+    impl crate::byte_source::ByteSource for Short {
+        fn len(&self) -> usize {
+            self.len
+        }
+
+        fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+            let end = off.saturating_add(len).min(self.held.len());
+            std::borrow::Cow::Borrowed(self.held.get(off..end).unwrap_or(&[]))
+        }
+
+        fn identity(&self) -> (usize, usize) {
+            (self.held.as_ptr() as usize, self.len)
+        }
+    }
+
+    /// A search over an object whose last bytes are not given does not finish,
+    /// and the reason says that the object could not be read in full.
+    #[test]
+    fn a_search_over_bytes_the_object_does_not_give_says_so() {
+        // A literal is searched in windows of the object, a regexp as a
+        // whole.
+        for pattern in ["\"abc\"", "/ab+c/"] {
+            let mut db = YaraDb::new();
+            db.extend_from_text(
+                &format!("rule R {{ strings: $a = {pattern} condition: $a }}"),
+                false,
+            );
+            let mut held = vec![b'x'; 500];
+            held[10..13].copy_from_slice(b"abc");
+            let src = Short { held, len: 1000 };
+            crate::engine::reset_scan_truncated();
+            let found = db.scan_source(
+                &src,
+                None,
+                false,
+                &crate::engine::WholeLimits::NONE,
+                None,
+                None,
+            );
+            assert!(crate::engine::scan_was_truncated(), "{pattern}");
+            assert_eq!(
+                crate::engine::scan_search_cut().as_deref(),
+                Some("a YARA search could not read all of the object"),
+                "{pattern}: {found:?}"
+            );
+        }
+        crate::engine::reset_scan_truncated();
+    }
+
+    #[test]
+    fn a_module_missing_values_are_named_in_the_search_cut() {
+        use crate::byte_source::BlockCache;
+        let mut db = YaraDb::new();
+        db.extend_from_text(
+            "import \"pe\"\nrule R { condition: pe.number_of_sections == 9999 }",
+            false,
+        );
+        let mut blob = vec![0u8; 100_000];
+        blob[..2].copy_from_slice(b"MZ");
+        let cache = BlockCache::with_sizes(std::io::Cursor::new(blob), 4096, 16 * 4096).unwrap();
+        let scan = |materialize| {
+            crate::engine::reset_scan_truncated();
+            let whole = crate::engine::WholeLimits {
+                materialize,
+                ..crate::engine::WholeLimits::NONE
+            };
+            let found = db.scan_source(&cache, None, false, &whole, None, None);
+            assert!(found.is_empty());
+            (
+                crate::engine::scan_was_truncated(),
+                crate::engine::scan_search_cut(),
+            )
+        };
+        assert_eq!(scan(usize::MAX), (false, None));
+        assert_eq!(
+            scan(64 * 1024),
+            (
+                true,
+                Some("YARA module pe: the object is past --max-object-bytes".to_string())
+            )
         );
     }
 }

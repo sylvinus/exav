@@ -227,7 +227,13 @@ fn listing_a_zip_through_a_reader_skips_its_members() {
         ("two.bin", &two, 0, crc32(&two)),
     ]);
     let read = Rc::new(Cell::new(0));
-    let cache = BlockCache::new(Counting(Cursor::new(blob.clone()), read.clone())).unwrap();
+    // Blocks of 64 KiB, so that the two 1 MiB members are not one block.
+    let cache = BlockCache::with_sizes(
+        Counting(Cursor::new(blob.clone()), read.clone()),
+        64 * 1024,
+        8 * 1024 * 1024,
+    )
+    .unwrap();
     assert_eq!(exav_unpack::detect(&cache), Some(Format::Zip));
     let mut names = Vec::new();
     let walked = walk(

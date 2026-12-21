@@ -16,7 +16,7 @@ pages: [exav-core](/subprojects/exav-core/#features),
 ## Default features
 
 ```toml
-default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "image-hash", "visible-text"]
+default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "image-hash", "visible-text", "qr"]
 ```
 
 The default build is pure Rust and links no TLS stack; HTTP is opt-in.
@@ -34,9 +34,9 @@ The default build is pure Rust and links no TLS stack; HTTP is opt-in.
 | `visible-text` | yes | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of Markdown, HTML, the XML parts of Office and OpenDocument files and the hyperlinks of their packages, an email's headers, a PDF's link targets, IFC models, and DXF/DWG drawings, matched as one more text view. Read by [exav-render](/subprojects/exav-render/#text)'s `text` (pulldown-cmark, html5gum's tokenizer, quick-xml, mail-parser). Not under `--clamav-compat`. |
 | `visible-text-pdf` | **no** | And PDF's, read by hayro. Off by default because `hayro-interpret` turns on `hayro-syntax`'s `unsafe` feature, which switches every `flate2` in the build to zlib-rs (a damaged stream then gives back other bytes) and adds SIMD to the image decoders, and because it adds some 40 crates. hayro puts no bound on what a stream decompresses to, so a PDF is given to it only after exav's own reader has taken every stream within the limits. |
 | `visible-text-office` | **no** | And the legacy and flat office formats (DOC, XLS, PPT, RTF, SYLK, Numbers, Pages, Keynote and others, listed under [the text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees)), read by [exav-render](/subprojects/exav-render/#text)'s `text-office`. Safe Rust and within the scan's limits, but the largest readers of the scan, so not a default. The speaker notes of PPT and FODP files and the text of animations are not in the view (those of PPTX and ODP files are, in the default build). |
-| `qr` | **no** | [QR codes](/scanner/reference/formats/#qr-codes) in images, read by `exav-qr` (rqrr vendored without `unsafe`) when `--qr` asks: each payload is matched as a text view and its link judged by `--detect phishing`. It brings the image decoders of exav-render. Not under `--clamav-compat`. |
-| `icap` | yes | The [ICAP (RFC 3507) server](/scanner/guides/icap/) and its `--icap-*` flags. Pure Rust, no extra dependencies; binds nothing unless an `icap://` address is given. |
-| `http` | **no** | HTTP(S) support: both halves below, and the only thing that links a TLS stack (`ureq` → `rustls` → `ring`). In `exav-core`, `http` is only the range-request backend (`dep:ureq`); in `exav` it is `http = ["http-scan", "http-update"]`. |
+| `qr` | yes | [QR codes](/scanner/reference/formats/#qr-codes) in images, read by `exav-qr` (rqrr vendored without `unsafe`) when `--qr` asks: each payload is matched as a text view and its link judged by `--detect phishing`. `--qr` is off unless given. Not under `--clamav-compat`. A build without the feature refuses the flag. |
+| `icap` | yes | The [ICAP (RFC 3507) server](/scanner/guides/icap/) and the options of its address (`?idle-secs=` and the others). Pure Rust, no extra dependencies; binds nothing unless an `icap://` address is given. |
+| `http` | **no** | HTTP(S) support: both halves below, and the only thing that links a TLS stack (`ureq` → `rustls` → `ring`). In `exav-core`, `http` is only the range-request backend (`dep:ureq` and `dep:rustls`); in `exav` it is `http = ["http-scan", "http-update"]`. |
 | `http-scan` | no | Scanning an `http(s)://` argument, and the daemon's `SCANURL` command. Both also need `--allow-http-scan` at run time. |
 | `http-update` | no | Signature auto-update over HTTP (`--auto-update` with `--sig-sources` or `--db-url`), through the [`exav-update`](/subprojects/exav-update/) crate. |
 

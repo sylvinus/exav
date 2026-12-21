@@ -1,6 +1,7 @@
 //! The text of a presentation as a reader sees it, from the model the
-//! readers fill: each slide's shapes in order (groups, tables, charts' text),
-//! then the masters' own text where it is not a placeholder.
+//! readers fill: each slide's shapes in order (groups, tables, charts' text)
+//! and its speaker notes, then the masters' own text where it is not a
+//! placeholder.
 
 use crate::formats::office::slides::model::*;
 use crate::formats::office::text::Out;
@@ -23,6 +24,12 @@ pub(crate) fn lines(p: &Presentation, out: &mut Out) {
             _ => out.section(format!("{kind} {n}")),
         }
         shapes(&slide.shapes, out);
+        if !slide.notes.is_empty() {
+            out.section(format!("notes of {kind} {n}"));
+            for p in &slide.notes {
+                out.line(p);
+            }
+        }
     }
     // Text a master draws on every slide that is not a placeholder: a
     // footer or a notice repeated on each of them.

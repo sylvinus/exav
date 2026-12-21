@@ -4,7 +4,7 @@ description: "@exav/viewer, a file viewer for the browser: PDF, images, DWG and 
 ---
 
 **A file viewer for the browser, as one npm package, `@exav/viewer`.** It
-shows <!-- formats:viewer-summary -->PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint and CSV, text (Markdown, JSON, XML, source code), IFC, STL, OBJ, PLY and glTF models, video, audio, and what is inside an archive<!-- /formats:viewer-summary -->. It also reads, by
+shows <!-- formats:viewer-summary -->PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint and CSV, text (Markdown, JSON, XML, source code), IFC, STL, OBJ, PLY, glTF and 3MF models, video, audio, and what is inside an archive<!-- /formats:viewer-summary -->. It also reads, by
 converting them in the browser, the 1997 Office formats, RTF, OpenDocument,
 Numbers, Keynote and Visio files. Each format is a plugin; a host lists the
 ones it opens, and only their engines are bundled. An engine's code is
@@ -28,13 +28,13 @@ file you open in it stays in your browser.
 - **exav's own decoders in WebAssembly.** The image formats browsers do not
   draw (TIFF in most of them, BMP variants, ICO, PNM, QOI, DDS, farbfeld,
   HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW files shown by their embedded
-  preview), the JPEG 2000, JBIG2 and fax images inside PDFs,
+  preview or developed from their sensor data), the JPEG 2000, JBIG2 and fax images inside PDFs,
   DWG and DXF drawings, and IFC, STL, OBJ, PLY and glTF models are decoded by
   [exav-render](/subprojects/exav-render/), safe Rust compiled to wasm and
   run in a worker. So are the converters of the formats the Office engines do
   not read: spreadsheets (XLS, ODS, Numbers) to XLSX, presentations and
   drawings (PPT, ODP, Keynote, ODG, Visio) to PPTX, and text documents (DOC,
-  ODT, RTF) to DOCX. The modules import nothing but wasm-bindgen's plumbing:
+  ODT, RTF, Pages) to DOCX. The modules import nothing but wasm-bindgen's plumbing:
   no network, no global object, no clock. A crafted file can fail to open,
   or be stopped after a time limit or at its module's memory cap; what the
   decoder does stays in its worker.
@@ -58,18 +58,19 @@ file you open in it stays in your browser.
 | PDF | `pdf()`, `@exav/viewer/pdf` | pdf.js, in a worker | `pdfjs-dist` 6.4.299 or later 6 |
 | PNG, JPEG, GIF, WebP, SVG | `image()`, `@exav/viewer/image` | the browser | |
 | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000 (.jp2, .jpf, .j2k), JBIG2 (.jb2), JPEG XL (.jxl) | `image({ wasmDecoders: true })` | exav-render, in a worker | |
-| Camera RAW: DNG, CR2, CR3, CRW, NEF, NRW, ARW, SR2, SRF, ORF, RW2, RAW, RWL, RAF, PEF, SRW, 3FR, IIQ, X3F, MRW, DCR, KDC, ERF, MEF, MOS | `image({ wasmDecoders: true })` | exav-render, in a worker: the largest JPEG or RGB preview the file embeds, turned by its Exif orientation; the sensor data is not decoded, so a file with no preview shows an error | |
+| Camera RAW: DNG, CR2, CR3, CRW, NEF, NRW, ARW, SR2, SRF, ORF, RW2, RAW, RWL, RAF, PEF, SRW, 3FR, IIQ, X3F, MRW, DCR, KDC, ERF, MEF, MOS | `image({ wasmDecoders: true })` | exav-render, in a worker: the largest JPEG or RGB preview the file embeds, turned by its Exif orientation; when that preview is a thumbnail (under 1,024 pixels) or missing, the picture is developed from the sensor data at half size (DNG, CR2, MRW, ORF, NEF and other uncompressed TIFF/EP files, RAF of uncompressed X-Trans samples), and a file whose layout is not read shows an error | |
 | DWG (R13 to 2018), DXF | `dwg()`, `dxf()`, `@exav/viewer/cad` | exav-render, in a worker; WebGL2 | |
 | Word, Excel, PowerPoint | `docx()`, `xlsx()`, `pptx()`, `@exav/viewer/office` | @silurus/ooxml; the ZIP's central directory (where it ends, how large a deck or a document is) read first by exav-unpack's ZIP reader (`exav_viewer_sniff`) | `@silurus/ooxml` |
 | CSV, TSV | `csv()` | the separator and encoding read off the bytes | `@silurus/ooxml` |
 | XLS (.xls, .xlt; Excel 2.1 to 2003); ODS (.ods, .ots, .fods); Numbers (.numbers); an XML Spreadsheet 2003, HTML table or SYLK file saved as .xls | `xls()`, `ods()`, `numbers()`, `@exav/viewer/office`, with `xlsx()` | exav-render's `sheets`, in a worker: converted to XLSX, shown by `xlsx()` | `@silurus/ooxml` |
 | PPT (.ppt, .pps, .pot; PowerPoint 95 and 97 to 2003); ODP (.odp, .otp, .fodp); Keynote (.key, every version); ODG (.odg, .otg, .fodg); Visio 2013 and later (.vsdx, .vsdm, .vstx, .vstm) | `ppt()`, `odp()`, `keynote()`, `odg()`, `visio()`, `@exav/viewer/office`, with `pptx()` | exav-render's `slides`, in a worker: converted to PPTX, shown by `pptx()`; a page of a drawing is a slide | `@silurus/ooxml` |
-| RTF (.rtf); DOC (.doc, .dot; Word 6 to 2003); ODT (.odt, .ott, .fodt) | `rtf()`, `doc()`, `odt()`, `@exav/viewer/office`, with `docx()` | exav-render's `docs` (a prototype), in a worker: converted to DOCX, shown by `docx()` | `@silurus/ooxml` |
+| RTF (.rtf); DOC (.doc, .dot; Word 6 to 2003); ODT (.odt, .ott, .fodt); Pages (.pages; Pages 5 and later) | `rtf()`, `doc()`, `odt()`, `pages()`, `@exav/viewer/office`, with `docx()` | exav-render's `docs` (a prototype), in a worker: converted to DOCX, shown by `docx()` | `@silurus/ooxml` |
 | What none of those converters reads: binary Visio (.vsd, .vst), Visio 2003 XML (.vdx, .vtx), CorelDRAW (.cdr, .cmx), Publisher (.pub), PageMaker (6 to 7), FreeHand (3 to 11), QuarkXPress (3.1 to 4.1), Zoner Draw (4, 5), WordPerfect Graphics (.wpg); a CSV or DIF saved as .xls | `visio()`, `coreldraw()`, `publisher()`, `pagemaker()`, `freehand()`, `quarkxpress()`, `zonerdraw()`, `wpg()`, `@exav/viewer/office`, with `pdf()` and `xlsx()` | an [external converter](/viewer/integration/#the-external-converter) the host names; without one the file ends in the `needs_converter` error | the converter's package |
 | Text: .txt, .text, .log; Markdown (.md, .markdown); JSON (.json, .geojson); XML (.xml, .xsd, .xsl, .xslt, .rss, .atom, .kml, .gpx, .rdf, .wsdl, .plist); HTML as source (.html, .htm, .xhtml); YAML, TOML, INI and conf files, .jsonl, .srt and .vtt subtitles, diffs (.diff, .patch); source code and scripts (.js, .ts, .py, .sh, .css, .c, .h, .rs, .go, .java and the like) | `text()`, `@exav/viewer/text` | written for the viewer, in TypeScript; no dependency | |
 | IFC (IFC2X3, IFC4, IFC4X3) | `ifc()`, `@exav/viewer/ifc` | exav-render, in a worker; drawn with three.js | `three` |
 | STL (binary, ASCII) | `stl()`, `@exav/viewer/model` | exav-render, in a worker; drawn with three.js | `three` |
-| Wavefront OBJ (.obj), Stanford PLY (.ply, ASCII and binary), glTF 2.0 (.gltf with `data:` buffers or buffer files among the files given with it, .glb) | `obj()`, `ply()`, `gltf()`, `@exav/viewer/model` | exav-render, in a worker; drawn with three.js. Geometry, groups and nodes, vertex and material colours; no textures, materials files or animations, and no file or URL named by the model is fetched, only files of the [tree](/viewer/api/#the-files-around-a-file) the viewer is given (a glTF whose buffers are other files that are not there, and a PLY point cloud, show the error) | `three` |
+| 3MF (.3mf; also a ZIP holding a `3D/3dmodel.model` part) | `threemf()`, `@exav/viewer/model` | exav-render, in a worker and a WebAssembly module of its own that only a 3MF loads, its parts read by exav-unpack's ZIP reader; drawn with three.js. Build items, components, transforms, base materials, colour groups, textures (parts of the package), the file's unit, and objects in other model parts as slicers write them; slices, beam lattices and support objects are counted, not drawn | `three` |
+| Wavefront OBJ (.obj), Stanford PLY (.ply, ASCII and binary), glTF 2.0 (.gltf with `data:` buffers or buffer files among the files given with it, .glb) | `obj()`, `ply()`, `gltf()`, `@exav/viewer/model` | exav-render, in a worker; drawn with three.js. Geometry, groups and nodes, vertex and material colours; a glTF's materials are drawn as the file says (one draw each: base colour, emissive, normal, occlusion and metallic-roughness maps in PNG, JPEG and WebP, their texture coordinates and `KHR_texture_transform`, opaque, masked and blended alpha, `KHR_materials_unlit`, `doubleSided`), and an OBJ's materials (its `.mtl` files and their images among the files given with it: `Kd`, `map_Kd` on the `vt` coordinates, `d`), held to `maxTextureBytes`, `maxTextureSize` and `maxTextures`; no textures of other formats or animations, and no file or URL named by the model is fetched, only files of the [tree](/viewer/api/#the-files-around-a-file) the viewer is given (a glTF whose buffers are other files that are not there shows the error; an OBJ whose library or image is not there is drawn without it, with a warning). A PLY without faces is a point cloud, drawn as unlit squares that face the camera, in the file's colours, framed and moved as a mesh is (each square is two triangles, not a GL point: GPUs differ on the largest point they draw and on whether they draw a point whose centre is outside the view, which left seams in pictures drawn in tiles); the points count against `maxPoints`, and it has a size and a count of points but no figures | `three` |
 | Video, audio (MP4, MOV, WebM, Ogg; MP3, M4A, AAC, WAV, Ogg, Opus, FLAC) | `video()`, `audio()`, `@exav/viewer/media` | the browser, with its controls or the host's | |
 | Archives: zip, 7z, rar, tar, cab, lzh, arj, ar and deb, cpio, xar and pkg, zoo, arc, alz, egg; compressed files: gz, bz2, xz, zst, lz4, lz, Z; packages that are zips (jar, war, apk, aab, ipa, xpi, whl, nupkg, vsix, kmz); comic books (cbz, cbr, cb7, cbt); disc and disk images: iso, dmg, wim, vhd, vhdx, vmdk, qcow2; chm help files; `winmail.dat` | `archive()`, `@exav/viewer/archive` | [exav-unpack](/unpack/wasm/) in wasm | `@exav/unpack-wasm` |
 
@@ -91,7 +92,7 @@ engine of the Open XML format it became:
 - **Presentations and drawings** (PPT, ODP, Keynote, ODG, Visio 2013 and
   later) become PPTX. A page of a drawing is a slide, in the size of the
   largest page.
-- **Text documents** (DOC, ODT, RTF) become DOCX. This converter is a
+- **Text documents** (DOC, ODT, RTF, Pages) become DOCX. This converter is a
   prototype: on the project's test files, 32% of the pages of DOC files come
   out close to a reference rendering, against 50% for DOCX files drawn
   natively.
@@ -137,19 +138,20 @@ archive, by their names.
   text in brackets: nothing is loaded. A
   link to an absolute `http:`, `https:` or `mailto:` address (without
   credentials) is drawn as its label with the address written beside it, and
-  an `http:` or `https:` one opens on a click or Enter as a PDF's links do: in
-  the sandboxed frame the host asks first, in the page it opens a new tab
-  with no opener. A `mailto:` link is text, and any other target
+  opens on a click or Enter as a PDF's links do: in the sandboxed frame the
+  host asks first (`confirmLink`), in the page it opens a new tab with no
+  opener, or the mail program for a `mailto:` one. Any other target
   (`javascript:`, `data:`, `file:`, a relative path) leaves the label alone.
   A link is not an anchor, so the document itself never navigates.
 - **What the bytes say.** A byte-order mark picks UTF-8 or UTF-16;
   otherwise UTF-8 if the bytes are valid in it, else windows-1252. A file
   with a NUL byte in its first 64 KiB, or mostly control characters, is
   not text, and the viewer says so instead of drawing noise. Control
-  characters show as their Control Pictures glyph, and bidirectional
-  embeddings, overrides and isolates (CVE-2021-42574) and the line and
+  characters show as their Control Pictures glyph, and the bidirectional
+  marks, embeddings, overrides and isolates (CVE-2021-42574) and the line and
   paragraph separators show as `<U+202E>` and the like, so a file cannot
-  reorder or hide what it says.
+  reorder or hide what it says. They are the characters the scanner and the
+  extractor hide in a name.
 - **Limits.** The first 2 MiB and 50,000 lines are read, a line is cut at
   10,000 characters, a Markdown document is cut at 100,000 nodes and
   nests quotes and lists ten deep, JSON nests a hundred deep. A warning
@@ -166,7 +168,9 @@ spherical, toroidal and B-spline faces, the last cut by their bounds),
 surface models, CSG primitives, booleans with half-spaces, and openings cut
 out of their walls. Categories can be hidden, and so can the building
 storeys of a model that has two or more (the `storeys` controller, listed
-above the categories). Elements a file gives no colour take their category's. A model is framed on
+above the categories). An element the file gives no colour is drawn in its
+class's (walls and slabs neutral, glass blue and see-through, doors brown;
+grey for a class the table does not list). A model is framed on
 its elements, less any standing apart from all the others (an object an
 export left a kilometre away, a geo-referencing marker), which are still
 drawn; the wheel zooms towards the pointer.

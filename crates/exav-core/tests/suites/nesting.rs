@@ -9,6 +9,8 @@
 
 use exav_core::loader::Builder;
 use exav_core::{ScanOptions, analyze};
+#[cfg(feature = "all-formats")]
+use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 use std::time::{Duration, Instant};
 
 const STACK: usize = 512 * 1024;
@@ -358,9 +360,8 @@ fn yara_sources() {
 #[cfg(feature = "all-formats")]
 fn stored_zip(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let o =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let o = FileOptions::default().method(Method::Stored);
     z.start_file("a.bin", o).unwrap();
     z.write_all(data).unwrap();
     z.finish().unwrap().into_inner()
@@ -379,9 +380,9 @@ fn deflated_eicar() -> Vec<u8> {
 }
 
 /// Containers nested to the depth the user allows (`--max-unpack-depth` takes
-/// up to 255) are walked to the payload on a 1 MiB stack. At the test profile's
-/// opt-level this holds without the frame fixes in the ZIP and XZ walkers; the
-/// frames of a release build are what `scripts/stack-frames.py` audits.
+/// up to 255) are walked to the payload on a 1 MiB stack, at the test profile's
+/// opt-level. The frames of a release build are what `scripts/stack-frames.py`
+/// audits.
 #[cfg(feature = "all-formats")]
 #[test]
 fn zips_in_zips_to_the_allowed_depth_are_walked_on_a_small_stack() {

@@ -35,6 +35,7 @@ fuzz_target!(|data: &[u8]| {
         indexed: n & 4 != 0,
         smask_in_data: n & 8 != 0,
         reduce_power: (n >> 4) as u32 & 1,
+        pad_components: n & 32 != 0,
     };
     let _ = decode_jpx(data, jpx, BUDGET);
     // A JBIG2 file's segments are an embedded stream once its header (ID,

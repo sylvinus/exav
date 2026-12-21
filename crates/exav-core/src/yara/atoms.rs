@@ -59,9 +59,14 @@ pub(crate) enum Gate {
 /// substring of a required literal is itself required, so this preserves
 /// soundness while choosing a rarer anchor.
 fn best_window(bytes: &[u8]) -> &[u8] {
+    best_window_at(bytes).1
+}
+
+/// [`best_window`], and where it begins in `bytes`.
+fn best_window_at(bytes: &[u8]) -> (usize, &[u8]) {
     let len = bytes.len().min(MAX_ATOM);
     if bytes.len() <= MAX_ATOM {
-        return bytes;
+        return (0, bytes);
     }
     let mut best_start = 0;
     let mut best_score = 0;
@@ -72,7 +77,7 @@ fn best_window(bytes: &[u8]) -> &[u8] {
             best_start = start;
         }
     }
-    &bytes[best_start..best_start + len]
+    (best_start, &bytes[best_start..best_start + len])
 }
 
 /// Gate for a `Literal` pattern (plain/`nocase`/`wide`, no `xor`). Each non-empty
@@ -155,13 +160,9 @@ pub(crate) fn regex_gate_ex(
     };
     let hir = if wide { widen_hir(hir) } else { hir };
 
-    let prefix = required_literals(&hir, ExtractKind::Prefix);
-    let suffix = required_literals(&hir, ExtractKind::Suffix);
-    let chosen = pick_more_selective(prefix, suffix);
-
-    match chosen {
+    match chosen_literals(&hir) {
         None => Gate::Ungated,
-        Some(mut atoms) => {
+        Some(Required { mut atoms, .. }) => {
             if case_insensitive {
                 // The HIR encodes case folding as classes; the extractor emits
                 // per-case literals. Lowercasing + de-duplicating collapses them
@@ -178,6 +179,24 @@ pub(crate) fn regex_gate_ex(
             }
         }
     }
+}
+
+/// The most bytes from the start of a match of the regexp or hex pattern `hir`
+/// to the start of an atom of its gate ([`regex_gate_ex`] makes the gate from
+/// the same HIR): known when the atoms are cut from literals that every match
+/// begins with, and not when they come from the end of the match. It is worked
+/// out again when a stored rule set is loaded, so a change in how atoms are
+/// chosen needs a new database version: the stored gate keeps the old ones.
+pub(crate) fn regex_lead(hir: &regex_syntax::hir::Hir) -> Option<usize> {
+    chosen_literals(hir)?.lead
+}
+
+/// The required literals the gate of `hir` is made from: the prefix ones or
+/// the suffix ones, whichever are more selective.
+fn chosen_literals(hir: &regex_syntax::hir::Hir) -> Option<Required> {
+    let prefix = required_literals(hir, ExtractKind::Prefix);
+    let suffix = required_literals(hir, ExtractKind::Suffix);
+    pick_more_selective(prefix, suffix)
 }
 
 /// Combines two gates for a pattern that matches iff EITHER branch matches (used
@@ -215,7 +234,8 @@ pub(crate) fn combine_gates(a: Gate, b: Gate) -> Gate {
 /// infinite, empty, or contains an empty literal (i.e. some match has no such
 /// required literal). A finite, all-non-empty `Seq` is a sound over-approximation
 /// the `regex` crate itself relies on: every match begins (ends) with one member.
-fn required_literals(hir: &regex_syntax::hir::Hir, kind: ExtractKind) -> Option<Vec<Vec<u8>>> {
+fn required_literals(hir: &regex_syntax::hir::Hir, kind: ExtractKind) -> Option<Required> {
+    let prefix = matches!(kind, ExtractKind::Prefix);
     let mut extractor = Extractor::new();
     extractor.kind(kind);
     let seq = extractor.extract(hir);
@@ -223,23 +243,37 @@ fn required_literals(hir: &regex_syntax::hir::Hir, kind: ExtractKind) -> Option<
     if lits.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(lits.len());
+    let mut atoms = Vec::with_capacity(lits.len());
+    let mut lead = 0;
     for l in lits {
         let b = l.as_bytes();
         if b.is_empty() {
             // A required literal that can be empty gates nothing.
             return None;
         }
-        out.push(best_window(b).to_vec());
+        let (at, window) = best_window_at(b);
+        lead = lead.max(at);
+        atoms.push(window.to_vec());
     }
-    Some(out)
+    // A match begins with a prefix literal, so its atom starts that many
+    // bytes in, at most; where it ends with the literal, nothing is known.
+    let lead = prefix.then_some(lead);
+    Some(Required { atoms, lead })
+}
+
+/// A sound set of required literals, cut down to atoms.
+struct Required {
+    atoms: Vec<Vec<u8>>,
+    /// The most bytes from the start of a match to the start of one of the
+    /// atoms, if every match begins with the literals they were cut from.
+    lead: Option<usize>,
 }
 
 /// Picks the more selective of two candidate required-literal sets. A set is only
 /// as strong as its weakest (lowest-scoring) atom, since ANY atom hit triggers a
 /// scan, so we rank by the minimum [`structural`] score across the set.
-fn pick_more_selective(a: Option<Vec<Vec<u8>>>, b: Option<Vec<Vec<u8>>>) -> Option<Vec<Vec<u8>>> {
-    let score = |s: &[Vec<u8>]| s.iter().map(|a| structural(a)).min().unwrap_or(0);
+fn pick_more_selective(a: Option<Required>, b: Option<Required>) -> Option<Required> {
+    let score = |s: &Required| s.atoms.iter().map(|a| structural(a)).min().unwrap_or(0);
     match (a, b) {
         (None, x) | (x, None) => x,
         (Some(x), Some(y)) => {
@@ -359,17 +393,31 @@ impl PatternGate {
     /// ungated pattern, plus every gated pattern one of whose atoms occurs in
     /// `data`. A gated pattern whose atoms are all absent provably has no match.
     pub(crate) fn select(&self, src: &dyn ByteSource) -> Vec<bool> {
+        self.select_at(src).0
+    }
+
+    /// [`Self::select`], and per pattern where its first atom was found, if
+    /// it was. The sweep reports an atom at its indexed window, which is not
+    /// always where the atom starts (see `ATOM_SKEW`).
+    pub(crate) fn select_at(&self, src: &dyn ByteSource) -> (Vec<bool>, Vec<Option<usize>>) {
         let mut run = self.ungated.clone();
+        let mut first = vec![None; run.len()];
         // Number of gated patterns still to resolve; lets us stop scanning once
         // every pattern is already slated to run (dense buffers).
         let mut pending = run.iter().filter(|&&r| !r).count();
         if pending == 0 {
-            return run;
+            return (run, first);
         }
-        sweep(&self.grams, &BOTH, src, &mut |part, value, _, _, _| {
-            mark(&self.groups[part], value, &mut run, &mut pending)
+        sweep(&self.grams, &BOTH, src, &mut |part, value, at, _, _| {
+            mark(
+                &self.groups[part],
+                value,
+                at,
+                (&mut run, &mut first),
+                &mut pending,
+            )
         });
-        run
+        (run, first)
     }
 
     /// The search of `src` for the atoms, for an object that is handed over a
@@ -404,10 +452,17 @@ impl PatternGate {
 static BOTH: [bool; 2] = [true, true];
 
 /// Slates the patterns of atom `value` to run. `false` once none is left.
-fn mark(groups: &[Vec<usize>], value: u32, run: &mut [bool], pending: &mut usize) -> bool {
+fn mark(
+    groups: &[Vec<usize>],
+    value: u32,
+    at: usize,
+    (run, first): (&mut [bool], &mut [Option<usize>]),
+    pending: &mut usize,
+) -> bool {
     for &pid in &groups[value as usize] {
         if !run[pid] {
             run[pid] = true;
+            first[pid] = Some(at);
             *pending -= 1;
         }
     }
@@ -521,6 +576,67 @@ mod tests {
                 BlockCache::with_sizes(std::io::Cursor::new(hay.clone()), 64, 1024).unwrap();
             assert_eq!(gate.select(&slice), want, "{hay:?}");
             assert_eq!(gate.select(&cache), want, "{hay:?}");
+        }
+    }
+
+    /// The lead of a pattern is how far into a match its atoms begin, at
+    /// most, and is known only where the atoms are cut from what every match
+    /// begins with.
+    #[test]
+    fn the_lead_of_a_pattern_is_how_far_into_its_matches_its_atoms_begin() {
+        // The atom is the window of 16 that begins where the bytes first
+        // vary: 26 bytes in.
+        let long = "a".repeat(40) + "bcdefghijklmnopq";
+        let other = "0".repeat(30) + "123456789abcdef";
+        let atoms = |gate: Gate| match gate {
+            Gate::Atoms { atoms, .. } => atoms,
+            Gate::Ungated => Vec::new(),
+        };
+        let cases: [(String, Option<usize>, Vec<Vec<u8>>); 7] = [
+            (
+                format!("{long}[0-9]+"),
+                Some(26),
+                vec![long.as_bytes()[26..42].to_vec()],
+            ),
+            (
+                format!("({long}|{other})[0-9]*z"),
+                Some(26),
+                vec![
+                    long.as_bytes()[26..42].to_vec(),
+                    other.as_bytes()[16..32].to_vec(),
+                ],
+            ),
+            ("tok0001z+".into(), Some(0), vec![b"tok0001z".to_vec()]),
+            (
+                r"(?s-u)\x74\x6f\x6b.{0,}?\x61\x62".into(),
+                Some(0),
+                vec![b"tok".to_vec()],
+            ),
+            // The atom comes from the end of what a match is.
+            (
+                "[a-f]+tok0001z".into(),
+                None,
+                ('a'..='f')
+                    .map(|c| format!("{c}tok0001z").into_bytes())
+                    .collect(),
+            ),
+            (
+                format!("[a-f]+{long}"),
+                None,
+                vec![long.as_bytes()[26..42].to_vec()],
+            ),
+            // None at all.
+            ("[a-f]*".into(), None, Vec::new()),
+        ];
+        for (src, lead, want) in cases {
+            let hir = parse_hir(&src, false, false).unwrap();
+            assert_eq!(regex_lead(&hir), lead, "/{src}/");
+            let mut got = atoms(regex_gate(&src, false, false));
+            got.sort();
+            got.dedup();
+            let mut want = want;
+            want.sort();
+            assert_eq!(got, want, "/{src}/");
         }
     }
 

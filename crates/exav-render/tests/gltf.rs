@@ -7,8 +7,10 @@ mod mesh_common;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use exav_render::gltf::{Error, MAX_DEPTH, external_buffers, read, read_with};
-use exav_render::mesh::Scene;
+use exav_render::gltf::{
+    Error, MAX_DEPTH, external_buffers, external_images, read, read_with, read_with_limits,
+};
+use exav_render::mesh::{AlphaMode, Map, Scene, TextureLimits, Wrap};
 use mesh_common::*;
 
 const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -169,6 +171,49 @@ fn a_cube_is_twelve_triangles_enclosing_one_with_indices_of_every_size() {
         assert_sound(&s);
         assert!(s.batches[0].colors.is_none());
     }
+}
+
+#[test]
+fn a_cube_is_measured() {
+    let m = parse(&cube_doc("u16", &with_nodes(&[node("")])))
+        .stats()
+        .expect("figures");
+    assert_eq!((m.triangles, m.vertices, m.shells), (12, 8, 1));
+    assert!(m.closed() && !m.partial);
+    assert_near(m.volume.unwrap(), 1.0, "volume");
+    assert_near(m.area, 6.0, "area");
+}
+
+/// The cracked cube (see `cracked_faces`) as a document.
+fn cracked_doc(sliver: bool) -> String {
+    let mut data = floats(&CRACKED.iter().flatten().copied().collect::<Vec<_>>());
+    let at = data.len();
+    let indices: Vec<u32> = cracked_faces(sliver)
+        .iter()
+        .flatten()
+        .map(|&i| i as u32)
+        .collect();
+    data.extend(pad(encode(&indices, "u8")));
+    document(
+        &format!(
+            "\"uri\":\"data:application/octet-stream;base64,{}\"",
+            base64(&data)
+        ),
+        data.len(),
+        &format!(
+            "\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{at}}},{{\"buffer\":0,\"byteOffset\":{at},\"byteLength\":{}}}],\
+             \"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":9,\"type\":\"VEC3\"}},{{\"bufferView\":1,\"componentType\":5121,\"count\":{},\"type\":\"SCALAR\"}}],\
+             \"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1}}]}}]",
+            data.len() - at,
+            indices.len()
+        ),
+        &with_nodes(&[node("")]),
+    )
+}
+
+#[test]
+fn a_triangle_of_no_area_is_not_drawn_but_closes_the_crack_it_lies_on() {
+    assert_the_sliver_closes_the_crack(&parse(&cracked_doc(false)), &parse(&cracked_doc(true)));
 }
 
 #[test]
@@ -482,6 +527,247 @@ fn vertex_colours_multiply_the_material() {
     let s = parse(&doc(2));
     let c = s.batches[0].colors.as_ref().unwrap();
     assert!(c.chunks(3).all(|v| v == [188, 0, 0]), "{c:?}");
+}
+
+/// The cube with a material, `material` being the material's JSON.
+fn cube_with_material(material: &str) -> Scene {
+    let d = cube_doc(
+        "u16",
+        &format!("{},\"materials\":[{material}]", with_nodes(&[node("")])),
+    );
+    parse(&d.replace("\"indices\":1}", "\"indices\":1,\"material\":0}"))
+}
+
+#[test]
+fn a_specular_glossiness_material_is_coloured_by_its_diffuse_factor() {
+    let colour = |s: &Scene| s.batches[0].colors.as_ref().unwrap()[..3].to_vec();
+    let both = |extension: &str| {
+        cube_with_material(&format!(
+            "{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0,1,0,1]}},\
+             \"extensions\":{{\"KHR_materials_pbrSpecularGlossiness\":{extension}}}}}"
+        ))
+    };
+    // The extension is used in place of the metallic-roughness colour.
+    assert_eq!(colour(&both("{\"diffuseFactor\":[1,0,0,1]}")), [255, 0, 0]);
+    // Its default is white: the renderer's colour.
+    assert!(both("{}").batches[0].colors.is_none());
+    // Alone, and without it, as before.
+    let alone = cube_with_material(
+        "{\"extensions\":{\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseFactor\":[0,0,1,1]}}}",
+    );
+    assert_eq!(colour(&alone), [0, 0, 255]);
+    let plain = cube_with_material("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,1,0,1]}}");
+    assert_eq!(colour(&plain), [0, 255, 0]);
+}
+
+#[test]
+fn an_emissive_material_is_not_dark() {
+    let colour = |s: &Scene| s.batches[0].colors.as_ref().unwrap()[..3].to_vec();
+    let black = "\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1]}";
+    let lit = cube_with_material(&format!("{{{black},\"emissiveFactor\":[1,0,0]}}"));
+    assert_eq!(colour(&lit), [255, 0, 0]);
+    // Its strength scales it: one half is 188 of 255.
+    let half = cube_with_material(&format!(
+        "{{{black},\"emissiveFactor\":[1,0,0],\"extensions\":{{\"KHR_materials_emissive_strength\":{{\"emissiveStrength\":0.5}}}}}}"
+    ));
+    assert_eq!(colour(&half), [188, 0, 0]);
+    // With a texture the factor only scales the texture, which is not read.
+    let textured = cube_with_material(&format!(
+        "{{{black},\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{{\"index\":0}}}}"
+    ));
+    assert_eq!(colour(&textured), [0, 0, 0]);
+    // No emission: no colour for a material that has none.
+    assert!(
+        cube_with_material("{\"emissiveFactor\":[0,0,0]}").batches[0]
+            .colors
+            .is_none()
+    );
+}
+
+#[test]
+fn a_node_that_is_not_visible_hides_what_is_below_it() {
+    let hidden = "\"extensions\":{\"KHR_node_visibility\":{\"visible\":false}}";
+    let shown = "\"extensions\":{\"KHR_node_visibility\":{\"visible\":true}}";
+    let doc = |nodes: &[String], roots: &str| {
+        cube_doc(
+            "u16",
+            &format!(
+                "\"nodes\":[{}],\"scenes\":[{{\"nodes\":[{roots}]}}]",
+                nodes.join(",")
+            ),
+        )
+    };
+    // Node 0 is hidden with a child that says it is visible; node 2 is a
+    // sibling, and node 3 says it is visible.
+    let nodes = [
+        node(&format!("{hidden},\"children\":[1]")),
+        node(shown),
+        node("\"translation\":[5,0,0]"),
+        node(&format!("{shown},\"translation\":[9,0,0]")),
+    ];
+    let s = parse(&doc(&nodes, "0,2,3"));
+    assert_eq!(s.triangles(), 24);
+    let [lo, hi] = bounds_of(&s);
+    assert_eq!([lo[0], hi[0]], [5.0, 10.0]);
+    // Without the extension all are drawn.
+    let plain = [
+        node("\"children\":[1]"),
+        node(""),
+        node("\"translation\":[5,0,0]"),
+        node("\"translation\":[9,0,0]"),
+    ];
+    assert_eq!(parse(&doc(&plain, "0,2,3")).triangles(), 48);
+}
+
+/// A translation as a column-major matrix.
+fn translation(x: f64, y: f64, z: f64) -> [f64; 16] {
+    let mut m = [0.0; 16];
+    for i in 0..4 {
+        m[i * 5] = 1.0;
+    }
+    m[12..15].copy_from_slice(&[x, y, z]);
+    m
+}
+
+/// The cube skinned to joints, each vertex influenced by `influences`
+/// (joint, weight) as the first of four, and the `inverse` matrices of the
+/// skin's joints, if any. `nodes` and `roots` are the nodes' JSON and the
+/// scene's root nodes; the skin's joints are `joints`.
+fn skinned_cube(
+    nodes: &[&str],
+    roots: &str,
+    joints: &str,
+    inverse: Option<&[[f64; 16]]>,
+    influences: &[(u8, f32)],
+) -> Scene {
+    parse(&skinned_cube_doc(nodes, roots, joints, inverse, influences))
+}
+
+/// The document of [`skinned_cube`].
+fn skinned_cube_doc(
+    nodes: &[&str],
+    roots: &str,
+    joints: &str,
+    inverse: Option<&[[f64; 16]]>,
+    influences: &[(u8, f32)],
+) -> String {
+    let mut data = cube_data("u16");
+    let at = data.len();
+    for _ in 0..8 {
+        let mut j = [0u8; 4];
+        for (k, (joint, _)) in influences.iter().enumerate() {
+            j[k] = *joint;
+        }
+        data.extend(j);
+    }
+    for _ in 0..8 {
+        let mut w = [0f32; 4];
+        for (k, (_, weight)) in influences.iter().enumerate() {
+            w[k] = *weight;
+        }
+        data.extend(w.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    let matrices = inverse.map(|m| m.iter().flatten().copied().collect::<Vec<_>>());
+    if let Some(m) = &matrices {
+        data.extend(floats(m));
+    }
+    let skin = match inverse {
+        Some(_) => format!("{{\"joints\":[{joints}],\"inverseBindMatrices\":4}}"),
+        None => format!("{{\"joints\":[{joints}]}}"),
+    };
+    document(
+        &format!(
+            "\"uri\":\"data:application/octet-stream;base64,{}\"",
+            base64(&data)
+        ),
+        data.len(),
+        &format!(
+            "\"bufferViews\":[{{\"buffer\":0,\"byteLength\":96}},{{\"buffer\":0,\"byteOffset\":96,\"byteLength\":72}},\
+             {{\"buffer\":0,\"byteOffset\":{at},\"byteLength\":32}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":128}},\
+             {{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}],\
+             \"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"}},\
+             {{\"bufferView\":1,\"componentType\":5123,\"count\":36,\"type\":\"SCALAR\"}},\
+             {{\"bufferView\":2,\"componentType\":5121,\"count\":8,\"type\":\"VEC4\"}},\
+             {{\"bufferView\":3,\"componentType\":5126,\"count\":8,\"type\":\"VEC4\"}},\
+             {{\"bufferView\":4,\"componentType\":5126,\"count\":{},\"type\":\"MAT4\"}}],\
+             \"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"JOINTS_0\":2,\"WEIGHTS_0\":3}},\"indices\":1}}]}}]",
+            at + 32,
+            at + 160,
+            matrices.as_ref().map_or(0, |m| m.len() * 4),
+            inverse.map_or(0, <[_]>::len),
+        ),
+        &format!(
+            "\"nodes\":[{}],\"scenes\":[{{\"nodes\":[{roots}]}}],\"skins\":[{}]",
+            nodes.join(","),
+            skin
+        ),
+    )
+}
+
+#[test]
+fn a_skinned_mesh_is_placed_by_its_joints_and_not_by_its_node() {
+    // The mesh node is 10 along x, the joint is where it was bound: the
+    // cube stays at its own coordinates.
+    let at = |joint: &str| {
+        let nodes = ["{\"mesh\":0,\"skin\":0,\"translation\":[10,0,0]}", joint];
+        let bind = [translation(0.0, -5.0, 0.0)];
+        let s = skinned_cube(&nodes, "0,1", "1", Some(&bind), &[(0, 1.0)]);
+        assert_eq!(s.triangles(), 12);
+        bounds_of(&s)
+    };
+    assert_eq!(
+        at("{\"translation\":[0,5,0]}"),
+        [[0., 0., 0.], [1., 1., 1.]]
+    );
+    // The joint moved up by one: the cube with it.
+    assert_eq!(
+        at("{\"translation\":[0,6,0]}"),
+        [[0., 1., 0.], [1., 2., 1.]]
+    );
+}
+
+#[test]
+fn a_skinned_vertex_follows_the_weighted_joints() {
+    let nodes = ["{\"mesh\":0,\"skin\":0}", "{\"translation\":[2,0,0]}", "{}"];
+    let at = |influences: &[(u8, f32)]| {
+        bounds_of(&skinned_cube(&nodes, "0,1,2", "1,2", None, influences))
+    };
+    // Half the way between a joint moved 2 along x and one that did not.
+    assert_eq!(at(&[(0, 0.5), (1, 0.5)]), [[1., 0., 0.], [2., 1., 1.]]);
+    // Weights are taken as shares of their sum.
+    assert_eq!(at(&[(0, 0.25), (1, 0.25)]), [[1., 0., 0.], [2., 1., 1.]]);
+    // A joint with no weight does not count.
+    assert_eq!(at(&[(0, 1.0), (1, 0.0)]), [[2., 0., 0.], [3., 1., 1.]]);
+}
+
+#[test]
+fn a_joint_is_where_its_parents_put_it_even_outside_the_scene() {
+    // The joint is a child of node 2, which the scene does not list.
+    let nodes = [
+        "{\"mesh\":0,\"skin\":0}",
+        "{\"translation\":[1,0,0]}",
+        "{\"translation\":[0,0,3],\"children\":[1]}",
+    ];
+    let s = skinned_cube(&nodes, "0", "1", None, &[(0, 1.0)]);
+    assert_eq!(bounds_of(&s), [[1., 0., 3.], [2., 1., 4.]]);
+}
+
+#[test]
+fn a_skin_whose_joints_are_not_nodes_drops_its_primitive_and_nothing_else() {
+    // A joint past the three nodes, the first one past, a huge one, and a good
+    // one with a bad one the vertices weigh; a plain node beside the skinned
+    // one is still drawn.
+    for (joints, weighs) in [("9", 0), ("3", 0), ("4294967295", 0), ("1,9", 1)] {
+        let nodes = [
+            "{\"mesh\":0,\"skin\":0}",
+            "{\"translation\":[2,0,0]}",
+            "{\"mesh\":0}",
+        ];
+        let doc = skinned_cube_doc(&nodes, "0,1,2", joints, None, &[(weighs, 1.0)]);
+        let s = read(doc.as_bytes(), usize::MAX).unwrap();
+        assert_eq!(s.triangles(), 12, "{joints}");
+        assert_eq!(s.warnings.invalid, 1, "{joints}");
+    }
 }
 
 #[test]
@@ -1131,4 +1417,366 @@ fn is_glb_names_the_version_the_reader_reads_and_no_other_bytes() {
     // A document is not a container.
     assert!(!is_glb(json.as_bytes()));
     assert!(!is_glb(b" glTF\x02\0\0\0"));
+}
+
+// Materials and textures.
+
+/// The first bytes of a PNG that says `w` by `h`: all a header check reads.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    v.extend(w.to_be_bytes());
+    v.extend(h.to_be_bytes());
+    v.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    v
+}
+
+fn image_uri(bytes: &[u8]) -> String {
+    format!("\"uri\":\"data:image/png;base64,{}\"", base64(bytes))
+}
+
+/// The cube as two primitives of six triangles each, the first with material
+/// 0 and the second with material 1, both with `TEXCOORD_0` (`i / 8`, 0.25)
+/// and `TEXCOORD_1` (0.5, `i / 8`) for corner `i`; `rest` adds materials,
+/// images, textures and the nodes.
+fn textured_doc(rest: &str) -> String {
+    let mut data = floats(&CUBE.iter().flatten().copied().collect::<Vec<_>>());
+    data.extend(floats(
+        &(0..8)
+            .flat_map(|i| [f64::from(i) / 8.0, 0.25])
+            .collect::<Vec<_>>(),
+    ));
+    data.extend(floats(
+        &(0..8)
+            .flat_map(|i| [0.5, f64::from(i) / 8.0])
+            .collect::<Vec<_>>(),
+    ));
+    data.extend(pad(encode(&cube_indices(), "u16")));
+    let prim = |indices: usize, material: usize| {
+        format!(
+            "{{\"attributes\":{{\"POSITION\":0,\"TEXCOORD_0\":1,\"TEXCOORD_1\":2}},\"indices\":{indices},\"material\":{material}}}"
+        )
+    };
+    document(
+        &format!(
+            "\"uri\":\"data:application/octet-stream;base64,{}\"",
+            base64(&data)
+        ),
+        data.len(),
+        &format!(
+            "\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}},{{\"buffer\":0,\"byteOffset\":96,\"byteLength\":64}},{{\"buffer\":0,\"byteOffset\":160,\"byteLength\":64}},{{\"buffer\":0,\"byteOffset\":224,\"byteLength\":72}}],\
+             \"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"}},\
+             {{\"bufferView\":1,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"}},\
+             {{\"bufferView\":2,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"}},\
+             {{\"bufferView\":3,\"componentType\":5123,\"count\":18,\"type\":\"SCALAR\"}},\
+             {{\"bufferView\":3,\"byteOffset\":36,\"componentType\":5123,\"count\":18,\"type\":\"SCALAR\"}}],\
+             \"meshes\":[{{\"primitives\":[{},{}]}}]",
+            prim(3, 0),
+            prim(4, 1)
+        ),
+        &format!("{},{rest}", with_nodes(&[node("")])),
+    )
+}
+
+/// One textured material 0 on a PNG of `w` by `h` (and a plain material 1).
+fn one_texture(base: &str, w: u32, h: u32) -> Scene {
+    parse(&textured_doc(&format!(
+        "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{base}}}}},{{}}],\
+         \"images\":[{{{}}}],\"textures\":[{{\"source\":0}}]",
+        image_uri(&png(w, h))
+    )))
+}
+
+#[test]
+fn a_material_is_a_batch_with_its_maps_and_coordinates() {
+    let s = parse(&textured_doc(&format!(
+        "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}},\
+           {{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{{\"baseColorFactor\":[1,0,0,0.5]}}}}],\
+         \"images\":[{{{}}}],\"textures\":[{{\"source\":0,\"sampler\":0}}],\
+         \"samplers\":[{{\"wrapS\":33071,\"wrapT\":33648,\"magFilter\":9728}}]",
+        image_uri(&png(64, 32))
+    )));
+    assert_eq!(s.batches.len(), 2);
+    assert_eq!(s.batches[0].material, Some(0));
+    assert_eq!(s.batches[1].material, Some(1));
+    // The set the map is on, and only that one.
+    let first = &s.batches[0];
+    assert_eq!(first.uvs[0].len(), first.positions.len() / 3 * 2);
+    assert!(first.uvs[1].is_empty());
+    // The first triangle of the cube is corners 0, 3 and 2.
+    assert_eq!(first.uvs[0][..6], [0.0, 0.25, 0.375, 0.25, 0.25, 0.25]);
+    assert!(s.batches[1].uvs[0].is_empty());
+    assert_eq!(
+        s.materials[0].base,
+        Some(Map {
+            image: 0,
+            coord: 0,
+            wrap_s: Wrap::Clamp,
+            wrap_t: Wrap::Mirror,
+            nearest: true,
+            transform: None,
+        })
+    );
+    assert_eq!(s.materials[1].alpha, AlphaMode::Blend);
+    assert_eq!(s.materials[1].opacity, 0.5);
+    assert_eq!(s.images.len(), 1);
+    let image = &s.images[0];
+    assert_eq!(image.mime, "image/png");
+    assert_eq!(
+        (image.width, image.height, image.target),
+        (64, 32, (64, 32))
+    );
+    // One node, one element, in both batches.
+    assert_eq!(s.elements.len(), 1);
+    let ranges: Vec<_> = s.elements[0]
+        .ranges
+        .iter()
+        .map(|r| (r.batch, r.first, r.count))
+        .collect();
+    assert_eq!(ranges, [(0, 0, 18), (1, 0, 18)]);
+}
+
+#[test]
+fn a_texture_transform_is_a_matrix_and_names_the_set_to_read() {
+    let s = one_texture(
+        "{\"index\":0,\"texCoord\":0,\"extensions\":{\"KHR_texture_transform\":\
+         {\"offset\":[0.5,0.25],\"rotation\":1.5707963267948966,\"scale\":[2,4],\"texCoord\":1}}}",
+        8,
+        8,
+    );
+    let map = s.materials[0].base.unwrap();
+    assert_eq!(map.coord, 1);
+    // Translation times rotation times scale; a quarter turn.
+    let want = [0.0, 4.0, 0.5, -2.0, 0.0, 0.25];
+    for (got, want) in map.transform.unwrap().iter().zip(want) {
+        assert!((got - want).abs() < 1e-6, "{got} {want}");
+    }
+    // Only the set the transform asks for is read.
+    assert!(s.batches[0].uvs[0].is_empty());
+    assert_eq!(
+        s.batches[0].uvs[1].len(),
+        s.batches[0].positions.len() / 3 * 2
+    );
+    assert_eq!(s.batches[0].uvs[1][..2], [0.5, 0.0]);
+    // A material with no map is the vertices' colours and nothing else.
+    let plain = s.batches[1].material.unwrap();
+    assert!(!s.materials[plain as usize].textured());
+}
+
+#[test]
+fn an_image_is_checked_by_its_header_before_it_is_kept() {
+    // Three maps, three images: 14 GB of pixels, 16384 wide, and small.
+    let maps = |sizes: [(u32, u32); 3]| {
+        let images: Vec<String> = sizes
+            .iter()
+            .map(|&(w, h)| format!("{{{}}}", image_uri(&png(w, h))))
+            .collect();
+        textured_doc(&format!(
+            "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}},\
+               \"emissiveTexture\":{{\"index\":1}},\"normalTexture\":{{\"index\":2}}}},{{}}],\
+             \"images\":[{}],\"textures\":[{{\"source\":0}},{{\"source\":1}},{{\"source\":2}}]",
+            images.join(",")
+        ))
+    };
+    let doc = maps([(60_000, 60_000), (16_384, 100), (64, 64)]);
+    let s = parse(&doc);
+    let m = &s.materials[0];
+    // The first is past the bytes a model may decode: not kept, the map goes.
+    assert!(m.base.is_none());
+    assert_eq!(s.warnings.textures_over_bytes, 1);
+    // The second is scaled to the longest side allowed, and the others renumbered.
+    assert_eq!(s.warnings.textures_scaled, 1);
+    assert_eq!(s.images.len(), 2);
+    assert_eq!(s.images[0].target, (8192, 50));
+    assert_eq!((s.images[0].width, s.images[0].height), (16_384, 100));
+    assert_eq!(s.images[1].target, (64, 64));
+    assert_eq!(m.emissive_map.unwrap().image, 0);
+    assert_eq!(m.normal.unwrap().image, 1);
+    // A count limit keeps the maps that matter most: the base colour first.
+    let few = TextureLimits {
+        max_bytes: u64::MAX,
+        max_size: u32::MAX,
+        max_count: 1,
+    };
+    let s = read_with_limits(doc.as_bytes(), usize::MAX, &[], &few).unwrap();
+    assert_eq!(s.images.len(), 1);
+    assert_eq!(s.materials[0].base.unwrap().image, 0);
+    assert!(s.materials[0].emissive_map.is_none() && s.materials[0].normal.is_none());
+    assert_eq!(s.warnings.textures_over_count, 2);
+    // An image that decoded whole would take more than the bytes allowed is
+    // left out, though its scaled size would fit...
+    let bytes = |max_bytes| TextureLimits {
+        max_bytes,
+        max_size: 8192,
+        max_count: usize::MAX,
+    };
+    let s = read_with_limits(doc.as_bytes(), usize::MAX, &[], &bytes(16_384 * 100 * 4)).unwrap();
+    assert_eq!((s.images.len(), s.warnings.textures_over_bytes), (2, 1));
+    let s = read_with_limits(doc.as_bytes(), usize::MAX, &[], &bytes(20_000)).unwrap();
+    assert_eq!((s.images.len(), s.warnings.textures_over_bytes), (1, 2));
+    // ...and so is the one that takes the total past it.
+    let twins = textured_doc(&format!(
+        "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}},\
+           \"emissiveTexture\":{{\"index\":1}}}},{{}}],\
+         \"images\":[{{{0}}},{{{0}}}],\"textures\":[{{\"source\":0}},{{\"source\":1}}]",
+        image_uri(&png(64, 64))
+    ));
+    let s = read_with_limits(twins.as_bytes(), usize::MAX, &[], &bytes(20_000)).unwrap();
+    assert_eq!((s.images.len(), s.warnings.textures_over_bytes), (1, 1));
+    assert!(s.materials[0].base.is_some() && s.materials[0].emissive_map.is_none());
+}
+
+#[test]
+fn what_is_not_a_png_jpeg_or_webp_is_counted_and_the_map_dropped() {
+    for uri in [
+        "\"uri\":\"data:image/png;base64,aGVsbG8=\"".to_string(),
+        image_uri(&png(0, 5)),
+        "\"uri\":\"gone.png\"".to_string(),
+    ] {
+        let s = parse(&textured_doc(&format!(
+            "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}},{{}}],\
+             \"images\":[{{{uri}}}],\"textures\":[{{\"source\":0}}]"
+        )));
+        assert!(s.images.is_empty(), "{uri}");
+        assert!(s.materials.iter().all(|m| m.base.is_none()), "{uri}");
+        assert_eq!(s.warnings.textures_unreadable, 1, "{uri}");
+        assert_eq!(s.triangles(), 12);
+    }
+}
+
+#[test]
+fn unlit_alpha_and_emission_are_the_materials() {
+    let s = parse(&textured_doc(&format!(
+        "\"materials\":[{{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.25,\"emissiveFactor\":[1,0,0],\
+           \"extensions\":{{\"KHR_materials_unlit\":{{}}}},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0,1,0,0.5]}}}},\
+           {{\"emissiveFactor\":[0.5,0.5,0.5],\"emissiveTexture\":{{\"index\":0}},\
+           \"extensions\":{{\"KHR_materials_emissive_strength\":{{\"emissiveStrength\":2}}}}}}],\
+         \"images\":[{{{}}}],\"textures\":[{{\"source\":0}}]",
+        image_uri(&png(4, 4))
+    )));
+    let unlit = &s.materials[s.batches[0].material.unwrap() as usize];
+    assert!(unlit.unlit);
+    assert_eq!(unlit.alpha, AlphaMode::Mask(0.25));
+    assert_eq!(unlit.opacity, 0.5);
+    // An unlit material has no light of its own, whatever the file says.
+    assert_eq!(unlit.emissive, [0.0; 3]);
+    let green = s.batches[0].colors.as_ref().unwrap();
+    assert!(green.chunks(3).all(|c| c == [0, 255, 0]));
+    // With an emissive map the factor is the material's, not the vertices'.
+    let lit = &s.materials[s.batches[1].material.unwrap() as usize];
+    assert_eq!(lit.emissive, [1.0; 3]);
+    assert!(lit.emissive_map.is_some());
+    assert!(s.batches[1].colors.is_none());
+}
+
+#[test]
+fn materials_that_differ_only_by_colour_share_a_batch() {
+    let s = parse(&textured_doc(
+        "\"materials\":[{\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]}},\
+           {\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,1,1]}}]",
+    ));
+    assert_eq!(s.batches.len(), 1);
+    assert_eq!(s.batches[0].material, None);
+    assert!(s.materials.is_empty());
+    let colors = s.batches[0].colors.as_ref().unwrap();
+    assert!(colors[..3 * 18] == [255, 0, 0].repeat(18)[..]);
+    assert!(colors[3 * 18..] == [0, 0, 255].repeat(18)[..]);
+    // Without `doubleSided` they are one material that hides the backs, which is a batch.
+    let s = parse(&textured_doc(
+        "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]}},\
+           {\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,1,1]}}]",
+    ));
+    assert_eq!(s.batches.len(), 1);
+    assert_eq!(s.batches[0].material, Some(0));
+    assert_eq!(s.materials.len(), 1);
+}
+
+#[test]
+fn a_material_that_is_not_double_sided_hides_its_back() {
+    // A primitive with no material has the default one, which is one sided.
+    let s = parse(&cube_doc("u16", &with_nodes(&[node("")])));
+    assert_eq!(s.materials.len(), 1);
+    assert_eq!(s.batches[0].material, Some(0));
+    assert!(!s.materials[0].double_sided);
+    // So has a material that says nothing; a double sided one is the plain
+    // material, which has no entry and is drawn on both sides.
+    let s = parse(&textured_doc("\"materials\":[{},{\"doubleSided\":true}]"));
+    assert_eq!(s.batches.len(), 2);
+    let first = s.batches[0].material.unwrap();
+    assert!(!s.materials[first as usize].double_sided);
+    assert_eq!(s.batches[1].material, None);
+    // Materials that differ in nothing else but the flag are two.
+    let s = parse(&textured_doc(
+        "\"materials\":[{\"doubleSided\":false,\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.5]},\"alphaMode\":\"BLEND\"},\
+           {\"doubleSided\":true,\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.5]}}]",
+    ));
+    let sides: Vec<bool> = s.materials.iter().map(|m| m.double_sided).collect();
+    assert_eq!(sides, [false, true]);
+}
+
+#[test]
+fn an_image_file_is_one_of_the_files_given() {
+    let doc = textured_doc(
+        "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}},{}],\
+         \"images\":[{\"uri\":\"tex%201.png\"},{\"uri\":\"data:image/png;base64,AAAA\"},{\"uri\":\"tex%201.png\"}],\
+         \"textures\":[{\"source\":0}]",
+    );
+    assert_eq!(external_images(doc.as_bytes()).unwrap(), ["tex%201.png"]);
+    let file = png(32, 16);
+    let s = read_with(doc.as_bytes(), usize::MAX, &[("tex%201.png", &file)]).unwrap();
+    assert_eq!(s.images.len(), 1);
+    assert_eq!(s.images[0].data, file);
+    assert!(s.materials[0].base.is_some());
+    let s = read_with(doc.as_bytes(), usize::MAX, &[("other.png", &file)]).unwrap();
+    assert!(s.images.is_empty());
+    assert_eq!(s.warnings.textures_unreadable, 1);
+}
+
+#[test]
+fn views_over_one_image_are_not_copied_past_the_byte_limit() {
+    // Five buffer views cover the same 5000 bytes holding a PNG header.
+    let mut data = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    data.extend(floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]));
+    let mut image = png(16, 16);
+    image.resize(5000, 0);
+    data.extend(&image);
+    let views: String = (0..5)
+        .map(|_| ",{\"buffer\":0,\"byteOffset\":60,\"byteLength\":5000}")
+        .collect();
+    let images: Vec<String> = (2..7).map(|v| format!("{{\"bufferView\":{v}}}")).collect();
+    let tex = |i: usize| format!("{{\"index\":{i}}}");
+    let doc = document(
+        &format!(
+            "\"uri\":\"data:application/octet-stream;base64,{}\"",
+            base64(&data)
+        ),
+        data.len(),
+        &format!(
+            "\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}},\
+             {{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24}}{views}],\
+             \"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},\
+             {{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}}],\
+             \"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"TEXCOORD_0\":1}},\"material\":0}}]}}]"
+        ),
+        &format!(
+            "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{},\
+             \"metallicRoughnessTexture\":{}}},\"emissiveTexture\":{},\"normalTexture\":{},\
+             \"occlusionTexture\":{}}}],\"images\":[{}],\
+             \"textures\":[{{\"source\":0}},{{\"source\":1}},{{\"source\":2}},{{\"source\":3}},{{\"source\":4}}],{}",
+            tex(0),
+            tex(1),
+            tex(2),
+            tex(3),
+            tex(4),
+            images.join(","),
+            with_nodes(&[node("")])
+        ),
+    );
+    let limits = TextureLimits {
+        max_bytes: 12_000,
+        max_size: u32::MAX,
+        max_count: usize::MAX,
+    };
+    let s = read_with_limits(doc.as_bytes(), usize::MAX, &[], &limits).unwrap();
+    assert_eq!(s.images.len(), 2);
+    assert_eq!(s.warnings.textures_over_bytes, 3);
 }

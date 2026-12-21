@@ -29,3 +29,27 @@ fn encrypted_zip_is_unsupported_without_decrypt() {
         );
     }
 }
+
+/// A name written with `#` escapes is the same name: the `/Encrypt` entry of a
+/// trailer, or of an object, is one as the parser reads it, not as its bytes
+/// spell it.
+#[cfg(feature = "pdf")]
+#[test]
+fn an_encrypt_entry_is_found_by_its_name_not_by_its_spelling() {
+    let objects = b"%PDF-1.4\n1 0 obj\n<</Type/Catalog>>\nendobj\n\
+        2 0 obj\n<</Filter/Standard/V 1/R 2/O(x)/U(y)/P -4>>\nendobj\n";
+    for tail in [
+        &b"trailer\n<</Root 1 0 R/Encr#79pt 2 0 R>>\n%%EOF\n"[..],
+        &b"3 0 obj\n<</Type/XRef/Encr#79pt 2 0 R>>\nendobj\n%%EOF\n"[..],
+    ] {
+        let pdf = [&objects[..], tail].concat();
+        let entries = extract(Format::Pdf, &pdf, &mut Budget::new(Limits::default())).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "pdf-encrypted" && e.unsupported.is_some()),
+            "{:?}",
+            entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+    }
+}

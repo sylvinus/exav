@@ -212,7 +212,7 @@ spill flags are not engine fields (see
 | `--detect pua` | PUA databases loaded, `PUA.*` kept | off |
 | `--dlp-credit-cards` / `--dlp-ssns` | `structured_cc_count` / `structured_ssn_count` | off |
 | `--passwords` / `--passwords-from` | `passwords` | none |
-| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` (feature `qr`) | off / 50000000 / 5000 / 64 / 1000 / 256 |
+| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` / `--max-qr-frames` / `--max-qr-draw-ops` / `--max-qr-pages` / `--max-qr-grid-cells` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` / `max_qr_frames` / `max_qr_draw_ops` / `max_qr_pages` / `max_qr_grid_cells` (feature `qr`; the last three bound the reading of the pages of a PDF, which a build with `visible-text-pdf` adds) | off / 50000000 / 5000 / 64 / 1000 / 256 / 64 / 2000000 / 32 / 4000000 |
 | `--partial-as …=found` | `alert_encrypted` / `alert_exceeds_max` | partial |
 | `--clamav-compat` | `restrict_extractors` + `unofficial_suffix` + `clamav_compat`, plus the limits and decoders listed under [ClamAV compatibility](/scanner/reference/cli/#clamav-compatibility) | off (full reach) |
 | none (always on) | `clamav_heuristics` (imphash + PDF obfuscation) | on |
@@ -231,10 +231,10 @@ names.
 |---|---|
 | default | `yara`, `all-formats`, `decrypt`, `dlp`, `phishing`, `image-hash`, `visible-text`: the `exav` binary's defaults minus its `icap` |
 | `visible-text` | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of a document is matched as a text view |
-| `visible-text-pdf` | And PDF's, through hayro; not a default (see [feature flags](/scanner/reference/feature-flags/)) |
+| `visible-text-pdf` | And PDF's, through hayro, an encrypted one included when it opens with the empty password (with `decrypt`); not a default (see [feature flags](/scanner/reference/feature-flags/)) |
 | `visible-text-office` | And the legacy and flat office formats, through exav-render's office converters; not a default |
 | `qr` | The payloads of the [QR codes](/scanner/reference/formats/#qr-codes) in images, read by rqrr when `ScanOptions::qr_codes` asks; not a default |
-| `http` | The HTTP range-request reader (`dep:ureq`) |
+| `http` | The HTTP range-request reader (`dep:ureq` and `dep:rustls`, for its `ring` provider) |
 | `checksums` | Lets `ScanOptions::verify_checksums` make a container checksum mismatch an error |
 | `unstable-internals` | Makes the engine internals (`engine`, `bytecode`, `pe`, …) public, for tools; no stability promise |
 | `wasi-bin` | The `exav-wasm` WASI command-line binary (see [WASM sandbox](/scanner/guides/wasm-sandbox/)) |

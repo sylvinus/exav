@@ -14,8 +14,10 @@ pub fn chars_to_px(w: f64) -> f64 {
         .max(0.0)
 }
 
-pub fn col_px(sh: &Sheet, col: u32) -> f64 {
-    match sh.col_info(col) {
+/// The width of column `col` in pixels, by the sheet's column definitions
+/// (`cols` of `sh.cols`).
+pub fn col_px(sh: &Sheet, cols: &ColIndex, col: u32) -> f64 {
+    match cols.get(col) {
         Some(c) if c.hidden => 0.0,
         Some(c) => chars_to_px(c.width.or(sh.default_col_width).unwrap_or(8.43)),
         None => chars_to_px(sh.default_col_width.unwrap_or(8.43)),
@@ -30,9 +32,11 @@ pub fn row_px(sh: &Sheet, row: u32) -> f64 {
     }
 }
 
-/// Left and top edges of columns and rows, in pixels, up to a bound.
+/// Left and top edges of columns and rows, in pixels, up to a bound, and the
+/// width of each column.
 pub struct Grid {
     left: Vec<f64>,
+    widths: Vec<f64>,
     top: Vec<f64>,
 }
 
@@ -41,11 +45,15 @@ impl Grid {
     pub fn new(sh: &Sheet, mc: u32, mr: u32) -> Grid {
         let mc = mc.min(MAX_COL) + 1;
         let mr = mr.min(MAX_ROW) + 1;
+        let cols = ColIndex::new(&sh.cols);
         let mut left = Vec::with_capacity(mc as usize + 1);
+        let mut widths = Vec::with_capacity(mc as usize + 1);
         let mut x = 0.0;
         for c in 0..=mc {
+            let w = col_px(sh, &cols, c);
             left.push(x);
-            x += col_px(sh, c);
+            widths.push(w);
+            x += w;
         }
         let mut top = Vec::with_capacity(mr as usize + 1);
         let mut y = 0.0;
@@ -61,7 +69,7 @@ impl Grid {
                 _ => default,
             };
         }
-        Grid { left, top }
+        Grid { left, widths, top }
     }
 
     /// Edges covering the anchors.
@@ -74,9 +82,9 @@ impl Grid {
         Grid::new(sh, mc, mr)
     }
 
-    pub fn x(&self, sh: &Sheet, col: u32, frac: i64) -> f64 {
-        let c = col.min(self.left.len() as u32 - 1);
-        self.left[c as usize] + frac as f64 / 1e6 * col_px(sh, c)
+    pub fn x(&self, col: u32, frac: i64) -> f64 {
+        let c = col.min(self.left.len() as u32 - 1) as usize;
+        self.left[c] + frac as f64 / 1e6 * self.widths[c]
     }
 
     pub fn y(&self, sh: &Sheet, row: u32, frac: i64) -> f64 {
@@ -107,7 +115,7 @@ impl Grid {
         (
             c,
             r,
-            frac(x - self.left[c as usize], col_px(sh, c)),
+            frac(x - self.left[c as usize], self.widths[c as usize]),
             frac(y - self.top[r as usize], row_px(sh, r)),
         )
     }

@@ -254,6 +254,11 @@ struct Unpacker {
     block_parsing_finished: bool,
     last_block: bool,
     bit_size: u8,
+    /// The archive ends inside the member being decoded.
+    cut: bool,
+    /// The archive ends inside the current block: its data is the bytes
+    /// present, and a symbol that goes past them is not given.
+    block_cut: bool,
     // output
     out: Vec<u8>,
     /// Bytes of the member put out so far; a streamed member's `out` is
@@ -305,6 +310,14 @@ impl Unpacker {
         }
         self.write_ptr += len as u64;
         Ok(())
+    }
+
+    /// Whether `br` is past the data of a block the archive ends inside: what
+    /// it read there is not in the archive.
+    fn past_cut(&self, br: &BitReader) -> bool {
+        self.block_cut
+            && (br.in_addr > self.cur_block_size
+                || (br.in_addr == self.cur_block_size && br.bit_addr > 0))
     }
 
     /// Double a window smaller than the dictionary before the next decode
@@ -381,7 +394,8 @@ fn parse_block_header(p: &[u8], off: usize) -> Option<(usize, usize, u8)> {
 }
 
 /// parse_tables: RLE-decode the bit lengths, then build all five decode tables.
-fn parse_tables(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), LimitHit> {
+/// `false` when the archive ends inside them: the block has no symbols.
+fn parse_tables(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<bool, LimitHit> {
     let mut bit_length = [0u8; HUFF_BC];
     let mut nibble_mask = 0xF0u8;
     let mut nibble_shift = 4u8;
@@ -391,7 +405,11 @@ fn parse_tables(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), Li
 
     while w < HUFF_BC {
         if i >= u.cur_block_size {
-            return Err(err("truncated huffman tables"));
+            return if u.block_cut {
+                Ok(false)
+            } else {
+                Err(err("truncated huffman tables"))
+            };
         }
         let mut value = (p[i] & nibble_mask) >> nibble_shift;
         if nibble_mask == 0x0F {
@@ -402,7 +420,11 @@ fn parse_tables(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), Li
 
         if value == ESCAPE {
             if i >= u.cur_block_size {
-                return Err(err("truncated huffman tables"));
+                return if u.block_cut {
+                    Ok(false)
+                } else {
+                    Err(err("truncated huffman tables"))
+                };
             }
             value = (p[i] & nibble_mask) >> nibble_shift;
             if nibble_mask == 0x0F {
@@ -459,7 +481,11 @@ fn parse_tables(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), Li
                 br.skip(7);
             }
             if i == 0 {
-                return Err(err("repeat with no previous code"));
+                return if u.past_cut(br) {
+                    Ok(false)
+                } else {
+                    Err(err("repeat with no previous code"))
+                };
             }
             while n > 0 && i < table_size {
                 table[i] = table[i - 1];
@@ -483,6 +509,10 @@ fn parse_tables(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), Li
                 n -= 1;
             }
         }
+        // What the entry read goes past the data: the tables do not.
+        if u.past_cut(br) {
+            return Ok(false);
+        }
     }
 
     let mut idx = 0usize;
@@ -501,7 +531,7 @@ fn parse_tables(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), Li
     if !create_decode_tables(&table[idx..], &mut u.rd, HUFF_RC) {
         return Err(err("bad rep-distance table"));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// parse_filter_data: read a 1..4-byte little-endian value, 8 bits at a time.
@@ -575,8 +605,13 @@ fn parse_filter(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), Li
 /// do_uncompress_block: decode literals from the current block into the window.
 /// Returns true if the block was fully consumed.
 fn do_uncompress_block(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<bool, LimitHit> {
-    let cmask = u.window_mask as u64;
-    let bit_size = u.bit_size as i32;
+    // A block the archive ends inside has all the bits of its last byte, not
+    // the number its header gives for the last byte of the whole block.
+    let bit_size = if u.block_cut {
+        8
+    } else {
+        i32::from(u.bit_size)
+    };
     let block_end = u.cur_block_size as i32;
 
     loop {
@@ -590,80 +625,92 @@ fn do_uncompress_block(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result
             return Ok(true);
         }
 
-        let num = decode_number(br, &u.ld, p);
-
-        if num < 256 {
-            let write_idx = (u.write_ptr & cmask) as usize;
-            u.window_buf[write_idx] = num as u8;
-            u.write_ptr += 1;
-            continue;
-        } else if num >= 262 {
-            let mut len = decode_code_length(br, p, num - 262);
-            let dist_slot = decode_number(br, &u.dd, p);
-            if dist_slot as usize >= HUFF_DC {
-                return Err(err("distance beyond the window"));
-            }
-            let dbits: i32;
-            let mut dist: i64 = 1;
-            if dist_slot < 4 {
-                dbits = 0;
-                dist += dist_slot as i64;
-            } else {
-                dbits = (dist_slot / 2 - 1) as i32;
-                dist += ((2 | (dist_slot & 1)) as i64) << dbits;
-            }
-
-            if dbits > 0 {
-                if dbits >= 4 {
-                    if dbits > 4 {
-                        let mut add = br.bits_32(p);
-                        br.skip(dbits - 4);
-                        add = (add >> (36 - dbits)) << 4;
-                        dist += add as i64;
-                    }
-                    let low_dist = decode_number(br, &u.ldd, p);
-                    if dist >= i32::MAX as i64 - low_dist as i64 - 1 {
-                        return Err(err("distance overflow"));
-                    }
-                    dist += low_dist as i64;
-                } else {
-                    dist += br.consume_bits(p, dbits) as i64;
-                }
-            }
-
-            if dist > 0x100 {
-                len += 1;
-                if dist > 0x2000 {
-                    len += 1;
-                    if dist > 0x40000 {
-                        len += 1;
-                    }
-                }
-            }
-
-            u.dist_cache_push(dist as i32);
-            u.last_len = len;
-            u.copy_string(len, dist as i32)?;
-            continue;
-        } else if num == 256 {
-            parse_filter(u, br, p)?;
-            continue;
-        } else if num == 257 {
-            if u.last_len != 0 {
-                let d = u.dist_cache[0];
-                u.copy_string(u.last_len, d)?;
-            }
-            continue;
-        } else {
-            // 258..=261
-            let idx = (num - 258) as usize;
-            let dist = u.dist_cache_touch(idx);
-            let len_slot = decode_number(br, &u.rd, p);
-            let len = decode_code_length(br, p, len_slot);
-            u.last_len = len;
-            u.copy_string(len, dist)?;
-            continue;
+        let (wrote, queued) = (u.write_ptr, u.filters.len());
+        let step = symbol(u, br, p);
+        // A symbol with bits the archive does not hold decodes to nothing
+        // that is in it: it is not given, and neither is an error it made.
+        if u.past_cut(br) {
+            u.write_ptr = wrote;
+            u.filters.truncate(queued);
+            return Ok(true);
         }
+        step?;
+    }
+}
+
+/// One symbol of a block and what it does to the window.
+fn symbol(u: &mut Unpacker, br: &mut BitReader, p: &[u8]) -> Result<(), LimitHit> {
+    let cmask = u.window_mask as u64;
+    let num = decode_number(br, &u.ld, p);
+
+    if num < 256 {
+        let write_idx = (u.write_ptr & cmask) as usize;
+        u.window_buf[write_idx] = num as u8;
+        u.write_ptr += 1;
+        Ok(())
+    } else if num >= 262 {
+        let mut len = decode_code_length(br, p, num - 262);
+        let dist_slot = decode_number(br, &u.dd, p);
+        if dist_slot as usize >= HUFF_DC {
+            return Err(err("distance beyond the window"));
+        }
+        let dbits: i32;
+        let mut dist: i64 = 1;
+        if dist_slot < 4 {
+            dbits = 0;
+            dist += dist_slot as i64;
+        } else {
+            dbits = (dist_slot / 2 - 1) as i32;
+            dist += ((2 | (dist_slot & 1)) as i64) << dbits;
+        }
+
+        if dbits > 0 {
+            if dbits >= 4 {
+                if dbits > 4 {
+                    let mut add = br.bits_32(p);
+                    br.skip(dbits - 4);
+                    add = (add >> (36 - dbits)) << 4;
+                    dist += add as i64;
+                }
+                let low_dist = decode_number(br, &u.ldd, p);
+                if dist >= i32::MAX as i64 - low_dist as i64 - 1 {
+                    return Err(err("distance overflow"));
+                }
+                dist += low_dist as i64;
+            } else {
+                dist += br.consume_bits(p, dbits) as i64;
+            }
+        }
+
+        if dist > 0x100 {
+            len += 1;
+            if dist > 0x2000 {
+                len += 1;
+                if dist > 0x40000 {
+                    len += 1;
+                }
+            }
+        }
+
+        u.dist_cache_push(dist as i32);
+        u.last_len = len;
+        u.copy_string(len, dist as i32)
+    } else if num == 256 {
+        parse_filter(u, br, p)
+    } else if num == 257 {
+        if u.last_len != 0 {
+            let d = u.dist_cache[0];
+            u.copy_string(u.last_len, d)?;
+        }
+        Ok(())
+    } else {
+        // 258..=261
+        let idx = (num - 258) as usize;
+        let dist = u.dist_cache_touch(idx);
+        let len_slot = decode_number(br, &u.rd, p);
+        let len = decode_code_length(br, p, len_slot);
+        u.last_len = len;
+        u.copy_string(len, dist)
     }
 }
 
@@ -949,6 +996,8 @@ impl Unpacker50 {
                 block_parsing_finished: true,
                 last_block: false,
                 bit_size: 0,
+                cut: false,
+                block_cut: false,
                 out: Vec::new(),
                 pushed: 0,
                 cap: 0,
@@ -1092,9 +1141,18 @@ impl Unpacker50 {
         self.u.filters.clear();
         self.u.block_parsing_finished = true;
         self.u.last_block = false;
+        self.u.block_cut = false;
         self.u.out = Vec::new();
         self.u.pushed = 0;
         self.u.cap = cap;
+    }
+
+    /// Say whether the archive ends inside the next member, before
+    /// [`Self::start_member`]: the member then gives the bytes its packed
+    /// data decodes to, and its stream ends where the data does, whatever the
+    /// headers say follows.
+    pub fn cut_by_archive_end(&mut self, cut: bool) {
+        self.u.cut = cut;
     }
 
     /// Start a member of `packed_len` packed bytes, read from a source as
@@ -1148,10 +1206,17 @@ impl Unpacker50 {
                 }
                 // Past the data, zeros, as the whole-input path pads.
                 let mut head = s.bytes(src, s.consumed, s.consumed + 6);
+                let present = head.len();
                 head.resize(6, 0);
                 let Some((block_size, hdr_len, flags)) = parse_block_header(&head, 0) else {
                     s.done = true;
-                    return Err(err("bad block header"));
+                    // The archive ends inside the header: it has no more to say.
+                    let size_bytes = usize::from((head[0] >> 3) & 7);
+                    return if u.cut && size_bytes <= 2 && present < 3 + size_bytes {
+                        Ok(0)
+                    } else {
+                        Err(err("bad block header"))
+                    };
                 };
                 let table_present = (flags >> 7) & 1 == 1;
                 u.last_block = (flags >> 6) & 1 == 1;
@@ -1159,10 +1224,15 @@ impl Unpacker50 {
                 let data_start = s.consumed + hdr_len as u64;
                 if data_start > s.packed_len {
                     s.done = true;
-                    return Err(err("block header past end"));
+                    return if u.cut {
+                        Ok(0)
+                    } else {
+                        Err(err("block header past end"))
+                    };
                 }
                 let avail = s.packed_len - data_start;
                 u.cur_block_size = (block_size as u64).min(avail) as usize;
+                u.block_cut = u.cut && (block_size as u64) > avail;
                 let end = data_start + u.cur_block_size as u64;
                 s.block = s.bytes(src, data_start, end + BLOCK_LOOKAHEAD as u64);
                 // A source that gave less than it holds reads as zeros.
@@ -1173,9 +1243,20 @@ impl Unpacker50 {
                 u.block_parsing_finished = false;
                 s.br.in_addr = 0;
                 s.br.bit_addr = 0;
-                if table_present && let Err(e) = parse_tables(u, &mut s.br, &s.block) {
-                    s.done = true;
-                    return Err(e);
+                if table_present {
+                    match parse_tables(u, &mut s.br, &s.block) {
+                        Ok(true) => {}
+                        // The archive ends inside the tables: no symbol of
+                        // the block is in it.
+                        Ok(false) => {
+                            s.done = true;
+                            return Ok(0);
+                        }
+                        Err(e) => {
+                            s.done = true;
+                            return Err(e);
+                        }
+                    }
                 }
                 s.consumed = end;
             }
@@ -1330,6 +1411,70 @@ mod tests {
         u.copy_string(8, 5).unwrap();
         u.copy_string(9, 15).unwrap();
         assert_eq!(&u.window_buf[..22], b"mjof mjof mjo\0\0\0\0\0\0\0\0\0");
+    }
+
+    /// A block the archive ends inside has every bit of its last byte; a whole
+    /// block has as many of them as its header says.
+    #[test]
+    fn a_cut_block_reads_every_bit_of_its_last_byte() {
+        let mut lengths = [0u8; HUFF_NC];
+        lengths[usize::from(b'a')] = 1;
+        lengths[usize::from(b'b')] = 1;
+        let run = |cut: bool| {
+            let mut d = Unpacker50::new(1 << 17).unwrap();
+            let u = &mut d.u;
+            assert!(create_decode_tables(&lengths, &mut u.ld, HUFF_NC));
+            // The bits 01010101, of which a header says 3 are in the block.
+            u.cur_block_size = 1;
+            u.bit_size = 3;
+            u.block_cut = cut;
+            let p = [0x55, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert!(do_uncompress_block(u, &mut BitReader::new(), &p).unwrap());
+            u.window_buf[..u.write_ptr as usize].to_vec()
+        };
+        assert_eq!(run(false), b"aba");
+        assert_eq!(run(true), b"abababab");
+    }
+
+    /// Tables the archive ends inside are cut, not damage, though the zeros
+    /// past the data decode as a repeat with nothing to repeat.
+    #[test]
+    fn tables_the_archive_ends_inside_are_not_damage() {
+        // Twenty code lengths of 4 bits, all 0 but those of the repeat codes
+        // 16 and 17, of one bit each: the first code is a repeat.
+        let mut p = vec![0u8; 8];
+        p.push(0x11);
+        p.resize(18, 0);
+        let mut d = Unpacker50::new(1 << 17).unwrap();
+        let u = &mut d.u;
+        u.cur_block_size = 10;
+        u.block_cut = true;
+        assert!(!parse_tables(u, &mut BitReader::new(), &p).unwrap());
+        u.block_cut = false;
+        let e = parse_tables(u, &mut BitReader::new(), &p).unwrap_err();
+        assert!(e.reason.contains("repeat with no previous"), "{}", e.reason);
+    }
+
+    /// A member the archive ends inside a block header of gives nothing and
+    /// fails with nothing, whether the bytes present read as no header or, as
+    /// here, with the byte that is cut taken as a zero, as a header of their
+    /// own.
+    #[test]
+    fn a_block_header_the_archive_ends_inside_is_the_end_of_the_member() {
+        // Three size bytes, 0x100 and a zero, the last of them cut.
+        let (flags, size) = (0x17u8, [0x00, 0x01]);
+        let cksum = 0x5a ^ flags ^ size[0] ^ size[1];
+        let packed = [flags, cksum, size[0], size[1]];
+        let mut d = Unpacker50::new(1 << 17).unwrap();
+        d.cut_by_archive_end(true);
+        d.start_member(packed.len() as u64, false);
+        let mut out = [0u8; 16];
+        assert_eq!(d.read_member(&mut out, &mut &packed[..]).unwrap(), 0);
+        // Not cut, a header that is short of its bytes is damage.
+        let mut d = Unpacker50::new(1 << 17).unwrap();
+        d.start_member(packed.len() as u64, false);
+        let e = d.read_member(&mut out, &mut &packed[..]).unwrap_err();
+        assert!(e.is_corrupt(), "{}", e.reason);
     }
 
     #[test]

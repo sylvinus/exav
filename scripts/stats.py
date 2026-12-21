@@ -4,6 +4,7 @@
     python3 -I scripts/stats.py release 0.0.3   # writes 0.0.3.json
     python3 -I scripts/stats.py bench           # writes bench.json
     python3 -I scripts/stats.py candidate       # the new version against the releases
+    python3 -I scripts/stats.py tree            # the working tree against the last release
     python3 -I scripts/stats.py dataset         # writes scripts/stats-dataset.txt
 
 `release` describes one release, once its tag, its GitHub release and its npm
@@ -13,7 +14,9 @@ packages are all published:
     other programs (examples, tools), the vendored crates, and the crates the
     `exav` binary is built from (default features, x86_64 Linux, procedural
     macros left out); the tests of vendored and other crates are left out;
-  - the `unsafe` keywords in each group;
+  - the `unsafe` keywords in each group, and the four markers that the
+    `unsafe_code` lint flags without the keyword (`#[no_mangle]`,
+    `#[export_name]`, `#[link_section]`, `global_asm!`);
   - for `exav` and `exav-unpack`, the third-party crates each is built from,
     the ones our crates name, their lines and their `unsafe` keywords;
   - every third-party crate of what is published (the workspace and the crates
@@ -28,7 +31,13 @@ packages are all published:
 `bench` times the exav of every release against clamscan, on this machine,
 over the files of scripts/stats-dataset.txt, all with one copy of the
 signatures freshclam keeps, and their peak memory: scanning the files, and
-with the signatures loaded (raw, and from the .exavdb) and one small file. It replaces bench.json: the earlier releases are
+with the signatures loaded (raw, and from the .exavdb) and one small file. Each
+timing is the median of several runs made in rounds, each round once for
+every engine in turn (`--rounds` of the start, of `--build-db` and of the
+load from the .exavdb; `--runs` of the scan), so that the load of the machine
+reaches every engine alike; the start, build and load also print their user and
+system CPU time beside the wall time, and every run is in runs/timings.tsv of
+the work directory. It replaces bench.json: the earlier releases are
 measured again, so that every figure in it comes from the same run. The files,
 the signatures and the binaries are copied into `--work` first, which has to
 be on a local disk: from a network mount, the timings would be the mount's. A
@@ -43,6 +52,33 @@ on this machine), counts HEAD, measures its exav beside the
 releases', writes it all into target/stats-candidate/ (not the site's) and
 prints every figure of each release and of the new version side by side;
 `compare` prints that again.
+
+The build uses the rustc the previous release was built with, read from the
+.comment section of that release's exav, when rustup has that toolchain (with the
+musl target, and the two wasm targets for the full build): a size or a time
+only compares with the release's when the same compiler made both. With
+another rustc the figures are printed marked NOT COMPARABLE, with the command
+that installs the toolchain, and the exit status is 1.
+
+`tree` is the same for the files as they are on disk, with any changes: the
+tracked and the untracked files that git does not ignore (`git ls-files -co
+--exclude-standard`), a deleted file left out. Alone it counts (lines, `unsafe`,
+crates, formats, tests): fast. `--build` also builds and sizes what the release
+publishes, `--bench` also times its exav against the previous release's and
+clamscan (`--versions` for other releases). It writes tree.json and
+tree-bench.json into target/stats-candidate/.
+
+`tree`, `candidate` and `compare` end by printing each figure of the new
+version beside the previous release's (the latest file of www/src/data/stats,
+or `--against VERSION`), with the change, and marking each one that got worse:
+more `unsafe`, third-party crates, lines of dependencies or vendored code,
+bytes, seconds, or MB; fewer formats, tests, fuzz targets or files found. The
+project's own lines of Rust are shown, never marked. They list the worse
+figures at the end and exit with status 1 if there is one, so that a release
+can be gated on it. A measured time or memory is worse only when it rises by
+more than `--tolerance PCT` percent of the release's figure (default 2);
+counts, sizes and the files found are exact, any growth is worse.
+`--tolerance 0` makes the times exact too.
 
 `dataset` lists those files: the MalwareBazaar samples of the corpus up to
 1 MiB (the corpus has to stay in the page cache) and the files of
@@ -64,6 +100,7 @@ import re
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tarfile
@@ -74,6 +111,12 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
+
+# `python3 -I` leaves the script's directory out of the path: add it last, so that
+# only rustlex is found there.
+sys.path.append(str(Path(__file__).resolve().parent))
+from rustlex import count_rust, crate_sources, dependency_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "www" / "src" / "data" / "stats"
@@ -103,165 +146,7 @@ def version_key(v):
     return tuple(int(x) for x in v.split("."))
 
 
-# Rust sources
-
-TOKEN = re.compile(
-    r"""(?P<nl>\n)|(?P<ws>[^\S\n]+)|(?P<line>//[^\n]*)|(?P<block>/\*)
-    |(?P<raw>[bc]?r(?P<hashes>\#*)")|(?P<str>[bc]?")|(?P<char>b?')
-    |(?P<word>[A-Za-z_\u0080-\U0010ffff][0-9A-Za-z_\u0080-\U0010ffff]*)
-    |(?P<num>[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?)|(?P<punct>.)""",
-    re.X | re.S,
-)
-CHAR = re.compile(r"(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|[^\n])|[^\\'\n])'")
-LIFETIME = re.compile(r"[A-Za-z_][0-9A-Za-z_]*")
-STRING_END = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
-PAIRS = {"(": ")", "[": "]", "{": "}"}
-
-
-def lex(text):
-    """The tokens of a Rust source, comments left out, as (text, first line)."""
-    toks, i, n, line = [], 0, len(text), 1
-    while i < n:
-        m = TOKEN.match(text, i)
-        kind, start, i = m.lastgroup, i, m.end()
-        if kind == "nl":
-            line += 1
-            continue
-        if kind in ("ws", "line"):
-            continue
-        if kind == "block":
-            depth = 1
-            while i < n and depth:
-                j = min((k for k in (text.find("/*", i), text.find("*/", i)) if k >= 0), default=n)
-                line += text.count("\n", i, j)
-                if j == n:
-                    i = n
-                elif text.startswith("/*", j):
-                    depth, i = depth + 1, j + 2
-                else:
-                    depth, i = depth - 1, j + 2
-            continue
-        if kind == "raw":
-            end = text.find('"' + m.group("hashes"), i)
-            i = n if end < 0 else end + 1 + len(m.group("hashes"))
-        elif kind == "str":
-            e = STRING_END.match(text, i)
-            i = e.end() if e else n
-        elif kind == "char":
-            if c := CHAR.match(text, i):
-                i = c.end()
-            elif text[start] == "'" and (c := LIFETIME.match(text, i)):
-                i = c.end()
-            elif text[start] == "b":
-                i = start + 1
-        tok = text[start:i]
-        toks.append((tok, line))
-        line += tok.count("\n")
-    return toks
-
-
-def closing(words, i):
-    """The index of the bracket closing the one at `i`."""
-    open_, close, depth = words[i], PAIRS[words[i]], 0
-    for j in range(i, len(words)):
-        depth += (words[j] == open_) - (words[j] == close)
-        if depth == 0:
-            return j
-    return len(words) - 1
-
-
-def cfg_test(attr):
-    """`cfg(test)` or `cfg(all(test, ...))`: compiled for tests only."""
-    if attr == ["cfg", "(", "test", ")"]:
-        return True
-    return attr[:4] == ["cfg", "(", "all", "("] and "test" in attr and not {"not", "any"} & set(attr)
-
-
-class RustFile:
-    """A Rust source: its code lines, those compiled for tests only, the lines
-    of its `unsafe` keywords, its `#[test]` attributes, and the modules it
-    declares in other files, as (name, #[path], for tests only)."""
-
-    def __init__(self, text):
-        toks = lex(text)
-        words = [t for t, _ in toks]
-        self.code, self.test, self.mods, self.tests = set(), set(), [], 0
-        self.all_test = False
-        for tok, line in toks:
-            self.code.update(range(line, line + tok.count("\n") + 1))
-        self.unsafe = [line for tok, line in toks if tok == "unsafe"]
-        i, attrs = 0, []
-        while i < len(words):
-            w = words[i]
-            if w == "#" and i + 1 < len(words):
-                inner = words[i + 1] == "!"
-                b = i + 2 if inner else i + 1
-                if b < len(words) and words[b] == "[":
-                    j = closing(words, b)
-                    attr = words[b + 1 : j]
-                    self.tests += attr == ["test"]
-                    if inner:
-                        self.all_test |= cfg_test(attr)
-                    else:
-                        attrs.append((attr, toks[i][1]))
-                    i = j + 1
-                    continue
-            if w == "mod" and i + 2 < len(words):
-                test = any(cfg_test(a) for a, _ in attrs)
-                path = next((a[2].strip('"') for a, _ in attrs if a[:2] == ["path", "="] and len(a) > 2), None)
-                if words[i + 2] == ";":
-                    self.mods.append((words[i + 1], path, test))
-                elif words[i + 2] == "{" and test:
-                    first = min(line for _, line in attrs)
-                    self.test.update(range(first, toks[closing(words, i + 2)][1] + 1))
-            if w not in ("pub", "(", ")", "crate", "super", "self", "in"):
-                attrs = []
-            i += 1
-
-
-def mod_path(decl, name, path, files):
-    """The file of `mod name;` declared in `decl`, when it is one of `files`."""
-    d = posixpath.dirname(decl)
-    if path:
-        found = posixpath.normpath(posixpath.join(d, path))
-        return found if found in files else None
-    stem = posixpath.basename(decl)[:-3]
-    if stem not in ("lib", "main", "mod", "build") and posixpath.basename(d) not in (
-        "tests", "benches", "examples", "bin", "fuzz_targets",
-    ):
-        d = posixpath.join(d, stem)
-    return next((f for f in (f"{d}/{name}.rs", f"{d}/{name}/mod.rs") if f in files), None)
-
-
-def count_rust(files, group_of):
-    """Lines, `unsafe` keywords and `#[test]` attributes of the Rust sources
-    `files` ({path: text}), by group: `group_of(path, tests)` names the group
-    of a file, or of its lines compiled for tests only when `tests`, or None
-    to leave them out. Also the units (first path part) with an `unsafe`."""
-    parsed = {p: RustFile(t) for p, t in files.items()}
-    tests_only = set()
-    todo = [p for p, f in parsed.items() if f.all_test]
-    todo += [m for p, f in parsed.items() for name, path, t in f.mods if t and (m := mod_path(p, name, path, parsed))]
-    while todo:
-        p = todo.pop()
-        if p not in tests_only:
-            tests_only.add(p)
-            todo += [m for name, path, _ in parsed[p].mods if (m := mod_path(p, name, path, parsed))]
-    lines, unsafe, tests, units = {}, {}, {}, set()
-    for p, f in parsed.items():
-        test = f.code if p in tests_only else f.code & f.test
-        for g, ls in ((group_of(p, False), f.code - test), (group_of(p, True), test)):
-            if g is None or not ls:
-                continue
-            n = sum(1 for line in f.unsafe if line in ls)
-            lines[g] = lines.get(g, 0) + len(ls)
-            unsafe[g] = unsafe.get(g, 0) + n
-            if n:
-                units.add(p.split("/")[0])
-        if (g := group_of(p, False)) is not None:
-            tests[g] = tests.get(g, 0) + f.tests
-    return lines, unsafe, tests, units
-
+# Rust sources: read by scripts/rustlex.py, which scripts/deps-review.py shares
 
 def repo_group(path, tests):
     parts = path.split("/")
@@ -280,19 +165,12 @@ def repo_group(path, tests):
     return "tools"
 
 
-def dependency_group(path, tests):
-    """`path` is <crate>-<version>/<path in the crate>."""
-    inner = path.split("/", 1)[1]
-    if tests or inner.split("/")[0] in ("tests", "benches", "examples") or inner == "build.rs":
-        return None
-    return "dependencies"
-
-
 # A release
 
 
 class Tree:
-    """What the counts read of a tag, written out for cargo."""
+    """What the counts read of a tag, or of the working tree when `tag` is
+    None, written out for cargo."""
 
     KEEP = re.compile(r"(\.rs|/Cargo\.toml|/Cargo\.lock|/package\.json|\.(test|spec)\.(ts|tsx|js|mjs))$")
     ALSO = ("formats/registry.json", "crates/exav-viewer/ts/core/formats.ts")
@@ -300,6 +178,9 @@ class Tree:
     def __init__(self, tag, into):
         self.dir = Path(into)
         self.files = {}
+        if tag is None:
+            self.from_disk()
+            return
         blobs = {}
         for entry in filter(None, run("git", "ls-tree", "-r", "-z", tag, cwd=ROOT).split("\0")):
             meta, path = entry.split("\t", 1)
@@ -318,6 +199,19 @@ class Tree:
             out.write_bytes(data)
         cat.stdin.close()
         cat.wait()
+
+    def from_disk(self):
+        """The files as they are: tracked and untracked ones that git does not
+        ignore, a tracked file that was deleted left out."""
+        listing = run("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=ROOT)
+        for path in sorted(set(filter(None, listing.split("\0")))):
+            source = ROOT / path
+            if (self.KEEP.search("/" + path) or path in self.ALSO) and source.is_file():
+                data = source.read_bytes()
+                self.files[path] = data
+                out = self.dir / path
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(data)
 
     def text(self, path):
         return self.files[path].decode("utf-8", "replace") if path in self.files else None
@@ -391,7 +285,7 @@ def format_counts(tree, ref):
     if reg := tree.text("formats/registry.json"):
         formats = json.loads(reg)["formats"]
         return count(formats, lambda f: bool(f.get("unpack")), lambda f: bool(f.get("viewer")), lambda f: True)
-    later = [v for v in released() if ref.startswith("v") and version_key(v) > version_key(ref[1:])]
+    later = [v for v in released() if ref and ref.startswith("v") and version_key(v) > version_key(ref[1:])]
     first = next((v for v in later if subprocess.run(
         ["git", "cat-file", "-e", f"v{v}:formats/registry.json"], cwd=ROOT, capture_output=True).returncode == 0), None)
     if first is None:
@@ -462,8 +356,8 @@ def npm(version):
 
 
 def counts(ref):
-    """What the tree of `ref` holds: lines of Rust, `unsafe`, crates, formats
-    and tests."""
+    """What the tree of `ref` holds (the working tree when None): lines of
+    Rust, `unsafe`, crates, formats and tests."""
     with tempfile.TemporaryDirectory(prefix="exav-stats-") as tmp:
         tree = Tree(ref, tmp)
         lines, unsafe, tests, _ = count_rust({p: tree.text(p) for p in tree.files if p.endswith(".rs")}, repo_group)
@@ -474,11 +368,7 @@ def counts(ref):
                 built[binary] = None
                 continue
             deps, direct = found
-            sources = {
-                f"{name}-{ver}/{f.relative_to(d).as_posix()}": f.read_text("utf-8", "replace")
-                for (name, ver), d in deps.items()
-                for f in sorted(d.rglob("*.rs"))
-            }
+            sources = {k: v for (name, ver), d in deps.items() for k, v in crate_sources(name, ver, d).items()}
             dlines, dunsafe, _, with_unsafe = count_rust(sources, dependency_group)
             built[binary] = {
                 "crates": len(deps),
@@ -541,10 +431,18 @@ def release_builds():
     return bins, wasi, out
 
 
-def build_candidate(target):
+def build_candidate(target, only=None, toolchain=None):
     """Builds what the release publishes, as the release workflow does, and
-    returns its sizes."""
+    returns its sizes. With `only`, a list of binary names: builds just those
+    and returns only their sizes. With `toolchain`, a rustup toolchain, builds
+    with it (the cargo and the npm steps alike), not the default one."""
     bins, wasi, wasi_out = release_builds()
+    if only:
+        bins = [b for b in bins if b[0] in only]
+    # As the workflow: the checkout and the cargo home mapped to fixed names.
+    env = {**os.environ, "RUSTFLAGS": run(str(ROOT / "scripts" / "build-flags.sh")).strip()}
+    if toolchain:
+        env["RUSTUP_TOOLCHAIN"] = toolchain
     meta = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", "--locked", cwd=ROOT))
     owner = {t["name"]: p["name"] for p in meta["packages"] for t in p["targets"] if "bin" in t["kind"]}
     sizes = {}
@@ -552,9 +450,11 @@ def build_candidate(target):
         # One binary at a time, as each upload step does: the features of one
         # do not reach the others.
         cmd = ["cargo", "build", "--release", "--locked", "--target", target, "-p", owner[name], "--bin", name]
-        subprocess.run(cmd + (["--features", features] if features else []), cwd=ROOT, check=True)
+        subprocess.run(cmd + (["--features", features] if features else []), cwd=ROOT, env=env, check=True)
         sizes[name] = (ROOT / "target" / target / "release" / name).stat().st_size
-    subprocess.run(wasi, cwd=ROOT, check=True)
+    if only:
+        return {"binaries": {target: dict(sorted(sizes.items()))}}
+    subprocess.run(wasi, cwd=ROOT, env=env, check=True)
     packages = {}
     # With the dependencies already installed for this machine (`npm ci`):
     # installing them here would replace those of another machine that shares
@@ -564,30 +464,161 @@ def build_candidate(target):
         ("@exav/viewer", "crates/exav-viewer", [["npm", "run", "build:wasm"], ["npm", "run", "build"]]),
     ):
         for step in steps:
-            subprocess.run(step, cwd=ROOT / path, check=True)
+            subprocess.run(step, cwd=ROOT / path, env=env, check=True)
         packed = json.loads(run("npm", "pack", "--dry-run", "--json", "--ignore-scripts", cwd=ROOT / path))[0]
         packages[package] = {
             "tarball": packed["size"],
             "unpacked": packed["unpackedSize"],
             "wasm": {f["path"]: f["size"] for f in sorted(packed["files"], key=lambda f: f["path"]) if f["path"].endswith(".wasm")},
         }
+    # What the candidate would publish holds no path of this machine.
+    built = [ROOT / "target" / target / "release" / name for name in sizes] + [ROOT / wasi_out]
+    built += [ROOT / "crates" / "exav-unpack-wasm" / "pkg", ROOT / "crates" / "exav-viewer" / "wasm", ROOT / "crates" / "exav-viewer" / "dist"]
+    # The exceptions are those of the release workflow's gate.
+    skip = [f"--except=/{f}" for f in ("docx_parser_bg.wasm", "pptx_parser_bg.wasm", "xlsx_parser_bg.wasm", "pdfjs.worker.js")]
+    subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "check-build-paths.py"), *skip, *map(str, built)], check=True)
     return {"binaries": {target: dict(sorted(sizes.items()))}, "wasi": (ROOT / wasi_out).stat().st_size, "npm": packages}
 
 
-def candidate(args):
+def workspace_version():
+    return re.search(r'^\[workspace\.package\]\nversion = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
+
+
+def musl_target():
     target = f"{host_arch()}-unknown-linux-musl"
     if target not in run("rustup", "target", "list", "--installed").split():
         sys.exit(f"stats: the release binaries are built for {target}: rustup target add {target}")
+    return target
+
+
+# The compiler: a size or a speed only compares with the previous release's
+# when the same rustc built both.
+
+
+def rustc_of(path):
+    """The `rustc version ...` line in the .comment section of an ELF binary,
+    or None."""
+    data = Path(path).read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2:
+        return None
+    end = "<" if data[5] == 1 else ">"
+    (shoff,) = struct.unpack_from(end + "Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from(end + "HHH", data, 0x3A)
+    sections = []
+    for i in range(shnum):
+        at = shoff + i * shentsize
+        (name,) = struct.unpack_from(end + "I", data, at)
+        offset, size = struct.unpack_from(end + "QQ", data, at + 0x18)
+        sections.append((name, offset, size))
+    names = sections[shstrndx][1]
+    for name, offset, size in sections:
+        at = names + name
+        if data[at : data.index(b"\0", at)] == b".comment":
+            for line in data[offset : offset + size].split(b"\0"):
+                if line.startswith(b"rustc version "):
+                    return line.decode()
+    return None
+
+
+def rustc_number(line):
+    """`1.100.0` of `rustc version 1.100.0 (0ef1bc386 2026-11-09)`."""
+    return re.match(r"rustc version (\d+\.\d+\.\d+)", line).group(1)
+
+
+def release_toolchain(version, target, targets, work):
+    """What to build the candidate with, so that its sizes and times compare
+    with release `version`'s: that release's rustc (read from the .comment of
+    its exav for `target`) when rustup has the toolchain with `targets`.
+    Returns (the release's `rustc version ...` line, the toolchain to build
+    with or None for the default, what to run to install it when it is missing
+    or None)."""
+    try:
+        release = rustc_of(exav_binary(work, version, target))
+    except (urllib.error.URLError, OSError) as e:
+        print(f"stats: the release {version} cannot be read for its rustc: {e}", file=sys.stderr)
+        return None, None, None
+    if release is None:
+        print(f"stats: the release {version} does not say which rustc built it", file=sys.stderr)
+        return None, None, None
+    toolchain = rustc_number(release)
+    # The default toolchain may be that very rustc under another name (`stable`).
+    if run("rustc", "--version").strip() == release.replace("rustc version ", "rustc ", 1):
+        return release, None, None
+    have = [line.split()[0] for line in run("rustup", "toolchain", "list").splitlines() if line.strip()]
+    if not any(t == toolchain or t.startswith(toolchain + "-") for t in have):
+        return release, None, f"rustup toolchain install {toolchain} --profile minimal --target {','.join(targets)}"
+    installed = run("rustup", "target", "list", "--installed", "--toolchain", toolchain).split()
+    missing = [t for t in targets if t not in installed]
+    if missing:
+        return release, None, f"rustup target add {' '.join(missing)} --toolchain {toolchain}"
+    return release, toolchain, None
+
+
+def build_with_release_toolchain(args, target, previous, only=None):
+    """`build_candidate`, with the rustc the previous release was built with
+    when rustup has it, else with the default one, saying so. Returns the
+    sizes and the toolchain figures: the release's and the candidate's `rustc
+    version` lines (read from the binaries), and what to run to install the
+    toolchain when it is missing. The sizes and speeds of a candidate built by
+    another rustc do not compare with the release's: `report` prints both
+    versions and marks them."""
+    targets = [target] + ([] if only else ["wasm32-wasip1", "wasm32-unknown-unknown"])
+    release, toolchain, install = release_toolchain(previous["version"], target, targets, Path(args.work))
+    if install:
+        print(f"stats: the rustc of the release {previous['version']} ({release}) is not usable here, so the new "
+              f"version is built with the default one and its sizes and times will not compare.\n  to install it: {install}", flush=True)
+    sizes = build_candidate(target, only, toolchain)
+    figures = {"release": release, "candidate": rustc_of(ROOT / "target" / target / "release" / "exav")}
+    if install:
+        figures["install"] = install
+    return sizes, figures
+
+
+def candidate(args):
+    target = musl_target()
     if run("git", "status", "--porcelain", cwd=ROOT).strip():
         sys.exit("stats: the new version is HEAD: commit or set aside the changes first")
-    version = re.search(r'^\[workspace\.package\]\nversion = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
-    sizes = build_candidate(target)
-    figures = {"version": version, "date": time.strftime("%Y-%m-%d"), "candidate": True, **counts("HEAD"), "sizes": sizes}
+    version = workspace_version()
+    sizes, toolchain = build_with_release_toolchain(args, target, previous_release(args.against))
+    figures = {
+        "version": version,
+        "date": time.strftime("%Y-%m-%d"),
+        "candidate": True,
+        **counts("HEAD"),
+        "sizes": sizes,
+        "toolchain": toolchain,
+    }
     CANDIDATE.mkdir(parents=True, exist_ok=True)
     (CANDIDATE / "release.json").write_text(json.dumps(figures, indent=2) + "\n")
     measured = bench(args, (version, ROOT / "target" / target / "release" / "exav"))
     (CANDIDATE / "bench.json").write_text(json.dumps(measured, indent=2) + "\n")
-    compare()
+    return compare(args)
+
+
+def tree(args):
+    """The working tree as it is on disk, against the previous release: its
+    counts always; with --build the sizes of what the release publishes, with
+    --bench its exav against the previous release's and clamscan."""
+    previous = previous_release(args.against)
+    figures = {"version": workspace_version(), "date": time.strftime("%Y-%m-%d"), "candidate": True, "tree": True, **counts(None)}
+    measured = None
+    if args.build or args.bench:
+        target = musl_target()
+        if args.build:
+            figures["sizes"], figures["toolchain"] = build_with_release_toolchain(args, target, previous)
+        else:
+            figures["toolchain"] = build_with_release_toolchain(args, target, previous, only=["exav"])[1]
+        if args.bench:
+            if args.versions is None:
+                args.versions = [previous["version"]]
+            measured = bench(args, (figures["version"], ROOT / "target" / target / "release" / "exav"))
+    CANDIDATE.mkdir(parents=True, exist_ok=True)
+    (CANDIDATE / "tree.json").write_text(json.dumps(figures, indent=2) + "\n")
+    bench_file = CANDIDATE / "tree-bench.json"
+    bench_file.unlink(missing_ok=True)
+    if measured:
+        bench_file.write_text(json.dumps(measured, indent=2) + "\n")
+    return report(figures, measured, previous, args.tolerance)
 
 
 def flatten(d, prefix=""):
@@ -598,8 +629,9 @@ def flatten(d, prefix=""):
             yield f"{prefix}{k}", v
 
 
-def compare():
-    """Prints every figure of each release and of the new version."""
+def compare(args):
+    """Prints every figure of each release and of the new version, then the
+    new version against the previous release (see `report`)."""
     old = sorted(
         (json.loads(p.read_text()) for p in OUT.glob("*.json") if re.fullmatch(r"\d+\.\d+\.\d+\.json", p.name)),
         key=lambda r: version_key(r["version"]),
@@ -631,6 +663,111 @@ def compare():
             last, now = vals[-2] if len(vals) > 1 else None, vals[-1]
             change = f"{(now - last) / last:+.1%}" if last and now is not None else ""
             print(f"{label:<{width}}{cells}{change:>10}")
+    return report(new, measured, previous_release(args.against), args.tolerance)
+
+
+# The new version against the previous release
+
+
+# Which way is better, by figure: -1 fewer or smaller, 1 more, 0 neither (the
+# figure is shown, never marked). The first rule that matches is the one used.
+# The project's own lines of Rust are neutral: they grow with every feature and
+# test, so a direction would flag each release; the dependencies' and vendored
+# lines are ours to reduce.
+DIRECTIONS = (
+    (r"rust_lines\.(code|tests|tools)", 0),
+    (r"rust_lines\.", -1),
+    (r"unsafe\.", -1),
+    (r"built_from\.", -1),
+    (r"dependencies\.", -1),
+    (r"formats\.", 1),
+    (r"tests\.", 1),
+    (r"sizes\.", -1),
+    (r"bench\.found", 1),
+    (r"bench\.", -1),
+)
+# The figures of an engine of the benchmark that are compared.
+MEASURED = ("start", "build_exavdb", "start_exavdb", "scan", "cpu", "memory_loaded", "memory_exavdb", "memory_scan", "found")
+
+
+def direction(key):
+    return next((d for pattern, d in DIRECTIONS if re.fullmatch(pattern + ".*", key)), 0)
+
+
+def previous_release(version=None):
+    """The figures of a release written in OUT: `version`, or the latest."""
+    found = {p.name[:-5]: p for p in OUT.glob("*.json") if re.fullmatch(r"\d+\.\d+\.\d+\.json", p.name)}
+    if version is None:
+        version = max(found, key=version_key, default=None)
+    if version not in found:
+        sys.exit(f"stats: no {OUT.relative_to(ROOT)}/{version or '<version>'}.json")
+    return json.loads(found[version].read_text())
+
+
+def shown(v):
+    return f"{v:,}" if isinstance(v, int) else f"{v:,.2f}"
+
+
+def report(new, measured, previous, tolerance):
+    """Prints each figure of the new version beside the previous release's,
+    with the change, and marks each one that got worse. Returns the exit
+    status: 1 when there is one. `tolerance` is the percentage by which a
+    measured time or memory may rise without counting as worse; counts and
+    sizes are exact, whatever it is."""
+    old_flat, new_flat = dict(flatten(previous)), dict(flatten(new))
+    if measured:
+        engines = measured["engines"]
+        before = next((e for e in engines if e["name"] == "exav" and e["version"] == previous["version"] and not e.get("candidate")), None)
+        after = next((e for e in engines if e.get("candidate")), None)
+        if before and after:
+            old_flat |= {f"bench.{k}": before[k] for k in MEASURED if k in before}
+            new_flat |= {f"bench.{k}": after[k] for k in MEASURED if k in after}
+    keys = [k for k in new_flat if k in old_flat]
+    label = lambda k: k if len(k) <= 60 else f"{k[:26]}…{k[-33:]}"
+    width = max((len(label(k)) for k in keys), default=10) + 2
+    print(f"\nthe new version {new['version']} against the release {previous['version']}")
+    # Built by another rustc, the sizes and speeds do not compare.
+    toolchain = new.get("toolchain")
+    differs = bool(toolchain) and (toolchain.get("release") is None or toolchain.get("release") != toolchain.get("candidate"))
+    if toolchain:
+        print(f"the release {previous['version']} was built with {toolchain.get('release') or 'an unknown rustc'}")
+        print(f"the new version is built with {toolchain.get('candidate') or 'an unknown rustc'}")
+    print("better is lower for unsafe, crates, dependency lines, sizes, time and memory; higher for formats, tests and found")
+    print(f"{'':<{width}}{previous['version']:>16}{'new':>16}{'change':>10}")
+    worse, incomparable = [], []
+    for k in keys:
+        last, now, way = old_flat[k], new_flat[k], direction(k)
+        delta = now - last
+        slack = tolerance / 100 * abs(last) if k.startswith("bench.") and k != "bench.found" else 0
+        other = differs and k.startswith(("sizes.", "bench.")) and k != "bench.found"
+        bad = not other and way * delta < 0 and abs(delta) > slack
+        change = (f"{delta / last:+.2%}" if last else f"{delta:+,}") if delta else ""
+        mark = "  NOT COMPARABLE" if other and delta else "  WORSE" if bad else ("  better" if way * delta > 0 and not other else "")
+        print(f"{label(k):<{width}}{shown(last):>16}{shown(now):>16}{change:>10}{mark}")
+        if bad:
+            worse.append(f"{k}: {shown(last)} -> {shown(now)} ({change})")
+        elif other and delta:
+            incomparable.append(k)
+    if not any(k.startswith("sizes.") for k in new_flat):
+        print("\nnot measured: sizes (--build)")
+    if not any(k.startswith("bench.") for k in new_flat):
+        print("not measured: time and memory (--bench)")
+    for k in old_flat:
+        if k not in new_flat and not k.startswith(("sizes.", "bench.")):
+            print(f"only in {previous['version']}: {k}")
+    print()
+    if differs:
+        print(f"{len(incomparable)} size and speed figure(s) not comparable with {previous['version']}'s: another rustc built them.")
+        print("Build the new version with the release's toolchain and run again" + (f": {toolchain['install']}" if toolchain.get("install") else "."))
+    if worse:
+        print(f"{len(worse)} figure(s) worse than {previous['version']}, each needs a decision:")
+        for line in worse:
+            print(f"  {line}")
+        return 1
+    if differs:
+        return 1
+    print(f"no figure is worse than {previous['version']}")
+    return 0
 
 
 # The speed benchmark
@@ -740,16 +877,54 @@ def oom_first():
         f.write("1000")
 
 
+class Timing(NamedTuple):
+    """One run: wall, user and system seconds, peak resident bytes and exit
+    code (minus the signal that stopped it)."""
+
+    wall: float
+    user: float
+    sys: float
+    rss: int
+    code: int
+
+    @property
+    def cpu(self):
+        return self.user + self.sys
+
+    def __str__(self):
+        return f"{self.wall:.2f} s (user {self.user:.2f}, sys {self.sys:.2f})"
+
+
 def timed(cmd, out):
-    """Wall seconds, CPU seconds, peak resident bytes and exit code (minus the
-    signal that stopped it) of one run."""
     with open(out, "wb") as f:
         start = time.monotonic()
         p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, preexec_fn=oom_first)
         _, status, ru = os.wait4(p.pid, 0)
         wall = time.monotonic() - start
     p.returncode = os.waitstatus_to_exitcode(status)
-    return wall, ru.ru_utime + ru.ru_stime, ru.ru_maxrss * 1024, p.returncode
+    return Timing(wall, ru.ru_utime, ru.ru_stime, ru.ru_maxrss * 1024, p.returncode)
+
+
+def median(timings, field="wall"):
+    return statistics.median(getattr(t, field) for t in timings)
+
+
+def median_timing(timings):
+    """The medians of some runs, field by field, as a Timing."""
+    return Timing(*(median(timings, f) for f in ("wall", "user", "sys", "rss")), 0)
+
+
+def in_rounds(items, rounds, measure):
+    """`rounds` rounds of `measure(item, round)`, each round measuring every
+    item once, the first one a place further each round: the load of the
+    machine, which drifts, reaches each item alike, which one block per item
+    would not do. Returns the list of each item's results."""
+    out = [[] for _ in items]
+    for n in range(rounds):
+        for k in range(len(items)):
+            i = (n + k) % len(items)
+            out[i].append(measure(items[i], n))
+    return out
 
 
 def host_arch():
@@ -777,7 +952,10 @@ def bench(args, candidate=None):
     files = dataset(work, args.corpus)
     listing, one, eicar = work / "files.txt", work / "one.txt", work / "eicar.com"
     listing.write_text("".join(f"{f}\n" for f, _ in files))
-    eicar.write_text("X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-" + "TEST-FILE!$H+H*")
+    # Two halves the script normaliser does not join, so that exav's scan of
+    # its own tree finds nothing here.
+    half = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-"
+    eicar.write_text(half + "TEST-FILE!$H+H*")
     one.write_text(f"{eicar}\n")
     # One copy of the signatures, so that freshclam cannot change them halfway.
     db = work / "db"
@@ -803,31 +981,59 @@ def bench(args, candidate=None):
     for f, _ in files:
         f.read_bytes()
 
+    # The start, the --build-db and the load of the .exavdb are timed in
+    # rounds, each round once per engine in turn (as the scans below are), so
+    # that the load of the machine reaches every engine alike. A block per
+    # engine would give each the load of its own window.
+    def label_of(engine):
+        return f"{engine[0]}-{engine[1]}"
+
+    def measured(engine, what, n, cmd):
+        t = timed(cmd, runs / f"{label_of(engine)}.{what}")
+        print(f"{label_of(engine)} {what} round {n + 1}: {t}", flush=True)
+        return t
+
+    starts = in_rounds(engines, args.rounds, lambda e, n: measured(e, "start", n, e[2] + [e[3], str(one)]))
+    for e in engines:
+        if " FOUND" not in (runs / f"{label_of(e)}.start").read_text("utf-8", "replace"):
+            sys.exit(f"stats: {label_of(e)} did not find EICAR with the signatures, see {runs / label_of(e)}.start")
+    ours = [e for e in engines if e[0] == "exav"]
+    exavdb = lambda e: work / f"{label_of(e)}.exavdb"
+    builds = in_rounds(ours, args.rounds, lambda e, n: measured(e, "build", n, e[2] + ["--build-db", str(exavdb(e))]))
+    for e, b in zip(ours, builds):
+        if any(t.code for t in b):
+            sys.exit(f"stats: {label_of(e)} --build-db failed, see {runs / label_of(e)}.build")
+    loads = in_rounds(ours, args.rounds, lambda e, n: measured(e, "exavdb", n, [e[2][0], "-d", str(exavdb(e)), e[3], str(one)]))
+    for e in ours:
+        exavdb(e).unlink()
+    # Every run of the three blocks, for a look at the spread.
+    by = {what: {label_of(e): ts for e, ts in zip(group, found)} for what, group, found in
+          (("start", engines, starts), ("build", ours, builds), ("exavdb", ours, loads))}
+    with (runs / "timings.tsv").open("w") as f:
+        f.write("engine\tblock\tround\twall\tuser\tsys\tmax_rss\n")
+        for what, per_engine in by.items():
+            for label, ts in per_engine.items():
+                for n, t in enumerate(ts):
+                    f.write(f"{label}\t{what}\t{n + 1}\t{t.wall:.3f}\t{t.user:.3f}\t{t.sys:.3f}\t{t.rss}\n")
+    print(f"\nmedian of {args.rounds} rounds, wall with user and system CPU time:")
     results = []
-    for name, version, cmd, flag in engines:
-        label = f"{name}-{version}"
-        start = [timed(cmd + [flag, str(one)], runs / f"{label}.start") for _ in range(3)]
-        if " FOUND" not in (runs / f"{label}.start").read_text("utf-8", "replace"):
-            sys.exit(f"stats: {label} did not find EICAR with the signatures, see {runs / label}.start")
-        r = {"name": name, "version": version.removesuffix("-new"), "start": statistics.median(s[0] for s in start)}
+    for e in engines:
+        label, name, version = label_of(e), e[0], e[1]
+        st = by["start"][label]
+        r = {"name": name, "version": version.removesuffix("-new"), "start": median(st)}
         if version.endswith("-new"):
             r["candidate"] = True
-        r["start_cpu"] = statistics.median(s[1] for s in start)
+        r["start_cpu"] = median(st, "cpu")
         # What it holds once the signatures are loaded, one small file scanned.
-        r["memory_loaded"] = statistics.median(s[2] for s in start)
+        r["memory_loaded"] = median(st, "rss")
+        parts = [f"start {median_timing(st)}"]
         if name == "exav":
-            exavdb = work / "db.exavdb"
-            builds = [timed(cmd + ["--build-db", str(exavdb)], runs / f"{label}.build") for _ in range(3)]
-            if any(b[3] for b in builds):
-                sys.exit(f"stats: {label} --build-db failed, see {runs / label}.build")
-            r["build_exavdb"] = statistics.median(b[0] for b in builds)
-            loads = [timed([cmd[0], "-d", str(exavdb), flag, str(one)], runs / f"{label}.exavdb") for _ in range(3)]
-            r["start_exavdb"] = statistics.median(s[0] for s in loads)
-            r["memory_exavdb"] = statistics.median(s[2] for s in loads)
-            exavdb.unlink()
+            r["build_exavdb"] = median(by["build"][label])
+            r["start_exavdb"] = median(by["exavdb"][label])
+            r["memory_exavdb"] = median(by["exavdb"][label], "rss")
+            parts += [f"build {median_timing(by['build'][label])}", f"from the .exavdb {median_timing(by['exavdb'][label])}"]
         results.append(r)
-        built = f", build {r['build_exavdb']:.1f} s, from it {r['start_exavdb']:.1f} s" if name == "exav" else ""
-        print(f"{label}: start {r['start']:.1f} s{built}", flush=True)
+        print(f"{label}: " + ", ".join(parts), flush=True)
     sizes = {str(f): f.stat().st_size for f, _ in files}
     samples = [[] for _ in engines]
     for n in range(args.runs):
@@ -837,8 +1043,8 @@ def bench(args, candidate=None):
                 continue
             out = runs / f"{name}-{version}.{n}.out"
             s.append(timed(cmd + [flag, str(listing)], out))
-            print(f"{name} {version} run {n + 1}: {s[-1][0]:.1f} s", flush=True)
-            if s[-1][3] < 0:
+            print(f"{name} {version} run {n + 1}: {s[-1]}", flush=True)
+            if s[-1].code < 0:
                 # A release that does not get to the end of the files gets an
                 # estimate instead: its time on the files it went through,
                 # scaled to the bytes of all of them.
@@ -846,19 +1052,19 @@ def bench(args, candidate=None):
                 done = [line.split(": ", 1)[0] for line in lines if line.startswith(f"{work}/data/")]
                 read = sum(sizes[p] for p in done if p in sizes)
                 share = sum(sizes.values()) / max(read, 1)
-                r["failed"] = {"signal": signal.Signals(-s[-1][3]).name, "files": len(done), "bytes": read}
-                r["estimate"] = {"scan": (s[-1][0] - r["start"]) * share, "cpu": (s[-1][1] - r["start_cpu"]) * share}
+                r["failed"] = {"signal": signal.Signals(-s[-1].code).name, "files": len(done), "bytes": read}
+                r["estimate"] = {"scan": (s[-1].wall - r["start"]) * share, "cpu": (s[-1].cpu - r["start_cpu"]) * share}
                 print(f"{name} {version} stopped by {r['failed']['signal']} after {len(done)} files", flush=True)
     for (name, version, _, _), r, s in zip(engines, results, samples):
         start_cpu = r.pop("start_cpu")
         if "failed" not in r:
             out = (runs / f"{name}-{version}.0.out").read_text("utf-8", "replace")
-            r["scan"] = statistics.median(x[0] for x in s) - r["start"]
-            r["cpu"] = statistics.median(x[1] for x in s) - start_cpu
+            r["scan"] = median(s) - r["start"]
+            r["cpu"] = statistics.median(x.cpu for x in s) - start_cpu
             # The peak of the whole run: the signatures loaded, then every file.
-            r["memory_scan"] = statistics.median(x[2] for x in s)
+            r["memory_scan"] = median(s, "rss")
             r["found"] = sum(1 for line in out.splitlines() if line.endswith(" FOUND"))
-            r["exit"] = sorted({x[3] for x in s})
+            r["exit"] = sorted({x.code for x in s})
         for k in ("start", "build_exavdb", "start_exavdb", "scan", "cpu"):
             if k in r:
                 r[k] = round(r[k], 2)
@@ -887,12 +1093,33 @@ def main():
     measuring.add_argument("--corpus", default=str(ROOT / "corpus" / "samples"))
     measuring.add_argument("--db", default="/var/lib/clamav")
     measuring.add_argument("--clamscan", default="clamscan")
-    measuring.add_argument("--runs", type=int, default=3)
-    measuring.add_argument("--versions", nargs="*", help="default: every release")
+    measuring.add_argument("--runs", type=int, default=3, help="the scans of the dataset, per engine (default: %(default)s)")
+    measuring.add_argument(
+        "--rounds", type=int, default=5, help="the rounds of the start, --build-db and .exavdb load timings (default: %(default)s)"
+    )
     measuring.add_argument("--work", default=str(WORK), help="a directory on a local disk (default: %(default)s)")
-    sub.add_parser("bench", parents=[measuring], help="write bench.json")
-    sub.add_parser("candidate", parents=[measuring], help=f"the new version against the releases, into {CANDIDATE.relative_to(ROOT)}")
-    sub.add_parser("compare", help="print again what `candidate` printed")
+    gating = argparse.ArgumentParser(add_help=False)
+    gating.add_argument("--against", metavar="VERSION", help="the release to compare with (default: the latest in www/src/data/stats)")
+    gating.add_argument(
+        "--tolerance", type=float, default=2, metavar="PCT",
+        help="a measured time or memory may rise by this many percent without counting as worse; "
+        "sizes and counts are exact (default: %(default)s)",
+    )
+    b = sub.add_parser("bench", parents=[measuring], help="write bench.json")
+    b.add_argument("--versions", nargs="*", help="default: every release")
+    c = sub.add_parser(
+        "candidate", parents=[measuring, gating], help=f"the new version against the releases, into {CANDIDATE.relative_to(ROOT)}"
+    )
+    c.add_argument("--versions", nargs="*", help="default: every release")
+    sub.add_parser("compare", parents=[gating], help="print again what `candidate` printed")
+    t = sub.add_parser(
+        "tree",
+        parents=[measuring, gating],
+        help=f"the working tree against the previous release, into {CANDIDATE.relative_to(ROOT)}",
+    )
+    t.add_argument("--build", action="store_true", help="also build and size what the release publishes")
+    t.add_argument("--bench", action="store_true", help="also time its exav against the previous release's and clamscan")
+    t.add_argument("--versions", nargs="*", help="the releases --bench measures beside it (default: the previous one)")
     d = sub.add_parser("dataset", help="write scripts/stats-dataset.txt")
     d.add_argument("--corpus", default=str(ROOT / "corpus" / "samples"))
     d.add_argument("--max-size", type=int, default=1 << 20)
@@ -902,7 +1129,9 @@ def main():
     if args.cmd == "candidate":
         return candidate(args)
     if args.cmd == "compare":
-        return compare()
+        return compare(args)
+    if args.cmd == "tree":
+        return tree(args)
     data, name = (release(args.version), f"{args.version}.json") if args.cmd == "release" else (bench(args), "bench.json")
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / name).write_text(json.dumps(data, indent=2) + "\n")
@@ -910,4 +1139,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

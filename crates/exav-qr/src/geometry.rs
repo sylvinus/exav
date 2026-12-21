@@ -53,16 +53,11 @@ impl Perspective {
         let x = (self.0[0] * u + self.0[1] * v + self.0[2]) / den;
         let y = (self.0[3] * u + self.0[4] * v + self.0[5]) / den;
 
-        let x = x.round();
-        let y = y.round();
-
-        assert!(x <= i32::MAX as f64);
-        assert!(x >= i32::MIN as f64);
-        assert!(y <= i32::MAX as f64);
-        assert!(y >= i32::MIN as f64);
+        // Past the range of a coordinate (a vanishing denominator sends a
+        // point far off), the cast stops at the end of it, and a NaN is 0.
         Point {
-            x: x as i32,
-            y: y as i32,
+            x: x.round() as i32,
+            y: y.round() as i32,
         }
     }
 
@@ -87,16 +82,35 @@ impl Perspective {
     }
 }
 
+/// A coordinate as the nearest `i32`.
+pub fn clamp_coordinate(v: i128) -> i32 {
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
+}
+
+/// Where the lines through `p0, p1` and `q0, q1` meet, in `i128` so that no
+/// coordinate overflows, and stopped at the end of the range of one.
 pub fn line_intersect(p0: &Point, p1: &Point, q0: &Point, q1: &Point) -> Option<Point> {
+    let (p0x, p0y, p1x, p1y) = (
+        i128::from(p0.x),
+        i128::from(p0.y),
+        i128::from(p1.x),
+        i128::from(p1.y),
+    );
+    let (q0x, q0y, q1x, q1y) = (
+        i128::from(q0.x),
+        i128::from(q0.y),
+        i128::from(q1.x),
+        i128::from(q1.y),
+    );
     /* (a, b) is perpendicular to line p */
-    let a = -(p1.y - p0.y);
-    let b = p1.x - p0.x;
+    let a = -(p1y - p0y);
+    let b = p1x - p0x;
     /* (c, d) is perpendicular to line q */
-    let c = -(q1.y - q0.y);
-    let d = q1.x - q0.x;
+    let c = -(q1y - q0y);
+    let d = q1x - q0x;
     /* e and f are dot products of the respective vectors with p and q */
-    let e = a * p1.x + b * p1.y;
-    let f = c * q1.x + d * q1.y;
+    let e = a * p1x + b * p1y;
+    let f = c * q1x + d * q1y;
     /* Now we need to solve:
      *     [a b] [rx]   [e]
      *     [c d] [ry] = [f]
@@ -110,31 +124,34 @@ pub fn line_intersect(p0: &Point, p1: &Point, q0: &Point, q1: &Point) -> Option<
         None
     } else {
         Some(Point {
-            x: (d * e - b * f) / det,
-            y: (-c * e + a * f) / det,
+            x: clamp_coordinate((d * e - b * f) / det),
+            y: clamp_coordinate((-c * e + a * f) / det),
         })
     }
 }
 
+/// The points of the line between two points, one to a step of its longer
+/// side. Counted in `i64`, so that two points at the ends of the range of a
+/// coordinate have a difference of their own.
 #[derive(Debug, Clone)]
 pub struct BresenhamScan {
-    x: i32,
-    y: i32,
-    dom_step: i32,
-    non_step: i32,
-    i: i32,
-    d: i32,
-    n: i32,
-    a: i32,
+    x: i64,
+    y: i64,
+    dom_step: i64,
+    non_step: i64,
+    i: i64,
+    d: i64,
+    n: i64,
+    a: i64,
     x_dom: bool,
 }
 
 impl BresenhamScan {
     pub fn new(from: &Point, to: &Point) -> Self {
-        let n = to.x - from.x;
-        let d = to.y - from.y;
-        let x = from.x;
-        let y = from.y;
+        let n = i64::from(to.x) - i64::from(from.x);
+        let d = i64::from(to.y) - i64::from(from.y);
+        let x = i64::from(from.x);
+        let y = i64::from(from.y);
 
         let (x_dom, n, d) = if n.abs() > d.abs() {
             (true, d, n)
@@ -168,9 +185,10 @@ impl Iterator for BresenhamScan {
             return None;
         }
 
+        // The line stays between its ends, which are coordinates.
         let ret = Point {
-            x: self.x,
-            y: self.y,
+            x: self.x as i32,
+            y: self.y as i32,
         };
 
         self.a += self.n;
@@ -321,5 +339,33 @@ mod tests {
             line_intersect(&p1, &p0, &q1, &q0),
             Some(Point { x: 0, y: 2 })
         );
+    }
+
+    #[test]
+    fn a_point_that_maps_off_the_plane_is_at_the_end_of_the_range() {
+        // A vanishing denominator at (1, 0): infinity, and 0 / 0.
+        let far = Perspective([1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0]);
+        assert_eq!(
+            far.map(1.0, 0.0),
+            Point {
+                x: i32::MAX,
+                y: i32::MIN
+            }
+        );
+        let nothing = Perspective([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
+        assert_eq!(nothing.map(1.0, 0.0), Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn lines_and_scans_between_points_at_the_ends_of_the_range() {
+        let (min, max) = (i32::MIN, i32::MAX);
+        let p0 = Point { x: min, y: 0 };
+        let p1 = Point { x: max, y: 1 };
+        let q0 = Point { x: 0, y: min };
+        let q1 = Point { x: 1, y: max };
+        assert!(line_intersect(&p0, &p1, &q0, &q1).is_some());
+        let mut scan = BresenhamScan::new(&Point { x: min, y: 0 }, &Point { x: max, y: 0 });
+        assert_eq!(scan.next(), Some(Point { x: min, y: 0 }));
+        assert_eq!(scan.next(), Some(Point { x: min + 1, y: 0 }));
     }
 }

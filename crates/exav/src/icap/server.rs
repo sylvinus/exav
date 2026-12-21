@@ -1,11 +1,11 @@
 //! The listener and the per-connection request loop.
 //!
-//! Concurrency follows the clamd daemon's thread model: one thread per
-//! connection, with a hard cap on how many may be live at once. The prefork
-//! worker pool the daemon can also run is not reused here: it is built on
-//! `fork`, signals and `setrlimit`, none of which this module is allowed to
-//! reach for, and its purpose (killing a job that will not stop) is answered on
-//! this path by the in-engine budgets.
+//! One thread per connection, with a hard cap on how many may be live at once:
+//! a connection past it is answered `503`. The thread receives the request,
+//! spills the body past `--spill-threshold-bytes`, and answers; the scan is
+//! done through [`Scans`], by a worker of the pool, which is built on `fork`,
+//! signals and `setrlimit`, none of which this module is allowed to reach for,
+//! or in this process under `--workers threads`.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -13,13 +13,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use exav_core::{ScanOptions, Scanner, scan_seekable_located};
+use exav_core::{ScanOptions, Scanner};
 
 use super::chunked::{Body, BodyEnd, BodyError, BodyOutcome, read_chunked_body};
 use super::config::IcapConfig;
 use super::response::{self, Decision};
+use super::scans::Scans;
 use super::wire::{Entity, IcapMethod, RequestHead, read_head};
-use crate::daemon::{Clocked, Held, ReadClock, Replies, is_session_over};
+use crate::daemon::{Clocked, Held, ReadClock, Replies, Rest, is_session_over};
 
 /// A connection's reads: buffered, under the clock of the request in progress.
 type ConnReader<'a> = BufReader<Clocked<'a, TcpStream>>;
@@ -101,6 +102,7 @@ impl Server {
     pub(super) fn run(
         &self,
         db: Arc<dyn Signatures>,
+        scans: Arc<dyn Scans>,
         opts: Arc<ScanOptions>,
         wait: &dyn Fn(&TcpListener) -> bool,
     ) -> std::io::Result<()> {
@@ -138,24 +140,23 @@ impl Server {
             let _ = stream.set_nonblocking(false);
             if live.fetch_add(1, Ordering::Relaxed) >= self.cfg.max_connections {
                 live.fetch_sub(1, Ordering::Relaxed);
-                // Nothing is written back: at capacity, the cheapest safe act
-                // is to drop the connection rather than spend a thread telling
-                // the client about it.
+                refuse_connection(&stream, &response::istag(&db.scanner()));
                 continue;
             }
             let _ = stream.set_read_timeout(Some(self.cfg.idle_timeout));
             let _ = stream.set_write_timeout(Some(self.cfg.idle_timeout));
             let _ = stream.set_nodelay(true);
-            let (cfg, db, opts, live, idle) = (
+            let (cfg, db, scans, opts, live, idle) = (
                 Arc::clone(&self.cfg),
                 Arc::clone(&db),
+                Arc::clone(&scans),
                 Arc::clone(&opts),
                 Arc::clone(&live),
                 Arc::clone(&idle),
             );
             std::thread::spawn(move || {
                 let _guard = LiveGuard(live);
-                serve_connection(stream, &cfg, db.as_ref(), &opts, &idle);
+                serve_connection(stream, &cfg, db.as_ref(), scans.as_ref(), &opts, &idle);
             });
         }
         idle.close_all();
@@ -215,6 +216,53 @@ impl Drop for LiveGuard {
     }
 }
 
+/// The most the one reply to a refused connection may wait to be written.
+const REFUSAL_WRITE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Answer a connection past `?max-connections=` with a `503` that says the
+/// connection is closing (RFC 3507), and close it.
+///
+/// Done on the thread that accepts, which must not wait on a client, so nothing
+/// here waits: the reply is one short write to a socket with an empty send
+/// buffer, under a short write timeout, and no thread is spent on the
+/// connection. What the client has already sent is read first, without
+/// waiting and up to a bound, because closing a socket that still has unread
+/// bytes resets the connection, and a reset can discard a reply the client has
+/// not read yet.
+fn refuse_connection(stream: &TcpStream, istag: &str) {
+    use std::io::Read as _;
+    crate::metrics::refuse();
+    log_refused_connection();
+    let _ = stream.set_nonblocking(true);
+    let mut sink = [0u8; 8192];
+    let mut taken = 0;
+    let mut from = stream;
+    while taken < 64 * 1024 {
+        match from.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => taken += n,
+        }
+    }
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(REFUSAL_WRITE));
+    let mut to = stream;
+    let _ = response::error(503, "Service Unavailable")
+        .closing()
+        .write_to(&mut to, istag);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+/// Say that connections are being refused, at most once a second: a flood of
+/// them is what makes this happen, and a line each would be the log.
+fn log_refused_connection() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+        *last = Some(std::time::Instant::now());
+        eprintln!("exav: icap: refusing connections with a 503: ?max-connections= are open");
+    }
+}
+
 /// Whether the connection continues after a request.
 enum Next {
     KeepAlive,
@@ -225,6 +273,7 @@ fn serve_connection(
     stream: TcpStream,
     cfg: &IcapConfig,
     db: &dyn Signatures,
+    scans: &dyn Scans,
     opts: &ScanOptions,
     idle: &Idle,
 ) {
@@ -259,7 +308,7 @@ fn serve_connection(
         let next = idle
             .next_request(id, &mut reader)
             .and_then(|more| match more {
-                true => handle_request(&mut reader, &mut writer, cfg, db, opts, &clock),
+                true => handle_request(&mut reader, &mut writer, cfg, db, scans, opts, &clock),
                 false => Ok(Next::Close),
             });
         match next {
@@ -328,6 +377,7 @@ fn handle_request<R: BufRead, W: Write>(
     writer: &mut W,
     cfg: &IcapConfig,
     db: &dyn Signatures,
+    scans: &dyn Scans,
     opts: &ScanOptions,
     clock: &ReadClock,
 ) -> std::io::Result<Next> {
@@ -366,9 +416,9 @@ fn handle_request<R: BufRead, W: Write>(
     // rejected body and an early answer to a preview report back.
     let answer = match req.method {
         IcapMethod::Options => Some(response::options(cfg)),
-        IcapMethod::ReqMod | IcapMethod::RespMod => {
-            modify(reader, writer, cfg, &req, &scanner, opts, &istag, clock)?
-        }
+        IcapMethod::ReqMod | IcapMethod::RespMod => modify(
+            reader, writer, cfg, &req, &scanner, scans, opts, &istag, clock,
+        )?,
         IcapMethod::Other(ref m) => {
             eprintln!("exav: icap: unsupported method {m}");
             Some(response::error(405, "Method Not Allowed").closing())
@@ -404,6 +454,7 @@ fn modify<R: BufRead, W: Write>(
     cfg: &IcapConfig,
     req: &RequestHead,
     scanner: &Scanner,
+    scans: &dyn Scans,
     opts: &ScanOptions,
     istag: &str,
     clock: &ReadClock,
@@ -435,6 +486,7 @@ fn modify<R: BufRead, W: Write>(
     std::io::Read::read_exact(reader, &mut headers)?;
 
     let (body_entity, _) = enc.terminal();
+    let name = object_name(opts, &headers, enc.span(Entity::ReqHdr));
     let mut body: Option<Held> = None;
     let mut over_limit = false;
     let mut abandoned = false;
@@ -475,15 +527,14 @@ fn modify<R: BufRead, W: Write>(
             // Scanned from the RAM head, which for any preview a client actually
             // sends is the whole of it. The scan is the server's time, not the
             // client's, so the request's read time does not run during it.
-            let early = clock.excluding(|| {
-                scan_bytes(
-                    scanner,
-                    opts,
-                    buf.head(),
-                    &headers,
-                    enc.span(Entity::ReqHdr),
-                )
+            let head = buf.head();
+            let early = clock.excluding(|| match head.is_empty() {
+                true => Ok(Decision::Clean),
+                false => scans.head(scanner, opts, head, name.as_deref()),
             });
+            let Ok(early) = early else {
+                return Ok(Some(no_worker(cfg, req, false)));
+            };
             if matches!(early, Decision::Infected(_)) {
                 log_block(req, &early);
                 return Ok(Some(response::block(&early, cfg.infection_header)));
@@ -514,14 +565,20 @@ fn modify<R: BufRead, W: Write>(
     // The scan every other entry point runs: the part of an object over
     // `--max-input-bytes`, or past what the spill budgets could hold, is
     // scanned, and the limit is reported only with no detection in it.
-    let decision = scan(
-        scanner,
-        opts,
-        body.as_ref(),
-        total,
-        &headers,
-        enc.span(Entity::ReqHdr),
-    );
+    let scanned = match body.as_ref() {
+        Some(held) if total > 0 => scans.object(
+            scanner,
+            opts,
+            held,
+            total,
+            if abandoned { Rest::Unread } else { Rest::Read },
+            name.as_deref(),
+        ),
+        _ => Ok(Decision::Clean),
+    };
+    let Ok(decision) = scanned else {
+        return Ok(Some(no_worker(cfg, req, abandoned)));
+    };
 
     // A deployment can choose to take delivery of an object exav could not
     // fully examine. Whether that choice can be honoured for *this* object is a
@@ -605,124 +662,34 @@ fn read_body<R: BufRead>(
     read_chunked_body(reader, opts.max_scan_size, cfg.max_drain_bytes, out)
 }
 
-/// The options an encapsulated object is scanned under, when the request names
-/// it something.
-///
-/// Naming the object after the URL it came from is what lets filename-sensitive
-/// rules (YARA's `filename` / `extension` externals) see what a scan of the
-/// downloaded file would have seen. `None` means the caller's options serve.
-fn named_opts(
+/// What an encapsulated object is called when it is scanned: the request
+/// target, unless the operator named every object (`opts.filename`).
+fn object_name(
     opts: &ScanOptions,
     headers: &[u8],
     req_hdr: Option<(usize, usize)>,
-) -> Option<ScanOptions> {
-    match req_hdr.and_then(|(s, e)| request_target(&headers[s..e])) {
-        Some(name) if opts.filename.is_none() => {
-            let mut o = opts.clone();
-            o.filename = Some(name);
-            Some(o)
-        }
-        _ => None,
+) -> Option<String> {
+    match opts.filename {
+        None => req_hdr.and_then(|(s, e)| request_target(&headers[s..e])),
+        Some(_) => None,
     }
 }
 
-/// Turn a scan result into a decision.
-///
-/// A malicious object that panics a decoder must fail this one request, not the
-/// connection and not the process: the same containment the CLI and the daemon
-/// put around every file.
-fn decide(
-    scanned: std::thread::Result<std::io::Result<(exav_core::ScanReport, Option<String>)>>,
-) -> Decision {
-    let decision = match scanned {
-        Ok(Ok((report, _loc))) => Decision::from_report(&report),
-        // Not a partial: nothing was examined, and `--partial-as ok` must not
-        // deliver it.
-        Ok(Err(e)) => Decision::Error(format!("scan failed: {e}")),
-        Err(_) => Decision::Error("scan failed (internal error)".to_string()),
-    };
-    apply_found_policy(decision)
-}
-
-/// Turn a partial decision into a detection where `--partial-as` says `found`.
-///
-/// `found` is settled here; `ok` is not, because whether this listener can
-/// honour a pass depends on whether it still holds the object's bytes, a
-/// question only the request loop can answer. `partial` and `error` change
-/// nothing: ICAP has no exit code, which is all those two differ in.
-///
-/// Applied to every partial, not only the ones the engine produced, so a
-/// deployment's answer to "what becomes of an object I could not examine" does
-/// not depend on which layer noticed.
-fn apply_found_policy(decision: Decision) -> Decision {
-    match &decision {
-        Decision::Partial(tag, _)
-            if crate::policy::current().for_tag(tag) == crate::policy::PartialStatus::Found =>
-        {
-            Decision::Infected(crate::policy::heuristic_name(tag))
-        }
-        _ => decision,
-    }
-}
-
-/// Scan one encapsulated body.
-///
-/// Handed to the daemon's own payload scanner, so an object arriving here is
-/// examined exactly as the same object arriving over `INSTREAM` would be:
-/// through the seekable path, which is what gives archives their
-/// container-aware treatment (a ZIP's directory lives at its end), from RAM or
-/// from the spill file, under the same [`ScanOptions`] every other exav
-/// front-end uses.
-fn scan(
-    scanner: &Scanner,
-    opts: &ScanOptions,
-    body: Option<&Held>,
-    size: u64,
-    headers: &[u8],
-    req_hdr: Option<(usize, usize)>,
-) -> Decision {
-    let Some(held) = body else {
-        return Decision::Clean;
-    };
-    if size == 0 {
-        return Decision::Clean;
-    }
-    let owned = named_opts(opts, headers, req_hdr);
-    let named = owned.as_ref().unwrap_or(opts);
-
-    // Timed so a listener can answer "where did the CPU go" about itself. The
-    // object is named after the request target where there is one, because a
-    // slow-scan line nobody can trace back to an object says only that
-    // something was slow.
-    let timer = crate::metrics::ScanTimer::start();
-    let decision = decide(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || crate::daemon::scan_held(scanner, named, held, size),
-    )));
-    timer.finish(
-        named.filename.as_deref().unwrap_or("<icap object>"),
-        held.payload.len(),
-        decision.category(),
+/// The answer to a request whose scan no worker took within `?queue-secs=`: a
+/// `503`, counted and logged. Not an answer a proxy takes for clean, whatever
+/// its bypass setting, and the connection is good for the next request unless
+/// the body was left unread.
+fn no_worker(cfg: &IcapConfig, req: &RequestHead, abandoned: bool) -> response::Response {
+    crate::metrics::refuse();
+    eprintln!(
+        "exav: icap: {} {} refused with a 503: no scan worker was free within ?queue-secs={}",
+        method_name(req),
+        req.service,
+        cfg.queue
+            .map_or_else(|| "off".to_string(), |q| q.as_secs().to_string()),
     );
-    decision
-}
-
-/// Scan bytes already in hand: the preview head, which is small by
-/// construction and never worth a round trip through a file.
-fn scan_bytes(
-    scanner: &Scanner,
-    opts: &ScanOptions,
-    body: &[u8],
-    headers: &[u8],
-    req_hdr: Option<(usize, usize)>,
-) -> Decision {
-    if body.is_empty() {
-        return Decision::Clean;
-    }
-    let owned = named_opts(opts, headers, req_hdr);
-    let opts = owned.as_ref().unwrap_or(opts);
-    decide(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || scan_seekable_located(scanner, std::io::Cursor::new(body), body.len() as u64, opts),
-    )))
+    let r = response::error(503, "Service Unavailable");
+    if abandoned { r.closing() } else { r }
 }
 
 /// The request target from an encapsulated HTTP request line, for naming the
@@ -800,7 +767,15 @@ pub(crate) fn fuzz_exchange(input: &[u8], db: Arc<Scanner>, opts: &ScanOptions) 
             Ok(false) => {}
             _ => break,
         }
-        match handle_request(&mut reader, &mut out, &cfg, &db, opts, &clock) {
+        match handle_request(
+            &mut reader,
+            &mut out,
+            &cfg,
+            &db,
+            &super::scans::InProcess,
+            opts,
+            &clock,
+        ) {
             Ok(Next::KeepAlive) => {}
             _ => break,
         }
@@ -811,17 +786,6 @@ pub(crate) fn fuzz_exchange(input: &[u8], db: Arc<Scanner>, opts: &ScanOptions) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A scan that failed is an error, not a partial: `--partial-as ok` passes
-    /// a partial, and must never pass an object nothing examined.
-    #[test]
-    fn a_failed_scan_is_an_error_that_blocks() {
-        let failed = decide(Ok(Err(std::io::Error::other("read failed"))));
-        assert!(matches!(failed, Decision::Error(_)), "{}", failed.summary());
-        assert!(failed.blocks());
-        let panicked = decide(Err(Box::new("boom")));
-        assert!(matches!(panicked, Decision::Error(_)));
-    }
 
     #[test]
     fn extracts_the_request_target() {
@@ -875,6 +839,11 @@ mod tests {
 
     /// [`connect`], under `cfg`.
     fn connect_with(cfg: IcapConfig) -> TcpStream {
+        connect_under(cfg, ScanOptions::default())
+    }
+
+    /// [`connect_with`], scanning under `opts`.
+    fn connect_under(cfg: IcapConfig, opts: ScanOptions) -> TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
@@ -885,7 +854,14 @@ mod tests {
         server.set_write_timeout(Some(cfg.idle_timeout)).unwrap();
         std::thread::spawn(move || {
             let db = crate::daemon::SharedDb::new(Arc::new(Scanner::builtin()));
-            serve_connection(server, &cfg, &db, &ScanOptions::default(), &Idle::default());
+            serve_connection(
+                server,
+                &cfg,
+                &db,
+                &super::super::scans::InProcess,
+                &opts,
+                &Idle::default(),
+            );
         });
         client
     }
@@ -1022,8 +998,35 @@ mod tests {
         client.write_all(head.as_bytes()).unwrap();
         client.write_all(&body).unwrap();
         client.write_all(b"\r\n0\r\n\r\n").unwrap();
-        // Not reading: the answer fills the socket and the budget runs out.
-        std::thread::sleep(Duration::from_secs(3));
+        // The budget counts the time the writes of the answer are blocked, so
+        // it starts running once the answer has begun and the sockets are full,
+        // not at the request: the scan before it takes as long as the machine
+        // makes it. Wait for the first byte without reading it.
+        client
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let mut first = [0u8; 1];
+        match client.peek(&mut first) {
+            Ok(1) => {}
+            other => panic!("the answer did not start: {other:?}"),
+        }
+        client
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        assert!(
+            crate::spill::in_use() > before,
+            "the answer does not carry the held body"
+        );
+        // Still not reading: the body is returned once the server has given up
+        // on the answer.
+        let cut = std::time::Instant::now();
+        while crate::spill::in_use() > before {
+            assert!(
+                cut.elapsed() < Duration::from_secs(30),
+                "the answer was not cut by the reply budget"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let mut got = 0;
         let mut buf = vec![0u8; 1 << 20];
         while let Ok(n) = client.read(&mut buf) {
@@ -1034,10 +1037,34 @@ mod tests {
         }
         assert!(got > 0, "no answer started");
         assert!(got < body.len(), "the whole answer was delivered: {got}");
-        let start = std::time::Instant::now();
-        while crate::spill::in_use() > before && start.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    }
+
+    /// A body the discard gave up on was counted as far as it went, so the
+    /// reason gives its size as a floor.
+    #[test]
+    fn a_body_the_drain_gave_up_on_has_its_size_given_as_a_floor() {
+        let cfg = IcapConfig {
+            max_drain_bytes: 1024,
+            ..IcapConfig::default()
+        };
+        let mut opts = ScanOptions::default();
+        opts.max_scan_size = Some(1024);
+        let mut client = connect_under(cfg, opts);
+        let http = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n";
+        // A chunk of 64 KiB, of which the 1 KiB that is kept is sent: the rest
+        // is past the drain and is never read.
+        let head = format!(
+            "RESPMOD icap://h/avscan ICAP/1.0\r\nHost: h\r\nAllow: 204\r\n\
+             Encapsulated: res-hdr=0, res-body={}\r\n\r\n{http}10000\r\n",
+            http.len()
+        );
+        client.write_all(head.as_bytes()).unwrap();
+        client.write_all(&[b'a'; 1024]).unwrap();
+        let said = answer(&mut client);
+        assert!(
+            said.contains("X-Exav-Reason: file size at least 65536 exceeds max-input-bytes 1024"),
+            "{said}"
+        );
     }
 
     /// With no limit a slow head is read to its end.

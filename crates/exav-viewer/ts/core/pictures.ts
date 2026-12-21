@@ -14,15 +14,14 @@ export const MAX_PICTURE_PIXELS = 64 * 1024 * 1024;
 /** The most tiles one picture is drawn in. */
 export const MAX_TILES = 4096;
 
-export type RasterErrorCode =
-  /** The format cannot draw this (a transparent ground, a region of a kind it has no coordinates for). */
-  | "unsupported"
-  /** Past `MAX_PICTURE_EDGE` or `MAX_PICTURE_PIXELS`, or more than the device can hold. */
-  | "too-large"
-  | "aborted"
-  /** The request is not one: a size, a region, a page that does not exist. */
-  | "invalid"
-  | "failed";
+/**
+ * `unsupported`: the format cannot draw this (a transparent ground, a region
+ * of a kind it has no coordinates for). `too-large`: past `MAX_PICTURE_EDGE`
+ * or `MAX_PICTURE_PIXELS`, or more than the device can hold. `invalid`: the
+ * request is not one (a size, a region, a page that does not exist).
+ */
+export const RASTER_ERROR_CODES = ["unsupported", "too-large", "aborted", "invalid", "failed"] as const;
+export type RasterErrorCode = (typeof RASTER_ERROR_CODES)[number];
 
 export class RasterError extends Error {
   constructor(
@@ -36,7 +35,7 @@ export class RasterError extends Error {
 }
 
 export function isRasterErrorCode(v: unknown): v is RasterErrorCode {
-  return v === "unsupported" || v === "too-large" || v === "aborted" || v === "invalid" || v === "failed";
+  return typeof v === "string" && (RASTER_ERROR_CODES as readonly string[]).includes(v);
 }
 
 /** The `RasterError` for whatever a drawing threw. */
@@ -149,6 +148,11 @@ export function fitRect(rect: RasterRect, aspect: number, fit: RasterFit = "cont
   return { x: rect.x + (rect.width - width) / 2, y: rect.y + (rect.height - height) / 2, width, height };
 }
 
+/** The field of view (degrees) that is `scale` times as wide as `fov`: widths go with the tangent of the half angle, not the angle. */
+export function scaleFov(fov: number, scale: number): number {
+  return (2 * Math.atan(Math.tan((fov * Math.PI) / 360) * scale) * 180) / Math.PI;
+}
+
 /**
  * A camera, changed to a picture of `aspect`. The vertical field of view (or
  * extent) is kept, and the horizontal one follows, unless that would cut what
@@ -164,10 +168,7 @@ export function fitCamera(camera: CameraRegion, aspect: number, fit: RasterFit =
   if (!keepWidth) return { ...camera, aspect };
   const scale = have / aspect;
   if (camera.projection.type === "orthographic") return { ...camera, aspect, projection: { type: "orthographic", height: camera.projection.height * scale } };
-  // Widths are tangents of the half angle, not angles.
-  const half = Math.tan((camera.projection.fov * Math.PI) / 360) * scale;
-  const fov = (2 * Math.atan(half) * 180) / Math.PI;
-  return { ...camera, aspect, projection: { type: "perspective", fov } };
+  return { ...camera, aspect, projection: { type: "perspective", fov: scaleFov(camera.projection.fov, scale) } };
 }
 
 /** What a request resolves to for a format whose regions are rectangles. */
@@ -249,7 +250,8 @@ export function isRect(v: unknown): v is RasterRect {
   return coordinate(r.x) && coordinate(r.y) && coordinate(r.width) && coordinate(r.height) && (r.width as number) > 0 && (r.height as number) > 0;
 }
 
-const vector = (v: unknown): v is [number, number, number] => Array.isArray(v) && v.length === 3 && v.every(coordinate);
+/** Three coordinates, none a hole (`every` skips holes). */
+const vector = (v: unknown): v is [number, number, number] => Array.isArray(v) && v.length === 3 && [0, 1, 2].every((i) => i in v && coordinate(v[i]));
 
 export function isCamera(v: unknown): v is CameraRegion {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
@@ -266,14 +268,24 @@ export function isRegion(v: unknown): v is RasterRegion {
   return isRect(v) || isCamera(v);
 }
 
-const copyRegion = (r: RasterRegion): RasterRegion =>
-  "projection" in r
-    ? { position: [...r.position], target: [...r.target], ...(r.up && { up: [...r.up] }), projection: { ...r.projection }, aspect: r.aspect }
-    : { x: r.x, y: r.y, width: r.width, height: r.height };
+/** Only the fields of the kind: an object may hold those of both, and others. */
+const copyCamera = (r: CameraRegion): CameraRegion => ({
+  position: [...r.position],
+  target: [...r.target],
+  ...(r.up && { up: [...r.up] }),
+  projection: r.projection.type === "perspective" ? { type: "perspective", fov: r.projection.fov } : { type: "orthographic", height: r.projection.height },
+  aspect: r.aspect,
+});
+const copyRect = (r: RasterRect): RasterRect => ({ x: r.x, y: r.y, width: r.width, height: r.height });
 
-/** A region taken out of a message: a fresh copy, or undefined if it is none. */
-export function checkRegion(v: unknown): RasterRegion | undefined {
-  return isRegion(v) ? copyRegion(v) : undefined;
+/**
+ * A region taken out of a message: a fresh copy of the kind `space` has (a
+ * camera for "camera", else a rectangle), or undefined if it is none. With no
+ * space, a camera if it is one.
+ */
+export function checkRegion(v: unknown, space?: string): RasterRegion | undefined {
+  if (space === undefined ? isCamera(v) : space === "camera") return isCamera(v) ? copyCamera(v) : undefined;
+  return isRect(v) ? copyRect(v) : undefined;
 }
 
 /**

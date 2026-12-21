@@ -6,8 +6,10 @@ import { expect, test, type Page } from "@playwright/test";
 import { failOnViolations } from "./csp.js";
 import { decodePng, difference, find, type Pixels } from "./pixels.js";
 import { openSample, pick } from "./samples.js";
+import { needsWebGL } from "./webgl.js";
 
 failOnViolations();
+needsWebGL();
 
 type Which = "exavDemo" | "headless";
 type Camera = {
@@ -376,6 +378,9 @@ test.describe("tiles", () => {
   for (const [name, camera] of [
     ["house.stl", region],
     ["house.ifc", { position: [20, -16, 14], target: [6, 4, 1], projection: { type: "perspective" as const, fov: 40 }, aspect: 4 / 3 }],
+    // The points are the same size in a tile as in the picture whole, and one
+    // that straddles a tile's border is in both tiles.
+    ["cloud.ply", { position: [60, 55, 70], target: [20, 4, 20], up: [0, 1, 0], projection: { type: "perspective" as const, fov: 35 }, aspect: 4 / 3 }],
   ] as const) {
     test(`${name}: a picture in tiles of 64 px is the picture in one pass, with no seams`, async ({ page }) => {
       await open(page, name);
@@ -398,7 +403,13 @@ test.describe("tiles", () => {
         worst = Math.max(worst, d);
         if (d > 40) far++;
       }
-      console.log(name, "tiles: mean", difference(single.px, tiled.px), "worst", worst, "far", far);
+      // Something is drawn: pixels far from the corner's.
+      let drawn = 0;
+      for (let i = 0; i < single.px.data.length; i += 4) {
+        if (Math.max(...[0, 1, 2].map((k) => Math.abs(single.px.data[i + k]! - single.px.data[k]!))) > 40) drawn++;
+      }
+      console.log(name, "tiles: mean", difference(single.px, tiled.px), "worst", worst, "far", far, "drawn", drawn);
+      expect(drawn).toBeGreaterThan(500);
       expect(far).toBeLessThanOrEqual(20);
       // Along the tile borders (columns 63/64, 127/128, ... and rows alike) nothing is a line.
       let seam = 0;
@@ -614,7 +625,8 @@ test.describe("through the sandboxed frame", () => {
       framed.info.region.position.forEach((v, i) => expect(v).toBeCloseTo(own.info.region.position[i]!, 5));
       framed.info.region.target.forEach((v, i) => expect(v).toBeCloseTo(own.info.region.target[i]!, 5));
       expect(framed.info.region.aspect).toBeCloseTo(1.5, 9);
-      expect(body(framed.px).count).toBeGreaterThan(500);
+      // The model is drawn, a little smaller than the view since it is framed with a margin.
+      expect(body(framed.px).count).toBeGreaterThan(300);
 
       // "current" resolves in the frame to the viewport it reports.
       const current = await exportPng(page, { width: 300, height: 200, region: "current" }, "headless");

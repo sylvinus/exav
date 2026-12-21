@@ -44,8 +44,6 @@
 use std::io::Read;
 
 pub use source::ByteSource;
-#[cfg(feature = "base64scan")]
-use source::{Bytes, Indexed, Stepper};
 
 pub(crate) mod formats;
 // Every name this pulls in is behind a format feature, so the glob imports
@@ -55,6 +53,9 @@ use formats::*;
 
 /// The bounds-checked little-endian cursor of the record readers.
 pub mod bytes;
+/// The one reader of ELF headers: the image's extent, the anchors of a
+/// signature, broken and stripped tables.
+pub mod elf;
 // What a build uses of it depends on the formats with a password it has.
 #[cfg(any(
     feature = "gzip",
@@ -78,28 +79,64 @@ pub mod bytes;
 mod inflate;
 // Each item is read by a different mix of the `decrypt`, `sevenz`, `dmg` and
 // `rar` features, so any build leaves some of them unused.
+mod head_tail;
 /// HTML as tokens, and the bytes of a page as text: the one HTML reader of
 /// the scanner's text view and the converters. Feature `html`.
 #[cfg(feature = "html")]
 pub mod html;
 #[allow(dead_code)]
 mod kdf;
+/// Counts of the work some readers do, for the tests that bound it. Feature
+/// `test-util`.
+#[cfg(feature = "test-util")]
+pub mod work;
+// Each kind of work is noted by a different format, and not kept at all
+// without `test-util`.
+#[cfg(not(feature = "test-util"))]
+#[allow(dead_code)]
+mod work;
+/// XML on quick-xml: the tokenizer configured one way, the text of its events
+/// read one way, and a bounded tree of elements: the one XML reader of the
+/// scanner's text view and the converters. Feature `xml`.
+#[cfg(feature = "xml")]
+pub mod xml;
+// `pbkdf2` and `ct_eq` are each used by only some of the formats.
+#[cfg(feature = "decrypt")]
+#[allow(dead_code)]
+mod hmac;
 #[cfg(all(test, any(feature = "dmg", feature = "ishieldz")))]
 mod oracle;
-/// The headers of a PE executable and the file offset of an address in
-/// memory, read from a window of the file.
-pub mod pe;
+/// The searches for what a text carries in base64, fed as the text goes by.
+/// Feature `base64scan`.
+#[cfg(feature = "base64scan")]
+pub mod payload_scan;
 mod pe_resource;
 pub mod profile;
 mod raster;
 pub use raster::{Predictor, Raster, RasterCodec, RasterSpace};
+mod scene;
+pub use scene::{Clip, Fill, FillRule, Gap, Picture, SOFT_MASK, Scene};
 pub mod source;
 pub mod span;
 pub mod spill;
 mod stream;
 mod text_kind;
+#[cfg(feature = "zip")]
+mod zip_dir;
 mod zip_end;
-pub use text_kind::{TextKind, field_name_len, is_message, looks_like_html, text_keeps, text_kind};
+#[cfg(any(
+    all(feature = "zip", feature = "decrypt"),
+    all(feature = "zip-write", feature = "test-util")
+))]
+mod zip_keys;
+/// A ZIP writer: Stored and Deflated members, ZIP64 when needed. Feature
+/// `zip-write`.
+#[cfg(feature = "zip-write")]
+pub mod zip_write;
+pub use text_kind::{
+    FlatOffice, TextKind, field_name_len, flat_office, has_markup_assets, is_message,
+    looks_like_html, text_keeps, text_kind,
+};
 /// The text a reader sees in HTML, Office and OpenDocument XML parts, and
 /// PDF. Feature `text`.
 #[cfg(feature = "text")]
@@ -107,8 +144,9 @@ pub mod text;
 pub mod tree;
 pub mod volume;
 /// What BIFF (Excel up to 2003) shares: the built-in function table that
-/// formula tokens name by number. Feature `ole`.
-#[cfg(feature = "ole")]
+/// formula tokens name by number. Feature `ole`; with `offcrypto` alone, only
+/// the records.
+#[cfg(any(feature = "ole", feature = "offcrypto"))]
 pub use formats::biff;
 /// BinHex 4.0 text: the header of the file it holds and the start of its data
 /// fork. Feature `binhex`.
@@ -118,9 +156,9 @@ pub use formats::binhex;
 /// 2003 files and the like, lenient and bounded. Feature `ole`.
 #[cfg(feature = "ole")]
 pub use formats::cfb;
-/// Text in a Windows code page number, as BIFF records and Office fonts name
-/// them. Feature `ole`.
-#[cfg(feature = "ole")]
+/// Text in a code page, by the Windows number BIFF records and Office fonts
+/// name it with. Features `ole`, `dxf` and `dwg`.
+#[cfg(any(feature = "ole", feature = "dxf", feature = "dwg"))]
 pub use formats::charset;
 /// AutoCAD DWG's bit codes, sections and object records, for drawing
 /// readers. Feature `dwg`.
@@ -130,6 +168,13 @@ pub use formats::dwg;
 /// `dxf`.
 #[cfg(feature = "dxf")]
 pub use formats::dxf;
+/// The streams of an encrypted Office package, for the tests of what reads
+/// them. Features `ole`, `decrypt` and `test-util`.
+#[cfg(all(feature = "ole", feature = "decrypt", feature = "test-util"))]
+pub use formats::encrypt_ooxml;
+/// The file information block of a Word 97 to 2003 document. Feature `ole`.
+#[cfg(feature = "ole")]
+pub use formats::fib;
 #[cfg(feature = "pdf")]
 pub use formats::has_obfuscated_name_object;
 /// Excel workbooks saved with a password (RC4, CryptoAPI, XOR), opened with
@@ -143,9 +188,31 @@ pub use formats::office_package::{
     CONTENT_TYPES, Part, has_parts, package_kinds, package_kinds_in, package_kinds_walked,
     package_parts,
 };
+/// OfficeArt records, property tables, shapes and pictures, and the record
+/// header PowerPoint's records share with them. Feature `ole`.
+#[cfg(feature = "ole")]
+pub use formats::officeart;
 /// PowerPoint 2 to 4, whose files have no compound structure. Feature `ole`.
 #[cfg(feature = "ole")]
 pub use formats::old_ppt;
+/// The parts of a ZIP package (Office, OpenDocument, iWork) read by name.
+/// Feature `zip`.
+#[cfg(feature = "zip")]
+pub use formats::package;
+/// Camera RAW files: the family, and the preview pictures they carry, which
+/// are the members of a [`Format::Tiff`] or [`Format::Raw`] file. Feature
+/// `pictures`.
+#[cfg(feature = "pictures")]
+pub use formats::pictures::raw;
+/// The marker segments of a JPEG stream up to its first scan, for a reader
+/// that wants the frame header (exav-imagehash's memory charge). Feature
+/// `pictures`.
+#[cfg(feature = "pictures")]
+pub use formats::pictures::{Segment as JpegSegment, Segments as JpegSegments};
+/// The records of a PowerPoint 97 to 2003 document stream: the objects a
+/// presentation embeds. Feature `ole`.
+#[cfg(feature = "ole")]
+pub use formats::ppt;
 /// RTF's tokenizer, which the scanner's extractor of embedded objects and
 /// exav-render's converter both read with. Feature `rtf`.
 #[cfg(feature = "rtf")]
@@ -243,6 +310,40 @@ pub use formats::{unpack29, unpack50, window_size_from_comp_info};
 #[doc(hidden)]
 pub use formats::lzo::decompress as lzo_decompress;
 
+/// Default of [`Limits::max_page_links`], and of the bound on links in
+/// exav-render's text extraction of office documents.
+pub const DEFAULT_MAX_PAGE_LINKS: u64 = 4096;
+
+/// Default of [`Limits::max_buffer_bytes`] (`--max-object-bytes`).
+pub const DEFAULT_MAX_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A memory bound that follows `--max-object-bytes`: `at_default` when
+/// `max_buffer_bytes` is [`DEFAULT_MAX_BUFFER_BYTES`], in proportion to it
+/// otherwise (rounded down), and `u64::MAX` when the limit is lifted.
+pub fn object_share(max_buffer_bytes: u64, at_default: u64) -> u64 {
+    if max_buffer_bytes == u64::MAX {
+        return u64::MAX;
+    }
+    let share = u128::from(max_buffer_bytes) * u128::from(at_default)
+        / u128::from(DEFAULT_MAX_BUFFER_BYTES);
+    u64::try_from(share).unwrap_or(u64::MAX)
+}
+
+/// [`object_share`] as a length or a count: `usize::MAX` when it does not fit.
+pub fn object_share_len(max_buffer_bytes: u64, at_default: usize) -> usize {
+    usize::try_from(object_share(max_buffer_bytes, at_default as u64)).unwrap_or(usize::MAX)
+}
+
+/// How far the text of a document of `len` bytes is made: four times the
+/// document and a share of the object limit (64 KiB at the default), within
+/// the limit.
+pub fn text_cap(len: usize, limits: &Limits) -> usize {
+    let room = object_share_len(limits.max_buffer_bytes, 64 << 10);
+    len.saturating_mul(4)
+        .saturating_add(room)
+        .min(usize::try_from(limits.max_buffer_bytes).unwrap_or(usize::MAX))
+}
+
 /// Limits governing recursive extraction.
 ///
 /// New fields may appear in any release. Build with `Limits::default()` and
@@ -303,6 +404,14 @@ pub struct Limits {
     /// while the walk is inside them. [`Self::max_extracted_bytes`] is what
     /// bounds the sum. Default 256 MiB. (Also the per-member output cap fed to
     /// [`Budget::reserve`].)
+    ///
+    /// Some memory bounds are shares of it, their values at the default and
+    /// in proportion to it ([`object_share`]), and `u64::MAX` lifts them: the
+    /// backtracking stack of a PCRE subsignature, the verifier's reachable
+    /// sets, a bytecode function's frame and what a bytecode program fills in
+    /// one go, the room the text of a document has beyond four times its size,
+    /// a picture of a PDF read for its text, and in a drawing the entities,
+    /// the items of one entity, one string and the warnings kept.
     pub max_buffer_bytes: u64,
     /// Cap on the cumulative bytes fed to the *matching core* across the whole
     /// recursive analysis of one top-level file (distinct from
@@ -313,25 +422,62 @@ pub struct Limits {
     /// large file. Deterministic, so it trips identically on every machine
     /// (unlike a wall-clock deadline).
     pub max_scanned_bytes: u64,
+    /// The flag of the tool that runs which sets [`Self::max_scanned_bytes`],
+    /// as the reasons that name the limit say it. exav, exav-grep and exav-qr
+    /// leave it `--max-matcher-bytes`; exav-unpack sets its own.
+    pub scanned_bytes_flag: &'static str,
     /// Cap on the bytes of holes (the unwritten stretches of a sparse file in
     /// a filesystem) handed over as zeros across the scan of one top-level
     /// file. They are charged here instead of to [`Self::max_scanned_bytes`],
     /// so that a large sparse file does not use that up and end the walk
     /// before the rest of the volume. A CPU/time bound: the zeros are still
-    /// matched. Default 64 GiB.
+    /// matched. Default 10 GiB, as [`Self::max_scanned_bytes`]: a hole costs
+    /// the matcher what the same bytes of data cost.
     pub max_hole_bytes: u64,
     /// What one run of a bytecode signature may hold in all: its `malloc`s
     /// (a program frees nothing), the frames of its calls in progress, and the
     /// globals it has read. A run that reaches it stops as incomplete. Default
     /// 256 MiB.
     pub max_bytecode_memory_bytes: u64,
+    /// Instructions one run of a bytecode signature may execute. A run that
+    /// reaches it stops as incomplete and the scan ends `LimitsExceeded`
+    /// unless something is found. Default 1,000,000,000.
+    pub max_bytecode_steps: u64,
+    /// Password derivation work all of one scan may spend, in PBKDF2
+    /// iterations: RAR 5 and disk image derivations count their iterations,
+    /// 7z's SHA-256 rounds and RAR 3's SHA-1 rounds count one sixteenth. A
+    /// derivation that would pass it is not made: the member is still reported
+    /// encrypted, and the scan ends `LimitsExceeded` unless something is found.
+    /// Default 4,194,304.
+    pub max_kdf_rounds: u64,
+    /// Most links whose label differs from their target kept from one
+    /// document for the phishing check. A further one is dropped and the text
+    /// view is reported cut. It is also the most links of one document that
+    /// are looked up in the phishing allow-list (a lookup is made for a link
+    /// that would otherwise be reported): the scan ends `LimitsExceeded` at
+    /// the next. Default 4096.
+    pub max_page_links: u64,
     /// Cap on the instructions the PE stub emulator may run across the whole
     /// recursive analysis of one top-level file.
     ///
-    /// Each emulation already has its own instruction budget; this bounds their
-    /// sum, which otherwise grows with the number of packed executables an
-    /// archive carries. A run cut short by it is `LimitsExceeded`.
+    /// Each emulation has its own budgets ([`Limits::max_pe_stub_steps`],
+    /// [`Limits::max_pe_idle_steps`]); this bounds their sum, which otherwise
+    /// grows with the number of packed executables an archive carries. A run
+    /// cut short by it is `LimitsExceeded`.
     pub max_pe_emulation_steps: u64,
+    /// Instructions the PE stub emulator may run for one packed executable.
+    /// A run that reaches it is cut short: what the stub rebuilt by then is
+    /// still scanned, as a `-emulated-partial` member, and the scan ends
+    /// `LimitsExceeded` unless something is found. `u64::MAX` is no limit (the
+    /// scan-wide `max_pe_emulation_steps` still applies). Default 1,000,000,000,
+    /// as `max_pe_emulation_steps`.
+    pub max_pe_stub_steps: u64,
+    /// Instructions a stub may run without writing a page it has not written
+    /// before. A run that goes that long is looping on nothing and stops, with
+    /// what it rebuilt scanned. It is a limit hit (`LimitsExceeded` unless
+    /// something is found) unless the stub had written every page of the
+    /// sections it was filling. `u64::MAX` disables it. Default 64 million.
+    pub max_pe_idle_steps: u64,
     /// Most PE, ELF or Mach-O images carving takes from one object, of each
     /// kind. A further one that validates is left out and the object is not
     /// fully scanned. Default 16. Read by exav-core, which carves.
@@ -348,8 +494,9 @@ pub struct Limits {
     /// is not fully scanned. Default 64.
     pub max_base64_runs: u64,
     /// Most base64 assets (`data:` URIs, inline images) decoded from one page
-    /// of HTML or flat-XML Office; a further one is left out and the page is
-    /// not fully scanned. Default 16.
+    /// of HTML or flat-XML Office, and most Script Encoder scripts decoded
+    /// from one text; a further one is left out and the object is not fully
+    /// scanned. Default 16.
     pub max_page_assets: u64,
     /// Formats this scan will open, or `None` for every format compiled in.
     ///
@@ -384,7 +531,7 @@ impl Default for Limits {
             max_members: 100_000,
             max_extracted_bytes: 1024 * 1024 * 1024, // 1 GiB extracted total
             max_compression_ratio: 1000,
-            max_buffer_bytes: 256 * 1024 * 1024,
+            max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
             // 10 GiB fed to the matcher total. This is a CPU/time bound, NOT a
             // memory bound: streamed members are scanned without being held in
             // RAM (capped separately by `max_buffer_bytes`),
@@ -392,11 +539,17 @@ impl Default for Limits {
             // and runaway scan time, and lets a multi-gigabyte member be fully
             // scanned.
             max_scanned_bytes: 10 * 1024 * 1024 * 1024,
-            max_hole_bytes: 64 * 1024 * 1024 * 1024,
+            scanned_bytes_flag: "--max-matcher-bytes",
+            max_hole_bytes: 10 * 1024 * 1024 * 1024,
             max_bytecode_memory_bytes: 256 * 1024 * 1024,
+            max_bytecode_steps: 1_000_000_000,
+            max_kdf_rounds: kdf::DEFAULT_MAX_ROUNDS,
+            max_page_links: DEFAULT_MAX_PAGE_LINKS,
             // A few seconds to tens of seconds of emulation per top-level file,
-            // against the per-stub budget of `formats::pepack`.
+            // against the per-stub budget below.
             max_pe_emulation_steps: 1_000_000_000,
+            max_pe_stub_steps: exav_pe_emu::DEFAULT_MAX_STUB_STEPS,
+            max_pe_idle_steps: exav_pe_emu::DEFAULT_MAX_IDLE_STEPS,
             max_carved_executables: 16,
             max_carved_archives: 32,
             max_base64_payloads: 8,
@@ -408,6 +561,53 @@ impl Default for Limits {
             allowed_formats: None,
         }
     }
+}
+
+/// The stop for a scan that has fed the matcher the `max` bytes
+/// [`Limits::max_scanned_bytes`] allows, which `flag` sets.
+pub(crate) fn scan_spent(max: u64, flag: &str) -> LimitHit {
+    LimitHit::of_kind(
+        LimitKind::MaxScanSize,
+        format!("scanned bytes > {max} ({flag} sets it)"),
+    )
+}
+
+/// The bytes charged against [`Limits::max_scanned_bytes`]. Shared, so that a
+/// source that decodes a member again can charge what it decodes as it goes.
+///
+/// What is taken back may come before the charge it cancels (a stream charges
+/// what was read of it when its visit ends, after the reader that read it took
+/// back what it had charged as it went), so the total is kept signed and reads
+/// as nothing while it is below nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Scanned(std::rc::Rc<std::cell::Cell<i128>>);
+
+impl Scanned {
+    pub(crate) fn get(&self) -> u64 {
+        u64::try_from(self.0.get().max(0)).unwrap_or(u64::MAX)
+    }
+
+    /// Charge `n` more bytes; the new total.
+    pub(crate) fn add(&self, n: u64) -> u64 {
+        self.0.set(self.0.get().saturating_add(i128::from(n)));
+        self.get()
+    }
+
+    /// Take back `n` bytes charged, or about to be.
+    pub(crate) fn give_back(&self, n: u64) {
+        self.0.set(self.0.get().saturating_sub(i128::from(n)));
+    }
+}
+
+/// What a walk of a container has counted of its own in a [`Budget`] (members,
+/// bytes decoded whole, holes, a member left out), apart from the bytes
+/// scanned. The walk of a container that is read again to reach a member
+/// counts again what the first reading counted: this puts it back.
+pub(crate) struct Counted {
+    files: u64,
+    total_out: u64,
+    holes: u64,
+    skipped: Option<LimitHit>,
 }
 
 /// Mutable extraction budget, shared across the recursion.
@@ -424,7 +624,7 @@ pub struct Budget {
     pub(crate) files: u64,
     pub(crate) total_out: u64,
     /// Cumulative bytes fed to the matching core (see [`Limits::max_scanned_bytes`]).
-    pub(crate) scanned: u64,
+    pub(crate) scanned: Scanned,
     /// Bytes of holes handed over so far (see [`Limits::max_hole_bytes`]).
     pub(crate) holes: u64,
     /// The first member a reader left out for a limit of its own while its
@@ -433,18 +633,12 @@ pub struct Budget {
     pub(crate) skipped: Option<LimitHit>,
     /// Emulator instructions spent so far (see [`Limits::max_pe_emulation_steps`]).
     pub(crate) pe_emulation_steps: u64,
-    /// PBKDF2 iterations spent so far on RAR5 and disk image passwords, across
-    /// every archive of the scan. Atomic because the readers hold the budget by `&`.
-    #[cfg_attr(not(feature = "decrypt"), allow(dead_code))]
-    pub(crate) kdf_rounds: std::sync::atomic::AtomicU64,
-    /// What the scan has spent on 7z key derivations, and the keys it made
-    /// ([`kdf`]). A handle, so that a reader can hold it while the budget is
-    /// borrowed for something else.
-    #[cfg_attr(not(feature = "decrypt"), allow(dead_code))]
+    /// What the scan has spent on key derivations (7z, RAR, ZIP, disk images)
+    /// and the 7z keys it made ([`kdf`], [`Limits::max_kdf_rounds`]). A handle,
+    /// so that a reader can hold it while the budget is borrowed for something
+    /// else. Read only by the formats that derive keys.
+    #[allow(dead_code)]
     pub(crate) kdf: std::sync::Arc<kdf::Kdf>,
-    /// RAR3 key derivations made so far, across every archive of the scan.
-    #[cfg_attr(not(feature = "decrypt"), allow(dead_code))]
-    pub(crate) rar3_derivations: std::sync::atomic::AtomicUsize,
     /// Candidate passwords tried, in order, when decrypting an encrypted ZIP,
     /// 7z, RAR, ARJ, PDF, DMG or Office member, before the built-in ones a
     /// format has (a PDF's empty user password goes first). Empty by default:
@@ -471,6 +665,19 @@ pub struct Budget {
     /// the budget. See [`Budget::set_rasters`].
     #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
     pub(crate) rasters: bool,
+    /// Hand over, for each message of a mail, the lines no part of it holds
+    /// ([`MemberMeta::unheld_lines`]). Off by default: only a consumer that
+    /// searches a mail by lines reads them. See [`Budget::set_unheld_lines`].
+    #[cfg_attr(not(feature = "email"), allow(dead_code))]
+    pub(crate) unheld_lines: bool,
+    /// The consumer reads the pictures a PDF's pages draw inline in their
+    /// content, so the walk does not say they are not read. See
+    /// [`Budget::set_inline_images_read`].
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) inline_images_read: bool,
+    /// Memory of a cache of decoded blocks (disk-image units, DMG runs). See
+    /// [`Budget::set_object_cache_bytes`].
+    pub(crate) object_cache_bytes: u64,
 }
 
 impl Budget {
@@ -481,21 +688,37 @@ impl Budget {
 
     pub fn new(limits: Limits) -> Self {
         Self {
+            kdf: std::sync::Arc::new(kdf::Kdf::new(limits.max_kdf_rounds)),
             limits,
             files: 0,
             total_out: 0,
-            scanned: 0,
+            scanned: Scanned::default(),
             holes: 0,
             skipped: None,
             pe_emulation_steps: 0,
-            kdf_rounds: std::sync::atomic::AtomicU64::new(0),
-            kdf: std::sync::Arc::default(),
-            rar3_derivations: std::sync::atomic::AtomicUsize::new(0),
             passwords: Vec::new(),
             verify_checksums: false,
             visit_directories: false,
             rasters: false,
+            unheld_lines: false,
+            inline_images_read: false,
+            object_cache_bytes: source::CACHE_BYTES as u64,
         }
+    }
+
+    /// The memory of a cache of decoded blocks held while a disk image is read
+    /// (the units of a virtual disk, the runs of a DMG): `--object-cache-bytes`.
+    /// Default 32 MiB. Only speed changes with it, apart from the largest
+    /// compressed unit a VMDK may declare, which is half of it.
+    pub fn set_object_cache_bytes(&mut self, bytes: u64) -> &mut Self {
+        self.object_cache_bytes = bytes;
+        self
+    }
+
+    /// [`Budget::set_object_cache_bytes`], as set.
+    #[allow(dead_code)] // read by the disk-image readers
+    pub(crate) fn object_cache_bytes(&self) -> u64 {
+        self.object_cache_bytes
     }
 
     /// Construct a budget with a password pool for decrypting encrypted members.
@@ -530,6 +753,28 @@ impl Budget {
         self
     }
 
+    /// Also hand over, for each message of a mail (the file's own, each
+    /// message of a mailbox, each message attached to one), the lines that none
+    /// of its parts holds, as one more member named `headers` (`mbox-3/headers`,
+    /// `email-part-1/headers`) with [`MemberMeta::unheld_lines`] set (default
+    /// off): its header block, the headers of each part, the delimiters and the
+    /// text around the parts. The member keeps the message's line breaks, so
+    /// that a line of it is numbered as in the message; it comes after the
+    /// message's parts. With it off a message gives its parts alone.
+    pub fn set_unheld_lines(&mut self, unheld: bool) -> &mut Self {
+        self.unheld_lines = unheld;
+        self
+    }
+
+    /// Say that the consumer reads the pictures a PDF's pages draw inline in
+    /// their content (`BI ... EI`) from the pages themselves (default off): a
+    /// content stream that holds one is then not reported as holding a picture
+    /// that is not read. Only with [`Budget::set_rasters`].
+    pub fn set_inline_images_read(&mut self, read: bool) -> &mut Self {
+        self.inline_images_read = read;
+        self
+    }
+
     /// Whether checksum verification is active: the `checksums` feature is
     /// compiled in **and** [`Budget::set_verify_checksums`] was enabled.
     pub fn should_verify_checksums(&self) -> bool {
@@ -542,14 +787,19 @@ impl Budget {
     /// Used to bound re-scanning bombs (a buffer carved and matched at many
     /// offsets/depths) deterministically, before any wall-clock backstop.
     pub fn charge_scan(&mut self, n: u64) -> Result<(), LimitHit> {
-        self.scanned = self.scanned.saturating_add(n);
-        if self.scanned > self.limits.max_scanned_bytes {
-            return Err(LimitHit::of_kind(
-                LimitKind::MaxScanSize,
-                format!("scanned bytes > {}", self.limits.max_scanned_bytes),
-            ));
+        if self.scanned.add(n) > self.limits.max_scanned_bytes {
+            return Err(self.scan_spent());
         }
         Ok(())
+    }
+
+    /// The stop for a scan that has fed the matcher all that
+    /// [`Limits::max_scanned_bytes`] allows.
+    pub(crate) fn scan_spent(&self) -> LimitHit {
+        scan_spent(
+            self.limits.max_scanned_bytes,
+            self.limits.scanned_bytes_flag,
+        )
     }
 
     /// Charge `n` bytes of holes against [`Limits::max_hole_bytes`].
@@ -578,7 +828,56 @@ impl Budget {
     /// ([`Self::reserve`]). This is what decouples "how large a member we will
     /// scan" from "how much we hold in RAM at once".
     pub fn remaining_scan(&self) -> u64 {
-        self.limits.max_scanned_bytes.saturating_sub(self.scanned)
+        self.limits
+            .max_scanned_bytes
+            .saturating_sub(self.scanned.get())
+    }
+
+    /// A budget with the bounds and settings of this one, nothing spent of
+    /// the counters that bound one walk (members, bytes extracted, holes), and
+    /// the same meter of the bytes scanned: for reading a container again to
+    /// decode one of its members from its start. What the reader decodes to
+    /// reach the member (the members of a solid block before it, which a reader
+    /// charges as it skips them) is charged to the one setting that bounds
+    /// everything decoded after the first reading. The key derivations are
+    /// the same handle, so a key made before is not made again.
+    pub(crate) fn fresh(&self) -> Budget {
+        Budget {
+            kdf: self.kdf.clone(),
+            passwords: self.passwords.clone(),
+            verify_checksums: self.verify_checksums,
+            visit_directories: self.visit_directories,
+            rasters: self.rasters,
+            unheld_lines: self.unheld_lines,
+            inline_images_read: self.inline_images_read,
+            object_cache_bytes: self.object_cache_bytes,
+            scanned: self.scanned.clone(),
+            ..Budget::new(self.limits.clone())
+        }
+    }
+
+    /// The bytes charged against [`Limits::max_scanned_bytes`] so far, as a
+    /// handle other readers charge through.
+    pub(crate) fn scanned_handle(&self) -> Scanned {
+        self.scanned.clone()
+    }
+
+    /// What the walk in progress has counted, but for the bytes scanned.
+    pub(crate) fn counted(&self) -> Counted {
+        Counted {
+            files: self.files,
+            total_out: self.total_out,
+            holes: self.holes,
+            skipped: self.skipped.clone(),
+        }
+    }
+
+    /// Put back what [`Self::counted`] said.
+    pub(crate) fn recount(&mut self, then: Counted) {
+        self.files = then.files;
+        self.total_out = then.total_out;
+        self.holes = then.holes;
+        self.skipped = then.skipped;
     }
 
     /// Count one archive member toward the file-count budget. Called for
@@ -586,7 +885,13 @@ impl Budget {
     /// so a huge directory-only archive still trips the cap.
     pub fn count_entry(&mut self) -> Result<(), LimitHit> {
         self.files += 1;
-        if self.files > self.limits.max_members {
+        self.entries_fit(0)
+    }
+
+    /// Whether `n` more entries fit in the member limit, as [`Self::count_entry`]
+    /// would say once they are counted. Nothing is counted.
+    pub(crate) fn entries_fit(&self, n: u64) -> Result<(), LimitHit> {
+        if self.files.saturating_add(n) > self.limits.max_members {
             return Err(LimitHit::of_kind(
                 LimitKind::MaxFiles,
                 format!("file count > {}", self.limits.max_members),
@@ -716,6 +1021,91 @@ impl Budget {
             format!(
                 "PE emulation steps > {} (--max-pe-emulation-steps)",
                 self.limits.max_pe_emulation_steps
+            ),
+        )
+    }
+
+    /// The largest image the unpack of a packed executable may rebuild: half
+    /// of the buffer limit. An emulation holds the image, its pages and the
+    /// dump together, so each is a part of the limit, not all of it.
+    #[cfg_attr(not(any(feature = "pe-emu", feature = "upx")), allow(dead_code))]
+    pub(crate) fn packed_image_cap(&self) -> u64 {
+        self.limits.max_buffer_bytes / 2
+    }
+
+    /// The pages the emulator of a stub may map, in bytes: a quarter of the
+    /// buffer limit.
+    #[cfg_attr(not(feature = "pe-emu"), allow(dead_code))]
+    pub(crate) fn emulator_memory_cap(&self) -> u64 {
+        self.limits.max_buffer_bytes / 4
+    }
+
+    /// The dump the emulator of a stub may build, in bytes: an eighth of the
+    /// buffer limit.
+    #[cfg_attr(not(feature = "pe-emu"), allow(dead_code))]
+    pub(crate) fn emulator_dump_cap(&self) -> u64 {
+        self.limits.max_buffer_bytes / 8
+    }
+
+    /// The emulated memory of a stub ran out: `bytes` is what it was given.
+    /// `ceiling` when that came from the part of the object limit one
+    /// emulation may use ([`Self::emulator_memory_cap`]), not from what is
+    /// left of the extraction total.
+    #[cfg_attr(not(feature = "pe-emu"), allow(dead_code))]
+    pub(crate) fn pe_memory_exhausted(&self, bytes: u64, ceiling: bool) -> LimitHit {
+        let (max, total) = (
+            self.limits.max_buffer_bytes,
+            self.limits.max_extracted_bytes,
+        );
+        let reason = if ceiling {
+            format!(
+                "PE emulation memory > {bytes} bytes, a quarter of the object limit \
+                 (--max-object-bytes)"
+            )
+        } else if self.left() < max {
+            format!(
+                "PE emulation memory > {bytes} bytes, what is left of the {total} bytes a scan \
+                 may hold (exav's --max-extracted-bytes sets it)"
+            )
+        } else {
+            format!("PE emulation memory > {bytes} bytes (--max-object-bytes)")
+        };
+        LimitHit::new(reason)
+    }
+
+    #[cfg_attr(not(feature = "pe-emu"), allow(dead_code))]
+    pub(crate) fn pe_idle_exhausted(&self) -> LimitHit {
+        LimitHit::of_kind(
+            LimitKind::MaxScanTime,
+            format!(
+                "PE stub emulation idle for {} steps with its image unfinished \
+                 (--max-pe-idle-steps)",
+                self.limits.max_pe_idle_steps
+            ),
+        )
+    }
+
+    #[cfg_attr(not(feature = "pe-emu"), allow(dead_code))]
+    pub(crate) fn pe_stub_exhausted(&self) -> LimitHit {
+        LimitHit::of_kind(
+            LimitKind::MaxScanTime,
+            format!(
+                "PE stub emulation steps > {} (--max-pe-stub-steps)",
+                self.limits.max_pe_stub_steps
+            ),
+        )
+    }
+
+    /// A stub reached its own step budget and what was left of the scan's at
+    /// once: raising one of the two alone would not let it run on.
+    #[cfg_attr(not(feature = "pe-emu"), allow(dead_code))]
+    pub(crate) fn pe_steps_exhausted(&self) -> LimitHit {
+        LimitHit::of_kind(
+            LimitKind::MaxScanTime,
+            format!(
+                "PE stub emulation steps > {} (--max-pe-stub-steps) and PE emulation steps > {} \
+                 (--max-pe-emulation-steps)",
+                self.limits.max_pe_stub_steps, self.limits.max_pe_emulation_steps
             ),
         )
     }
@@ -855,6 +1245,13 @@ pub struct Entry {
     /// Whether the member is a PDF object stream, decoded: the text of the
     /// objects it holds (see [`MemberMeta::object_stream`]).
     pub object_stream: bool,
+    /// Whether the member is the lines of a message that none of its parts
+    /// holds (see [`MemberMeta::unheld_lines`]).
+    pub unheld_lines: bool,
+    /// The bytes of `data` that are holes of a sparse file in a filesystem,
+    /// zeros the volume never wrote: charged to [`Limits::max_hole_bytes`]
+    /// instead of the scan budget, as those of a file read as it goes are.
+    pub holes: u64,
 }
 
 impl Entry {
@@ -989,7 +1386,7 @@ pub enum Format {
     AppleSingle,
     /// FAT12/16/32 filesystem, walked, so fragmented files come back whole.
     Fat,
-    /// Inno Setup installer (5.1.5 to 6.4.0): the files it holds, as they
+    /// Inno Setup installer (5.1.5 to 7.1.0): the files it holds, as they
     /// are read from its chunks.
     Inno,
     /// NTFS filesystem, walked through the master file table.
@@ -1032,8 +1429,9 @@ pub enum Format {
     OneNote,
     /// RTF document: extract hex-encoded embedded objects (`\objdata`).
     Rtf,
-    /// PE packed by a runtime packer (Petite/FSG/NsPack aPLib families are
-    /// decompressed; other packers are detected only). See `formats/pepack.rs`.
+    /// PE packed by a runtime packer: its stub is run to recover the image
+    /// (with the `pe-emu` feature), the virtualizing protectors are reported.
+    /// See `formats/pepack.rs`.
     PePacked,
     /// Java `.class`: surface constant-pool strings and class/name references.
     JavaClass,
@@ -1059,6 +1457,16 @@ pub enum Format {
     /// EROFS image: walked, files stored plain, in chunks, or compressed with
     /// LZ4, LZMA, DEFLATE or Zstandard.
     Erofs,
+    /// JPEG file: the pictures it stores beside its own (the Exif thumbnail,
+    /// the pictures of a multi-picture file, any other stream).
+    Jpeg,
+    /// TIFF file, and the camera RAW files that are TIFF structures (DNG, CR2,
+    /// NEF, ARW, ORF, RW2...): each directory after the first as a TIFF file,
+    /// or every preview of a RAW file.
+    Tiff,
+    /// Camera RAW file that is not a TIFF structure (CR3, CRW, RAF, X3F,
+    /// MRW): every preview.
+    Raw,
 }
 
 impl Format {
@@ -1139,7 +1547,16 @@ impl Format {
         Format::Cramfs,
         Format::Romfs,
         Format::Erofs,
+        Format::Jpeg,
+        Format::Tiff,
+        Format::Raw,
     ];
+
+    /// Whether this is a picture: a file that is read as any other file is,
+    /// and whose own pictures are walked as members besides.
+    pub const fn is_picture(self) -> bool {
+        matches!(self, Format::Jpeg | Format::Tiff | Format::Raw)
+    }
 }
 
 #[cfg(test)]
@@ -1229,6 +1646,9 @@ mod format_all_tests {
                 Format::Cramfs => 72,
                 Format::Romfs => 73,
                 Format::Erofs => 74,
+                Format::Jpeg => 75,
+                Format::Tiff => 76,
+                Format::Raw => 77,
             }
         }
         let mut seen: Vec<u8> = Format::ALL.iter().map(|f| tag(*f)).collect();
@@ -1236,7 +1656,7 @@ mod format_all_tests {
         seen.dedup();
         assert_eq!(
             seen.len(),
-            74,
+            77,
             "Format::ALL is missing a variant (or lists one twice)"
         );
     }
@@ -1406,6 +1826,29 @@ pub fn executable_kind(head: &[u8]) -> Option<Executable> {
     }
 }
 
+/// Whether `head` starts as an RTF document: `{\rt`, so `{\rtf1` and also a
+/// header such as `{\rt0`.
+pub fn is_rtf(head: &[u8]) -> bool {
+    head.starts_with(b"{\\rt")
+}
+
+/// Whether `head` is an RTF document after an optional UTF-8 byte order mark
+/// and up to 16 bytes of white space.
+pub fn is_rtf_after_space(head: &[u8]) -> bool {
+    let h = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let at = h
+        .iter()
+        .take(16)
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    is_rtf(&h[at..])
+}
+
+/// Where an RTF header starts in the first `within` bytes of `head`.
+pub fn find_rtf(head: &[u8], within: usize) -> Option<usize> {
+    (0..head.len().min(within)).find(|&at| is_rtf(&head[at..]))
+}
+
 /// Whether `d` starts with a stand-alone executable / OLE magic (PE `MZ`, ELF,
 /// Mach-O, or OLE2/CFB). Cheap prefix test: 6 decoded bytes suffice, so it also
 /// gates on just the first few decoded base64 chars. Deliberately excludes bare
@@ -1484,84 +1927,27 @@ pub fn markup_embedded_payloads_capped(
     cap: u64,
     most: u64,
 ) -> (Vec<Vec<u8>>, bool) {
-    let most = usize::try_from(most).unwrap_or(usize::MAX);
-    match src.as_slice() {
-        Some(data) => markup_payloads_on(&mut Indexed(data), cap, most),
-        None => markup_payloads_on(&mut Stepper::new(src), cap, most),
-    }
+    let mut scan = payload_scan::MarkupScan::new(cap, most);
+    src.chunks(0, src.len(), &mut |_, w| {
+        scan.feed(w);
+        !scan.done()
+    });
+    scan.finish()
 }
 
+/// The Script Encoder scripts (`#@~^ ... ^#~@`) of `src` that decode to a
+/// script within `cap` bytes, at most `most` of them, and whether it stopped at
+/// that number with another behind them. Found in any text and wherever they
+/// lie: the typing of an object (Format::Screnc) reads only its first
+/// [`DETECT_HEAD`] bytes. Nothing without the `screnc` feature.
 #[cfg(feature = "base64scan")]
-fn markup_payloads_on<B: Bytes>(data: &mut B, cap: u64, most: usize) -> (Vec<Vec<u8>>, bool) {
-    use base64::Engine;
-    /// Shortest base64 run worth decoding; below this it cannot be an asset.
-    const MIN_RUN: usize = 64;
-
-    let engine = base64::engine::general_purpose::STANDARD;
-    let plain = base64::engine::general_purpose::STANDARD_NO_PAD;
-    let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    let mut out = Vec::new();
-    let mut capped = false;
-    let mut i = 0usize;
-    let n = data.len();
-    while i < n {
-        if !is_b64(data.at(i)) {
-            i += 1;
-            continue;
-        }
-        // Only runs introduced by a `data:` URI or sitting directly inside an
-        // element body are candidates. Anything else in markup is prose.
-        let before = data.range(i.saturating_sub(96), i);
-        let introduced = before.ends_with(b";base64,") || before.last() == Some(&b'>');
-        let start = i;
-        let mut j = i;
-        while j < n && is_b64(data.at(j)) {
-            j += 1;
-        }
-        i = j.max(start + 1);
-        if !introduced || j - start < MIN_RUN {
-            continue;
-        }
-        // Cheap gate first: 8 base64 chars decode to 6 bytes, enough for every
-        // magic we care about, and costs no allocation on a miss.
-        match plain.decode(data.range(start, start + 8)) {
-            Ok(head) if starts_asset_magic(&head) || starts_archive_magic(&head) => {}
-            _ => continue,
-        }
-        // Another run worth decoding, with the number returned already at its
-        // limit: the rest of the document is not read.
-        if out.len() >= most {
-            capped = true;
-            break;
-        }
-        // Absorb the padding the run scan stopped at, so a well-formed URI
-        // decodes whole. Without it the tail falls off the last 4-char group and
-        // the payload comes back one or two bytes short: invisible on an image,
-        // fatal to a hash signature.
-        let mut end = j;
-        while end < n && end - j < 2 && data.at(end) == b'=' {
-            end += 1;
-        }
-        i = i.max(end);
-        if (end - start) as u64 > cap.saturating_mul(2) {
-            continue;
-        }
-        let run = data.range(start, end);
-        // Unpadded or damaged: the characters before any `=`, less a single
-        // leftover one, which encodes no whole byte.
-        let bare = j - start;
-        let decoded = engine
-            .decode(&run)
-            .or_else(|_| plain.decode(&run[..bare - usize::from(bare % 4 == 1)]));
-        if let Ok(dec) = decoded
-            && !dec.is_empty()
-            && dec.len() as u64 <= cap
-            && (!starts_archive_magic(&dec) || is_archive_payload(&dec))
-        {
-            out.push(dec);
-        }
-    }
-    (out, capped)
+pub fn script_blobs_capped(src: &dyn ByteSource, cap: u64, most: u64) -> (Vec<Vec<u8>>, bool) {
+    let mut scan = payload_scan::ScriptScan::new(cap, most);
+    src.chunks(0, src.len(), &mut |_, w| {
+        scan.feed(w);
+        !scan.done()
+    });
+    scan.finish()
 }
 
 /// Magics of things worth pulling out of a document: raster images (what
@@ -1598,8 +1984,8 @@ pub fn base64_payloads(src: &dyn ByteSource, cap: u64) -> Vec<Vec<u8>> {
 }
 
 /// [`base64_payloads`], at most `most` of them from at most `tries` decodes,
-/// and whether it stopped at those limits with another run behind them that it
-/// would have decoded.
+/// and whether it left a run out for a limit: one behind those limits, or one
+/// larger than `cap`.
 #[cfg(feature = "base64scan")]
 pub fn base64_payloads_capped(
     src: &dyn ByteSource,
@@ -1607,111 +1993,12 @@ pub fn base64_payloads_capped(
     most: u64,
     tries: u64,
 ) -> (Vec<Vec<u8>>, bool) {
-    let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-    let (most, tries) = (count(most), count(tries));
-    match src.as_slice() {
-        Some(data) => base64_payloads_on(&mut Indexed(data), cap, most, tries),
-        None => base64_payloads_on(&mut Stepper::new(src), cap, most, tries),
-    }
-}
-
-#[cfg(feature = "base64scan")]
-fn base64_payloads_on<B: Bytes>(
-    data: &mut B,
-    cap: u64,
-    most: usize,
-    tries: usize,
-) -> (Vec<Vec<u8>>, bool) {
-    use base64::Engine;
-    // A base64-encoded PE is at minimum a few hundred bytes; require a run that
-    // decodes to ≥ ~1 KB so we never trial-decode short incidental runs.
-    const MIN_RUN: usize = 1400; // base64 chars → ≥ ~1 KB decoded
-    let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
-    let engine = base64::engine::general_purpose::STANDARD_NO_PAD;
-
-    let mut out = Vec::new();
-    let mut capped = false;
-    let mut attempts = 0;
-    let n = data.len();
-    let mut i = 0;
-    while i < n {
-        if !is_b64(data.at(i)) {
-            i += 1;
-            continue;
-        }
-        // Measure the run [start, j): count base64 chars (internal whitespace
-        // from line-wrapping tolerated) and capture the first 8, WITHOUT
-        // allocating. Stops at padding `=` or any other byte.
-        let start = i;
-        let mut nb64 = 0usize;
-        let mut head = [0u8; 8];
-        let mut j = i;
-        while j < n {
-            let b = data.at(j);
-            if is_b64(b) {
-                if nb64 < 8 {
-                    head[nb64] = b;
-                }
-                nb64 += 1;
-                j += 1;
-            } else if is_ws(b) {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        i = j.max(start + 1);
-        if nb64 < MIN_RUN {
-            continue;
-        }
-        // Cheap gate: decode only the first 8 base64 chars (6 bytes) and bail
-        // unless they start with an executable/OLE magic, so long runs that are
-        // NOT executables (RTF `\objdata` hex, benign base64 text) cost nothing
-        // beyond the byte count above: no full decode, no payload allocation.
-        match engine.decode(head) {
-            Ok(prefix) if starts_executable_magic(&prefix) || starts_archive_magic(&prefix) => {}
-            _ => continue,
-        }
-        // Another run worth decoding, with the limits already reached: the
-        // rest of the text is not read.
-        if out.len() >= most || attempts >= tries {
-            capped = true;
-            break;
-        }
-        attempts += 1;
-        // Whole 4-char groups decode to exactly 3 bytes each, so a run too
-        // large to keep is known before it is read.
-        if (nb64 / 4 * 3) as u64 > cap {
-            continue;
-        }
-        // Executable-looking: now materialize the run (whitespace stripped) and
-        // decode it. The run stops before any `=`, so a padded payload ends in
-        // a partial group of 2 or 3 characters holding its last 1 or 2 bytes;
-        // a single leftover character encodes no whole byte and is dropped.
-        let mut run: Vec<u8> = Vec::with_capacity(nb64);
-        let mut at = start;
-        while at < j {
-            let piece_end = j.min(at + source::CHUNK);
-            run.extend(
-                data.range(at, piece_end)
-                    .iter()
-                    .copied()
-                    .filter(|&b| is_b64(b)),
-            );
-            at = piece_end;
-        }
-        if run.len() % 4 == 1 {
-            run.pop();
-        }
-        if let Ok(dec) = engine.decode(&run)
-            && dec.len() as u64 <= cap
-            && (is_executable_payload(&dec) || is_archive_payload(&dec))
-        {
-            out.push(dec);
-        }
-    }
-    (out, capped)
+    let mut scan = payload_scan::Base64Scan::new(cap, most, tries);
+    src.chunks(0, src.len(), &mut |_, w| {
+        scan.feed(w);
+        !scan.done()
+    });
+    scan.finish()
 }
 
 /// What [`detect`] reads of an object: its start, its length, and windows at
@@ -1758,11 +2045,13 @@ pub(crate) const AFTER_IMAGE: usize = 1 << 20;
     allow(dead_code)
 )]
 pub(crate) fn after_image<'w>(
-    window: &pe::Window<'w>,
+    window: &exav_pe_emu::pe::Window<'w>,
     len: usize,
     searched: usize,
 ) -> Option<(usize, std::borrow::Cow<'w, [u8]>)> {
-    let headers = pe::Headers::read(window)?;
+    let headers = exav_pe_emu::pe::Pe::read(window)?;
+    // An executable with no optional header has no image to speak of.
+    headers.optional.as_ref()?;
     let end = headers
         .sections
         .iter()
@@ -1773,6 +2062,20 @@ pub(crate) fn after_image<'w>(
         return None;
     }
     Some((end, window(end, AFTER_IMAGE)))
+}
+
+/// The image of the PE in `src` held in memory, when it is at most `limit`
+/// bytes: what a reader that parses the PE's structure is given of an object
+/// too large to hold (see [`exav_pe_emu::pe::Extent`]). `None` if `src` is not
+/// a PE whose headers parse, or its image is longer, or cannot be read.
+pub fn pe_image(src: &dyn ByteSource, limit: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let image =
+        exav_pe_emu::pe::Pe::extent(&|off, len| src.window(off, len), src.len(), limit)?.image;
+    if image > limit {
+        return None;
+    }
+    let bytes = src.window(0, image);
+    (bytes.len() == image).then_some(bytes)
 }
 
 /// What [`detect_head`] makes of the start of an object whose rest cannot be
@@ -1845,7 +2148,7 @@ impl<'a> Probe<'a> {
 
     /// [`after_image`] of the object: the bytes after an executable's image,
     /// and their offset, when they run past [`Self::head`].
-    #[cfg(any(feature = "autoit", feature = "nsis", feature = "sfx"))]
+    #[cfg(any(feature = "autoit", feature = "nsis"))]
     pub(crate) fn after_image(&self) -> Option<(usize, std::borrow::Cow<'_, [u8]>)> {
         after_image(&|off, n| self.window(off, n), self.len, self.head.len())
     }
@@ -1867,29 +2170,44 @@ pub(crate) const DETECT_HEAD: usize = 4 * 1024 * 1024 + 1024;
 /// Reads the object's start (its first 4 MiB), its end, and the places past
 /// its start that its structure names: never all of it, held in memory or not.
 pub fn detect(src: &dyn ByteSource) -> Option<Format> {
+    detect_read(src, false).0
+}
+
+/// [`detect`], and whether the start of the object holds a UPX pack header
+/// ([`is_upx_source`]), from the one read of the start. The second answer is
+/// `None` where there is no read to share: the object is held in memory, or
+/// detection settled on the first bytes alone and did not read the start.
+/// [`is_upx_source`] answers then, for a caller that needs it.
+pub fn detect_with_upx(src: &dyn ByteSource) -> (Option<Format>, Option<bool>) {
+    detect_read(src, true)
+}
+
+/// [`detect`], with `upx` asking for the UPX answer of [`detect_with_upx`].
+fn detect_read(src: &dyn ByteSource, upx: bool) -> (Option<Format>, Option<bool>) {
     if let Some(data) = src.as_slice() {
-        return detect_probe(&Probe::whole(data));
+        return (detect_probe(&Probe::whole(data)), None);
     }
     // The first checks need a few bytes, so an archive typed by them is not
     // read `DETECT_HEAD` deep: over a network or browser reader that is most
     // of a small archive. Only those `detect_probe` makes first: a later one,
     // such as RAR's, could be overruled by an earlier check that needs more.
     if let Some(fmt) = archive_magic(&src.window(0, 32)) {
-        return Some(udif_or(fmt, src.len(), |off| {
-            src.window(off, 12).into_owned()
-        }));
+        let fmt = udif_or(fmt, src.len(), |off| src.window(off, 12).into_owned());
+        return (Some(fmt), None);
     }
     let head = src.window(0, DETECT_HEAD);
+    let upx = upx.then(|| is_upx_start(&head, src.len()));
     if head.len() == src.len() {
-        return detect_probe(&Probe::whole(&head));
+        return (detect_probe(&Probe::whole(&head)), upx);
     }
-    detect_probe(&Probe {
+    let probe = Probe {
         head: &head,
         len: src.len(),
         rest: Some(Rest::Source(src)),
         partial: false,
         reached: std::cell::Cell::new(false),
-    })
+    };
+    (detect_probe(&probe), upx)
 }
 
 /// [`detect`] for the start of an object that cannot be read any further, a
@@ -1948,6 +2266,21 @@ pub fn string_is_header(format: Format, head: &[u8]) -> bool {
     }
 }
 
+/// The length of the stub of the self-extractor `src` (typed [`Format::Sfx`]):
+/// where the payload its walk hands over starts. `None` when there is no
+/// payload, or without the `sfx` feature.
+pub fn sfx_stub_len(src: &dyn ByteSource) -> Option<usize> {
+    #[cfg(feature = "sfx")]
+    {
+        formats::sfx::stub_len(src)
+    }
+    #[cfg(not(feature = "sfx"))]
+    {
+        let _ = src;
+        None
+    }
+}
+
 /// Whether the InstallShield installer in `src` (typed [`Format::IshieldMsi`])
 /// has the header of InstallShield 2015 and later, `ISSetupStream\0`, which
 /// clamscan 1.4.3 does not open, as it does the header of 2009 to 2011.
@@ -1968,6 +2301,81 @@ pub fn detect_archive_start(src: &dyn ByteSource) -> Option<Format> {
     archive_magic(&head)
         .or_else(|| is_rar_magic(&head).then_some(Format::Rar))
         .or_else(|| arj_start(src, &head))
+}
+
+/// How many bytes the archive `src` starts with takes, when its format says
+/// where it ends (ZIP, 7z, RAR, CAB): what lies after is not part of it. `None`
+/// when `src` does not start with one of them, or its end is not known: it is
+/// then taken to run to the end of `src`.
+pub fn archive_len(src: &dyn ByteSource) -> Option<u64> {
+    match detect_archive_start(src)? {
+        #[cfg(feature = "zip")]
+        Format::Zip => formats::zip::archive_len(src),
+        #[cfg(feature = "sevenz")]
+        Format::SevenZip => formats::sevenz::archive_len(src),
+        #[cfg(feature = "cab")]
+        Format::Cab => formats::cab::archive_len(src),
+        #[cfg(feature = "rar")]
+        Format::Rar => formats::rar::archive_len(src),
+        _ => None,
+    }
+}
+
+/// [`archive_len`] of the archives that start at several offsets of one
+/// object, the ZIPs among them found by one pass over it forward, run only as
+/// far as the answers asked for need.
+pub struct ArchiveLens<'a> {
+    src: &'a dyn ByteSource,
+    #[cfg(feature = "zip")]
+    zips: formats::zip::EndFinder<'a>,
+}
+
+impl<'a> ArchiveLens<'a> {
+    /// `starts` are the offsets of `src` that [`len_of`](Self::len_of) will be asked about.
+    #[cfg_attr(not(feature = "zip"), allow(unused_variables))]
+    pub fn new(src: &'a dyn ByteSource, starts: &[u64]) -> Self {
+        ArchiveLens {
+            src,
+            #[cfg(feature = "zip")]
+            zips: formats::zip::EndFinder::new(src, starts),
+        }
+    }
+
+    /// What [`archive_len`] gives for the archive of `src` that starts at `start`.
+    pub fn len_of(&mut self, start: u64) -> Option<u64> {
+        let at = usize::try_from(start).ok()?;
+        let rest = source::Sub::new(self.src, at, usize::MAX);
+        match detect_archive_start(&rest)? {
+            #[cfg(feature = "zip")]
+            Format::Zip => self.zips.end_of(start),
+            _ => archive_len(&rest),
+        }
+    }
+}
+
+/// The bytes of the executable `src`, read as an installer of `format` (NSIS,
+/// AutoIt, Inno Setup, InstallShield), that its reader takes the members
+/// from, as `(offset, length)`: what the members hold is in them, and what
+/// lies outside is not read. `None` when the reader finds nothing to read in
+/// it, or `format` is not one of those. The length may be more than the
+/// reader reads (a count the header makes too large), never less.
+#[cfg_attr(not(feature = "inno"), allow(unused_variables))]
+pub fn installer_extent(
+    src: &dyn ByteSource,
+    format: Format,
+    limits: &Limits,
+) -> Option<(u64, u64)> {
+    match format {
+        #[cfg(feature = "nsis")]
+        Format::Nsis => formats::nsis::extent(src),
+        #[cfg(feature = "autoit")]
+        Format::Autoit => formats::autoit::extent(src),
+        #[cfg(feature = "inno")]
+        Format::Inno => formats::inno::extent(src, limits.max_buffer_bytes),
+        #[cfg(feature = "ishieldmsi")]
+        Format::IshieldMsi => formats::ishield_msi::extent(src),
+        _ => None,
+    }
 }
 
 /// [`Format::Arj`] when `src` starts with a main header (file type 2) whose
@@ -2296,7 +2704,7 @@ fn detect_probe(p: &Probe) -> Option<Format> {
         return Some(Format::OneNote);
     }
     #[cfg(feature = "rtf")]
-    if data.starts_with(b"{\\rtf") {
+    if is_rtf(data) {
         return Some(Format::Rtf);
     }
     // DXF: the binary sentinel, or a `0`/`SECTION` pair after comments.
@@ -2400,7 +2808,28 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     if looks_like_screnc(p) {
         return Some(Format::Screnc);
     }
+    // Pictures last: they have a signature at the start, and any format that
+    // can hold one in its data (a PDF with a JPEG's header before its own) is
+    // typed as that format above.
+    #[cfg(feature = "pictures")]
+    if let Some(fmt) = picture_format(data) {
+        return Some(fmt);
+    }
     None
+}
+
+/// The picture format `head` starts as: a JPEG, a TIFF structure (a plain
+/// TIFF or a camera RAW file made of one) or another camera RAW file.
+#[cfg(feature = "pictures")]
+fn picture_format(head: &[u8]) -> Option<Format> {
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(Format::Jpeg);
+    }
+    match raw::sniff(head) {
+        raw::Head::Family(kind) if !kind.is_tiff() => Some(Format::Raw),
+        raw::Head::Family(_) | raw::Head::Tiff(_) => Some(Format::Tiff),
+        raw::Head::Other => None,
+    }
 }
 
 #[cfg(test)]
@@ -2440,6 +2869,23 @@ mod detect_source_tests {
         ] {
             assert_eq!(executable_kind(head), None, "{head:x?}");
         }
+    }
+
+    #[test]
+    fn an_rtf_header_is_rt_at_the_start_or_after_a_mark_and_white_space() {
+        for head in [&b"{\\rtf1\\ansi"[..], b"{\\rt0\\ansi", b"{\\rt"] {
+            assert!(is_rtf(head), "{head:?}");
+            assert!(is_rtf_after_space(head), "{head:?}");
+        }
+        for head in [&b"{\\r hello}"[..], b"{\\RT0", b"{\\rT", b" {\\rt0", b""] {
+            assert!(!is_rtf(head), "{head:?}");
+        }
+        assert!(is_rtf_after_space(b"\xEF\xBB\xBF\r\n {\\rt0"));
+        assert!(!is_rtf_after_space(b"  {\\r hello}"));
+        assert!(!is_rtf_after_space(b"x {\\rt0"));
+        assert_eq!(find_rtf(b"junk {\\rt0", 64), Some(5));
+        assert_eq!(find_rtf(b"junk {\\rt0", 5), None);
+        assert_eq!(find_rtf(b"junk {\\r0", 64), None);
     }
 
     /// The marker of a compiled AutoIt script after the script GUID.
@@ -2604,6 +3050,50 @@ mod detect_source_tests {
         }
     }
 
+    /// `detect_with_upx` says what `detect` and `is_upx_source` say, from the
+    /// read `detect` makes: read through a source. Held in memory there is no
+    /// read to share, and typed by the first bytes alone there is none either:
+    /// no answer.
+    #[test]
+    fn detection_says_whether_the_start_holds_a_upx_header() {
+        let mut data = vec![b'.'; DETECT_HEAD + 5000];
+        data[..2].copy_from_slice(b"MZ");
+        let at = 4096;
+        data[at + 4..at + 8].copy_from_slice(b"UPX!");
+        data[at + 10] = 2;
+        data[at + 20..at + 24].copy_from_slice(&100u32.to_le_bytes());
+        data[at + 24..at + 28].copy_from_slice(&100u32.to_le_bytes());
+        let noted = |data: &Vec<u8>| Noted {
+            data: data.clone(),
+            read: Default::default(),
+        };
+        let slice: &[u8] = &data;
+        let held = detect_with_upx(&slice);
+        assert_eq!(held, (detect(&slice), None));
+        assert_eq!(is_upx(&data), cfg!(feature = "upx"));
+        let (alone, with) = (noted(&data), noted(&data));
+        let got = detect_with_upx(&with);
+        assert_eq!(got, (detect(&alone), Some(is_upx_source(&alone))));
+        assert_eq!(got.1, Some(is_upx(&data)));
+        assert_eq!(with.bytes_read(), {
+            let only = noted(&data);
+            detect(&only);
+            only.bytes_read()
+        });
+        // Past the start, a header is not one.
+        let mut far = data.clone();
+        far.copy_within(at..at + 28, DETECT_HEAD + 100);
+        far[at..at + 28].fill(b'.');
+        assert_eq!(detect_with_upx(&noted(&far)).1, Some(false));
+        // An archive typed by its magic: the start is not read.
+        let mut zip = data.clone();
+        zip[..4].copy_from_slice(b"PK\x03\x04");
+        let zip = noted(&zip);
+        let (format, upx) = detect_with_upx(&zip);
+        assert_eq!((format, upx), (detect(&zip), None));
+        assert!(zip.bytes_read() < DETECT_HEAD, "{}", zip.bytes_read());
+    }
+
     #[test]
     fn a_large_object_is_typed_as_in_memory() {
         let mut all = Vec::new();
@@ -2643,6 +3133,10 @@ mod detect_source_tests {
             v.resize(v.len() + 200, 0);
             v
         };
+        #[cfg(feature = "sfx")]
+        let zip_start = crate::formats::sfx::tests::zip_entry(b"x");
+        #[cfg(not(feature = "sfx"))]
+        let zip_start = b"PK\x03\x04".to_vec();
         let nsis_sig = [
             0xEF, 0xBE, 0xAD, 0xDE, b'N', b'u', b'l', b'l', b's', b'o', b'f', b't', b'I', b'n',
             b's', b't',
@@ -2666,7 +3160,7 @@ mod detect_source_tests {
                 cfg!(feature = "nsis"),
             ),
             (
-                after_image(b"PK\x03\x04"),
+                after_image(&zip_start),
                 Some(Format::Sfx),
                 cfg!(feature = "sfx"),
             ),
@@ -2748,6 +3242,20 @@ pub(crate) type Stop = Result<(), LimitHit>;
 /// What an extractor returns.
 pub(crate) type Extracted = Result<Option<Stop>, LimitHit>;
 
+/// How a PE reader ends once it has surfaced a packed image it could not
+/// unpack: on the visitor's stop if it gave one, else on the limit that cut the
+/// emulation of its stub (if one did), else it goes on.
+#[cfg(any(feature = "upx", feature = "pepack"))]
+pub(crate) fn end_after_report(
+    halt: Option<()>,
+    cut: Option<LimitHit>,
+) -> Result<Option<()>, LimitHit> {
+    match (halt, cut) {
+        (None, Some(hit)) => Err(hit),
+        (halt, _) => Ok(halt),
+    }
+}
+
 /// Fail the way a decoder can, for input carrying a marker that asks for it.
 ///
 /// The marker is looked for ANYWHERE in the data, not just at the start, so the
@@ -2808,13 +3316,6 @@ pub(crate) fn dispatch_extract(
         Format::Email => extract_email(data, budget, visit),
         #[cfg(feature = "arj")]
         Format::Arj => extract_arj(data, budget, visit),
-        // RAR decodes members eagerly (CRC checks, metadata-only entries for
-        // encrypted/unsupported members), so it collects then emits; the visitor
-        // still gets one member at a time and can stop early.
-        #[cfg(feature = "rar")]
-        Format::Rar => emit_collected(extract_rar(data, budget)?, budget, visit),
-        #[cfg(feature = "upx")]
-        Format::Upx => extract_upx(data, budget, visit),
         #[cfg(feature = "arc")]
         Format::Arc => formats::arc::extract_arc(data, budget, visit),
         #[cfg(feature = "ace")]
@@ -2846,14 +3347,8 @@ pub(crate) fn dispatch_extract(
         Format::Binhex => extract_binhex(data, budget, visit),
         #[cfg(feature = "lnk")]
         Format::Lnk => extract_lnk(data, budget, visit),
-        #[cfg(feature = "nsis")]
-        Format::Nsis => extract_nsis(data, budget, visit),
-        #[cfg(feature = "autoit")]
-        Format::Autoit => extract_autoit(data, budget, visit),
         #[cfg(feature = "rtf")]
         Format::Rtf => extract_rtf(data, budget, visit),
-        #[cfg(feature = "pepack")]
-        Format::PePacked => extract_pepack(data, budget, visit),
         #[cfg(feature = "javaclass")]
         Format::JavaClass => extract_javaclass(data, budget, visit),
         #[cfg(feature = "aimodel")]
@@ -2907,7 +3402,8 @@ pub(crate) fn emit_collected(entries: Vec<Entry>, budget: &mut Budget, visit: Si
 ///
 /// A member whose decoding failed part way keeps the bytes decoded before the
 /// failure and is marked `unsupported`, unless checksums are verified, when
-/// the failure is an error.
+/// the failure is an error. A member over the object limit is in the list with
+/// no bytes, marked `unsupported` ([`read_entry`]).
 ///
 /// # Errors
 ///
@@ -2955,9 +3451,11 @@ pub fn extract(
 }
 
 /// A member [`walk`] handed over, as an [`Entry`]: a streamed one is read
-/// whole under the bound a member decoded whole has ([`Budget::reserve`]), and
-/// a limit it reaches is the error. A member that failed to decode part way
-/// keeps the bytes before the failure and is marked `unsupported`.
+/// whole under the bound a member decoded whole has ([`Budget::reserve`]). One
+/// over the object limit comes back with no bytes, marked `unsupported` with an
+/// over-size reason; a limit of the whole walk is the error. A member that
+/// failed to decode part way keeps the bytes before the failure and is marked
+/// `unsupported`.
 pub fn read_entry(
     meta: &MemberMeta,
     content: Option<Member<'_>>,
@@ -2974,16 +3472,54 @@ pub fn read_entry(
         mode: meta.mode,
         raster: meta.raster.clone(),
         object_stream: meta.object_stream,
+        unheld_lines: meta.unheld_lines,
+        // The walk that handed the member over has charged them.
+        holes: 0,
     };
     if let Some(content) = content {
-        let (data, partial) = content.into_bytes(meta, budget)?;
-        entry.data = data;
-        if partial && entry.unsupported.is_none() {
-            entry.unsupported =
-                Some("member failed to decode part way; the bytes before the failure are kept");
+        match content.hold(meta, budget) {
+            Ok((data, partial)) => {
+                entry.data = data;
+                if partial && entry.unsupported.is_none() {
+                    entry.unsupported = Some(
+                        "member failed to decode part way; the bytes before the failure are kept",
+                    );
+                }
+            }
+            // Left out and said so, as the scanner does: the walk goes on.
+            Err(stream::NotHeld::Large(_)) => {
+                entry.unsupported = Some("member is larger than --max-object-bytes");
+                entry.reason_kind = Some(tree::ReasonKind::OVER_SIZE);
+            }
+            Err(stream::NotHeld::Stop(hit)) => return Err(hit),
         }
     }
     Ok(entry)
+}
+
+/// The passwords of a `--passwords-from` file: one per line, kept
+/// byte-identical except for the line ending. Nothing is trimmed or skipped:
+/// spaces, `#` and empty lines are all legal inside a password, and only a
+/// file's final newline is not one (an actually-empty password is a blank line
+/// anywhere else). `max_bytes` bounds the file, which must be a regular one.
+pub fn read_password_list(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<String>> {
+    use std::io::Read;
+    // Checked before opening: opening a FIFO with no writer blocks.
+    let not_file = || std::io::Error::other("not a regular file");
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_file());
+    }
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_file());
+    }
+    let mut text = String::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > max_bytes {
+        return Err(std::io::Error::other("larger than --max-object-bytes"));
+    }
+    Ok(text.lines().map(str::to_string).collect())
 }
 
 /// The volumes of a RAR set (`x.part1.rar`, `x.part2.rar`, ..., or `x.rar`,
@@ -3040,12 +3576,26 @@ fn is_upx_start(start: &[u8], len: usize) -> bool {
         // PackHeader. Gating on `find_packheader` alone meant a PackHeader-only
         // image (a routine shape for packed malware) reached no unpacker at
         // all and scanned clean.
-        formats::find_packheader_in(start, len).is_some()
-            || formats::has_packheader_layout_in(start, len)
+        formats::has_upx_header_in(&start, len)
     }
     #[cfg(not(feature = "upx"))]
     {
         let _ = (start, len);
+        false
+    }
+}
+
+/// Whether `start`, the start of an object, is a DOS executable packed by UPX:
+/// `MZ` and the PackHeader of format 3 or 6 after its decompressor. The reader
+/// of UPX reports it, and does not unpack it.
+pub(crate) fn is_upx_dos(start: &[u8]) -> bool {
+    #[cfg(feature = "upx")]
+    {
+        formats::has_dos_packheader(start)
+    }
+    #[cfg(not(feature = "upx"))]
+    {
+        let _ = start;
         false
     }
 }
@@ -3056,8 +3606,13 @@ fn is_upx_start(start: &[u8], len: usize) -> bool {
 /// goes through [`extract`]; may change in any release.
 #[cfg(feature = "pe-emu")]
 #[doc(hidden)]
-pub fn emulate_pe(data: &[u8], max_ticks: u64, trace: bool) -> (String, Vec<(String, Vec<u8>)>) {
-    formats::emulate_pe(data, max_ticks, trace)
+pub fn emulate_pe(
+    data: &[u8],
+    max_ticks: u64,
+    max_idle_ticks: u64,
+    trace: bool,
+) -> (String, Vec<(String, Vec<u8>)>) {
+    formats::emulate_pe(data, max_ticks, max_idle_ticks, trace)
 }
 
 /// True if `data` is a PE packed by a runtime packer this crate recognises
@@ -3380,11 +3935,17 @@ fn salvage_from(r: &mut dyn Read, cap: u64, salvage: bool) -> Result<Salvaged, s
     let mut chunk = [0u8; 8192];
     let mut undecoded = false;
     let mut cut_short = false;
+    // A limit of the decoder's own stopped the read: past what it may hold.
+    let mut stopped = false;
     while (buf.len() as u64) < limit {
         match r.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if stream::is_budget_overflow(&e) => {
+                stopped = true;
+                break;
+            }
             Err(e) => {
                 undecoded = decode_error_hides_content(&e);
                 cut_short = e.kind() == std::io::ErrorKind::UnexpectedEof;
@@ -3392,13 +3953,13 @@ fn salvage_from(r: &mut dyn Read, cap: u64, salvage: bool) -> Result<Salvaged, s
             }
         }
     }
-    let over_cap = buf.len() as u64 > cap;
-    if over_cap {
+    if buf.len() as u64 > cap {
         buf.truncate(cap as usize);
+        stopped = true;
     }
     Ok(Salvaged {
         data: buf,
-        over_cap,
+        over_cap: stopped,
         undecoded,
         cut_short,
     })
@@ -3750,6 +4311,26 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].data, b"one");
         assert_eq!(entries[1].data, b"two");
+    }
+
+    /// A member over the object limit is in the list with no bytes and says
+    /// why; the members after it are read.
+    #[test]
+    fn extract_goes_on_past_a_member_over_the_object_limit() {
+        let big = vec![b'X'; 5000];
+        let blob = tar_of(&[("a", b"one"), ("big", &big), ("c", b"two")]);
+        let mut budget = Budget::new(Limits {
+            max_buffer_bytes: 1000,
+            max_compression_ratio: u64::MAX,
+            ..Default::default()
+        });
+        let entries = extract(Format::Tar, &blob, &mut budget).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "big", "c"]);
+        assert!(entries[1].data.is_empty());
+        assert!(entries[1].unsupported.is_some());
+        assert_eq!(entries[1].reason_kind, Some(tree::ReasonKind::OVER_SIZE));
+        assert_eq!(entries[2].data, b"two");
     }
 
     #[test]
@@ -4723,16 +5304,18 @@ mod tests {
     }
 
     /// The header chooses the dictionary the decoder allocates: one of 2 GiB is
-    /// refused, not allocated.
+    /// not allocated, the window `lzma_window` gives is, and a stream that ends
+    /// within it is read whole.
     #[cfg(feature = "lzma")]
     #[test]
-    fn lzma_alone_with_a_huge_dictionary_is_refused() {
+    fn lzma_alone_with_a_huge_dictionary_is_read_through_the_window() {
         let mut blob = include_bytes!("../tests/fixtures/lzma_simple.lzma").to_vec();
         blob[1..5].copy_from_slice(&(1u32 << 31).to_le_bytes());
         assert_eq!(detect(&blob.as_slice()), Some(Format::Lzma));
         let mut budget = Budget::new(Limits::default());
         let entries = extract(Format::Lzma, &blob.as_slice(), &mut budget).unwrap();
-        assert!(entries[0].data.is_empty() && entries[0].unsupported.is_some());
+        assert_eq!(entries[0].data, b"hello exav inside lzma");
+        assert!(entries[0].unsupported.is_none());
     }
 
     /// The streams the encoder writes are told whatever properties,
@@ -4802,10 +5385,212 @@ mod tests {
 /// Clamping is free on real streams: LZMA only ever looks back into bytes it has
 /// already produced, so a dictionary larger than the output cannot be consulted.
 /// The floor keeps a nonsense-small declaration from breaking a legitimate one.
-// Dead only in a build with none of the LZMA-bearing formats (swf, egg, nsis,
-// zip, 7z); see `cap_prealloc` for why the feature list is not spelled out.
+// Dead only in a build with none of the LZMA-bearing formats; see
+// `cap_prealloc` for why the feature list is not spelled out.
 #[allow(dead_code)]
 pub(crate) fn bounded_dict(declared: u32, cap: u64) -> u32 {
     const MIN_DICT: u32 = 1 << 12;
     declared.min(cap.min(u32::MAX as u64) as u32).max(MIN_DICT)
+}
+
+/// The window of an LZMA decoder (7z, ZIP, NSIS, SWF, EGG, Inno, lzip, a
+/// `.lzma` file, EROFS) for a stream that declares a dictionary of `declared`
+/// bytes and makes `out` bytes (`u64::MAX` when it does not say), and whether
+/// the dictionary the stream can reach back into fits in what a scan may
+/// allocate for one.
+///
+/// A dictionary may always reach [`XZ_MAX_DICT`], and more up to `max_buffer`
+/// (`--max-object-bytes`), whichever is larger. A stream that declares more
+/// than that, and could reach back into it (its output is larger than the
+/// ceiling), does not fit: the reader reports it, or reads on with the window
+/// that is left, which is the ceiling. What the output cannot reach back into
+/// is not allocated ([`bounded_dict`]).
+// Dead only in a build with none of the LZMA-bearing formats; see
+// `bounded_dict`.
+#[allow(dead_code)]
+pub(crate) fn lzma_window(declared: u32, out: u64, max_buffer: u64) -> (u32, bool) {
+    let ceiling = max_buffer.max(XZ_MAX_DICT);
+    let fits = u64::from(declared).min(out) <= ceiling;
+    let declared = declared.min(u32::try_from(ceiling).unwrap_or(u32::MAX));
+    (bounded_dict(declared, out), fits)
+}
+
+/// `n` in decimal with a comma between groups of three digits, for the number
+/// in the reason of a bound that was reached.
+pub fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod lzma_window_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// At a small object limit, a dictionary over it and under 64 MiB is
+    /// allocated as declared; one over both is refused; and a larger limit
+    /// allows a larger dictionary.
+    #[test]
+    fn a_dictionary_may_reach_64_mib_and_the_object_limit_when_that_is_larger() {
+        let small = 64 * 1024;
+        let (window, fits) = lzma_window(32 * MIB as u32, 100 * MIB, small);
+        assert_eq!((window, fits), (32 * MIB as u32, true));
+        assert!(lzma_window(64 * MIB as u32, 100 * MIB, small).1);
+        let (window, fits) = lzma_window(128 * MIB as u32, 200 * MIB, small);
+        assert_eq!((window as u64, fits), (64 * MIB, false));
+        // The limit raises it.
+        assert!(lzma_window(128 * MIB as u32, 200 * MIB, 256 * MIB).1);
+        assert!(!lzma_window(512 * MIB as u32, 600 * MIB, 256 * MIB).1);
+        // What the output cannot reach back into is not asked for, and is not
+        // refused.
+        assert_eq!(lzma_window(u32::MAX, MIB, small), (MIB as u32, true));
+        // An output of no known size has the ceiling for window.
+        assert_eq!(
+            lzma_window(u32::MAX, u64::MAX, small),
+            (64 * MIB as u32, false)
+        );
+        assert_eq!(lzma_window(1 << 16, u64::MAX, small), (1 << 16, true));
+    }
+}
+
+#[cfg(test)]
+mod budget_setting_tests {
+    use super::*;
+
+    /// The reason a scan that fed the matcher all it may gives names the flag
+    /// of the tool that runs, which the limits carry.
+    #[test]
+    fn the_scan_limit_names_the_flag_of_the_tool_that_runs() {
+        let mut b = Budget::new(Limits::default());
+        b.limits.max_scanned_bytes = 5;
+        let hit = b.charge_scan(6).unwrap_err();
+        assert_eq!(
+            hit.reason,
+            "scanned bytes > 5 (--max-matcher-bytes sets it)"
+        );
+        let mut b = Budget::new(Limits {
+            max_scanned_bytes: 5,
+            scanned_bytes_flag: "--max-extracted-bytes",
+            ..Limits::default()
+        });
+        let hit = b.charge_scan(6).unwrap_err();
+        assert_eq!(
+            hit.reason,
+            "scanned bytes > 5 (--max-extracted-bytes sets it)"
+        );
+        // A budget made from it for a reading again has the same.
+        let hit = b.fresh().scan_spent();
+        assert!(
+            hit.reason.contains("--max-extracted-bytes"),
+            "{}",
+            hit.reason
+        );
+    }
+
+    /// The emulator's memory, its dump and the unpacked image are a quarter,
+    /// an eighth and a half of the object limit, and the reason for a stub that
+    /// ran out of memory at the quarter names that setting.
+    #[test]
+    fn the_emulator_takes_parts_of_the_object_limit() {
+        let b = Budget::new(Limits::default());
+        let mib = 1u64 << 20;
+        assert_eq!(
+            (
+                b.emulator_memory_cap(),
+                b.emulator_dump_cap(),
+                b.packed_image_cap()
+            ),
+            (64 * mib, 32 * mib, 128 * mib)
+        );
+        let limits = Limits {
+            max_buffer_bytes: 800,
+            ..Limits::default()
+        };
+        let b = Budget::new(limits);
+        assert_eq!(
+            (
+                b.emulator_memory_cap(),
+                b.emulator_dump_cap(),
+                b.packed_image_cap()
+            ),
+            (200, 100, 400)
+        );
+        let why = b.pe_memory_exhausted(200, true).reason;
+        assert!(why.contains("--max-object-bytes"), "{why}");
+    }
+
+    /// A decoder stopped by a limit of its own is over what a read may hold,
+    /// as a stream longer than the cap is: not damage, which hides content.
+    #[test]
+    fn a_limit_the_decoder_met_is_over_the_cap_when_salvaging() {
+        struct Stops(bool);
+        impl std::io::Read for Stops {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match std::mem::replace(&mut self.0, true) {
+                    false => {
+                        buf[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    true => Err(stream::limit_stop_because("no room (--max-object-bytes)")),
+                }
+            }
+        }
+        let s = salvage(Stops(false), 1 << 20);
+        assert_eq!(s.data, b"abc");
+        assert!(s.over_cap && !s.undecoded && !s.cut_short);
+    }
+}
+
+#[cfg(test)]
+mod object_share_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// A bound that follows the object limit is its own value at the default,
+    /// in proportion to the limit, rounded down, and none when it is lifted.
+    #[test]
+    fn a_share_is_its_value_at_the_default_and_follows_the_limit() {
+        let d = DEFAULT_MAX_BUFFER_BYTES;
+        assert_eq!(object_share(d, 1_000_000), 1_000_000);
+        assert_eq!(object_share(d, 1 << 20), 1 << 20);
+        assert_eq!(object_share(d / 2, 1_000_000), 500_000);
+        assert_eq!(object_share(2 * d, 1_000_000), 2_000_000);
+        // Round down: 1 / 256 of a bound of 1000 is under 4.
+        assert_eq!(object_share(MIB, 1000), 3);
+        assert_eq!(object_share(0, 1000), 0);
+        assert_eq!(object_share(u64::MAX, 1000), u64::MAX);
+        // A large finite limit saturates instead of wrapping.
+        assert_eq!(object_share(u64::MAX - 1, 1 << 40), u64::MAX);
+        assert_eq!(
+            object_share(u64::MAX - 1, 4_000_000),
+            274_877_906_943_999_999
+        );
+        assert_eq!(object_share_len(d, 1 << 20), 1 << 20);
+        assert_eq!(object_share_len(u64::MAX, 1 << 20), usize::MAX);
+    }
+
+    /// Four times the document and a share of the limit (64 KiB at the
+    /// default), within the limit.
+    #[test]
+    fn the_text_cap_is_four_times_the_document_and_a_share_of_the_limit() {
+        let mut limits = Limits::default();
+        assert_eq!(text_cap(1000, &limits), 4000 + 65_536);
+        assert_eq!(text_cap(usize::MAX / 2, &limits), 256 * MIB as usize);
+        limits.max_buffer_bytes = 16 * MIB;
+        assert_eq!(text_cap(1000, &limits), 4000 + 4096);
+        limits.max_buffer_bytes = 4096;
+        assert_eq!(text_cap(1000, &limits), 4001);
+        assert_eq!(text_cap(2000, &limits), 4096);
+        limits.max_buffer_bytes = u64::MAX;
+        assert_eq!(text_cap(1000, &limits), usize::MAX);
+    }
 }

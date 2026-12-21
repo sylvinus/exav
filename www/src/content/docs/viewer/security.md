@@ -111,16 +111,20 @@ These are properties of the browser, not of the viewer's code:
 
 The host makes a `MessageChannel` and hands one port to the frame in its
 only `window.postMessage`, which names no origin (an opaque origin cannot
-be named) and carries nothing else. Everything else goes over the port:
+be named) and carries nothing else but the limits on the fields
+(`maxTextChars` and the other five, below). Everything else goes over the
+port:
 
 | From | Messages |
 |---|---|
-| host | `open` (the file as its delivery says, below; its name and type, the paths of the files around it when it has a tree, the formats, the plugin options as plain data, the theme, its highlights), `command` (go to a page, zoom, fit, a layer on or off, a layout, the ground, open or leave an archive member, a sheet, play, pause, seek, the volume, set the highlights or go to one), `bytes` (the answer to a `read` or a `fetch`), `theme` (the page's colours again), `replace` (the next document of the session, delivered as `open` delivers the first), `raster` and `unraster` (a page as a picture, with its size and region; stop drawing it), `watch` and `unwatch` (follow the viewport, whose upkeep costs: from a first listener or a read to the last one leaving), `sniff` (what a file is, from its first bytes or its address) |
-| frame | `ready` (with its page's policy, and the formats it was published for), `status`, `controllers` and `state` (each controller's value; the viewport's only while the host watches it), `done` (a command finished), `replaced` (a `replace` finished, or refused), `link`, `read` and `cancel` (bytes of a file read by ranges, the read naming the document it is for), `fetch` (a whole file of the tree the host listed, by its path), `key` (a key the document did not use), `rastered` (the picture asked for, with the region it shows, or why there is none), `sniffed` (the format a `sniff` found, or none) |
+| host | `open` (the file as its delivery says, below; its name and type, the paths of the files around it when it has a tree, the formats, the plugin options as plain data, the theme, its highlights), `command` (go to a page, zoom, fit, a layer on or off, a layout, the ground, open or leave an archive member, a sheet, play, pause, seek, the volume, set the highlights or go to one), `bytes` (the answer to a `read` or a `fetch`), `theme` (the page's colours again), `replace` (the next document of the session, delivered as `open` delivers the first), `raster` and `unraster` (a page as a picture, with its size and region; stop drawing it), `watch` and `unwatch` (follow the viewport, whose upkeep costs: from a first listener or a read to the last one leaving), `sniff` (what a file is, from its first bytes or its address), `ping` (whether the frame's main thread still runs) |
+| frame | `ready` (with its page's policy, and the formats it was published for), `status`, `controllers` and `state` (each controller's value; the viewport's only while the host watches it), `done` (a command finished), `replaced` (a `replace` finished, or refused), `link`, `read` and `cancel` (bytes of a file read by ranges, the read naming the document it is for), `fetch` (a whole file of the tree the host listed, by its path), `key` (a key the document did not use), `rastered` (the picture asked for, with the region it shows, or why there is none), `sniffed` (the format a `sniff` found, or none), `pong` (the answer to a `ping`) |
 
-The protocol is versioned: the frame says which in `ready` (`PROTOCOL`, now 7),
+The protocol is versioned: the frame says which in `ready` (`PROTOCOL`, now 9),
 and a host that does not speak it refuses the frame, so the page and the frame
-must come from the same release. Version 7 added the file's highlights to
+must come from the same release. Version 9 put the limits on the fields in the
+`hello` that carries the port (above). Version 8 added `ping` and `pong`
+(`frameTimeoutMs`). Version 7 added the file's highlights to
 `open`, the `highlights` controller (where each one is: its id, state, page
 and boxes, never its label or text, which the host keeps) and its `set` and
 `goTo` commands. Version 6 added `sniff` and `sniffed` (the detection below),
@@ -135,7 +139,8 @@ A file shown with others around it (a drawing with the files its external
 references name, a split archive's parts) has a tree: the host lists the paths
 in `open`, and the frame asks for a file by one of them with `fetch`. The host
 answers only for a path it listed, spelled as it listed it, reads at most
-256 MiB for it and keeps eight reads and fetches outstanding at most; any other
+256 MiB for all its fetches together (a download whose size is not known is
+stopped there) and keeps eight reads and fetches outstanding at most; any other
 path, a file too large or a tree the file has none of is refused. A frame can
 know, then, only the names the user gave the page together with the file, and
 read no file the page did not hold.
@@ -162,6 +167,23 @@ The default UI shows every string as text. A frame that loads a second
 document, having navigated itself away, is removed and its file reported
 unreadable.
 
+The limits are options of `createSandboxedViewer`
+([Core API](/viewer/api/#the-viewer-in-a-sandboxed-frame)), `0` turning one
+off. Each field has one (`maxTextChars` 1,024, `maxPathChars` 4,096,
+`maxUrlChars` 2,048, `maxListItems` 100,000, `maxHighlights` 1,000,
+`maxWarnings` 64): the frame is told them and cuts the names and lists it
+can to them (layers, outline entries, sheets, warnings), and a message that
+still goes beyond one (an archive's member list, say) is dropped whole. The message and the stream of messages have theirs, and a
+frame that reaches one has its session failed, with the document's error code
+and a cause naming the option: `maxMessageBytes` (32 MiB, measured by walking
+the message once, without serialising it), `maxMessageItems` (250,000
+objects and arrays, which is where a message costs time: a long string is
+cheap), `maxMessagesPerSecond` (2,000) and `maxItemsPerSecond` (500,000). A
+message is weighed before it is checked. The defaults leave room above what
+real files send: the largest message is the member list of an archive of
+100,000 entries (about 13 MB), and panning sends a few hundred small messages
+a second.
+
 A picture is an `ImageBitmap` of at most 16,384 pixels a side and 64 Mi
 pixels in all, transferred: pixels only, which the host draws, prints or
 encodes itself (the document's code never writes an image file or touches
@@ -179,8 +201,9 @@ checks it too: known properties only, colours, lengths and font names, so
 that nothing in it is a URL.
 
 A link the user follows in a document (a PDF's links, Word, Excel and
-PowerPoint hyperlinks) becomes a `link` message. The host takes absolute `http:` and
-`https:` URLs only, asks first (`confirmLink`, by default the browser's
+PowerPoint hyperlinks, a Markdown file's) becomes a `link` message. The host takes absolute `http:` and
+`https:` URLs and `mailto:` addresses only (an address the frame is given
+to read is `http:` or `https:` always), asks first (`confirmLink`, by default the browser's
 `confirm`, translated in the React UI), one question at a time, and opens
 it with `noopener,noreferrer`. It asks only when the user has just clicked
 or pressed a key, in the page or in the frame (an activation in a frame
@@ -232,9 +255,10 @@ answers the first range request with the whole file (`200`), or without a
 `Content-Range` it can read, gets a whole download instead, and the viewer
 says so (a `source_read_whole` warning), as does the console.
 
-For `"url"`, the host gives only an absolute `http(s)` address, without
-credentials in it, from a source without `init` (an element cannot send
-headers), on one of the origins the frame's policy names. With an explicit
+For `"url"`, the host gives only an absolute `http(s)` address of at most
+2,048 characters, without credentials in it, from a source without `init`
+(an element cannot send headers), on one of the origins the frame's policy
+names. With an explicit
 `"url"`, any other address is an error before the frame gets anything; by
 default, the file goes as a `Blob`. The image engine shows such an image
 without `crossOrigin`, so nothing in the frame reads its pixels back.
@@ -331,7 +355,10 @@ package is updated. The frame's files are named without hashes: serve them
 
 The host page's `frame-src` and `child-src` must name the frame's origin
 and nothing else: they are what keeps the frame from navigating to any
-other address (see "Its own policy"). In this mode the page needs none of
+other address (see "Its own policy"). A page whose policy does not name it
+fails the session at once, with the origin to add; browsers report the
+refusal as `frame-src` whichever of `frame-src`, `child-src` or
+`default-src` applied. In this mode the page needs none of
 what the engines need: no `worker-src blob:`, no `blob:` sources, no
 `'unsafe-inline'` styles; `img-src blob:` only to print (`printPictures`).
 
@@ -408,7 +435,7 @@ policy's SVG rule, and the reviewed sinks in the dependencies (below).
 
   | Module | May import | Memory |
   |---|---|---|
-  | exav_viewer_image, exav_viewer_dwg, exav_viewer_model, exav_viewer_text, exav_viewer_sheets, exav_viewer_slides, exav_viewer_docs, exav_viewer_table, exav_viewer_sniff, the two pdf.js decoders | wasm-bindgen's plumbing (errors, its tables, an array of strings for exav_viewer_sniff): no global, clock, randomness or I/O | capped: 1 GiB, 2 GiB, 3 GiB, 256 MiB, 2 GiB, 2 GiB, 2 GiB, 256 MiB, 256 MiB, 1 GiB, 1 GiB |
+  | exav_viewer_image, exav_viewer_dwg, exav_viewer_model, exav_viewer_threemf, exav_viewer_text, exav_viewer_sheets, exav_viewer_slides, exav_viewer_docs, exav_viewer_table, exav_viewer_sniff, the two pdf.js decoders | wasm-bindgen's plumbing (errors, its tables, an array of strings for exav_viewer_sniff): no global, clock, randomness or I/O | capped: 1 GiB, 2 GiB, 3 GiB, 3 GiB, 256 MiB, 2 GiB, 2 GiB, 2 GiB, 256 MiB, 256 MiB, 1 GiB, 1 GiB |
   | @exav/unpack-wasm | plumbing, `FileReaderSync` on the archive's `Blob`, a reader function the caller passes, arrays of members | 4 GiB |
   | @silurus/ooxml's three parsers | plumbing, and a panic's message to `console.error` | 4 GiB |
   | pdf.js's qcms | plumbing, a callback copying converted colours out | 4 GiB |
@@ -421,9 +448,9 @@ policy's SVG rule, and the reviewed sinks in the dependencies (below).
   replaced. 1 GiB for images (the default decode limit is 256 MiB of
   RGBA, and the file, the decoded pixels and their RGBA copy are held at
   once), 2 GiB for drawings (the largest real drawing measured, 14 MB with
-  75 layouts, peaks at 1.2 GiB), 3 GiB for IFC and STL models (the file,
-  its index and the meshes twice for the default 6 million triangles fit in
-  1.5), 256 MiB for Markdown (a 2 MiB file, a tree of at most 100,000
+  75 layouts, peaks at 1.2 GiB), 3 GiB for IFC, STL, OBJ, PLY and glTF
+  models and for 3MF (the file, its index and the meshes twice for the
+  default 6 million triangles fit in 1.5), 256 MiB for Markdown (a 2 MiB file, a tree of at most 100,000
   nodes), 2 GiB for each Office converter (the file, and the document and
   the package written, which the converter counts against its own limit of
   1 GiB by default), 1 GiB for each image pdf.js hands its
@@ -444,6 +471,15 @@ policy's SVG rule, and the reviewed sinks in the dependencies (below).
   others) inside its frame. Timeouts stop exav's decoders; the frame is
   removed when the user moves on. In Chromium a cross-site frame has a
   process of its own; a same-site one may share the host's.
+- **The images of a glTF, OBJ or 3MF.** The browser's own decoder reads them
+  (PNG, JPEG or WebP; nothing is fetched, the bytes come from the file, from
+  the files around it or from the 3MF package). Before one is sent to it, exav
+  reads its size from its header:
+  an image that would take more than `maxTextureBytes` decoded at the size it
+  has is not sent, a larger one than `maxTextureSize` is scaled down as it is
+  decoded, and no more than `maxTextures` are, with their decoded total held
+  to `maxTextureBytes`. The decoder itself is the browser's, as for any image
+  a page shows.
 - **An external converter.** It is code the host chooses and installs, and it
   reads the hostile file with whatever engine it carries. In the sandboxed
   mode it runs in the frame, under the frame's policy like every engine; in

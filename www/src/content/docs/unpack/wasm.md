@@ -133,7 +133,9 @@ An `Entry` is `{ name, bytes: Uint8Array, data: ReadableStream, encrypted,
 unsupported }`. `unsupported` is empty when the member decoded, and otherwise says
 why not (unsupported compression, a missing password, a limit), with the member
 still reported and no data, so "the archive holds nothing dangerous" and "I
-could not read this member" stay distinguishable. Member names come back
+could not read this member" stay distinguishable. A member past
+`maxBufferBytes` comes back so, in `extract` and `extractAll`, and the walk goes
+on. Member names come back
 verbatim; sanitize paths before writing them anywhere.
 
 ## Limits
@@ -146,6 +148,7 @@ const archive = await Archive.open(file, {
   maxExtractedBytes: 64 * 1024 * 1024, // everything this archive may decompress
   maxBufferBytes: 16 * 1024 * 1024,    // the most one buffered object may hold
   maxScannedBytes: 1024 * 1024 * 1024, // cumulative bytes fed to the matcher
+  maxHoleBytes: 1024 * 1024 * 1024,    // zeros of sparse files in a disk image
   maxMembers: 5000,
   maxRecursion: 4,                     // archives inside archives
   allowedFormats: ["Zip", "Tar"],      // open only these; anything else is reported

@@ -28,6 +28,9 @@ pub struct Rejoined {
     /// Why the set is not whole, when it is not: its parts are bytes of an
     /// archive nothing can read.
     pub incomplete: Option<Reason>,
+    /// `data` is a buffer the set made, not the bytes of one part as it was
+    /// read.
+    pub joined: bool,
 }
 
 impl Sets {
@@ -40,7 +43,8 @@ impl Sets {
     }
 
     /// Say what became of a member's bytes before they are scanned. A body
-    /// that is too large to hold (spilled, a prefix, or read where it lies),
+    /// that is too large to hold (spilled, a prefix, decoded again, or read
+    /// where it lies),
     /// that was held and failed to decode (it ends cut or damaged), or that
     /// there is none of (the member was not decoded, or nothing of it was:
     /// `nothing`), is lost to its set: the set would be joined with a hole in
@@ -57,6 +61,8 @@ impl Sets {
                 Body::None
                     | Body::Spilled(_)
                     | Body::Prefix { .. }
+                    | Body::Redecode(_)
+                    | Body::Redecoded(_)
                     | Body::Range(_)
                     | Body::Stream { .. }
             );
@@ -89,6 +95,7 @@ impl Sets {
             data: j.data,
             parts: j.parts,
             incomplete: None,
+            joined: true,
         });
         let unjoined = done.unjoined.into_iter().map(|u| Rejoined {
             parts: vec![u.name.clone()],
@@ -99,6 +106,7 @@ impl Sets {
                 text: why.to_string(),
                 at: String::new(),
             }),
+            joined: false,
         });
         joined.chain(unjoined)
     }

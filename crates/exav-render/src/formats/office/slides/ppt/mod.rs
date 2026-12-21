@@ -7,23 +7,23 @@
 //! records of its own (`ppt95`); PowerPoint 2 to 4 are only recognised
 //! (`old`).
 
-mod escher;
 mod old;
 mod ole;
 mod pp9;
 mod ppt95;
 mod presets;
-mod records;
 mod shapes;
 mod text;
 
 use crate::formats::office::common::bytes::{Cur, u32_at};
+use crate::formats::office::slides::cost::{SHAPE_BYTES, text_bytes};
 use crate::formats::office::slides::error::{Error, Result};
-use crate::formats::office::slides::limits::{Budget, SHAPE_BYTES, text_bytes};
+use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
-use escher::{OShape, Props};
 use exav_unpack::cfb::Compound;
-use records::{Children, Rec, read_at};
+use exav_unpack::officeart as escher;
+use exav_unpack::officeart as records;
+use exav_unpack::officeart::{Children, OShape, Props, Rec, read_at};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use text::{Cf, Levels, Pf, RawText, TColor, TextCtx};
@@ -34,6 +34,7 @@ pub(crate) mod rt {
     pub const DOCUMENT_ATOM: u16 = 0x03E9;
     pub const SLIDE: u16 = 0x03EE;
     pub const SLIDE_ATOM: u16 = 0x03EF;
+    pub const NOTES: u16 = 0x03F0;
     pub const ENVIRONMENT: u16 = 0x03F2;
     pub const SLIDE_PERSIST_ATOM: u16 = 0x03F3;
     pub const MAIN_MASTER: u16 = 0x03F8;
@@ -200,6 +201,48 @@ fn headers_footers(r: &Rec) -> HeadersFooters {
     hf
 }
 
+/// The text of the shapes of a notes slide, a paragraph to a string. `outline`
+/// is the text the slide list of notes holds, which a shape may refer to.
+fn notes_text(notes: &Rec, outline: &[RawText]) -> Vec<String> {
+    fn shapes(list: &[OShape], outline: &[RawText], out: &mut Vec<String>, depth: u32) {
+        for s in list {
+            if let Some(tb) = s.textbox {
+                let body = match tb.child(rt::OUTLINE_TEXT_REF) {
+                    Some(r) => outline.get(Cur::new(r.data).u32() as usize).cloned(),
+                    None => text::read_bodies(tb.children()).into_iter().next(),
+                };
+                if let Some(b) = body {
+                    // A field (slide number, date) stands for one character.
+                    let chars: Vec<u16> = b
+                        .chars
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !b.meta.iter().any(|(at, _)| *at as usize == *i))
+                        .map(|(_, &c)| c)
+                        .collect();
+                    let text = String::from_utf16_lossy(&chars);
+                    out.extend(
+                        text.split('\r')
+                            .map(|p| p.replace('\u{b}', "\n"))
+                            .filter(|p| !p.trim().is_empty()),
+                    );
+                }
+            }
+            if depth < 32 {
+                shapes(&s.children, outline, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(dg) = notes
+        .child(rt::DRAWING)
+        .and_then(|d| d.child(escher::DG_CONTAINER))
+    {
+        shapes(&escher::drawing(&dg).shapes, outline, &mut out, 0);
+    }
+    out
+}
+
 fn utf16(d: &[u8]) -> String {
     let u: Vec<u16> = d
         .as_chunks::<2>()
@@ -251,6 +294,8 @@ struct Reader<'a> {
     doc_pf: Pf,
     doc_cf: Cf,
     doc_style: Option<Levels>,
+    /// The most a metafile of the blip store may inflate to.
+    max_metafile: u64,
     /// The blip store's pictures, decoded when a shape uses them.
     blip_recs: Vec<Option<Rec<'a>>>,
     /// Their media indexes, once decoded.
@@ -365,6 +410,7 @@ pub(crate) fn read(input: &[u8], budget: &mut Budget) -> Result<Presentation> {
         doc_pf: Pf::default(),
         doc_cf: Cf::default(),
         doc_style: None,
+        max_metafile: budget.limits.max_part,
         blip_recs: vec![],
         blips: vec![],
         pending: 0,
@@ -394,7 +440,7 @@ impl<'a> Reader<'a> {
             }
             let decoded = self.blip_recs[i]
                 .take()
-                .and_then(|r| escher::blip(&r))
+                .and_then(|r| escher::blip(&r, self.max_metafile))
                 .filter(|b| !b.data.is_empty());
             if let Some(b) = decoded {
                 self.pending += b.data.len() as u64;
@@ -458,7 +504,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                     pp9::BLIP_COLLECTION9 => {
-                        for (i, rec) in pp9::bullet_pictures(&k) {
+                        for (i, rec) in pp9::bullet_pictures(&k, self.max_metafile) {
                             let i = usize::from(i);
                             if i >= 256 {
                                 continue;
@@ -466,7 +512,9 @@ impl<'a> Reader<'a> {
                             if self.bullet_media.len() <= i {
                                 self.bullet_media.resize(i + 1, None);
                             }
-                            if let Some(b) = escher::blip(&rec).filter(|b| !b.data.is_empty()) {
+                            if let Some(b) =
+                                escher::blip(&rec, self.max_metafile).filter(|b| !b.data.is_empty())
+                            {
                                 self.pending += b.data.len() as u64;
                                 self.bullet_media[i] = Some(self.p.add_media(b.ext, b.data));
                             }
@@ -648,12 +696,13 @@ impl<'a> Reader<'a> {
         }
         self.slide_ids = slides.iter().map(|s| s.2).collect();
         self.p.total_slides = slides.len();
+        let notes_slides = self.notes_slides(&lists);
         for (n, (s, outline, _)) in slides.iter().enumerate() {
             budget.alloc(std::mem::take(&mut self.pending))?;
             if !budget.wants(n) {
                 continue;
             }
-            let slide = self.slide(
+            let mut slide = self.slide(
                 s,
                 outline,
                 n + 1,
@@ -663,10 +712,53 @@ impl<'a> Reader<'a> {
                 omit_title_footers,
                 budget,
             )?;
+            let notes_id = s
+                .child(rt::SLIDE_ATOM)
+                .map_or(0, |a| Cur::at(a.data, 16).u32());
+            if let Some((notes, outline)) = notes_slides.get(&notes_id) {
+                slide.notes = notes_text(notes, outline);
+                budget.alloc(
+                    slide
+                        .notes
+                        .iter()
+                        .map(|s| (s.len() + size_of::<String>()) as u64)
+                        .sum(),
+                )?;
+            }
             self.p.slides.push(slide);
         }
         budget.alloc(std::mem::take(&mut self.pending))?;
         Ok(())
+    }
+
+    /// The notes slides the lists of instance 2 name, by the identifier a
+    /// slide's SlideAtom refers to them by, each with its outline text.
+    fn notes_slides(&self, lists: &[Rec<'a>]) -> HashMap<u32, (Rec<'a>, Vec<RawText>)> {
+        let mut found = HashMap::new();
+        for list in lists.iter().filter(|l| l.inst == 2) {
+            let kids: Vec<Rec> = list.children().collect();
+            let mut i = 0;
+            while i < kids.len() {
+                let a = kids[i];
+                i += 1;
+                if a.typ != rt::SLIDE_PERSIST_ATOM {
+                    continue;
+                }
+                let start = i;
+                while i < kids.len() && kids[i].typ != rt::SLIDE_PERSIST_ATOM {
+                    i += 1;
+                }
+                let mut c = a.cur();
+                let pid = c.u32();
+                c.skip(8);
+                let id = c.u32();
+                if let Some(n) = self.object(pid).filter(|n| n.typ == rt::NOTES) {
+                    let bodies = text::read_bodies(kids[start..i].iter().copied());
+                    found.insert(id, (n, bodies));
+                }
+            }
+        }
+        found
     }
 
     fn master(
@@ -998,6 +1090,7 @@ impl<'a> Reader<'a> {
             shapes: out,
             hidden,
             show_master_shapes: flags & 1 != 0,
+            notes: Vec::new(),
         })
     }
 

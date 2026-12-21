@@ -263,7 +263,10 @@ fn take_outcome(
     ex: &mut Vec<Vec<u8>>,
 ) {
     if o.incomplete {
-        crate::engine::mark_scan_truncated();
+        match o.cut {
+            Some(why) => crate::engine::mark_search_cut(|| why),
+            None => crate::engine::mark_scan_truncated(),
+        }
     }
     ex.extend(o.extracted);
     if o.hit_unsupported {
@@ -307,6 +310,7 @@ fn run_program(
     }))
     .unwrap_or_else(|_| exec::Outcome {
         incomplete: true,
+        cut: Some(exec::Cut::Panic.reason(&write_limits)),
         ..Default::default()
     })
 }
@@ -352,6 +356,22 @@ mod tests {
         take_outcome(failed, 0, &mut det, &mut ex);
         assert_eq!(det, None);
         assert_eq!(ex, vec![b"written".to_vec()]);
+    }
+
+    /// A run cut short gives the scan the reason of its cut.
+    #[test]
+    fn a_run_cut_short_gives_the_scan_its_reason() {
+        let (mut det, mut ex) = (None, Vec::new());
+        crate::engine::reset_scan_truncated();
+        let cut = exec::Outcome {
+            incomplete: true,
+            cut: Some("why".into()),
+            ..Default::default()
+        };
+        take_outcome(cut, 0, &mut det, &mut ex);
+        assert!(crate::engine::scan_was_truncated());
+        assert_eq!(crate::engine::scan_search_cut().as_deref(), Some("why"));
+        crate::engine::reset_scan_truncated();
     }
 
     fn num(mut n: u64) -> String {

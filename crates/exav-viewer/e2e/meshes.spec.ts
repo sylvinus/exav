@@ -9,12 +9,17 @@ import { expect, test, type FrameLocator, type Locator, type Page } from "@playw
 import { failOnViolations } from "./csp.js";
 import { decodePng, difference, find, type Pixels } from "./pixels.js";
 import { openSample, pick } from "./samples.js";
+import { needsWebGL } from "./webgl.js";
 
 failOnViolations();
+needsWebGL();
 
-/** The triangle count the session reports (`controllers.info`), once it has. */
-const triangles =(page: Page) =>
-  page.evaluate(() => (window as unknown as { exavDemo: { session(): { controllers: { get(): { info?: { get(): { triangles: number } } } } } | null } }).exavDemo.session()?.controllers.get().info?.get().triangles);
+/** A figure the session reports (`controllers.info`), once it has. */
+const info = (page: Page, key: string) =>
+  page.evaluate((key) => (window as unknown as { exavDemo: { session(): { controllers: { get(): { info?: { get(): Record<string, number> } } } } | null } }).exavDemo.session()?.controllers.get().info?.get()[key], key);
+
+/** The triangle count the session reports, once it has. */
+const triangles = (page: Page) => info(page, "triangles");
 
 async function shot(target: Locator): Promise<Pixels> {
   const set = (value: string) => target.page().locator(".exav-viewer-tools").evaluateAll((els, v) => els.forEach((e) => ((e as HTMLElement).style.visibility = v)), value);
@@ -37,10 +42,14 @@ async function settled(target: Locator): Promise<Pixels> {
   return last;
 }
 
-/** What differs from the ground by more than a shadow does. */
+/**
+ * What differs from the ground by more than a shadow does: the ground fades
+ * by up to 42 levels from the corner, and the house's faces are about 70 off
+ * it, which a threshold of 70 decides one level at a time.
+ */
 function body(p: Pixels) {
   const [r0, g0, b0] = [p.data[0]!, p.data[1]!, p.data[2]!];
-  return find(p, (r, g, b) => Math.max(Math.abs(r - r0), Math.abs(g - g0), Math.abs(b - b0)) > 70);
+  return find(p, (r, g, b) => Math.max(Math.abs(r - r0), Math.abs(g - g0), Math.abs(b - b0)) > 55);
 }
 
 for (const mode of ["sandbox", "page"] as const) {
@@ -50,6 +59,12 @@ for (const mode of ["sandbox", "page"] as const) {
   async function open(page: Page, name: string) {
     await openSample(page, name, mode === "page" ? { mode } : {});
     await expect(phase(page)).toHaveAttribute("data-phase", "ready");
+  }
+
+  /** Closes the notice of what the picture lacks, which is drawn over the canvas and into its pixels. */
+  async function dismiss(page: Page) {
+    await page.getByRole("button", { name: "Close" }).and(page.locator(".exav-viewer-warnings button")).click();
+    await expect(page.locator(".exav-viewer-warnings")).toHaveCount(0);
   }
 
   test.describe(mode, () => {
@@ -101,6 +116,34 @@ for (const mode of ["sandbox", "page"] as const) {
       });
     }
 
+    // textured.obj has a material library, blue by `Kd`, with a red image: red with the image, blue without it, grey without the library.
+    const red = (r: number, g: number, b: number) => r - g > 60 && r - b > 60;
+    const blue = (r: number, g: number, b: number) => b - r > 60 && b - g > 60;
+    for (const [why, files, drawn, warning] of [
+      ["is red with its library and its image", ["textured.obj", "textured.mtl", "texture.png"], red, null],
+      ["is blue without its image, and says so", ["textured.obj", "textured.mtl"], blue, "1 texture could not be read and is left out."],
+      ["is grey without its library, and says so", ["textured.obj"], null, "1 material library is missing: the model is drawn in one colour."],
+    ] as const) {
+      test(`a textured OBJ ${why}`, async ({ page }) => {
+        test.slow();
+        await page.goto(`./?${new URLSearchParams({ lang: "en", ...(mode === "page" ? { mode } : {}) })}`);
+        await pick(page, ...files);
+        await expect(phase(page)).toHaveAttribute("data-phase", "ready");
+        await expect.poll(() => triangles(page)).toBe(12);
+        if (warning) {
+          await expect(page.locator(".exav-viewer-warnings")).toHaveText(warning);
+          await dismiss(page);
+        } else await expect(page.locator(".exav-viewer-warnings")).toHaveCount(0);
+        const p = await settled(engine(page).locator(".exav-viewer-model-canvas"));
+        // The box has a good part of the picture in the colour it is given, and none in the other.
+        for (const [colour, name] of [[red, "red"], [blue, "blue"]] as const) {
+          const count = find(p, colour).count;
+          if (colour === drawn) expect(count, name).toBeGreaterThan(500);
+          else expect(count, name).toBeLessThan(50);
+        }
+      });
+    }
+
     test("a glTF whose buffer is another file is drawn when that file is given with it", async ({ page }) => {
       await page.goto(`./?${new URLSearchParams({ lang: "en", ...(mode === "page" ? { mode } : {}) })}`);
       await pick(page, "external.gltf", "house.bin");
@@ -119,9 +162,32 @@ for (const mode of ["sandbox", "page"] as const) {
       await expect(page.locator(".demo-frame .exav-viewer-status-error")).toHaveCount(0);
     });
 
+    test("a PLY without faces is drawn as points in the colours of the file, framed whole", async ({ page }) => {
+      test.slow();
+      await open(page, "cloud.ply");
+      // 40 by 40 points and no triangle.
+      await expect.poll(() => info(page, "points")).toBe(1600);
+      expect(await info(page, "triangles")).toBe(0);
+      await expect(page.locator(".exav-viewer-warnings")).toHaveCount(0);
+      const pixels = await settled(engine(page).locator(".exav-viewer-model-canvas"));
+      // Thirds of red, green and blue along X, each a good part of the picture.
+      const colours = {
+        red: find(pixels, (r, g, b) => r > 150 && g < 80 && b < 80),
+        green: find(pixels, (r, g, b) => g > 150 && r < 80 && b < 80),
+        blue: find(pixels, (r, g, b) => b > 150 && r < 80 && g < 80),
+      };
+      for (const [name, found] of Object.entries(colours)) expect(found.count, name).toBeGreaterThan(1000);
+      // Whole, as a mesh is framed: no edge cuts it.
+      const all = find(pixels, (r, g, b) => Math.max(r, g, b) > 150 && Math.max(r, g, b) - Math.min(r, g, b) > 120);
+      const box = all.box!;
+      expect(box.minX).toBeGreaterThan(pixels.width * 0.03);
+      expect(box.minY).toBeGreaterThan(pixels.height * 0.03);
+      expect(box.maxX).toBeLessThan(pixels.width * 0.97);
+      expect(box.maxY).toBeLessThan(pixels.height * 0.97);
+    });
+
     for (const [name, why] of [
       ["external.gltf", "a glTF whose buffer is another file"],
-      ["cloud.ply", "a PLY without faces"],
       ["object.obj", "an OBJ that is a binary file"],
     ] as const) {
       test(`${why} shows the error and the viewer goes on`, async ({ page }) => {
@@ -139,3 +205,20 @@ for (const mode of ["sandbox", "page"] as const) {
     }
   });
 }
+
+// `maxBufferBytes` (the model plugins' option, in the page: the frame is given the same by `checkOptions`).
+test("a glTF's buffer files are read up to maxBufferBytes, and past it the model is refused; 0 lifts it", async ({ page }) => {
+  // house.bin is 396 bytes.
+  for (const [limit, phase] of [
+    ["100", "error"],
+    ["395", "error"],
+    ["396", "ready"],
+    ["0", "ready"],
+  ] as const) {
+    await page.goto(`./?${new URLSearchParams({ lang: "en", mode: "page", maxBufferBytes: limit })}`);
+    await pick(page, "external.gltf", "house.bin");
+    await expect(page.locator(".demo-frame .exav-viewer-body"), `limit ${limit}`).toHaveAttribute("data-phase", phase);
+    if (phase === "error") await expect(page.locator(".exav-viewer-status-error")).toHaveText("This model could not be shown.");
+    else await expect.poll(() => triangles(page)).toBe(30);
+  }
+});

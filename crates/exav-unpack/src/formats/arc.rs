@@ -46,9 +46,6 @@ const CLEAR: u16 = 256;
 const FIRST_FREE: u16 = 257;
 const MIN_WIDTH: u32 = 9;
 
-/// Guard on the member count; hitting it is reported, never a quiet stop.
-const MAX_MEMBERS: usize = 4096;
-
 fn le_u16(d: &[u8], off: usize) -> u16 {
     crate::bytes::at(d, off, 2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -134,9 +131,11 @@ pub(crate) fn is_arc_in(p: &crate::Probe) -> bool {
         return false;
     };
     // A member whose data runs past the end is a truncated archive, which is
-    // still an archive.
+    // still an archive, when its name is more than one character: a compiled
+    // terminfo entry (`1A 01`, then its names' size, one byte and a NUL) reads
+    // as a header of method 1 with a one-letter name.
     if next >= p.len {
-        return true;
+        return data.get(3).is_some_and(|&b| b != 0);
     }
     let at_next = p.window(next, HEADER_LEN_V1);
     at_next.get(..2) == Some(&[MARKER, 0][..]) || plausible_header(&at_next, 0)
@@ -304,7 +303,10 @@ pub(crate) fn extract_arc(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
         return Ok(None);
     }
     let mut pos = 0usize;
-    let mut members = 0usize;
+    let mut members = 0u64;
+    // Guard on the member count (`--max-members`); hitting it is reported,
+    // never a quiet stop.
+    let max_members = budget.limits().max_members;
 
     while pos.saturating_add(HEADER_LEN_V1) <= data.len() {
         if data[pos] != MARKER {
@@ -329,14 +331,14 @@ pub(crate) fn extract_arc(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
             ));
         }
         members += 1;
-        if members > MAX_MEMBERS {
+        if members > max_members {
             budget.count_entry()?;
             if let Some(r) = visit(
                 Entry::unsupported(
-                    format!("<arc-members-beyond-{MAX_MEMBERS}>"),
+                    format!("<arc-members-beyond-{max_members}>"),
                     0,
                     false,
-                    "too many ARC members to enumerate them all",
+                    "too many ARC members to enumerate them all (--max-members)",
                 ),
                 budget,
             ) {
@@ -373,7 +375,14 @@ pub(crate) fn extract_arc(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
 
         budget.count_entry()?;
         let cap = budget.reserve()? as usize;
-        if orig_size > cap {
+        // What decoding writes: a stored body is the bytes there are, whatever
+        // size the header declares past the end of the file.
+        let planned = if matches!(method, 1 | 2) {
+            body.len()
+        } else {
+            orig_size
+        };
+        if planned > cap {
             if let Some(r) = visit(
                 Entry::over_limit(
                     name,

@@ -198,7 +198,241 @@ fn an_image_past_the_allowance_is_too_large() {
         .hash(&png)
     };
     assert_eq!(at(64 * 64), Err(Error::TooLarge));
-    assert!(at(64 * 64 * 3).is_ok());
+    // The pixels, their grey copy and the resize all fit.
+    assert!(at(64 * 64 * 3 + 64 * 64 + 64 * 32 * 4 + 1024).is_ok());
+}
+
+/// The headers of a JPEG up to its first scan: `samples` is the sampling
+/// factors of each component (`0x22` for 2 by 2), `scan` the components of
+/// the first scan.
+fn jpeg_headers(progressive: bool, w: u16, h: u16, samples: &[u8], scan: u8) -> Vec<u8> {
+    let mut v = vec![0xFF, 0xD8, 0xFF, 0xFE, 0, 4, b'h', b'i'];
+    v.extend([0xFF, if progressive { 0xC2 } else { 0xC0 }]);
+    v.extend((8 + 3 * samples.len() as u16).to_be_bytes());
+    v.push(8);
+    v.extend(h.to_be_bytes());
+    v.extend(w.to_be_bytes());
+    v.push(samples.len() as u8);
+    for (id, hv) in samples.iter().enumerate() {
+        v.extend([id as u8 + 1, *hv, 0]);
+    }
+    v.extend([0xFF, 0xDA]);
+    v.extend((6 + 2 * u16::from(scan)).to_be_bytes());
+    v.push(scan);
+    for id in 0..scan {
+        v.extend([id + 1, 0]);
+    }
+    v.extend([0, 63, 0]);
+    v
+}
+
+/// What the headers of a JPEG say it holds beside its pixels.
+#[test]
+fn a_jpeg_is_charged_for_its_coefficients() {
+    let yuv420 = [0x22, 0x11, 0x11];
+    let holds = |data: &[u8]| jpeg_holds(data);
+    let pixels = 4000 * 3000 * 3;
+    // 250 by 188 MCUs of 6 blocks of 64 samples, two bytes each.
+    assert_eq!(
+        holds(&jpeg_headers(true, 4000, 3000, &yuv420, 3)),
+        Some((pixels, 2 * 250 * 188 * 6 * 64))
+    );
+    // Baseline with every component in the first scan holds none.
+    assert_eq!(
+        holds(&jpeg_headers(false, 4000, 3000, &yuv420, 3)),
+        Some((pixels, 0))
+    );
+    // One component to a scan holds them, with no subsampling to spare.
+    assert_eq!(
+        holds(&jpeg_headers(false, 4000, 3000, &[0x11; 3], 1)),
+        Some((pixels, 2 * 3 * 500 * 375 * 64))
+    );
+    // Grey: one byte a pixel.
+    assert_eq!(
+        holds(&jpeg_headers(true, 100, 50, &[0x11], 1)),
+        Some((5000, 2 * 13 * 7 * 64))
+    );
+    assert_eq!(holds(&jpeg_headers(true, 100, 50, &[0x11], 1)[..20]), None);
+    assert_eq!(holds(b"\xFF\xD8\xFF\xD9"), None);
+    assert_eq!(holds(b"\xFF\xD8"), None);
+}
+
+/// A stray standalone marker between the frame and the scan ends the walk of
+/// the headers, but the decoder reads on: the coefficients are charged as for
+/// a progressive file.
+#[test]
+fn a_stray_marker_before_the_scan_is_charged_as_progressive() {
+    for marker in [0x01, 0xD3] {
+        let mut data = jpeg_headers(false, 4000, 3000, &[0x22, 0x11, 0x11], 3);
+        let sos = data.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        data.splice(sos..sos, [0xFF, marker]);
+        assert_eq!(
+            jpeg_holds(&data),
+            Some((4000 * 3000 * 3, 2 * 250 * 188 * 6 * 64)),
+            "{marker:#x}"
+        );
+    }
+    // No frame before it: nothing to charge.
+    let mut data = jpeg_headers(false, 4000, 3000, &[0x22, 0x11, 0x11], 3);
+    data.splice(2..2, [0xFF, 0x01]);
+    assert_eq!(jpeg_holds(&data), None);
+}
+
+/// A progressive JPEG whose coefficients and pixels do not fit is refused
+/// from its headers, as a limit, where the decoder (which counts the pixels
+/// only) would take them: the headers alone reach the decoder only when the
+/// budget covers both.
+#[test]
+fn a_progressive_jpeg_past_the_allowance_is_too_large() {
+    let data = jpeg_headers(true, 4000, 3000, &[0x22, 0x11, 0x11], 3);
+    let at = |max| {
+        Hasher::with_params(Params {
+            max_decode_bytes: max,
+            ..Params::CLAMAV
+        })
+        .unwrap()
+        .hash(&data)
+    };
+    let both = 36_000_000 + 36_096_000;
+    assert_eq!(at(both - 1), Err(Error::TooLarge));
+    assert_eq!(at(both), Err(Error::Undecodable));
+    // Baseline holds only the pixels.
+    let baseline = jpeg_headers(false, 4000, 3000, &[0x22, 0x11, 0x11], 3);
+    let hasher = Hasher::with_params(Params {
+        max_decode_bytes: 36_000_000,
+        ..Params::CLAMAV
+    })
+    .unwrap();
+    assert_eq!(hasher.hash(&baseline), Err(Error::Undecodable));
+}
+
+/// Layouts greyed in place are charged no copy, the others one.
+#[test]
+fn a_grey_copy_is_charged_to_the_layouts_that_make_one() {
+    let src = gradient(64, 64);
+    for (img, bt601, pillow) in [
+        (DynamicImage::ImageLuma8(src.to_luma8()), false, false),
+        (DynamicImage::ImageLumaA8(src.to_luma_alpha8()), false, true),
+        (DynamicImage::ImageRgb8(src.to_rgb8()), false, false),
+        (DynamicImage::ImageRgba8(src.to_rgba8()), false, true),
+        (DynamicImage::ImageLuma16(src.to_luma16()), true, true),
+        (
+            DynamicImage::ImageLumaA16(src.to_luma_alpha16()),
+            true,
+            true,
+        ),
+        (DynamicImage::ImageRgb16(src.to_rgb16()), true, true),
+        (DynamicImage::ImageRgba16(src.to_rgba16()), true, true),
+        (DynamicImage::ImageRgb32F(src.to_rgb32f()), true, true),
+        (DynamicImage::ImageRgba32F(src.to_rgba32f()), true, true),
+    ] {
+        for (grey, copies) in [(Grey::Bt601Float, bt601), (Grey::Pillow, pillow)] {
+            let extra = grey_copy_bytes(&img, grey);
+            assert_eq!(extra > 0, copies, "{:?} {grey:?}", img.color());
+            assert!(extra == 0 || extra >= 64 * 64, "{:?} {grey:?}", img.color());
+        }
+    }
+}
+
+fn with_budget(resize: Resize, max_decode_bytes: u64) -> Hasher {
+    let base = match resize {
+        Resize::Pillow(_) => Params::IMAGEHASH_PHASH,
+        _ => Params::CLAMAV,
+    };
+    Hasher::with_params(Params {
+        resize,
+        max_decode_bytes,
+        ..base
+    })
+    .unwrap()
+}
+
+/// The resize of a very wide image is counted in the budget, with the grey
+/// pixels it starts from, for every resize the hash can take: the hash is
+/// refused one byte below the charge and is the same as without a budget at
+/// it.
+#[test]
+fn a_wide_image_is_charged_for_its_resize() {
+    const W: u32 = 100_000;
+    let gray: Vec<u8> = (0..W).map(|x| (x * 7 % 251) as u8).collect();
+    for (how, at_least) in [
+        // `tmp`: 32 rows of `f32` per column.
+        (Resize::Lanczos3, 32 * 4 * u64::from(W)),
+        // The `image` crate's: 32 rows of four `f32` per column.
+        (Resize::CatmullRom, 32 * 16 * u64::from(W)),
+        (Resize::Gaussian, 32 * 16 * u64::from(W)),
+        (Resize::Triangle, 32 * 16 * u64::from(W)),
+        (Resize::Nearest, 32 * 16 * u64::from(W)),
+        // The weights of one output pixel: 12 bytes for each of the 6 W / 32
+        // source pixels (W / 32 for a box) it takes.
+        (Resize::Pillow(PillowFilter::Lanczos), 2 * u64::from(W)),
+        (Resize::Pillow(PillowFilter::Box), u64::from(W) / 4),
+    ] {
+        let charge = u64::from(W) + resize_bytes(W, 1, 32, how);
+        assert!(charge >= at_least, "{how:?}: {charge}");
+        let want = with_budget(how, u64::MAX).hash_gray(W, 1, &gray).unwrap();
+        assert_eq!(
+            with_budget(how, charge - 1).hash_gray(W, 1, &gray),
+            Err(Error::TooLarge),
+            "{how:?}"
+        );
+        assert_eq!(
+            with_budget(how, charge).hash_gray(W, 1, &gray),
+            Ok(want),
+            "{how:?}"
+        );
+    }
+}
+
+/// The same through an encoded file: the decode fits the budget, the resize
+/// does not.
+#[test]
+fn a_wide_png_is_too_large_to_resize() {
+    const W: u32 = 100_000;
+    let img = image::GrayImage::from_fn(W, 1, |x, _| image::Luma([(x * 7 % 251) as u8]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageLuma8(img)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let square = {
+        let img = image::GrayImage::from_fn(316, 316, |x, y| image::Luma([(x * 7 + y) as u8]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(img)
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+    for how in [Resize::Lanczos3, Resize::Pillow(PillowFilter::Lanczos)] {
+        let free = with_budget(how, u64::MAX).hash(&png);
+        assert!(free.is_ok(), "{how:?}");
+        // 200 kB decodes it (a square of as many pixels hashes within it);
+        // the resize takes more.
+        assert!(with_budget(how, 200_000).hash(&square).is_ok(), "{how:?}");
+        assert_eq!(
+            with_budget(how, 200_000).hash(&png),
+            Err(Error::TooLarge),
+            "{how:?}"
+        );
+        assert_eq!(with_budget(how, 64 << 20).hash(&png), free, "{how:?}");
+    }
+}
+
+/// Pillow's weights for a very tall image, which it resizes in two passes.
+#[test]
+fn a_tall_image_is_charged_for_pillow_weights() {
+    const H: u32 = 2_000_000;
+    let gray: Vec<u8> = (0..H).map(|y| (y * 7 % 251) as u8).collect();
+    let how = Resize::Pillow(PillowFilter::Lanczos);
+    let charge = u64::from(H) + resize_bytes(1, H, 32, how);
+    // 12 bytes for each of 2 × ceil(3 × H / 32) + 1 source pixels.
+    assert!(charge >= u64::from(H) * 9 / 4, "{charge}");
+    let want = with_budget(how, u64::MAX).hash_gray(1, H, &gray).unwrap();
+    assert_eq!(
+        with_budget(how, charge - 1).hash_gray(1, H, &gray),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(with_budget(how, charge).hash_gray(1, H, &gray), Ok(want));
 }
 
 /// An image past what ClamAV decodes has no hash there either, so it is
@@ -331,4 +565,180 @@ fn bad_params_are_refused() {
         })
         .is_ok()
     );
+}
+
+/// A small fixed-seed generator (xorshift64*), so that the tests below run on
+/// the same pixels everywhere.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u32) -> u32 {
+        (self.next() >> 33) as u32 % n
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| (self.next() >> 56) as u8).collect()
+    }
+}
+
+/// How an image's pixels are filled.
+#[derive(Clone, Copy, Debug)]
+enum Fill {
+    Random,
+    Flat(u8),
+    /// Black and white, in bands of random width, rows and columns.
+    Edges,
+}
+
+fn fill(rng: &mut Rng, w: u32, h: u32, how: Fill) -> Vec<u8> {
+    let n = w as usize * h as usize;
+    match how {
+        Fill::Random => rng.bytes(n),
+        Fill::Flat(v) => vec![v; n],
+        Fill::Edges => {
+            let band = |rng: &mut Rng, len: u32| {
+                let mut v = Vec::new();
+                let mut on = rng.below(2) == 0;
+                while v.len() < len as usize {
+                    let run = 1 + rng.below(1 + len / 4);
+                    v.extend(std::iter::repeat_n(on, run as usize));
+                    on = !on;
+                }
+                v
+            };
+            let cols = band(rng, w);
+            let rows = band(rng, h);
+            (0..h as usize)
+                .flat_map(|y| {
+                    let rows = &rows;
+                    cols.iter().map(move |&c| if c ^ rows[y] { 255 } else { 0 })
+                })
+                .collect()
+        }
+    }
+}
+
+/// The `image` crate's resize, as `resize` called it before `lanczos.rs`.
+fn crate_resize(raw: &[u8], w: u32, h: u32, side: u32) -> Vec<u8> {
+    DynamicImage::ImageLuma8(GrayImage::from_raw(w, h, raw.to_vec()).unwrap())
+        .resize_exact(side, side, FilterType::Lanczos3)
+        .into_luma8()
+        .into_raw()
+}
+
+fn check_resize(rng: &mut Rng, w: u32, h: u32, side: u32, how: Fill) {
+    let raw = fill(rng, w, h, how);
+    let ours = resize(
+        GrayImage::from_raw(w, h, raw.clone()).unwrap(),
+        side,
+        Resize::Lanczos3,
+    );
+    assert!(
+        ours == crate_resize(&raw, w, h, side),
+        "{w}x{h} to {side}, {how:?}"
+    );
+}
+
+/// The Lanczos3 resize gives the `image` crate's bytes, over sizes from 1 by 1
+/// up, larger and smaller than the output, thin and wide, the output size
+/// itself, and several contents.
+#[test]
+fn lanczos3_resize_is_the_crates() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let fills = [Fill::Random, Fill::Flat(0), Fill::Flat(255), Fill::Edges];
+    let marks = [1, 2, 3, 5, 31, 32, 33, 40, 64, 100, 257];
+    for &w in &marks {
+        for &h in &marks {
+            for how in fills {
+                check_resize(&mut rng, w, h, 32, how);
+            }
+        }
+    }
+    // Other output sizes: the hash size and factor are parameters.
+    for side in [1, 2, 7, 16, 64, 100] {
+        for (w, h) in [(1, 1), (3, 200), (200, 3), (150, 90), (side, side + 1)] {
+            for how in fills {
+                check_resize(&mut rng, w, h, side, how);
+            }
+        }
+    }
+    // Random sizes.
+    for _ in 0..150 {
+        let (w, h) = (1 + rng.below(300), 1 + rng.below(300));
+        let how = fills[rng.below(4) as usize];
+        check_resize(&mut rng, w, h, 32, how);
+    }
+    // One dimension already the output's, the other not.
+    for (w, h) in [(32, 90), (90, 32), (32, 5), (5, 32)] {
+        check_resize(&mut rng, w, h, 32, Fill::Random);
+    }
+    // Thin and wide, and a few in the thousands.
+    for (w, h) in [
+        (2000, 37),
+        (37, 2000),
+        (1, 900),
+        (900, 1),
+        (4000, 1),
+        (1, 4000),
+        (2400, 1800),
+        (1800, 2400),
+        (3000, 3000),
+    ] {
+        check_resize(&mut rng, w, h, 32, Fill::Random);
+    }
+    check_resize(&mut rng, 3000, 2000, 32, Fill::Edges);
+}
+
+/// A resize to the output's own size is left to the crate, which copies.
+#[test]
+fn lanczos3_resize_of_the_output_size_is_the_image() {
+    let mut rng = Rng(7);
+    let raw = rng.bytes(32 * 32);
+    let g = GrayImage::from_raw(32, 32, raw.clone()).unwrap();
+    assert_eq!(resize(g, 32, Resize::Lanczos3), raw);
+}
+
+/// Each 8-bit layout turns grey as the strip path does, which converts to RGB8
+/// with the `image` crate first.
+#[test]
+fn grey_of_each_8_bit_layout_is_the_strip_path() {
+    let mut rng = Rng(42);
+    for (w, h) in [(1, 1), (3, 5), (64, 64), (4096, 1), (4097, 3), (101, 211)] {
+        let n = w as usize * h as usize;
+        for img in [
+            DynamicImage::ImageLuma8(ImageBuffer::from_raw(w, h, rng.bytes(n)).unwrap()),
+            DynamicImage::ImageLumaA8(ImageBuffer::from_raw(w, h, rng.bytes(2 * n)).unwrap()),
+            DynamicImage::ImageRgb8(ImageBuffer::from_raw(w, h, rng.bytes(3 * n)).unwrap()),
+            DynamicImage::ImageRgba8(ImageBuffer::from_raw(w, h, rng.bytes(4 * n)).unwrap()),
+        ] {
+            let what = format!("{w}x{h} {:?}", img.color());
+            let ours = gray_bt601(img.clone());
+            assert_eq!(ours.dimensions(), (w, h), "{what}");
+            assert!(ours == gray_whole(&img), "{what}");
+        }
+    }
+}
+
+/// Every RGB8 colour turns grey as `luma_bt601` gives it. 2^24 pixels.
+#[test]
+fn grey_of_every_rgb8_colour() {
+    let mut raw = Vec::with_capacity(3 << 24);
+    for c in 0..1u32 << 24 {
+        raw.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+    }
+    let want: Vec<u8> = raw
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| luma_bt601(p[0], p[1], p[2]))
+        .collect();
+    let img = DynamicImage::ImageRgb8(ImageBuffer::from_raw(4096, 4096, raw).unwrap());
+    assert!(gray_bt601(img).into_raw() == want);
 }

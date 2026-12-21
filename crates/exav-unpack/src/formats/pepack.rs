@@ -6,43 +6,41 @@
 //! decompressed. UPX is handled separately (see `upx.rs`). This module covers
 //! the next tier of common packers.
 //!
-//! Three routes, tried in that order:
+//! Two routes:
 //!
-//! * **aPLib-compressed packers**: Petite 2.x, FSG 2.0 and NsPack wrap the
-//!   original image in an [`aplib`] stream. For these we locate the compressed
-//!   stream and decompress it, then **accept the result only if it reconstructs
-//!   a valid PE image** (`MZ`/`PE\0\0`). That output-validity gate means we do
-//!   not need packer-version-exact stub reverse-engineering to be *safe*: a
-//!   wrong guess fails the gate and is discarded, never fed to the matcher as
-//!   bogus data. When it passes, the recovered original PE is emitted for
-//!   scanning. Cheapest route, so it is tried first.
+//! * **Everything that looks packed**: Petite, FSG, NsPack, Aspack, MEW, Upack,
+//!   wwpack32, PeSpin, Yoda's Cryptor, MPRESS, and packers with no name at all.
+//!   Their stubs are *run*, under the bounded x86 interpreter in `exav-pe-emu`,
+//!   which captures the image the stub rebuilds. Whatever scheme a packer uses,
+//!   it has to reconstruct the original program in memory before it can jump to
+//!   it, and that is what this catches. A dump is emitted only if it reads back
+//!   as a PE.
 //!
-//! * **Everything else that looks packed**: Aspack, MEW, Upack, wwpack32,
-//!   PeSpin, Yoda's Cryptor, and packers with no name at all. Their stubs are
-//!   *run*, under the bounded x86 interpreter in `exav-pe-emu`, which captures
-//!   the image the stub rebuilds. Whatever scheme a packer uses, it has to
-//!   reconstruct the original program in memory before it can jump to it, and
-//!   that is what this catches. The same output gate applies: a dump is emitted
-//!   only if it reads back as a PE.
+//! * **Virtualizing protectors**: VMProtect, Themida, Enigma. Never emulated.
+//!   The functions they virtualize were translated to a private bytecode at
+//!   build time and never exist as native code in memory. The rest of the
+//!   protected image is not unpacked either: public unpackers recover Themida's
+//!   entry point and imports when no function is virtualized, but exav has no
+//!   such unpacker. Reported instead, as unscannable.
 //!
-//! * **Virtualizing protectors**: VMProtect, Themida, Enigma. Never emulated:
-//!   the protected code was translated to a private bytecode at build time, so
-//!   there is no original image in memory at any point to capture, and running
-//!   the stub would spend the budget proving it. Reported instead.
-//!
-//! A packed file that survives all three is reported `unsupported` (→
-//! `Unscannable`) rather than passed over: the packed bytes were scanned, the
-//! image the stub would unfold was not, and a scanner that stays quiet about
-//! that has produced a silent clean.
+//! A packed file that survives both (or any, in a build without the `pe-emu`
+//! feature) is reported `unsupported` (→ `Unscannable`) rather than passed
+//! over: the packed bytes were scanned, the image the stub would unfold was
+//! not, and a scanner that stays quiet about that has produced a silent clean.
 //!
 //! `#![forbid(unsafe_code)]` (crate root): all PE parsing is bounds-checked and
 //! returns `None`/empty rather than panicking on malformed input.
 
-use crate::pe::{Headers, PE32, PE32_PLUS, Section};
+use crate::LimitHit;
 use crate::source::ByteSource;
-use crate::{Budget, Entry, LimitHit, Sink};
+use crate::{Budget, Entry};
+use exav_pe_emu::pe::imports;
+use exav_pe_emu::pe::{
+    self as reader, LOADER_MAX_SECTIONS, PE32, PE32_PLUS, Reading, RvaMap, Section, Unread, field,
+};
+#[cfg(feature = "pe-emu")]
+use exav_pe_emu::pe::{Coff, slice_window};
 
-use super::aplib;
 #[cfg(feature = "pe-emu")]
 use exav_pe_emu as x86;
 
@@ -53,10 +51,12 @@ use exav_pe_emu as x86;
 pub(crate) fn emulate_pe(
     data: &[u8],
     max_ticks: u64,
+    max_idle_ticks: u64,
     trace: bool,
 ) -> (String, Vec<(String, Vec<u8>)>) {
     let limits = x86::run::EmuLimits {
         max_ticks,
+        max_idle_ticks,
         trace,
         ..Default::default()
     };
@@ -67,6 +67,7 @@ pub(crate) fn emulate_pe(
         r.dirty_bytes / 1024,
         r.stop
     );
+    line.push_str(&format!(" idle_stop={} filled={}", r.idle_stop, r.filled));
     if !r.missing_apis.is_empty() {
         line.push_str(&format!(" missing={:?}", r.missing_apis));
     }
@@ -98,21 +99,21 @@ pub(crate) fn emulate_pe(
 }
 
 /// A PE file as packer detection and stream location see it: its headers and
-/// the import and CLR data directories the packed-shape heuristics read. Kept
-/// here rather than borrowed from the emulator's parser so that *detecting* a
-/// packed file (and reporting it) still works in a build with the emulator
-/// compiled out.
+/// the import and CLR data directories the packed-shape heuristics read. The
+/// headers come from the reader in `exav_pe_emu::pe`, which is built without the
+/// emulator, so *detecting* a packed file (and reporting it) works in a build
+/// with the emulator compiled out.
 struct Pe<'a> {
     data: &'a [u8],
-    headers: Headers,
+    headers: reader::Pe,
+    entry_point: u32,
+    file_alignment: u32,
+    /// Where an address in memory is in the file, as the loader has it.
+    map: RvaMap,
     import_rva: u32,
     clr_rva: u32,
 }
 
-#[inline]
-fn u16_le(d: &[u8], o: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*d.get(o)?, *d.get(o + 1)?]))
-}
 #[inline]
 fn u32_le(d: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes([
@@ -128,18 +129,22 @@ impl<'a> Pe<'a> {
     /// packer detection reads: PE32 or PE32+, with 1 to 96 sections all in
     /// the file.
     fn parse(data: &'a [u8]) -> Option<Pe<'a>> {
-        let headers = Headers::read(&|off, len| ByteSource::window(data, off, len))?;
-        if !(1..=96).contains(&headers.section_count)
-            || headers.sections.len() != usize::from(headers.section_count)
-            || (headers.magic != PE32 && headers.magic != PE32_PLUS)
+        let headers = reader::Pe::read(&|off, len| ByteSource::window(data, off, len))?;
+        let optional = headers.optional.as_ref()?;
+        if !(1..=LOADER_MAX_SECTIONS).contains(&usize::from(headers.section_count))
+            || headers.sections_cut
+            || (optional.magic != PE32 && optional.magic != PE32_PLUS)
         {
             return None;
         }
-        let directory = |i: usize| headers.directories.get(i).map_or(0, |d| d.address);
+        let directory = |i: usize| headers.directory_in_header(i).map_or(0, |d| d.address);
         Some(Pe {
             data,
-            import_rva: directory(1),
-            clr_rva: directory(14),
+            entry_point: optional.entry_point,
+            file_alignment: optional.file_alignment,
+            map: RvaMap::new(&headers, Reading::Loader),
+            import_rva: directory(field::DIRECTORY_IMPORT),
+            clr_rva: directory(field::DIRECTORY_CLR),
             headers,
         })
     }
@@ -147,20 +152,16 @@ impl<'a> Pe<'a> {
     /// File offset for an RVA, if it lands inside a section's raw data and
     /// the file has it.
     fn rva_to_off(&self, rva: u32) -> Option<usize> {
-        self.headers
-            .rva_to_offset(rva)
-            .filter(|&off| off <= self.data.len())
+        self.map.offset(rva).filter(|&off| off <= self.data.len())
     }
 }
 
 /// Recognised PE runtime packers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Packer {
-    /// aPLib-compressed families we attempt to decompress.
     Nspack,
     Petite,
     Fsg,
-    /// Detected but not decompressed (bespoke / emulation-required).
     Aspack,
     Mew,
     Upack,
@@ -168,41 +169,30 @@ enum Packer {
     PeSpin,
     Yoda,
     /// A UPX-sectioned image the real UPX path declined, normally because the
-    /// `PackHeader` was stripped or patched, a routine anti-unpack move. Those
-    /// files reached no unpacker at all and so scanned clean; here they are at
-    /// least reported. Ordinary UPX still goes to `upx.rs`, which is tried
-    /// first.
+    /// `PackHeader` was stripped or patched, a routine anti-unpack move. Its
+    /// stub is run like any other, and a file it recovers nothing from is
+    /// reported. Ordinary UPX still goes to `upx.rs`, which is tried first.
     UpxStripped,
-    /// MPRESS (`.MPRESS1`/`.MPRESS2`). Its LZMA-variant stream has no
-    /// reconstruct-and-verify path here, so it is reported rather than guessed
-    /// at. Found by a clamd differential run: clamd unpacks MPRESS and matched
-    /// `Win.Dropper.Darkkomet` / `Win.Packed.Brsecmon` inside, where exav
-    /// returned OK.
+    /// MPRESS (`.MPRESS1`/`.MPRESS2`). Its stub is run like any other.
     Mpress,
     /// Commercial **protectors** that virtualize code rather than merely
-    /// compress it: the marked functions are translated into a bespoke bytecode
-    /// at protect time and interpreted at runtime, so the original instructions
-    /// are *destroyed*, not hidden. No engine unpacks these (not exav, not
-    /// ClamAV, not a perfect emulator), because there is no moment at which the
-    /// original code exists in memory to recover. They are the three most common
-    /// packers in current samples, so staying silent about them is the one thing
-    /// worse than not unpacking them.
+    /// compress it: the protected functions are translated into a bespoke
+    /// bytecode at protect time and interpreted at runtime, so their original
+    /// instructions are *destroyed*, not hidden, and no emulator recovers them.
+    /// What a protector leaves outside the virtualized functions (Themida's
+    /// whole-program protection, for one) is not unpacked by exav either.
+    /// Staying silent about these files would read as "looked and found
+    /// nothing", so they are reported.
     VmProtect,
     Themida,
     Enigma,
 }
 
 impl Packer {
-    /// Whether this packer wraps the original image in an aPLib stream we try to
-    /// decompress.
-    fn is_aplib(self) -> bool {
-        matches!(self, Packer::Nspack | Packer::Petite | Packer::Fsg)
-    }
-
     /// Whether this is a virtualizing protector rather than a compressor. The
     /// distinction changes what exav can truthfully say: a compressor hides content
     /// that could in principle be recovered, a virtualizer leaves nothing to
-    /// recover.
+    /// recover in the functions it virtualizes.
     fn is_virtualizer(self) -> bool {
         matches!(self, Packer::VmProtect | Packer::Themida | Packer::Enigma)
     }
@@ -269,7 +259,7 @@ fn identify(pe: &Pe) -> Option<Packer> {
     // Entry-point signature for FSG (which strips section names). FSG 2.0 stubs
     // begin the decompressor with a distinctive load of the packed-source and
     // destination pointers. Match at the entry-point file offset only.
-    if let Some(off) = pe.rva_to_off(pe.headers.entry_point)
+    if let Some(off) = pe.rva_to_off(pe.entry_point)
         && let Some(win) = crate::bytes::at(pe.data, off, 2)
     {
         // `BE xx xx xx xx` (mov esi, imm32) is the canonical FSG 2.0 stub
@@ -320,8 +310,10 @@ pub(crate) fn is_pepack(data: &[u8]) -> bool {
     // not rewritten), so `identify` would recognise the packer a second time,
     // the second run would find nothing to unpack (the work is already done),
     // and the file would be reported UNSCANNABLE: a successful unpack downgraded
-    // by the rescan of its own output.
-    if is_memory_layout_dump(data) {
+    // by the rescan of its own output. A dump whose entry point is still in a
+    // stub (a program packed twice, a linker that aligns files to pages) is
+    // not finished and goes through.
+    if is_finished_dump(data) {
         return false;
     }
     if Pe::parse(data).and_then(|pe| identify(&pe)).is_some() {
@@ -330,22 +322,36 @@ pub(crate) fn is_pepack(data: &[u8]) -> bool {
     looks_packed(data)
 }
 
-/// Whether an image is laid out the way memory is rather than the way a file
-/// is: every section's raw offset equal to its virtual address, and a file
-/// alignment as coarse as the section alignment. That is what a dump looks
+/// Whether an image is a finished dump: laid out the way memory is rather than
+/// the way a file is, with its entry point in the program and not in a stub.
+///
+/// The layout is every section's raw offset equal to its virtual address and a
+/// file alignment as coarse as the section alignment. That is what a dump looks
 /// like: a linker writes 512-byte-aligned raw data at offsets that have
-/// nothing to do with the virtual addresses.
-fn is_memory_layout_dump(data: &[u8]) -> bool {
+/// nothing to do with the virtual addresses. A few programs are linked so, and
+/// a file packed from one has the layout too: only the entry point tells.
+fn is_finished_dump(data: &[u8]) -> bool {
     let Some(pe) = Pe::parse(data) else {
         return false;
     };
-    pe.headers.file_alignment >= 0x1000
+    let in_memory_layout = pe.file_alignment >= 0x1000
         && pe.headers.sections.len() > 1
         && pe
             .headers
             .sections
             .iter()
-            .all(|s| s.raw_size == 0 || s.raw_pointer == s.virtual_address)
+            .all(|s| s.raw_size == 0 || s.raw_pointer == s.virtual_address);
+    in_memory_layout && !entry_in_stub(&pe)
+}
+
+/// Whether the entry point is outside every section (and not zero, which is
+/// no entry point), or in a section after the first that no toolchain names:
+/// where a packer puts its stub.
+fn entry_in_stub(pe: &Pe) -> bool {
+    match pe.headers.section_index(pe.entry_point) {
+        None => pe.entry_point != 0,
+        Some(i) => i != 0 && !is_standard_section(&pe.headers.sections[i].name),
+    }
 }
 
 /// Whether a PE looks like a runtime-packed image, for the files no named
@@ -356,7 +362,7 @@ fn is_memory_layout_dump(data: &[u8]) -> bool {
 /// none of them can hide the *shape* of a packed image. What they all share is
 /// that the program on disk is not the program that runs, so the file carries
 /// a section far larger in memory than on disk to unfold into, an entry point
-/// in the last section rather than the first, an import table with a handful of
+/// in a section after the first that no toolchain names, an import table with a handful of
 /// entries where a real program has hundreds, and an entry-point section marked
 /// writable because the stub writes to itself.
 ///
@@ -376,7 +382,7 @@ fn looks_packed(data: &[u8]) -> bool {
     let Some(pe) = Pe::parse(data) else {
         return false;
     };
-    let Some(ep_idx) = pe.headers.section_index(pe.headers.entry_point) else {
+    let Some(ep_idx) = pe.headers.section_index(pe.entry_point) else {
         // An entry point outside every section is itself conclusive: no linker
         // produces that.
         return true;
@@ -388,7 +394,9 @@ fn looks_packed(data: &[u8]) -> bool {
     if ep.characteristics & WRITABLE != 0 {
         score += 2;
     }
-    if ep_idx != 0 {
+    // A section no toolchain names: Delphi's entry point is in `.itext`, never
+    // in the first section.
+    if ep_idx != 0 && !is_standard_section(&ep.name) {
         score += 2;
     }
     // A section whose name no toolchain emits, holding data no toolchain
@@ -555,93 +563,103 @@ fn section_entropy(s: &Section, data: &[u8]) -> f64 {
 /// the question is only "few or many".
 fn import_count(pe: &Pe, data: &[u8]) -> u32 {
     const CAP: u32 = 64;
-    let dir_rva = pe.import_rva;
-    if dir_rva == 0 {
-        return 0;
-    }
-    let Some(dir_off) = pe.rva_to_off(dir_rva) else {
+    let Some(dir) = pe
+        .headers
+        .directory_in_header(field::DIRECTORY_IMPORT)
+        .filter(|dir| dir.address != 0)
+    else {
         return 0;
     };
-    let mut total = 0u32;
-    for i in 0..32usize {
-        let d = dir_off.saturating_add(i * 20);
-        let Some(desc) = crate::bytes::at(data, d, 20) else {
-            break;
-        };
-        let orig = u32::from_le_bytes([desc[0], desc[1], desc[2], desc[3]]);
-        let first = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
-        if orig == 0 && first == 0 {
-            break;
+    // A thunk takes 4 bytes of the file and `FUNCTION_COST` of memory: a table
+    // that takes more of it than that per byte of the file is made of
+    // descriptors that share their thunks, and lists more than the cap.
+    let room = data.len().saturating_mul(imports::FUNCTION_COST / 4);
+    let table = imports::read(
+        data,
+        dir,
+        &|rva| pe.rva_to_off(rva),
+        pe.headers.is_64(),
+        room,
+    );
+    match table {
+        Ok(table) => {
+            let total: usize = table.libraries.iter().map(|l| l.functions.len()).sum();
+            u32::try_from(total).map_or(CAP, |total| total.min(CAP))
         }
-        let thunks = if orig != 0 { orig } else { first };
-        let Some(mut off) = pe.rva_to_off(thunks) else {
-            continue;
-        };
-        while let Some(v) = crate::bytes::at(data, off, 4) {
-            if u32::from_le_bytes([v[0], v[1], v[2], v[3]]) == 0 {
-                break;
-            }
-            total += 1;
-            if total >= CAP {
-                return CAP;
-            }
-            off += 4;
-        }
+        Err(Unread::TooLarge) => CAP,
+        Err(Unread::Malformed) => 0,
     }
-    total
 }
 
-/// Maximum size we will decompress an inner PE to (guards crafted streams; the
-/// budget cap further constrains this).
-const MAX_INNER: usize = 128 << 20;
+/// Attempt to recover and emit the original image from a packed PE, by running
+/// its stub. Returns `Ok(None)` when nothing could be safely recovered (the
+/// caller still scans the raw bytes).
+/// The runtime-packed PE `src`: its stub is run on its image, which is all of
+/// it when it is held in memory, else the part up to the end of its last
+/// section ([`crate::stream::read_image`]); what follows the image is read from
+/// `src`.
+pub(crate) fn walk(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    extract_pepack(src, budget, visit)
+}
 
-/// Attempt to recover and emit the original image from a packed PE. For
-/// aPLib-family packers, locate the compressed stream at candidate offsets and
-/// decompress, accepting only output that reconstructs a valid PE. Returns
-/// `Ok(None)` when nothing could be safely recovered (the caller still scans the
-/// raw bytes).
-pub(crate) fn extract_pepack(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
+fn extract_pepack(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    // The emulator maps the image and the packer is told from the bytes at its
+    // entry point, so the image is held in memory.
+    let Some(image) = crate::stream::read_image(src, budget)? else {
+        return Ok(None);
+    };
+    let data = &*image;
     let Some(pe) = Pe::parse(data) else {
         return Ok(None);
     };
     let identified = identify(&pe);
 
-    // The aPLib families first: a static depack is exact and costs a
-    // decompression, where emulation costs millions of instructions.
-    let mut recovered = false;
-    if let Some(packer) = identified.filter(|p| p.is_aplib()) {
-        match aplib_unpack(&pe, data, budget, visit, packer)? {
-            Recovered::Halt(r) => return Ok(Some(r)),
-            Recovered::Emitted => recovered = true,
-            Recovered::Nothing => {}
-        }
-    }
-
-    // Then the emulator, for everything except the virtualizers: for those
-    // there is no original image in memory at any point, so running the stub
-    // would burn the budget to reconstruct something that does not exist.
+    // The emulator, for everything except the virtualizers: their virtualized
+    // functions never exist as native code in memory, and exav has no unpacker
+    // for what they leave outside those, so their stub is not run.
+    //
+    // `cut` is the limit that ended a run which recovered nothing. It is held
+    // until the packer is reported below, so that `--detect packed` can name it.
     #[cfg(feature = "pe-emu")]
-    if !recovered && !identified.is_some_and(Packer::is_virtualizer) {
+    let cut = if identified.is_some_and(Packer::is_virtualizer) {
+        None
+    } else {
         let label = identified.map(packer_name).unwrap_or("runtime");
         match emulated_unpack(data, budget, visit, label)? {
-            Recovered::Halt(r) => return Ok(Some(r)),
-            Recovered::Emitted => recovered = true,
-            Recovered::Nothing => {}
+            Recovered::Halt => return Ok(Some(())),
+            // The archive after the image, and in the image too when the
+            // stub did not unfold all of it.
+            Recovered::Emitted { complete } => {
+                return super::emit_payload(src, !complete, budget, visit);
+            }
+            Recovered::Nothing => None,
+            Recovered::Cut(hit) => Some(hit),
         }
-    }
-    if recovered {
-        return Ok(None);
-    }
+    };
+    #[cfg(not(feature = "pe-emu"))]
+    let cut = None;
 
+    // Nothing was recovered: the image is unread, so the file is searched whole
+    // for an archive, as any executable is.
     let Some(packer) = identified else {
         // Nothing named it and the emulator recovered nothing: the file was
         // routed here on the generic packed-look heuristic, which is a guess.
         // Reporting it unsupported would turn every unusual-but-ordinary PE
-        // into an UNSCANNABLE verdict, so it is simply scanned raw.
-        return Ok(None);
+        // into an UNSCANNABLE verdict, so it is simply scanned raw. A run a
+        // budget cut still ends the scan on that limit.
+        let halt = super::emit_payload(src, true, budget, visit)?;
+        return crate::end_after_report(halt, cut);
     };
     {
-        // Detected, but not an aPLib family: no verifiable unpack, and we
+        // Detected, but nothing recovered: no verifiable unpack, and we
         // fabricate nothing. The caller still scans the raw (packed) bytes, so a
         // signature written against the stub still fires; what is NOT examined
         // is the original image the stub will unfold at runtime.
@@ -655,108 +673,61 @@ pub(crate) fn extract_pepack(data: &[u8], budget: &mut Budget, visit: Sink) -> c
         // The two tiers need different wording, because they are different
         // situations and a scanner that blurs them misleads. A compressor hides
         // an original image that exists and could be recovered; a virtualizer
-        // translated the code at protect time, so there is no original image
-        // anywhere: every byte present *was* scanned, but signatures written
-        // against native instructions cannot match bytecode for a bespoke VM.
+        // translated the functions it protects at protect time, so those have
+        // no native form anywhere: every byte present *was* scanned, but
+        // signatures written against native instructions cannot match bytecode
+        // for a bespoke VM, and the rest of the image is not unpacked.
         let reason = if packer.is_virtualizer() {
-            "executable protected by a code virtualizer: the protected functions \
-             were translated to a private bytecode when the file was built, so no \
-             original code exists to recover and signatures written against \
-             native code cannot match it"
+            "executable protected by a code virtualizer: the functions it \
+             virtualizes were translated to a private bytecode when the file was \
+             built and cannot be recovered, and the rest of the image was not \
+             unpacked; the bytes present were scanned, but signatures written \
+             against native code cannot match the bytecode"
         } else {
             "executable packed with a format exav cannot unpack; \
              the packed bytes were scanned but the original image was not"
         };
         let e = Entry::unsupported(
             format!("{}-packed image", packer_name(packer)),
-            data.len() as u64,
+            src.len() as u64,
             false,
             reason,
         );
-        Ok(visit(e, budget))
+        let halt = match crate::stream::emit_entry(e, budget, visit)? {
+            None => super::emit_payload(src, true, budget, visit)?,
+            halt => halt,
+        };
+        crate::end_after_report(halt, cut)
     }
-}
-
-/// Locate and decompress the aPLib stream Petite/FSG2/NsPack wrap the original
-/// image in, accepting the result only if it reconstructs a valid PE. That
-/// output check is what makes brute-forcing the stream offset safe: a wrong
-/// guess fails it and is discarded rather than handed to the matcher as data.
-fn aplib_unpack(
-    pe: &Pe,
-    data: &[u8],
-    budget: &mut Budget,
-    visit: Sink,
-    packer: Packer,
-) -> Result<Recovered, LimitHit> {
-    budget.count_entry()?;
-    let cap = budget.reserve()?.min(MAX_INNER as u64) as usize;
-
-    // Candidate stream starts, most-likely first: each section's raw data (the
-    // packed payload lives in one of them), plus the byte after the entry-point
-    // stub. Deduplicated, bounded.
-    let mut candidates: Vec<usize> = Vec::new();
-    for s in &pe.headers.sections {
-        let start = s.raw_pointer as usize;
-        if start < data.len() {
-            candidates.push(start);
-        }
-    }
-    if let Some(ep) = pe.rva_to_off(pe.headers.entry_point) {
-        candidates.push(ep);
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
-
-    for &start in &candidates {
-        let stream = &data[start..];
-        if stream.len() < 8 {
-            continue;
-        }
-        if let Some(out) = aplib::depack(stream, cap)
-            && looks_like_pe(&out)
-        {
-            budget.commit(out.len() as u64);
-            let name = format!("{}-unpacked", packer_name(packer));
-            return Ok(match visit(Entry::new(name, out), budget) {
-                Some(r) => Recovered::Halt(r),
-                None => Recovered::Emitted,
-            });
-        }
-    }
-    Ok(Recovered::Nothing)
 }
 
 /// What an unpacking attempt did, distinguishing "produced nothing" from
 /// "produced a member the sink kept going past". A sink that collects every
-/// member returns `None` for each one, so without that distinction a successful
-/// static unpack would be followed by a redundant emulation of the same file.
+/// member returns `None` for each one, so without that distinction a
+/// successful unpack would be reported as if it had recovered nothing.
+#[cfg(feature = "pe-emu")]
 pub(crate) enum Recovered {
     Nothing,
-    Emitted,
-    Halt(crate::Stop),
+    /// What the stub rebuilt was emitted. `complete` when the stub reached the
+    /// program's start (or only allocated images), not when the dump is partial.
+    Emitted {
+        complete: bool,
+    },
+    /// The visitor stopped the walk.
+    Halt,
+    /// A budget ended the run, or had run out before it, and nothing was
+    /// recovered. The caller reports the packer it identified, then ends the
+    /// scan on this limit (`end_after_report`).
+    Cut(LimitHit),
 }
 
-/// Instruction budget for one stub. Runtime packers spend on the order of a
-/// hundred instructions per byte they produce, so this is what bounds the size
-/// of image the emulator can follow to completion, and what bounds the CPU a
-/// hostile file can demand. At tens of millions of ticks a second it is a few
-/// seconds in the worst case, and only for files that already look packed.
-#[cfg(feature = "pe-emu")]
-const MAX_EMU_TICKS: u64 = 120_000_000;
-
-/// Ceiling on the emulator's address space, and on the dump it produces.
-///
-/// These are deliberately far below the per-member buffer budget. An emulation
-/// costs *both* at once (the page table while the stub runs, and the dump
-/// afterwards), and it happens per packed member, at every nesting level, on
-/// top of everything the enclosing scan is already holding. Sized from what a
-/// real unpack needs (an image, a stack, a scratch allocation) rather than from
-/// what the budget would allow, because the budget was set for one buffer and
-/// this is three.
-#[cfg(feature = "pe-emu")]
-const MAX_EMU_MEMORY: usize = 64 << 20;
-#[cfg(feature = "pe-emu")]
-const MAX_EMU_DUMP: usize = 32 << 20;
+// The emulator's address space, the dump it produces and the unpacked image
+// are a quarter, an eighth and a half of the object limit
+// (`Budget::emulator_memory_cap`, `emulator_dump_cap`, `packed_image_cap`).
+// An emulation costs all of them at once (the page table while the stub runs,
+// and the dump afterwards), and it happens per packed member, at every nesting
+// level, on top of everything the enclosing scan is already holding: the
+// object limit was set for one buffer and this is three.
 
 /// Run the stub and emit what it rebuilt.
 ///
@@ -769,36 +740,75 @@ const MAX_EMU_DUMP: usize = 32 << 20;
 ///   not the same as "this is the original program".
 /// * `-emulated-allocation-N`: a PE image found in memory the stub allocated,
 ///   which is where a loader that never rewrites its own image puts the payload.
+///
+/// A run a budget cut short ends in `Err` once its members are emitted, or in
+/// `Recovered::Cut` when it had recovered nothing.
 #[cfg(feature = "pe-emu")]
 pub(crate) fn emulated_unpack(
     data: &[u8],
     budget: &mut Budget,
-    visit: Sink,
+    visit: crate::stream::Visit<()>,
     label: &str,
 ) -> Result<Recovered, LimitHit> {
     budget.count_entry()?;
-    let cap = budget.reserve()?.min(MAX_INNER as u64) as usize;
+    let cap = budget.reserve()?.min(budget.packed_image_cap());
+    let (memory_cap, dump_cap) = (budget.emulator_memory_cap(), budget.emulator_dump_cap());
     let room = budget.pe_emulation_room();
     if room == 0 {
-        return Err(budget.pe_emulation_exhausted());
+        return Ok(Recovered::Cut(budget.pe_emulation_exhausted()));
     }
+    let stub_steps = budget.limits.max_pe_stub_steps;
     let limits = x86::run::EmuLimits {
-        max_ticks: MAX_EMU_TICKS.min(room),
-        max_dump: cap.min(MAX_EMU_DUMP),
-        max_pages: cap.min(MAX_EMU_MEMORY) / exav_pe_emu::PAGE_SIZE,
+        max_ticks: stub_steps.min(room),
+        max_idle_ticks: budget.limits.max_pe_idle_steps,
+        max_dump: usize::try_from(cap.min(dump_cap)).unwrap_or(usize::MAX),
+        max_pages: usize::try_from(cap.min(memory_cap) / exav_pe_emu::PAGE_SIZE as u64)
+            .unwrap_or(usize::MAX),
         ..Default::default()
     };
+    // Named before the run: what is left of the extraction total changes as
+    // members are committed.
+    let memory_hit = budget.pe_memory_exhausted(
+        (limits.max_pages as u64).saturating_mul(exav_pe_emu::PAGE_SIZE as u64),
+        cap > memory_cap,
+    );
     let report =
         crate::profile::timed("emu", data.len() as u64, || x86::run::unpack(data, &limits));
     budget.charge_pe_emulation(report.ticks);
-    // The per-stub cap ending a run is the emulator's normal behavior; the
-    // scan-wide one ending it means this stub was not given its full share.
-    let cut_short = limits.max_ticks < MAX_EMU_TICKS && report.ticks >= limits.max_ticks;
+    // Any of these ending the run leaves the image incomplete, and
+    // the scan says so after the partial image is emitted. The scan-wide step
+    // budget is named when it is the smaller, as it is then what ended the run.
+    // The memory budget counts only when the stub did not reach the original
+    // entry point: a refused page that the stub got past changed nothing. A run
+    // that recovered nothing is handed back as `Cut`, so the caller can report
+    // the packer before the scan ends. When the stub's budget and what is left
+    // of the scan's are the same, both ended it, and both are named: raising
+    // one alone would change nothing.
+    let steps_cut = report.ticks >= limits.max_ticks;
+    let memory_cut =
+        report.out_of_pages && !report.unpacked.as_ref().is_some_and(|u| u.reached_oep);
+    // The idle window ending the run is a limit only for an image the stub did
+    // not finish writing: a run that has written everything it was filling has
+    // lost nothing by stopping.
+    let idle_cut = report.idle_stop && !report.filled;
     let ended = |budget: &Budget, done: Recovered| {
-        if cut_short {
-            Err(budget.pe_emulation_exhausted())
+        if !steps_cut && !memory_cut && !idle_cut {
+            return Ok(done);
+        }
+        let hit = if steps_cut && room == stub_steps {
+            budget.pe_steps_exhausted()
+        } else if steps_cut && room < stub_steps {
+            budget.pe_emulation_exhausted()
+        } else if steps_cut {
+            budget.pe_stub_exhausted()
+        } else if memory_cut {
+            memory_hit.clone()
         } else {
-            Ok(done)
+            budget.pe_idle_exhausted()
+        };
+        match done {
+            Recovered::Nothing => Ok(Recovered::Cut(hit)),
+            _ => Err(hit),
         }
     };
 
@@ -815,24 +825,24 @@ pub(crate) fn emulated_unpack(
         budget.commit(extra.len() as u64);
         emitted = true;
         let name = format!("{label}-emulated-allocation-{i}");
-        if let Some(r) = visit(Entry::new(name, extra), budget) {
-            return Ok(Recovered::Halt(r));
+        if crate::stream::emit_entry(Entry::new(name, extra), budget, visit)?.is_some() {
+            return Ok(Recovered::Halt);
         }
     }
 
     let fallback = if emitted {
-        Recovered::Emitted
+        Recovered::Emitted { complete: true }
     } else {
         Recovered::Nothing
     };
     let Some(unpacked) = report.unpacked else {
         return ended(budget, fallback);
     };
-    // The same output gate the static path uses: only a buffer that reads back
-    // as a PE image is emitted. A run that ended mid-decompression leaves the
-    // headers intact, so this passes for partial reconstructions too: what it
-    // rejects is a dump whose headers the stub overwrote with something else,
-    // where there is no way to tell code from rubble.
+    // Output gate: only a buffer that reads back as a PE image is emitted. A
+    // run that ended mid-decompression leaves the headers intact, so this
+    // passes for partial reconstructions too: what it rejects is a dump whose
+    // headers the stub overwrote with something else, where there is no way to
+    // tell code from rubble.
     if !looks_like_pe(&unpacked.data) {
         return ended(budget, fallback);
     }
@@ -842,10 +852,15 @@ pub(crate) fn emulated_unpack(
         format!("{label}-emulated-partial")
     };
     budget.commit(unpacked.data.len() as u64);
-    if let Some(r) = visit(Entry::new(name, unpacked.data), budget) {
-        return Ok(Recovered::Halt(r));
+    if crate::stream::emit_entry(Entry::new(name, unpacked.data), budget, visit)?.is_some() {
+        return Ok(Recovered::Halt);
     }
-    ended(budget, Recovered::Emitted)
+    ended(
+        budget,
+        Recovered::Emitted {
+            complete: unpacked.reached_oep,
+        },
+    )
 }
 
 fn packer_name(p: Packer) -> &'static str {
@@ -866,25 +881,27 @@ fn packer_name(p: Packer) -> &'static str {
         Packer::PeSpin => "PESpin",
         Packer::Yoda => "Yoda",
         Packer::Mpress => "MPRESS",
-        Packer::UpxStripped => "UPX",
+        Packer::UpxStripped => super::UPX_NAME,
         Packer::VmProtect => "VMProtect",
         Packer::Themida => "Themida",
         Packer::Enigma => "Enigma",
     }
 }
 
-/// Output-validity gate: accept a decompressed buffer only if it reconstructs a
-/// plausible PE image (`MZ` + reachable `PE\0\0`). This is what makes candidate
-/// brute-forcing safe: random or wrongly-located depack output is rejected
-/// here rather than handed to the matcher as data.
+/// Output-validity gate: accept an unpacked buffer only if it reads back as a
+/// plausible PE image (`MZ` + reachable `PE\0\0`): a dump whose headers the stub
+/// overwrote is rejected here rather than handed to the matcher as data.
+#[cfg(feature = "pe-emu")]
 fn looks_like_pe(out: &[u8]) -> bool {
     if out.len() < 0x40 || &out[..2] != b"MZ" {
         return false;
     }
-    let Some(e_lfanew) = u32_le(out, 0x3C) else {
+    let Some(e_lfanew) = u32_le(out, field::DOS_E_LFANEW) else {
         return false;
     };
-    let e = e_lfanew as usize;
+    let Ok(e) = usize::try_from(e_lfanew) else {
+        return false;
+    };
     // The PE signature must be present, in bounds, and followed by a sane
     // section count, so a stray "MZ..." payload cannot pass.
     //
@@ -895,23 +912,15 @@ fn looks_like_pe(out: &[u8]) -> bool {
     // 0x40 here (a rule of thumb, not a rule) silently rejected every image
     // recovered from those three, turning a working unpack into an
     // `UNSCANNABLE` report.
-    let Some(e_end) = e.checked_add(24) else {
-        return false;
-    };
-    if e < 4 || e_end > out.len() {
+    if e < 4 {
         return false;
     }
-    if &out[e..e + 4] != b"PE\0\0" {
-        return false;
-    }
-    match u16_le(out, e + 4 + 2) {
-        Some(n) => n > 0 && n <= 96,
-        None => false,
-    }
+    Coff::read(&|off, len| slice_window(out, off, len), e)
+        .is_some_and(|coff| (1..=LOADER_MAX_SECTIONS).contains(&usize::from(coff.section_count)))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Format, Limits, extract};
 
@@ -919,7 +928,7 @@ mod tests {
     /// and one section carrying `body` as raw data. Used both as the packed
     /// outer PE (to drive detection) and as the inner original PE (to be
     /// recovered and validated).
-    fn build_pe(section_names: &[&[u8]], body: &[u8], body_section: usize) -> Vec<u8> {
+    pub(crate) fn build_pe(section_names: &[&[u8]], body: &[u8], body_section: usize) -> Vec<u8> {
         let num = section_names.len().max(1);
         let e_lfanew = 0x80usize;
         let opt_size = 0xE0usize; // PE32 optional header size
@@ -1083,15 +1092,52 @@ mod tests {
 
     #[test]
     fn a_virtualizer_is_reported_without_being_emulated() {
-        // Running a virtualizer's stub cannot produce an original image (there
-        // isn't one), so the budget is not spent trying. The file is reported,
-        // as before, with no bytes invented.
+        // A virtualizer's stub is not run (see `extract_pepack`). The file is
+        // reported, with no bytes invented.
         let outer = build_pe(&[b".vmp0", b".vmp1"], b"whatever", 0);
         let mut b = Budget::new(Limits::default());
         let entries = extract(Format::PePacked, &outer, &mut b).unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].unsupported.is_some());
         assert!(entries[0].data.is_empty());
+        // Nothing recovered is also what a stub that was run and gave up
+        // looks like; the emulation counter tells the two apart.
+        #[cfg(feature = "pe-emu")]
+        assert_eq!(b.pe_emulation_steps, 0, "the stub was run");
+    }
+
+    /// A PE laid out as a dump is: no raw data, raw offsets equal to RVAs, a
+    /// file alignment as coarse as the section alignment. Section `i` is at
+    /// RVA `0x1000 * (i + 1)`.
+    fn dump_layout(names: &[&[u8]], entry: u32) -> Vec<u8> {
+        let mut d = build_pe(names, b"payload", 0);
+        set32(&mut d, OPT + 16, entry);
+        set32(&mut d, OPT + 32, 0x1000);
+        set32(&mut d, OPT + 36, 0x1000);
+        for i in 0..names.len() {
+            let s = TABLE + i * 40;
+            set32(&mut d, s + 16, 0);
+            set32(&mut d, s + 20, 0x1000 * (i as u32 + 1));
+        }
+        d
+    }
+
+    /// A dump is not routed again, unless its entry point is still in a stub:
+    /// a program packed twice, or one linked with page-aligned sections and
+    /// packed.
+    #[test]
+    fn a_dump_is_routed_again_only_while_its_entry_is_in_a_stub() {
+        // Done: the packer's section stays, the entry point is the program's.
+        let done = dump_layout(&[b".text", b".aspack"], 0x1000);
+        assert!(!is_pepack(&done), "a finished dump is not packed");
+        // The inner layer's stub is still at the entry point.
+        let nested = dump_layout(&[b".text", b".aspack"], 0x2000);
+        assert!(is_pepack(&nested), "a dump still at a stub is packed");
+        // No marker name: told by the entry point alone.
+        assert!(is_pepack(&dump_layout(&[b".text", b"yC"], 0x2000)));
+        assert!(!is_pepack(&dump_layout(&[b".text", b"yC"], 0x1000)));
+        // A section a toolchain names is not a stub.
+        assert!(!is_pepack(&dump_layout(&[b".text", b".data"], 0x2000)));
     }
 
     #[test]
@@ -1118,41 +1164,95 @@ mod tests {
         );
     }
 
+    /// A PE packed by a named packer whose stub XOR-decrypts a payload of
+    /// `marker` repeated into the section it reserves, then jumps to it.
+    #[cfg(feature = "pe-emu")]
+    fn nspack_xor_pe(marker: &[u8]) -> Vec<u8> {
+        let mut plain = Vec::new();
+        while plain.len() < 0xc000 {
+            plain.extend_from_slice(marker);
+        }
+        let cipher: Vec<u8> = plain.iter().map(|b| b ^ 0x5a).collect();
+        let mut stub: Vec<u8> = vec![0xbe];
+        stub.extend_from_slice(&0x0040_f000u32.to_le_bytes());
+        stub.push(0xbf);
+        stub.extend_from_slice(&0x0040_1000u32.to_le_bytes());
+        stub.push(0xb9);
+        stub.extend_from_slice(&(cipher.len() as u32).to_le_bytes());
+        stub.extend_from_slice(&[0xac, 0x34, 0x5a, 0xaa, 0xe2, 0xfa]);
+        let jmp_at = 0x0040_e000u32 + stub.len() as u32;
+        stub.push(0xe9);
+        stub.extend_from_slice(&0x0040_1000u32.wrapping_sub(jmp_at + 5).to_le_bytes());
+
+        let mut file = packed_pe(&stub, &cipher);
+        let sec_table = 0x80 + 24 + 0xe0;
+        file[sec_table..sec_table + 8].copy_from_slice(b".nsp0\0\0\0");
+        file[sec_table + 40..sec_table + 48].copy_from_slice(b".nsp1\0\0\0");
+        file
+    }
+
+    /// The archive after the image of a packed executable is read beside its
+    /// unpacked image; one the sections hold by chance is not looked for in an
+    /// image that was unpacked in full.
+    #[cfg(all(feature = "pe-emu", feature = "sfx"))]
     #[test]
-    fn end_to_end_aplib_family_unpack() {
-        // Inner "original" PE carrying a detectable marker string.
-        const MARKER: &[u8] = b"EXAV_PEPACK_INNER_MARKER";
-        let mut inner_body = Vec::new();
-        inner_body.extend_from_slice(MARKER);
-        inner_body.extend_from_slice(&[0x90u8; 300]); // padding to give aPLib matches
-        inner_body.extend_from_slice(MARKER);
-        let inner = build_pe(&[b".text"], &inner_body, 0);
+    fn a_packed_image_and_the_archive_after_it_are_both_read() {
+        const MARKER: &[u8] = b"EXAV_NAMED_PACKER_MARKER";
+        let mut file = nspack_xor_pe(MARKER);
+        // A magic in the zero filler between the stub and its payload.
+        let chance = 0x400 + 0x800;
+        file[chance..chance + 4].copy_from_slice(b"PK\x03\x04");
+        let overlay = crate::formats::sfx::tests::zip_entry(b"overlay::MALWARETEST::body");
+        file.extend_from_slice(&overlay);
+        let mut b = Budget::new(Limits::default());
+        let entries = extract(Format::PePacked, &file, &mut b).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["NsPack-emulated", "sfx-payload"]);
+        assert_eq!(entries[1].data, overlay);
+    }
 
-        // Pack it with the aPLib encoder and lay the stream into an NsPack-named
-        // outer PE section: exactly the shape the extractor expects.
-        let packed_stream = aplib::encoder::pack(&inner);
-        let outer = build_pe(&[b".nsp0", b".nsp1"], &packed_stream, 1);
+    /// Packed data that is not unpacked is searched for an archive whole, as
+    /// any executable is, and its report stays: the image is unread.
+    #[cfg(all(feature = "pe-emu", feature = "sfx"))]
+    #[test]
+    fn an_unpacked_image_is_searched_whole_for_an_archive() {
+        let mut body = vec![0u8; 0x100];
+        body.extend_from_slice(&crate::formats::sfx::tests::zip_entry(
+            b"inside::MALWARETEST::body",
+        ));
+        let outer = build_pe(&[b".aspack", b".adata"], &body, 0);
+        let mut b = Budget::new(Limits::default());
+        let entries = extract(Format::PePacked, &outer, &mut b).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["ASPack-packed image", "sfx-payload"]);
+        assert!(entries[0].unsupported.is_some(), "the image stays reported");
+        assert!(entries[1].data.starts_with(b"PK\x03\x04"));
+        assert!(entries[1].data.windows(8).any(|w| w == b"inside::"));
+    }
 
-        assert!(is_pepack(&outer), "outer PE must be detected as packed");
+    #[cfg(feature = "pe-emu")]
+    #[test]
+    fn a_named_packer_is_emulated_and_the_dump_carries_its_name() {
+        // A named packer's stub runs like any other, and the member is named
+        // after the packer the section names identify.
+        const MARKER: &[u8] = b"EXAV_NAMED_PACKER_MARKER";
+        let file = nspack_xor_pe(MARKER);
+        assert!(is_pepack(&file));
+
         let mut b = Budget::new(Limits {
             max_extracted_bytes: 1 << 30,
             max_buffer_bytes: 1 << 30,
-            max_compression_ratio: u64::MAX,
             ..Default::default()
         });
-        let entries = extract(Format::PePacked, &outer, &mut b).unwrap();
-        assert_eq!(entries.len(), 1, "recovered exactly one inner image");
-        let rec = &entries[0].data;
-        assert_eq!(rec, &inner, "recovered inner PE must be byte-exact");
-        assert!(
-            rec.windows(MARKER.len()).any(|w| w == MARKER),
-            "marker recovered from inside the packed stream"
-        );
+        let entries = extract(Format::PePacked, &file, &mut b).unwrap();
+        assert_eq!(entries.len(), 1, "one reconstructed image");
+        assert_eq!(entries[0].name, "NsPack-emulated");
+        assert!(entries[0].data.windows(MARKER.len()).any(|w| w == MARKER));
     }
 
     #[test]
-    fn detected_non_aplib_packer_is_reported_not_silently_dropped() {
-        // ASPack is detected but not decompressed. Nothing may be *fabricated*
+    fn a_detected_packer_that_does_not_unpack_is_reported_not_silently_dropped() {
+        // An ASPack-named file whose stub unpacks nothing. Nothing may be *fabricated*
         // (the entry carries no data), but the file must not scan clean either:
         // the original image is present in the packed bytes and was not
         // examined, so it is surfaced as unsupported (→ UNSCANNABLE).
@@ -1173,6 +1273,10 @@ mod tests {
             entries[0].data.is_empty(),
             "no bytes are invented for a packer we cannot unfold"
         );
+        // The same file shape as the virtualizer case, whose zero count of
+        // steps means something only if this one is not zero.
+        #[cfg(feature = "pe-emu")]
+        assert!(b.pe_emulation_steps > 0, "the stub was not run");
     }
 
     #[test]
@@ -1210,10 +1314,11 @@ mod tests {
         let _ = extract(Format::PePacked, &d, &mut b);
     }
 
+    #[cfg(feature = "pe-emu")]
     #[test]
     fn looks_like_pe_extreme_e_lfanew_does_not_panic() {
-        // Depack output whose e_lfanew is u32::MAX: `e + 24` in looks_like_pe
-        // must not overflow-panic on 32-bit targets; the buffer is rejected.
+        // Dump whose e_lfanew is u32::MAX: the header offset must not
+        // overflow-panic on 32-bit targets; the buffer is rejected.
         let mut out = vec![0u8; 0x40];
         out[..2].copy_from_slice(b"MZ");
         out[0x3C..0x40].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
@@ -1235,12 +1340,35 @@ mod tests {
         let mut body = vec![0u8; raw];
         let rva = (0x1000 + thunks as u32).to_le_bytes();
         body[..4].copy_from_slice(&rva);
+        // The library's name, 0x28 bytes into the section.
+        body[12..16].copy_from_slice(&(0x1000u32 + 0x28).to_le_bytes());
+        body[0x28..0x2e].copy_from_slice(b"K.DLL\0");
         body[16..20].copy_from_slice(&rva);
         for i in 0..3 {
             body[thunks + i * 4..thunks + 4 + i * 4].copy_from_slice(&1u32.to_le_bytes());
         }
         let mut d = build_pe(&[b".text"], &body, 0);
         set32(&mut d, TABLE + 8, vsize);
+        set32(&mut d, OPT + 92, 16);
+        set32(&mut d, OPT + 96 + 8, 0x1000);
+        d
+    }
+
+    /// A PE whose import table has `n` descriptors, each of `K.DLL` and each
+    /// with the same table of one function.
+    fn pe_with_descriptors(n: usize) -> Vec<u8> {
+        let (name, thunks) = (20 * (n + 1), 20 * (n + 1) + 8);
+        let mut body = vec![0u8; thunks + 16];
+        for i in 0..n {
+            let d = 20 * i;
+            let table = (0x1000 + thunks as u32).to_le_bytes();
+            body[d..d + 4].copy_from_slice(&table);
+            body[d + 12..d + 16].copy_from_slice(&(0x1000 + name as u32).to_le_bytes());
+            body[d + 16..d + 20].copy_from_slice(&table);
+        }
+        body[name..name + 6].copy_from_slice(b"K.DLL\0");
+        body[thunks..thunks + 4].copy_from_slice(&1u32.to_le_bytes());
+        let mut d = build_pe(&[b".text"], &body, 0);
         set32(&mut d, OPT + 92, 16);
         set32(&mut d, OPT + 96 + 8, 0x1000);
         d
@@ -1281,6 +1409,19 @@ mod tests {
         assert!(looks_packed(&d));
     }
 
+    /// Delphi puts the entry point in `.itext`, not in the first section: a
+    /// section a linker names is not where a stub lives.
+    #[test]
+    fn an_entry_point_in_a_named_section_after_the_first_is_not_a_packer() {
+        let delphi = |second: &[u8]| {
+            let mut d = build_pe(&[b".text", second, b".data"], &[0u8; 0x200], 1);
+            set32(&mut d, OPT + 16, 0x2000);
+            d
+        };
+        assert!(!looks_packed(&delphi(b".itext")));
+        assert!(looks_packed(&delphi(b".xyz")));
+    }
+
     fn imports(d: &[u8]) -> u32 {
         import_count(&Pe::parse(d).unwrap(), d)
     }
@@ -1302,10 +1443,12 @@ mod tests {
         let mut d = build_pe(&[b".text"], &[0u8; 0x100], 0);
         // The room between the section table, which ends at 0x1a0, and 0x200.
         set32(&mut d, 0x1a0, 0x1c8);
+        set32(&mut d, 0x1a0 + 12, 0x1e8);
         set32(&mut d, 0x1a0 + 16, 0x1c8);
         for i in 0..3 {
             set32(&mut d, 0x1c8 + i * 4, 1);
         }
+        d[0x1e8..0x1ee].copy_from_slice(b"K.DLL\0");
         set32(&mut d, OPT + 92, 16);
         set32(&mut d, OPT + 96 + 8, 0x1a0);
         assert_eq!(imports(&d), 0);
@@ -1320,7 +1463,9 @@ mod tests {
         // Two sections overlap: the first has no raw data, the second does.
         let mut body = vec![0u8; 0x100];
         body[..4].copy_from_slice(&0x1040u32.to_le_bytes());
+        body[12..16].copy_from_slice(&0x1080u32.to_le_bytes());
         body[16..20].copy_from_slice(&0x1040u32.to_le_bytes());
+        body[0x80..0x86].copy_from_slice(b"K.DLL\0");
         for i in 0..3 {
             body[0x40 + i * 4..0x44 + i * 4].copy_from_slice(&1u32.to_le_bytes());
         }
@@ -1342,7 +1487,33 @@ mod tests {
         set32(&mut d, OPT + 112 + 8, 0x1000);
         let pe = Pe::parse(&d).unwrap();
         assert_eq!(pe.import_rva, 0x1000);
+        // The thunks are 8 bytes: the three dwords of 1 make two.
+        assert_eq!(imports(&d), 2);
+    }
+
+    /// Every descriptor of the table is counted, to the cap of 64 functions:
+    /// the count once stopped at 32 descriptors.
+    #[test]
+    fn imports_are_counted_past_the_thirty_second_descriptor() {
+        assert_eq!(imports(&pe_with_descriptors(31)), 31);
+        assert_eq!(imports(&pe_with_descriptors(40)), 40);
+        assert_eq!(imports(&pe_with_descriptors(70)), 64);
+    }
+
+    /// A descriptor with no library name ends the table, and one whose name
+    /// maps nowhere is not read: what the shared reader of the table does.
+    #[test]
+    fn a_descriptor_that_names_no_library_ends_the_table_or_is_not_counted() {
+        // The section's data starts at 0x200 in the file, a descriptor is 20
+        // bytes: the second one is changed.
+        let second = 0x200 + 20;
+        let mut d = pe_with_descriptors(3);
         assert_eq!(imports(&d), 3);
+        set32(&mut d, second + 12, 0);
+        assert_eq!(imports(&d), 1);
+        let mut d = pe_with_descriptors(3);
+        set32(&mut d, second + 12, 0x9000);
+        assert_eq!(imports(&d), 2);
     }
 
     /// A field past the end of the optional header is not read from the

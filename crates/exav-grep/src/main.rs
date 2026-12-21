@@ -76,32 +76,6 @@ struct Cli {
     #[arg(short = 'm', long, value_name = "N", default_value_t = 0)]
     max_count: usize,
 
-    /// Password to try on encrypted members (repeatable).
-    #[arg(long = "passwords", value_name = "PASSWORD")]
-    passwords: Vec<String>,
-
-    /// Max members to visit inside each input file; `off` or `0` sets no limit. The
-    /// budget is per file, not a total across the tree: a directory of N
-    /// archives may yield N times this many members.
-    #[arg(
-        long = "max-members",
-        env = "EXAV_MAX_MEMBERS",
-        value_name = "N|off",
-        value_parser = count_or_off
-    )]
-    max_members: Option<u64>,
-
-    /// Leave out a member that decodes to more than N times its size, once it
-    /// is past --max-object-bytes; the other members are still searched and the
-    /// file is reported as not fully read. `off` or `0` sets no limit.
-    #[arg(
-        long = "max-compression-ratio",
-        env = "EXAV_MAX_COMPRESSION_RATIO",
-        value_name = "N|off",
-        value_parser = count_or_off
-    )]
-    max_compression_ratio: Option<u64>,
-
     /// Don't report members that could not be read. Off by default, because
     /// hiding them turns "I couldn't look" into an indistinguishable "no match".
     #[arg(long)]
@@ -117,25 +91,15 @@ struct Cli {
     text: bool,
 
     /// Search the payloads of the QR codes in images as well as their bytes,
-    /// one to a line, under `image.png!qr`.
+    /// one to a line, under `image.png!qr`. A build with the `text-pdf`
+    /// feature also reads the codes the pages of a PDF draw, under
+    /// `file.pdf!qr`.
     #[cfg(feature = "qr")]
     #[arg(long)]
     qr: bool,
 
     #[command(flatten)]
     qr_limits: cli::QrArgs,
-}
-
-/// A count given as a number or `off`; `off` and `0` are no limit, as in exav.
-fn count_or_off(v: &str) -> Result<u64, String> {
-    match v.trim() {
-        n if n.eq_ignore_ascii_case("off") => Ok(u64::MAX),
-        n => match n.parse() {
-            Ok(0) => Ok(u64::MAX),
-            Ok(n) => Ok(n),
-            Err(_) => Err(format!("expected a number or `off`, got `{n}`")),
-        },
-    }
 }
 
 fn main() -> ExitCode {
@@ -164,14 +128,7 @@ fn main() -> ExitCode {
         eprintln!("exav-grep: {e}");
         return ExitCode::from(2);
     }
-    if let Some(n) = cli.max_members {
-        opts.limits.max_members = n;
-    }
-    if let Some(n) = cli.max_compression_ratio {
-        opts.limits.max_compression_ratio = n;
-    }
     let ctx = cli.context.unwrap_or(0);
-    opts.passwords = cli.passwords.clone();
     opts.before_context = cli.before_context.max(ctx);
     opts.after_context = cli.after_context.max(ctx);
     opts.max_count = cli.max_count;
@@ -188,7 +145,7 @@ fn main() -> ExitCode {
     let mut searcher = Searcher::new(matcher, opts);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut seen_paths: Vec<String> = Vec::new();
+    let mut seen_paths: Vec<Vec<u8>> = Vec::new();
     // Set when a result could not be written. Kept apart from a scan error so
     // the summary below is still attempted, but it reaches the exit code the
     // same way: output that did not arrive is not a clean run.
@@ -201,36 +158,30 @@ fn main() -> ExitCode {
         cli.quiet_unreadable,
         |f| {
             searcher.search_path(f, &mut |ev| {
-                let line = match &ev {
-                    Event::Unreadable { .. } => {
+                match &ev {
+                    Event::Unreadable { path, reason } => {
                         if !cli.quiet_unreadable {
-                            eprintln!("{ev}");
+                            cli::unreadable("exav-grep", path, reason);
                         }
                         return true;
                     }
-                    Event::Match { path, .. } | Event::BinaryMatch { path } => {
-                        if cli.files_with_matches || cli.count {
-                            if !seen_paths.iter().any(|s| s == path) {
-                                seen_paths.push(path.clone());
-                            }
-                            return true;
+                    Event::Match { path, .. } | Event::BinaryMatch { path }
+                        if cli.files_with_matches || cli.count =>
+                    {
+                        if !seen_paths.iter().any(|s| s == path) {
+                            seen_paths.push(path.clone());
                         }
-                        ev.to_string()
+                        return true;
                     }
-                    Event::Context { .. } => {
-                        if cli.files_with_matches || cli.count {
-                            return true;
-                        }
-                        ev.to_string()
-                    }
-                    // `Event` is non-exhaustive: a result kind added later
-                    // renders through its `Display`, like the line kinds do.
-                    _ => ev.to_string(),
-                };
+                    Event::Context { .. } if cli.files_with_matches || cli.count => return true,
+                    // The other lines are printed, and so is a result kind
+                    // added later (`Event` is non-exhaustive).
+                    _ => {}
+                }
                 // A failed write is not "stop quietly": a closed pipe or a full
                 // disk means results the caller asked for did not arrive, and
                 // exiting 0 with truncated output says they did.
-                match writeln!(out, "{line}") {
+                match cli::print(&mut out, &ev) {
                     Ok(()) => true,
                     Err(_) => {
                         write_failed = true;
@@ -246,7 +197,11 @@ fn main() -> ExitCode {
     // process exiting 0 having printed nothing.
     if cli.files_with_matches {
         for p in &seen_paths {
-            if writeln!(out, "{p}").is_err() {
+            if out
+                .write_all(p)
+                .and_then(|()| out.write_all(b"\n"))
+                .is_err()
+            {
                 write_failed = true;
                 break;
             }

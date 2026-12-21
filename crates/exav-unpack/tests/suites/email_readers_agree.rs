@@ -144,7 +144,7 @@ fn a_file_uuencoded_into_the_text_is_read() {
 /// Each multipart has its own boundary, so a search of the message for each
 /// closing delimiter reads all of it once per multipart.
 #[test]
-fn messages_nested_deep_with_boundaries_of_their_own_are_read_in_linear_time() {
+fn messages_with_many_boundaries_of_their_own_are_read_in_linear_work() {
     let depth = 40_000;
     let mut msg = Vec::new();
     for i in 0..depth {
@@ -159,12 +159,27 @@ fn messages_nested_deep_with_boundaries_of_their_own_are_read_in_linear_time() {
     for i in (0..depth).rev() {
         msg.extend_from_slice(format!("\r\n--b{i}--\r\n").as_bytes());
     }
-    let start = std::time::Instant::now();
     let mut budget = Budget::new(Limits::default());
     let _ = extract(Format::Email, &msg, &mut budget);
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(3),
-        "{:?}",
-        start.elapsed()
-    );
+    // That deep a message is refused before its closing delimiters are looked
+    // for, so the same number of multiparts side by side is the one counted:
+    // the lines are looked at for all the boundaries at once, not once for each.
+    let mut wide = b"Content-Type: multipart/mixed; boundary=\"top\"\r\n\r\n".to_vec();
+    for i in 0..depth {
+        wide.extend_from_slice(
+            format!(
+                "--top\r\nContent-Type: multipart/mixed; boundary=\"b{i}\"\r\n\r\n\
+                 --b{i}\r\nContent-Type: text/plain\r\n\r\nx\r\n--b{i}--\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    wide.extend_from_slice(b"--top--\r\n");
+    exav_unpack::work::reset();
+    let mut budget = Budget::new(Limits::default());
+    let _ = extract(Format::Email, &wide, &mut budget);
+    let lines = wide.split(|&c| c == b'\n').count() as u64;
+    let looked = exav_unpack::work::count(exav_unpack::work::Work::EmailLines);
+    assert!(looked > 0, "the count reaches the lines");
+    assert!(looked <= 2 * lines, "{looked} lines looked at, of {lines}");
 }

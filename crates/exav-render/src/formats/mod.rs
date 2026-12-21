@@ -19,7 +19,8 @@ pub mod markdown;
     feature = "stl",
     feature = "obj",
     feature = "ply",
-    feature = "gltf"
+    feature = "gltf",
+    feature = "threemf"
 ))]
 pub mod mesh;
 #[cfg(feature = "obj")]
@@ -28,11 +29,25 @@ pub mod obj;
 pub mod office;
 #[cfg(any(feature = "jp2", feature = "jbig2", feature = "ccitt"))]
 pub mod pdf_image;
+#[cfg(any(
+    feature = "gltf",
+    feature = "obj",
+    feature = "threemf",
+    feature = "_office"
+))]
+pub(crate) mod pixels;
 #[cfg(feature = "ply")]
 pub mod ply;
 #[cfg(feature = "qr")]
 pub mod qr;
-#[cfg(any(feature = "obj", feature = "ply", feature = "gltf"))]
+#[cfg(all(feature = "qr", feature = "text-pdf"))]
+pub mod scene;
+#[cfg(any(
+    feature = "obj",
+    feature = "ply",
+    feature = "gltf",
+    feature = "threemf"
+))]
 mod soup;
 #[cfg(feature = "stl")]
 pub mod stl;
@@ -40,7 +55,12 @@ pub mod stl;
 pub mod text;
 #[cfg(feature = "text-view")]
 pub mod text_view;
+#[cfg(feature = "threemf")]
+pub mod threemf;
 
-/// Most bytes a decoded image may take: the `image` crate's default, which
-/// ClamAV decodes with.
+/// The budget, in bytes, of a caller that has no setting of its own: the
+/// `image` crate's default, which ClamAV decodes with. A decode is bounded by
+/// the budget its caller gives (the scanner's `--max-object-bytes`), not by
+/// this. It also bounds the pixels a JBIG2 region may declare, which costs
+/// time whatever the memory.
 pub const DECODE_MAX: u64 = 512 * 1024 * 1024;

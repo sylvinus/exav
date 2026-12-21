@@ -20,11 +20,15 @@ mod applesingle;
 mod ar_cpio_irregular;
 #[cfg(feature = "arc")]
 mod arc;
+#[cfg(all(feature = "zip", feature = "sevenz", feature = "cab", feature = "rar"))]
+mod archive_len;
 #[cfg(feature = "arj")]
 mod arj_never_silent;
 mod broken_media;
 #[cfg(feature = "bzip2")]
 mod bzip2_blocks;
+#[cfg(feature = "bzip2")]
+mod bzip2_streams;
 #[cfg(feature = "cab")]
 mod cab_quantum;
 #[cfg(feature = "cab")]
@@ -96,6 +100,8 @@ mod lha_header_bounds;
 mod lz4;
 #[cfg(feature = "dmg")]
 mod lzfse;
+#[cfg(any(feature = "lzip", feature = "lzma"))]
+mod lzma_window;
 #[cfg(feature = "lzw")]
 mod lzw;
 #[cfg(all(feature = "partition", feature = "fat"))]
@@ -122,12 +128,16 @@ mod pdf_empty_password;
 mod pdf_parse;
 #[cfg(feature = "pdf")]
 mod pdf_readers_agree;
+#[cfg(feature = "text-pdf")]
+mod pdf_readers_diff;
 #[cfg(feature = "pepack")]
 mod pe_emulation;
 #[cfg(feature = "pepack")]
 mod pe_emulation_corpus;
 #[cfg(feature = "pepack")]
 mod pe_emulation_techniques;
+#[cfg(feature = "pepack")]
+mod pe_fidelity;
 #[cfg(feature = "ole")]
 mod ppt_embedded_storage;
 mod protectors;
@@ -165,6 +175,12 @@ mod text;
 #[cfg(feature = "iso")]
 mod udf;
 #[cfg(feature = "upx")]
+mod upx_arm64;
+#[cfg(feature = "upx")]
+mod upx_over_budget;
+#[cfg(feature = "upx")]
+mod upx_pe_lzma;
+#[cfg(feature = "upx")]
 mod upx_rebuild;
 #[cfg(feature = "ole")]
 mod vba_module_source;
@@ -197,6 +213,8 @@ mod zip_disguised_members;
 mod zip_local_vs_directory;
 #[cfg(feature = "zip")]
 mod zip_overlap;
+#[cfg(feature = "zip")]
+mod zip_write;
 #[cfg(feature = "zoo")]
 mod zoo;
 
@@ -253,6 +271,8 @@ pub(crate) fn extract_each<R>(
             mode: meta.mode,
             raster: meta.raster.clone(),
             object_stream: meta.object_stream,
+            unheld_lines: meta.unheld_lines,
+            holes: 0,
         };
         visit(entry, budget)
     })

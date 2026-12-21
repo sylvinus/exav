@@ -93,6 +93,27 @@ impl<'a> Iterator for Records<'a> {
     }
 }
 
+/// The offset of the FILEPASS record of a workbook stream, if it has one: it
+/// follows the opening BOF.
+pub fn filepass_at(stream: &[u8]) -> Option<usize> {
+    let mut p = 0usize;
+    // BOF, then FILEPASS where it is written; a few records are looked at in
+    // case a writer put something between.
+    for _ in 0..8 {
+        if p + 4 > stream.len() {
+            return None;
+        }
+        if u16_at(stream, p) == FILEPASS {
+            return Some(p);
+        }
+        p += 4 + usize::from(u16_at(stream, p + 2));
+    }
+    None
+}
+
+/// The record that says the rest of the workbook is encrypted.
+pub const FILEPASS: u16 = 0x002F;
+
 /// BIFF version of a BOF record: 2, 3, 4, 5 or 8 (0 for no BOF).
 pub fn bof_version(rec: &Rec) -> u8 {
     match rec.id {
@@ -142,6 +163,25 @@ mod tests {
         );
         assert!(matches!(r[1].data, Cow::Borrowed(_)));
         assert_eq!(r[2].id, CONTINUE);
+    }
+
+    #[test]
+    fn the_filepass_record_follows_the_bof_within_a_few_records() {
+        let mut s = rec(0x0809, &[0; 16]);
+        s.extend(rec(FILEPASS, b"pw"));
+        assert_eq!(filepass_at(&s), Some(20));
+        let mut late = rec(0x0809, &[0; 16]);
+        for _ in 0..6 {
+            late.extend(rec(0x0042, b"x"));
+        }
+        late.extend(rec(FILEPASS, b"pw"));
+        assert_eq!(filepass_at(&late), Some(20 + 6 * 5));
+        // Past the eighth record, or at the end of the stream, there is none.
+        let mut far = late.clone();
+        far.splice(20..20, rec(0x0042, b"x"));
+        assert_eq!(filepass_at(&far), None);
+        assert_eq!(filepass_at(&s[..22]), None);
+        assert_eq!(filepass_at(&[]), None);
     }
 
     #[test]

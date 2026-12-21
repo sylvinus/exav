@@ -2,8 +2,8 @@
 //! destinations and special characters.
 
 use super::{Dest, Font, ListDef, ListLevelDef, Parser, RStyle, St, Target};
+use crate::formats::office::docs::cost::LIST_BYTES;
 use crate::formats::office::docs::error::Result;
-use crate::formats::office::docs::limits::LIST_BYTES;
 use crate::formats::office::docs::model::*;
 use std::collections::HashMap;
 

@@ -12,9 +12,9 @@ homepage.workspace = true
 # Named explicitly because this package has no library: docs.rs, which crates.io
 # links by default, would render an empty page. The library crates leave it unset
 # and get their docs.rs link.
-documentation = "https://exav.org"
+documentation = "https://exav.org/scanner/getting-started/quick-start/"
 keywords.workspace = true
-categories = ["command-line-utilities", "filesystem"]
+categories.workspace = true
 readme = "README.md"
 # Only the fuzz crate compiles `src/fuzzing.rs` (see `[lints.rust]` below): not
 # worth publishing.
@@ -31,7 +31,7 @@ path = "src/main.rs"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fuzzing"))'] }
 
 [features]
-default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "image-hash", "visible-text"]
+default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "image-hash", "visible-text", "qr"]
 # ICAP (RFC 3507) server, so exav can stand in for a `c-icap` container at a
 # proxy's adaptation hook. On by default (pure Rust, std-only, no extra crates)
 # because the published image has to be able to serve it. It still binds
@@ -75,7 +75,8 @@ image-hash = ["exav-core/image-hash"]
 visible-text = ["exav-core/visible-text"]
 visible-text-pdf = ["exav-core/visible-text-pdf"]
 visible-text-office = ["exav-core/visible-text-office"]
-# `--qr`: the QR codes in images, read by exav-qr. Not a default.
+# `--qr`: the QR codes in images, read by exav-qr. A default; `--qr` itself is
+# off unless given.
 qr = ["exav-core/qr"]
 decrypt = ["exav-core/decrypt"]
 
@@ -148,6 +149,7 @@ ishieldz = ["exav-core/ishieldz"]
 ishieldcab = ["exav-core/ishieldcab"]
 ishieldmsi = ["exav-core/ishieldmsi"]
 applesingle = ["exav-core/applesingle"]
+pictures = ["exav-core/pictures"]
 pepack = ["exav-core/pepack"]
 javaclass = ["exav-core/javaclass"]
 aimodel = ["exav-core/aimodel"]
@@ -159,10 +161,10 @@ dwg = ["exav-core/dwg"]
 pe-emu = ["exav-core/pe-emu"]
 
 [dependencies]
-exav-core = { path = "../exav-core", version = "0.0.3", default-features = false }
+exav-core = { path = "../exav-core", version = "0.0.4", default-features = false }
 # Standalone signature updater (its own TLS stack), enabled by the `http`
 # feature so the default pure-Rust build never links it.
-exav-update = { path = "../exav-update", version = "0.0.3", optional = true }
+exav-update = { path = "../exav-update", version = "0.0.4", optional = true }
 clap.workspace = true
 walkdir.workspace = true
 libc = "0.2.191"

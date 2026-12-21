@@ -29,6 +29,8 @@ struct Run {
     v: [f64; 2],
     h_align: u8,
     v_align: u8,
+    /// Stroke text: lines in the strokes, and a record only to be searched.
+    search_only: bool,
 }
 
 fn runs(d: &Drawing) -> Vec<Run> {
@@ -44,6 +46,7 @@ fn runs(d: &Drawing) -> Vec<Run> {
                 v: [f32_at(r, 16), f32_at(r, 20)],
                 h_align: r[38],
                 v_align: r[39],
+                search_only: r[45] == 1,
             }
         })
         .collect()
@@ -170,6 +173,54 @@ fn symbols_and_characters_the_stroke_font_lacks() {
         ink(&d, [-1.0, 54.0], [30.0, 58.0]).is_empty(),
         "the invisible one"
     );
+}
+
+/// Text in the stroke font is lines in the strokes, and a record besides that
+/// is marked for the search alone; text in an outline font is a record to
+/// draw.
+#[test]
+fn stroke_text_is_recorded_to_be_searched_and_outline_text_to_be_drawn() {
+    let d = fixture("text_symbols.dxf").tessellate(None, None);
+    let all = runs(&d);
+    let ab: Vec<&Run> = all.iter().filter(|r| r.text == "AB").collect();
+    assert!(
+        !ab.is_empty() && ab.iter().all(|r| r.search_only),
+        "{all:?}"
+    );
+    let greek: Vec<&Run> = all.iter().filter(|r| r.text == "αβγ").collect();
+    // One drawn in an outline font, one the stroke font has the letters of.
+    assert_eq!(
+        greek.iter().filter(|r| r.search_only).count(),
+        1,
+        "{greek:?}"
+    );
+    assert_eq!(
+        greek.iter().filter(|r| !r.search_only).count(),
+        1,
+        "{greek:?}"
+    );
+    // The stroke run's lines are in the strokes as before: where "AB" is.
+    assert!(!ink(&d, [-1.0, 39.0], [20.0, 43.0]).is_empty());
+}
+
+/// A drawing saved as DXF and as DWG records the same text, in each font: the
+/// stroke-font runs of a DWG are kept for the search as a DXF's are.
+#[test]
+fn a_dwg_records_its_stroke_text_as_the_dxf_does() {
+    let texts = |name: &str| {
+        let d = fixture(name).tessellate(None, None);
+        let mut all: Vec<(String, bool)> = runs(&d)
+            .into_iter()
+            .map(|r| (r.text, r.search_only))
+            .collect();
+        all.sort();
+        all
+    };
+    let dxf = texts("plan.dxf");
+    assert!(dxf.iter().any(|(_, search_only)| *search_only), "{dxf:?}");
+    // The release written by the generator (R2018) and R2000's.
+    assert_eq!(texts("plan.dwg"), dxf);
+    assert_eq!(texts("plan-R2000.dwg"), dxf);
 }
 
 fn order(r: &[u8], at: usize) -> u32 {

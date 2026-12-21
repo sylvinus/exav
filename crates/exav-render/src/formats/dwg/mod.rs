@@ -222,10 +222,7 @@ impl Document {
         t.budget = budget;
         // What the reader dropped at one of its limits is part of the drawing
         // left out, as the entities the scene budget stops are.
-        if (self.doc.warnings)
-            .iter()
-            .any(|w| w.kind == crate::cad::WarningKind::LimitReached)
-        {
+        if self.doc.limit_reached.is_some() {
             t.warnings.scene_truncated = t.warnings.scene_truncated.saturating_add(1);
         }
         let drawn = match layout {

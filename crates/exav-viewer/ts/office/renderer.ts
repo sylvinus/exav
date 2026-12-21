@@ -6,10 +6,11 @@ import { docxExporter, pptxExporter, sheetExporter, type Current, type Exporter,
 import { DEFAULT_MAX_ARCHIVE_ENTRIES, type OfficeOptions } from "./index.js";
 import { wantsProgressive } from "./progressive.js";
 import { sheetView } from "./raster.js";
+import { oneRenderAtATime } from "./serial.js";
 import { textSelection } from "./selection.js";
 import { xlsxOfTable } from "./table.js";
 import { docxView, perFrame, slideView, viewportStore, type View } from "./viewport.js";
-import { trimZipTail, zipDirectory, type ZipDirectory } from "./zip.js";
+import { DamagedPackage, isZip, readZip, trimZipTail, type ZipRead } from "./zip.js";
 
 interface Engine {
   destroy(): void;
@@ -164,12 +165,20 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
       // The ZIP's central directory, read once by exav's ZIP reader, in a
       // worker of its own for this file. If the reader fails, the file goes
       // to the engine as it came.
-      let directory: Promise<ZipDirectory | null> | undefined;
-      const bytes = async () => {
+      let zip: Promise<ZipRead> | undefined;
+      const opened = async () => {
         const b = await ctx.source.bytes();
+        const read = await (zip ??= readZip(b, ctx.signal).catch((): ZipRead => ({ directory: null, absent: false })));
+        // Said here, before an engine has the bytes: once one has failed, a
+        // large file's end is not read far enough to tell it is damaged.
+        if (read.absent && isZip(b)) throw new DamagedPackage();
+        return { b, read };
+      };
+      const bytes = async () => {
+        const { b, read } = await opened();
         // A ZIP with bytes after its end record is refused by the engines'
         // strict check, and read by everything else (see `trimZipTail`).
-        const kept = trimZipTail(b, await (directory ??= zipDirectory(b, ctx.signal).catch(() => null)));
+        const kept = trimZipTail(b, read.directory);
         return kept.buffer.slice(kept.byteOffset, kept.byteOffset + kept.byteLength) as ArrayBuffer;
       };
       // A CSV or TSV is read by exav-render, which finds its encoding and
@@ -191,7 +200,7 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
       };
       // After `bytes()`, which reads the directory.
       const progressive = async () =>
-        kind === "docx" || kind === "pptx" ? wantsProgressive(kind, (await directory) ?? null) && { progressiveLayout: true, onLayoutComplete: laidOut } : {};
+        kind === "docx" || kind === "pptx" ? wantsProgressive(kind, (await zip)?.directory ?? null) && { progressiveLayout: true, onLayoutComplete: laidOut } : {};
       const zoom =
         kind === "pptx"
           ? null
@@ -210,8 +219,11 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
       };
 
       try {
+        // Before the engine is loaded, let alone given the bytes.
+        if (kind !== "csv") await opened();
         if (kind === "docx") {
-          const { DocxScrollViewer } = await import("@silurus/ooxml/docx");
+          const { DocxScrollViewer, DocxDocument } = await import("@silurus/ooxml/docx");
+          oneRenderAtATime(DocxDocument);
           const data = await bytes();
           const layout = await progressive();
           const v = new DocxScrollViewer(root, {
@@ -362,6 +374,12 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
         ctx.status(layoutFailed ? { phase: "ready", partial: true } : { phase: "ready" });
         mounted = true;
       } catch (error) {
+        if (error instanceof DamagedPackage && !ctx.signal.aborted) {
+          stopEverything();
+          root.remove();
+          ctx.status({ phase: "error", error: { code: "damaged", cause: error } });
+          return { controllers: {}, resize: () => {}, destroy: () => {} };
+        }
         if (ctx.signal.aborted || !painted) {
           stopEverything();
           engine?.destroy();

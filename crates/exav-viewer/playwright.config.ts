@@ -44,14 +44,11 @@ export default defineConfig({
         launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"], env: fonts },
       },
     },
-    // The sandboxed frame's guarantees, text selection, the converted Office
-    // formats and the pictures of Office documents in the other engines (in
-    // WebKit, in the page only: it refuses the workers of a frame served
-    // isolated). Headless Firefox here has no WebGL, so the model pictures run
-    // in WebKit only. The CAD specs stay on Chromium: WebKit on Linux shows
-    // nothing for a WebGL canvas made with `antialias: false`, which CAD
-    // drawings need (docs/BACKLOG.md, "Cross-browser").
-    { name: "firefox", testMatch: /(frame|delivery|selection|converted|office-raster)\.spec\.ts/, use: { browserName: "firefox", launchOptions: { env: fonts } } },
-    { name: "webkit", testMatch: /(frame|delivery|selection|converted|office-raster|model-raster)\.spec\.ts/, use: { browserName: "webkit", launchOptions: { env: fonts } } },
+    // Every spec runs in the three engines. What an engine cannot do is a
+    // skip in the spec, with its reason. Firefox's headless mode on Linux has
+    // no WebGL: with EXAV_FIREFOX_HEADED=1 it runs headed, on a virtual display
+    // (`xvfb-run`), where Mesa's software GL gives it WebGL2.
+    { name: "firefox", use: { browserName: "firefox", headless: process.env.EXAV_FIREFOX_HEADED !== "1", launchOptions: { env: fonts } } },
+    { name: "webkit", use: { browserName: "webkit", launchOptions: { env: fonts } } },
   ],
 });

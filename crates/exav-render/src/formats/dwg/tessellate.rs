@@ -2704,8 +2704,16 @@ impl<'a> Tessellator<'a> {
             clip: 0,
         };
         match face {
-            font::Face::Stroke => self.push_stroke_text(&run),
+            font::Face::Stroke => self.push_stroke_run(run),
             font::Face::TrueType(_) => self.scene.push_text(run),
+        }
+    }
+
+    /// A stroke-font run: drawn as lines, and kept for the page to search.
+    fn push_stroke_run(&mut self, run: text::TextRun) {
+        self.push_stroke_text(&run);
+        if run.height() > 0.0 {
+            self.scene.push_search_text(run);
         }
     }
 
@@ -2966,7 +2974,7 @@ impl<'a> Tessellator<'a> {
                     };
                     self.warnings.text_runs = self.warnings.text_runs.saturating_add(1);
                     match face {
-                        font::Face::Stroke => self.push_stroke_text(&run),
+                        font::Face::Stroke => self.push_stroke_run(run),
                         font::Face::TrueType(_) => self.scene.push_text(run),
                     }
                 }

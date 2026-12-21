@@ -4,7 +4,7 @@
 
 use zenjxl_decoder::api::{Error as JxlError, JxlDecoderLimits, JxlDecoderOptions, decode_with};
 
-use super::{Channels, DECODE_MAX, Error, Pixels, Samples};
+use super::{Channels, Error, Pixels, Samples};
 
 /// Most pixels of one image, whatever the memory: the decode costs time per
 /// pixel (about 20 Mpx a second in a browser).
@@ -34,7 +34,7 @@ pub(super) fn has_header(data: &[u8]) -> bool {
 }
 
 pub(super) fn decode(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
-    let limit = max_alloc.min(DECODE_MAX);
+    let limit = max_alloc;
     let mut limits = JxlDecoderLimits::restrictive();
     // The decoder tracks what it allocates against this budget. The result
     // is 8 bits a sample and four samples a pixel at most.
@@ -44,7 +44,7 @@ pub(super) fn decode(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     let mut options = JxlDecoderOptions::default();
     options.limits = limits;
     let image = decode_with(data, options).map_err(|e| match e {
-        JxlError::LimitExceeded { .. } if limit < DECODE_MAX => Error::TooLarge,
+        JxlError::LimitExceeded { .. } => Error::TooLarge,
         _ => Error::Undecodable,
     })?;
     let (width, height) = (

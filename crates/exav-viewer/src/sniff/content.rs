@@ -277,6 +277,11 @@ mod tests {
         Format::Romfs,
         Format::Erofs,
         Format::Partition,
+        // Pictures: their types are told by `exav_render::image` below, and
+        // the pictures they store are the scanner's business.
+        Format::Jpeg,
+        Format::Tiff,
+        Format::Raw,
     ];
 
     #[test]
@@ -418,7 +423,11 @@ mod tests {
             ),
             (
                 "image/x-icon",
-                head(&[&[0, 0, 1, 0, 1, 0, 16, 16], &[0; 20]]),
+                head(&[
+                    &[0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0],
+                    &[40, 0, 0, 0, 22, 0, 0, 0],
+                    &[0; 20],
+                ]),
             ),
             (
                 "image/qoi",

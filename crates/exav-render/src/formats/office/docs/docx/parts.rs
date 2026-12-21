@@ -285,7 +285,7 @@ pub fn notes(w: &mut W, notes: &[Note], endnotes: bool, rels: &mut Rels) -> Stri
     );
     w.depth += 1;
     for n in notes {
-        let _ = write!(o, "<w:{tag} w:id=\"{}\">", n.id);
+        let _ = write!(o, "<w:{tag} w:id=\"{}\">", n.id.get());
         w.story(&mut o, &n.content, rels);
         let _ = write!(o, "</w:{tag}>");
     }

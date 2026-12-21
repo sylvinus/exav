@@ -101,16 +101,16 @@ impl ZipSpan {
         let from = last.len().saturating_sub(22 + 0xffff);
         let tail = last.window(from, last.len() - from);
         let base = self.bases[self.parts.len() - 1] + from as u64;
-        let eocd_at = end_records(&tail, base)
+        let end = end_records(&tail, base)
             .next()
-            .ok_or("no end of central directory in the last part")?
-            .at;
+            .ok_or("no end of central directory in the last part")?;
+        let eocd_at = end.at;
         let mut eocd = self.read(eocd_at, 22);
         let (mut cd_disk, mut entries, mut cd_size, mut cd_off) = (
-            u64::from(u16_at(&eocd, 6).ok_or("short end record")?),
-            u64::from(u16_at(&eocd, 10).ok_or("short end record")?),
-            u64::from(u32_at(&eocd, 12).ok_or("short end record")?),
-            u64::from(u32_at(&eocd, 16).ok_or("short end record")?),
+            u64::from(end.directory_disk),
+            u64::from(end.entries),
+            u64::from(end.size),
+            u64::from(end.offset),
         );
         let mut patches = Vec::new();
         // Zip64: a locator just before the end record points at the Zip64 end
@@ -286,6 +286,10 @@ impl ByteSource for ZipSpan {
         self.parts.iter().find_map(|p| p.read_error())
     }
 
+    fn limit_hit(&self) -> Option<crate::LimitHit> {
+        self.parts.iter().find_map(|p| p.limit_hit())
+    }
+
     fn identity(&self) -> (usize, usize) {
         (self as *const Self as usize, self.len())
     }
@@ -297,16 +301,39 @@ mod tests {
 
     const EOCD: &[u8; 4] = b"PK\x05\x06";
 
+    /// A split archive says what a part says that a limit stopped.
+    #[test]
+    fn a_split_zip_over_a_stopped_part_says_so() {
+        use crate::source::stopped::{Stopped, says_what_the_source_under_it_says};
+        let (blob, cd, eocd) = archive();
+        let mut parts = split(&blob, cd, eocd, &[1000]);
+        let fine = ZipSpan::new(
+            parts
+                .iter()
+                .map(|p| Box::new(p.clone()) as Box<dyn ByteSource>)
+                .collect(),
+        )
+        .expect("a span");
+        assert!(fine.limit_hit().is_none());
+        let first = parts.remove(0);
+        let span = ZipSpan::new(vec![
+            Box::new(Stopped(first.len())),
+            Box::new(parts.remove(0)),
+        ])
+        .expect("a span with a part that was stopped");
+        says_what_the_source_under_it_says(&span);
+    }
+
     /// A ZIP of three members, and where its directory and end record are.
     fn archive() -> (Vec<u8>, usize, usize) {
         use std::io::Write;
         let mut buf = std::io::Cursor::new(Vec::new());
-        let mut zip = ::zip::ZipWriter::new(&mut buf);
-        let stored = ::zip::write::SimpleFileOptions::default()
-            .compression_method(::zip::CompressionMethod::Stored);
+        let mut zip = crate::zip_write::ZipWriter::new(&mut buf);
+        let stored =
+            crate::zip_write::FileOptions::default().method(crate::zip_write::Method::Stored);
         for (name, n) in [("a.bin", 3000), ("b.txt", 10), ("c/d.bin", 5000)] {
             let opts = match name {
-                "b.txt" => ::zip::write::SimpleFileOptions::default(),
+                "b.txt" => crate::zip_write::FileOptions::default(),
                 _ => stored,
             };
             zip.start_file(name, opts).unwrap();

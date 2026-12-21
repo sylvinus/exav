@@ -31,6 +31,66 @@ pub const CUBE_QUADS: [[usize; 4]; 6] = [
     [3, 0, 4, 7],
 ];
 
+/// The unit cube's corners and point 8, the middle of the edge from corner 0
+/// to corner 3.
+pub const CRACKED: [P; 9] = [
+    CUBE[0],
+    CUBE[1],
+    CUBE[2],
+    CUBE[3],
+    CUBE[4],
+    CUBE[5],
+    CUBE[6],
+    CUBE[7],
+    [0., 0.5, 0.],
+];
+
+/// The cube's twelve triangles with the first one (0, 3, 2) cut in two at
+/// point 8: its two halves have half of the edge each, where the cube's
+/// neighbouring triangle has the whole edge, so the surface has a crack of
+/// three open edges. With `sliver`, a thirteenth triangle of no area runs
+/// along the edge and closes the crack, which is the last of the list.
+pub fn cracked_faces(sliver: bool) -> Vec<[usize; 3]> {
+    let mut faces = Vec::new();
+    for (n, &[a, b, c, d]) in CUBE_QUADS.iter().enumerate() {
+        if n == 0 {
+            faces.extend([[a, 8, c], [8, b, c]]);
+        } else {
+            faces.push([a, b, c]);
+        }
+        faces.push([a, c, d]);
+    }
+    if sliver {
+        faces.push([8, 0, 3]);
+    }
+    faces
+}
+
+/// What a cracked cube measures (see [`cracked_faces`]), read without its
+/// triangle of no area and with it: the crack is open until the triangle is
+/// there, though it draws nothing.
+pub fn assert_the_sliver_closes_the_crack(without: &Scene, with: &Scene) {
+    let m = without.stats().expect("figures");
+    assert_eq!((m.triangles, m.no_area), (13, 0));
+    assert_eq!((m.open_edges, m.volume), (3, None));
+    let m = with.stats().expect("figures");
+    assert_eq!(
+        (m.triangles, m.no_area, m.vertices, m.shells),
+        (14, 1, 9, 1)
+    );
+    assert_eq!(
+        (m.open_edges, m.non_manifold_edges, m.flipped_edges),
+        (0, 0, 0)
+    );
+    assert!(m.closed() && !m.partial);
+    assert_near(m.volume.unwrap(), 1.0, "volume");
+    assert_near(m.area, 6.0, "area");
+    // What is drawn is the same.
+    assert_eq!(with.triangles(), 13);
+    assert_eq!(triangles(with), triangles(without));
+    assert_eq!(with.warnings, Default::default());
+}
+
 /// A tetrahedron of volume 1/6 and its four faces, outward.
 pub const TETRA: [P; 4] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 pub const TETRA_FACES: [[usize; 3]; 4] = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];

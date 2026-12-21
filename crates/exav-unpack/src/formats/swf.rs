@@ -14,7 +14,6 @@
 //! limit reached, and the output is bounded by the scan budget as it flows.
 use std::io::{BufReader, Cursor, Read};
 
-use super::lzma::SansIo;
 use crate::source::{ByteSource, Reader};
 use crate::stream::{MemberMeta, Visit, emit_stream};
 use crate::{Budget, LimitHit};
@@ -79,28 +78,29 @@ pub(crate) fn walk(
         return Ok(visit(&over, None, budget));
     };
     let stream = Reader::range(src, 17, src.len());
-    match lzma_rust2::LzmaStream::new_with_props(want, hdr[12], dict, None) {
-        Ok(lzma) => {
-            let mut body = Cursor::new(fws).chain(SansIo::new(stream, lzma));
+    match super::lzma::member_reader(stream, want, hdr[12], dict) {
+        Some(lzma) => {
+            let mut body = Cursor::new(fws).chain(lzma);
             emit_stream(&meta, &mut body, budget, visit)
         }
-        Err(_) => Ok(visit(&unsupported, None, budget)),
+        None => Ok(visit(&unsupported, None, budget)),
     }
 }
 
-/// Why a `ZWS` movie whose LZMA dictionary is over the buffer limit is not
-/// decoded.
+/// Why a `ZWS` movie whose LZMA dictionary is over 64 MiB and the buffer limit
+/// is not decoded.
 const DICT_OVER_LIMIT: &str =
-    "SWF movie's LZMA dictionary is over the buffer limit (--max-object-bytes)";
+    "SWF movie's LZMA dictionary is over 64 MiB and the buffer limit (--max-object-bytes)";
 
-/// The LZMA dictionary to allocate for a `ZWS` movie, or `None` when it is
-/// over `max_buffer`. `declared` (the props header's field) and `want` (the
-/// movie's `FileLength` less the 8-byte header) are both the file's word, and
-/// the dictionary is allocated up front. One larger than the output is never
-/// consulted, so `want` bounds it; past that the movie is refused, not decoded
-/// with a smaller window, which fails on the first match reaching further back.
+/// The LZMA dictionary to allocate for a `ZWS` movie (see
+/// [`crate::lzma_window`]), or `None` when it does not fit. `declared` (the
+/// props header's field) and `want` (the movie's `FileLength` less the 8-byte
+/// header) are both the file's word, and the dictionary is allocated up
+/// front. The movie is refused, not decoded with a smaller window, which fails
+/// on the first match reaching further back.
 fn window(declared: u32, want: u64, max_buffer: u64) -> Option<u32> {
-    (u64::from(declared).min(want) <= max_buffer).then(|| crate::bounded_dict(declared, want))
+    let (size, fits) = crate::lzma_window(declared, want, max_buffer);
+    fits.then_some(size)
 }
 
 #[cfg(test)]
@@ -225,7 +225,7 @@ mod tests {
     // A `ZWS` header carries two attacker-chosen sizes, and the LZMA dictionary
     // is allocated before a single byte is decoded. Neither may set that size.
     #[test]
-    fn a_dictionary_over_the_buffer_limit_is_refused() {
+    fn a_dictionary_over_64_mib_and_the_buffer_limit_is_refused() {
         let max_buffer = Limits::default().max_buffer_bytes;
         // The sizes from a movie that asked for a 2.7 GiB dictionary by declaring
         // a ~4 GiB FileLength: refused, not allocated.
@@ -235,18 +235,28 @@ mod tests {
         // The declared output bounds it: no more history than output.
         assert_eq!(window(u32::MAX, 1 << 20, max_buffer), Some(1 << 20));
 
-        // Through the walk: a limit reached, nothing decoded.
-        let mut zws = swf_header(b"ZWS", 13, 1 << 20);
-        zws.extend_from_slice(&50u32.to_le_bytes());
-        zws.extend_from_slice(&[0x5d, 0x00, 0x00, 0x10, 0x00]); // a 1 MiB dictionary
-        zws.extend_from_slice(&[0u8; 32]);
-        let mut budget = Budget::new(Limits {
+        // Through the walk, under a buffer limit of 64 KiB: a dictionary of
+        // 128 MiB for 200 MiB is a limit reached, nothing decoded.
+        let small = Limits {
             max_buffer_bytes: 64 * 1024,
             ..Default::default()
-        });
-        let entries = extract(Format::Swf, &zws, &mut budget).unwrap();
+        };
+        let movie = |dictionary: [u8; 4], size: usize| {
+            let mut zws = swf_header(b"ZWS", 13, size);
+            zws.extend_from_slice(&50u32.to_le_bytes());
+            zws.push(0x5d);
+            zws.extend_from_slice(&dictionary);
+            zws.extend_from_slice(&[0u8; 32]);
+            zws
+        };
+        let zws = movie(0x0800_0000u32.to_le_bytes(), 200 << 20);
+        let entries = extract(Format::Swf, &zws, &mut Budget::new(small.clone())).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].unsupported, Some(DICT_OVER_LIMIT));
         assert!(entries[0].data.is_empty());
+        // One of 1 MiB is over that limit and not over 64 MiB: it is read.
+        let zws = movie(0x0010_0000u32.to_le_bytes(), 1 << 20);
+        let entries = extract(Format::Swf, &zws, &mut Budget::new(small)).unwrap();
+        assert_ne!(entries[0].unsupported, Some(DICT_OVER_LIMIT));
     }
 }

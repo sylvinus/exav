@@ -13,6 +13,9 @@
 //!   listener.
 //! * `icap://…` answers `OPTIONS`, and `405` to a method that would adapt
 //!   anything.
+//! * `http://…` answers `GET /healthz` with `ok` and `GET /metrics` with the
+//!   counters `STATS` reports, in the Prometheus text format; anything else gets
+//!   `404` or `405`.
 //!
 //! Under the pool the listeners are served by one child of their own, forked,
 //! reaped and re-forked with the workers; in the thread model by threads. Each
@@ -37,8 +40,8 @@ pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// address says (`?idle-secs=`).
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The longest an ICAP request head is read.
-const ICAP_HEAD_MAX: u64 = 8192;
+/// The longest an ICAP or HTTP request head is read.
+const HEAD_MAX: u64 = 8192;
 
 /// What `OPTIONS` is answered with: the one method, and no body.
 const ICAP_OPTIONS: &str = "ICAP/1.0 200 OK\r\nMethods: OPTIONS\r\nService: exav health\r\n\
@@ -87,6 +90,14 @@ impl Listener {
                 ));
             }
         };
+        // The log names the address the socket got, so that port 0 reads as
+        // the port that was bound.
+        let mut named = e.clone();
+        if let (Addr::Tcp(asked), Sock::Tcp(l)) = (&mut named.addr, &sock)
+            && let Ok(bound) = l.local_addr()
+        {
+            *asked = bound.to_string();
+        }
         Ok(Listener {
             sock,
             proto: e.proto,
@@ -94,7 +105,7 @@ impl Listener {
             within: e
                 .idle_secs
                 .map_or(DEFAULT_CLIENT_TIMEOUT, Duration::from_secs),
-            name: e.to_string(),
+            name: named.to_string(),
         })
     }
 
@@ -142,6 +153,16 @@ impl Listener {
 /// The version line `VERSION` answers.
 pub(crate) type Version = Arc<dyn Fn() -> String + Send + Sync>;
 
+/// A connection's place in the listener's count, given back when its thread
+/// ends, a panic in the handler included.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Serves `l` until the generation `retire` belongs to is retired (never, when
 /// there is none). A connection is a thread, counted against the listener's
 /// limit; one past it is closed unanswered.
@@ -167,8 +188,8 @@ fn serve(l: &Listener, version: &Version, retire: Option<i32>) {
                 let (live, version, proto) = (Arc::clone(&live), Arc::clone(version), l.proto);
                 let within = l.within;
                 std::thread::spawn(move || {
+                    let _slot = Slot(live);
                     handle(proto, r, w, version.as_ref(), within);
-                    live.fetch_sub(1, Ordering::Relaxed);
                 });
             }
             Err(e)
@@ -224,17 +245,99 @@ fn handle(
     match proto {
         Proto::Clamd => clamd(r, &mut w, version),
         Proto::Icap => icap(r, &mut w),
+        Proto::Http => http(r, &mut w),
     }
 }
 
-/// `PING` and `VERSION`, a few to a connection as clamd's sessions allow.
+/// `GET /healthz` and `GET /metrics` (`HEAD` too), and a refusal of everything
+/// else. The request head is read, so a client that sent it whole is not reset
+/// on the reply, and the connection is closed after one answer.
+fn http(r: Box<dyn Read + Send>, w: &mut dyn Write) {
+    let mut r = BufReader::new(r.take(HEAD_MAX));
+    let mut line = String::new();
+    if r.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    loop {
+        let mut header = String::new();
+        match r.read_line(&mut header) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if header.trim().is_empty() => break,
+            Ok(_) => {}
+        }
+    }
+    let reply = http_reply(&line, &|| {
+        crate::metrics::prometheus(daemon::daemon_max_workers() as u64)
+    });
+    let _ = w.write_all(&reply);
+    let _ = w.flush();
+}
+
+/// The answer to the request line `line`; `metrics` renders the body of
+/// `/metrics`.
+fn http_reply(line: &str, metrics: &dyn Fn() -> String) -> Vec<u8> {
+    let mut parts = line.split_whitespace();
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return http_response("400 Bad Request", "", "text/plain", "bad request\n", false);
+    };
+    if !version.starts_with("HTTP/1.") {
+        return http_response(
+            "505 HTTP Version Not Supported",
+            "",
+            "text/plain",
+            "HTTP/1.x only\n",
+            false,
+        );
+    }
+    let head_only = method == "HEAD";
+    let path = target.split('?').next().unwrap_or(target);
+    let (kind, body) = match path {
+        "/healthz" => ("text/plain; charset=utf-8", "ok\n".to_string()),
+        "/metrics" => ("text/plain; version=0.0.4; charset=utf-8", metrics()),
+        _ => return http_response("404 Not Found", "", "text/plain", "not found\n", head_only),
+    };
+    if method != "GET" && !head_only {
+        return http_response(
+            "405 Method Not Allowed",
+            "Allow: GET, HEAD\r\n",
+            "text/plain",
+            "only GET and HEAD are answered\n",
+            false,
+        );
+    }
+    http_response("200 OK", "", kind, &body, head_only)
+}
+
+/// A response: the head with its length, and the body unless `head_only`.
+fn http_response(status: &str, extra: &str, kind: &str, body: &str, head_only: bool) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\n{extra}Content-Type: {kind}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    if !head_only {
+        out.extend_from_slice(body.as_bytes());
+    }
+    out
+}
+
+/// `PING`, `VERSION` and `STATS`, a few to a connection as clamd's sessions
+/// allow.
 fn clamd(r: Box<dyn Read + Send>, mut w: &mut dyn Write, version: &dyn Fn() -> String) {
     let mut r = BufReader::new(r);
     for _ in 0..8 {
-        let Ok(Some((cmd, delim))) = daemon::read_command(&mut r) else {
-            return;
+        let (cmd, delim) = match daemon::read_command(&mut r) {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
+            Err(e) => {
+                daemon::write_refusal(&mut w, None, &e);
+                return;
+            }
         };
-        let word = cmd.split_whitespace().next().unwrap_or("");
+        let word = daemon::Command::parse(&cmd).word;
         let reply = if word.eq_ignore_ascii_case("PING") {
             "PONG".to_string()
         } else if word.eq_ignore_ascii_case("VERSION") {
@@ -244,7 +347,7 @@ fn clamd(r: Box<dyn Read + Send>, mut w: &mut dyn Write, version: &dyn Fn() -> S
         } else {
             "health listener: only PING, VERSION and STATS are answered ERROR".to_string()
         };
-        if daemon::write_reply(&mut w, None, &reply, delim).is_err() {
+        if daemon::write_reply(&mut w, None, reply.as_bytes(), delim).is_err() {
             return;
         }
     }
@@ -253,7 +356,7 @@ fn clamd(r: Box<dyn Read + Send>, mut w: &mut dyn Write, version: &dyn Fn() -> S
 /// `OPTIONS`, and a refusal of everything else. The request head is read, so a
 /// client that sent it whole is not reset on the reply.
 fn icap(r: Box<dyn Read + Send>, w: &mut dyn Write) {
-    let mut r = BufReader::new(r.take(ICAP_HEAD_MAX));
+    let mut r = BufReader::new(r.take(HEAD_MAX));
     let mut line = String::new();
     if r.read_line(&mut line).unwrap_or(0) == 0 {
         return;
@@ -282,7 +385,7 @@ fn icap(r: Box<dyn Read + Send>, w: &mut dyn Write) {
 /// The thread model: each listener on a thread of its own.
 pub(crate) fn spawn(listeners: Vec<Listener>, version: Version) {
     for l in listeners {
-        eprintln!("exav: health listener on {}", l.name);
+        daemon::announce(&format!("exav: health listener on {}", l.name));
         let version = Arc::clone(&version);
         std::thread::spawn(move || serve(&l, &version, None));
     }
@@ -295,8 +398,10 @@ pub(crate) fn spawn(listeners: Vec<Listener>, version: Version) {
 pub(crate) fn side_listener(listeners: Vec<Listener>) -> daemon::SideListener {
     let listeners: Vec<Arc<Listener>> = listeners.into_iter().map(Arc::new).collect();
     daemon::SideListener {
-        name: "health",
-        serve: Box::new(move |db, _opts, retire| {
+        name: "health".to_string(),
+        scans: false,
+        serve: Box::new(move |env| {
+            let (db, retire) = (env.db, env.retire);
             let line = daemon::clamav_version(&db);
             let version: Version = Arc::new(move || line.clone());
             let mut threads = Vec::new();
@@ -305,7 +410,7 @@ pub(crate) fn side_listener(listeners: Vec<Listener>) -> daemon::SideListener {
                     eprintln!("exav: health: listener stopped: {e}");
                     std::process::exit(2);
                 }
-                eprintln!("exav: health listener on {}", l.name);
+                daemon::announce(&format!("exav: health listener on {}", l.name));
                 let (l, version) = (Arc::clone(l), Arc::clone(&version));
                 threads.push(std::thread::spawn(move || {
                     serve(&l, &version, Some(retire))
@@ -343,6 +448,19 @@ mod tests {
             DEFAULT_CLIENT_TIMEOUT,
         );
         String::from_utf8_lossy(&out.lock().unwrap()).into_owned()
+    }
+
+    #[test]
+    fn a_panicking_connection_gives_its_slot_back() {
+        let live = Arc::new(AtomicUsize::new(1));
+        let l = Arc::clone(&live);
+        let r = std::thread::spawn(move || {
+            let _slot = Slot(l);
+            panic!("handler");
+        })
+        .join();
+        assert!(r.is_err());
+        assert_eq!(live.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -410,6 +528,58 @@ mod tests {
         assert!(reply.starts_with("POOLS: 1"), "{reply}");
         assert!(reply.contains("SCANSTATS: scans "), "{reply}");
         assert!(reply.trim_end().ends_with("END"), "{reply}");
+    }
+
+    /// A command the listener cannot read is answered, in its framing, before
+    /// the connection closes: the scan listener's reply for the same command.
+    #[test]
+    fn clamd_answers_a_command_it_refuses_to_read() {
+        let mut long = b"nPING ".to_vec();
+        long.resize(200_000, b'x');
+        let reply = answer(Proto::Clamd, &long);
+        assert_eq!(reply, "command line exceeds limit ERROR\n");
+    }
+
+    #[test]
+    fn http_answers_healthz_and_metrics() {
+        let health = answer(Proto::Http, b"GET /healthz HTTP/1.1\r\nHost: h\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
+        assert!(health.contains("Content-Length: 3\r\n"), "{health}");
+        assert!(health.ends_with("\r\n\r\nok\n"), "{health}");
+        // The query is not part of the path, as a scraper may add one.
+        let metrics = answer(Proto::Http, b"GET /metrics?x=1 HTTP/1.1\r\n\r\n");
+        assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
+        assert!(
+            metrics.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("\n# TYPE exav_scans_total counter\nexav_scans_total "),
+            "{metrics}"
+        );
+        // HEAD gives the head the GET has, and no body.
+        let (head, body) = metrics.split_once("\r\n\r\n").unwrap();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap();
+        assert_eq!(length.parse::<usize>().unwrap(), body.len());
+        let head_only = answer(Proto::Http, b"HEAD /metrics HTTP/1.1\r\n\r\n");
+        assert!(head_only.starts_with("HTTP/1.1 200 OK\r\n"), "{head_only}");
+        assert!(head_only.ends_with("\r\n\r\n"), "{head_only}");
+    }
+
+    #[test]
+    fn http_answers_nothing_that_scans() {
+        let not_found = answer(Proto::Http, b"GET /scan HTTP/1.1\r\n\r\n");
+        assert!(not_found.starts_with("HTTP/1.1 404 "), "{not_found}");
+        let refused = answer(Proto::Http, b"POST /metrics HTTP/1.1\r\n\r\n");
+        assert!(refused.starts_with("HTTP/1.1 405 "), "{refused}");
+        assert!(refused.contains("Allow: GET, HEAD\r\n"), "{refused}");
+        let garbage = answer(Proto::Http, b"nPING\n");
+        assert!(garbage.starts_with("HTTP/1.1 400 "), "{garbage}");
+        assert!(answer(Proto::Http, b"GET /metrics HTTP/2\r\n\r\n").starts_with("HTTP/1.1 505 "));
+        assert_eq!(answer(Proto::Http, b""), "");
     }
 
     #[test]

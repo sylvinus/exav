@@ -81,12 +81,16 @@ fn a_member_over_the_object_limit_holds_about_the_limit() {
     let db: Scanner = loader::Builder::new().build().expect("build db");
     let mut opts = ScanOptions::default();
     opts.limits.max_buffer_bytes = limit as u64;
+    // What a member decoded again holds is its cache and a little more.
+    opts.object_cache_bytes = 1 << 20;
+    opts.object_cache_block_bytes = 64 << 10;
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let v = analyze(&db, &file, &opts).verdict;
     let peak = PEAK.load(Ordering::Relaxed) - before;
-    // The member is held up to the limit, with no spill to go on in.
-    assert!(matches!(v, Verdict::LimitsExceeded { .. }), "{v:?}");
+    // The member is held up to the limit, with no spill to go on in, then
+    // decoded again where a read needs it: all of it is scanned.
+    assert!(matches!(v, Verdict::Clean), "{v:?}");
     assert!(
         peak <= limit + limit / 4,
         "peak {} KiB for a limit of {} KiB",

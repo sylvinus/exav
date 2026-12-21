@@ -17,7 +17,7 @@ import { bodyChunks, createFetcher, declaredLength, requestRange, type Fetcher }
 import { readWhole } from "../core/source.js";
 import type { BuiltinFormat, ByteRanges, FileSource, ViewerFile } from "../core/types.js";
 import { isOrigin, type FrameOrigins } from "./policy.js";
-import { READS } from "./protocol.js";
+import { MAX_URL, READS } from "./protocol.js";
 
 export interface Delivery {
   /** Video and audio. */
@@ -70,7 +70,7 @@ export function checkDelivery(delivery: Delivery = {}, origins: FrameOrigins = {
  * Why `url` may not be given to the frame, or null. `allowed`: the origins
  * its policy names for this kind of file.
  */
-export function urlRefusal(url: string, init: RequestInit | undefined, allowed: readonly string[], base?: string): string | null {
+export function urlRefusal(url: string, init: RequestInit | undefined, allowed: readonly string[], base?: string, maxUrl = MAX_URL): string | null {
   let parsed: URL;
   try {
     parsed = new URL(url, base ?? (typeof location !== "undefined" ? location.href : undefined));
@@ -79,6 +79,8 @@ export function urlRefusal(url: string, init: RequestInit | undefined, allowed: 
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return `only http(s) URLs are given to the frame, not ${parsed.protocol}`;
   if (parsed.username || parsed.password) return "a URL with credentials in it is not given to the frame";
+  // The frame refuses a longer one; read on this page, the file is shown.
+  if (parsed.href.length > maxUrl) return `a URL of more than ${maxUrl} characters (maxUrlChars) is not given to the frame`;
   if (init && Object.keys(init).length) return "the source has `init` (headers, credentials), which the frame's request would not carry";
   if (!allowed.includes(parsed.origin)) return `${parsed.origin} is not one of the origins the frame allows (${allowed.join(" ") || "none"})`;
   return null;
@@ -118,6 +120,8 @@ const resolved = (r: string | Blob | Uint8Array): Resolved => (typeof r === "str
 export interface PrepareOptions {
   delivery?: Delivery;
   origins?: FrameOrigins;
+  /** The longest address given to the frame (`maxUrlChars`; Infinity for none). Default `MAX_URL`. */
+  maxUrl?: number;
   signal: AbortSignal;
   /** Share of a whole download done, 0..1, when its size is known. */
   progress?: (share: number) => void;
@@ -134,11 +138,11 @@ function modeOf(kind: Kind | null, d: Delivery): "url" | "auto" | "ranges" | "bl
  * error before any request, so the host does not ask that address for its
  * first bytes either.
  */
-export function refusesAddress(address: { url: string; init?: RequestInit }, format: BuiltinFormat | null, file: Pick<ViewerFile, "name" | "type" | "path">, o: Pick<PrepareOptions, "delivery" | "origins">): boolean {
+export function refusesAddress(address: { url: string; init?: RequestInit }, format: BuiltinFormat | null, file: Pick<ViewerFile, "name" | "type" | "path">, o: Pick<PrepareOptions, "delivery" | "origins" | "maxUrl">): boolean {
   const kind = format ? kindOf(format, file) : null;
   if (modeOf(kind, o.delivery ?? {}) !== "url") return false;
   const origins = o.origins ?? {};
-  return urlRefusal(address.url, address.init, kind === "pdf" ? (origins.connect ?? []) : (origins.media ?? [])) !== null;
+  return urlRefusal(address.url, address.init, kind === "pdf" ? (origins.connect ?? []) : (origins.media ?? []), undefined, o.maxUrl) !== null;
 }
 
 /**
@@ -147,13 +151,13 @@ export function refusesAddress(address: { url: string; init?: RequestInit }, for
  * fetch it (an origin of `origins.connect`), as it does a PDF's, rather than
  * only show it in an element. Video and audio are never fetched by the frame.
  */
-export function addressGiven(address: { url: string; init?: RequestInit }, format: BuiltinFormat | null, file: Pick<ViewerFile, "name" | "type" | "path">, o: Pick<PrepareOptions, "delivery" | "origins">): { url: string; fetchable: boolean } | null {
+export function addressGiven(address: { url: string; init?: RequestInit }, format: BuiltinFormat | null, file: Pick<ViewerFile, "name" | "type" | "path">, o: Pick<PrepareOptions, "delivery" | "origins" | "maxUrl">): { url: string; fetchable: boolean } | null {
   const kind = format ? kindOf(format, file) : null;
   const mode = modeOf(kind, o.delivery ?? {});
   if (mode !== "url" && mode !== "auto") return null;
   const origins = o.origins ?? {};
-  if (urlRefusal(address.url, address.init, kind === "pdf" ? (origins.connect ?? []) : (origins.media ?? [])) !== null) return null;
-  const fetchable = kind !== "media" && urlRefusal(address.url, address.init, origins.connect ?? []) === null;
+  if (urlRefusal(address.url, address.init, kind === "pdf" ? (origins.connect ?? []) : (origins.media ?? []), undefined, o.maxUrl) !== null) return null;
+  const fetchable = kind !== "media" && urlRefusal(address.url, address.init, origins.connect ?? [], undefined, o.maxUrl) === null;
   return { url: new URL(address.url, location.href).href, fetchable };
 }
 
@@ -168,7 +172,7 @@ export async function prepare(source: FileSource, format: BuiltinFormat, file: P
 
   if (mode === "url" || mode === "auto") {
     if ("url" in r) {
-      const why = urlRefusal(r.url, r.init, kind === "pdf" ? (origins.connect ?? []) : (origins.media ?? []));
+      const why = urlRefusal(r.url, r.init, kind === "pdf" ? (origins.connect ?? []) : (origins.media ?? []), undefined, o.maxUrl);
       if (!why) return { kind: "url", url: new URL(r.url, location.href).href };
       if (mode === "url") throw new Error(`${file.name}: ${why}`);
     }
@@ -226,6 +230,10 @@ async function openUrlRanges(http: Fetcher, o: PrepareOptions): Promise<HostRang
   if (probe.kind === "whole") {
     console.warn("exav viewer: the server does not answer range requests: the whole file is downloaded");
     return probe.response;
+  }
+  if (probe.kind === "encoded") {
+    console.warn("exav viewer: the server compresses its answers to range requests: the whole file is downloaded");
+    return WHOLE;
   }
   if (probe.kind !== "part" || probe.total === null) {
     console.warn("exav viewer: the server's answer to a range request is not the bytes asked for, or has no readable Content-Range (cross-origin, it must be exposed): the whole file is downloaded");

@@ -102,10 +102,9 @@ macro_rules! field {
         impl Div for $name {
             type Output = Self;
 
-            /// Panics when `rhs` is zero.
+            /// Zero has no inverse: dividing by it gives zero.
             fn div(self, rhs: Self) -> Self {
-                assert!(rhs.0 != 0, "division by zero in {}", stringify!($name));
-                if self.0 == 0 {
+                if self.0 == 0 || rhs.0 == 0 {
                     return Self(0);
                 }
                 let t = Self::tables();
@@ -192,5 +191,11 @@ mod tests {
         // x^4 = x + 1 and x^8 = x^4 + x^3 + x^2 + 1, the moduli.
         assert_eq!(GF16::GENERATOR.pow(4), GF16(0b0011));
         assert_eq!(GF256::GENERATOR.pow(8), GF256(0x1d));
+    }
+
+    #[test]
+    fn zero_has_no_inverse_and_dividing_by_it_gives_zero() {
+        assert_eq!(GF256(5) / GF256(0), GF256(0));
+        assert_eq!(GF16(0) / GF16(0), GF16(0));
     }
 }

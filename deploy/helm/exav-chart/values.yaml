@@ -29,7 +29,7 @@ signatures:
   # The render fails when a source is also set.
   allowNoDb: false
   # Seconds between signature update checks, as a string. exav floors this
-  # at 60 s. Empty string uses the exav default: 86400 with sources, 300 with
+  # at 60 s. Empty string uses the exav default: 7200 with sources, 300 with
   # dbUrl.
   updateIntervalSecs: ""
   # Seconds exav waits for a sidecar to fill an empty signature directory, as
@@ -59,8 +59,12 @@ archivePasswords:
   key: passwords
 
 spill:
-  # Maximum total spill size on disk. Must match ^[0-9]+(Ki|Mi|Gi|Ti)$.
-  # exav's total spill cap equals this emptyDir limit. Only another process that fills /tmp evicts the pod.
+  # Size limit of the spill emptyDir, and the value the chart passes as
+  # --max-total-spill-bytes. Must match ^[0-9]+(Ki|Mi|Gi|Ti)$.
+  # That exav limit is per process: each pool worker and the ICAP child count
+  # apart, so with several of them spilling at once the volume can fill before
+  # any of them reaches the limit, and Kubernetes then evicts the pod. The
+  # limit and the volume change together: this value is both.
   # The chart derives the exav byte limit from this value by dropping the "i",
   # so this field accepts only the Kubernetes Ki/Mi/Gi/Ti suffixes.
   sizeLimit: 8Gi
@@ -130,6 +134,18 @@ securityContext:
       - ALL
 
 probes:
+  # Address of the health listener the three probes ask (--listen-health, set
+  # as EXAV_LISTEN_HEALTH). The probes run `/exav --ping`, which probes this
+  # address when it is set. A scan worker answers a PING only between jobs, so
+  # with every worker busy a ping to the scan port waits and a loaded pod would
+  # be restarted. The health listener waits for no worker. It is bound only
+  # after the signatures are loaded, so the startup and readiness probes still
+  # fail until the pod serves. Keep it on the loopback address: the probes run
+  # inside the pod, and nothing else needs to reach it. An http:// address also
+  # serves /metrics to whoever reaches the port. Empty string turns the
+  # listener off and the probes ask the scan listener. The port must not be
+  # 3310, or 1344 with icap.enabled.
+  healthListen: "clamd://127.0.0.1:3311"
   startup:
     # Seconds between startup probe checks.
     periodSeconds: 10

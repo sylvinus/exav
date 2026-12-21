@@ -1,7 +1,11 @@
 //! The text of a Markdown document as a reader sees it, for the scanner and
 //! for search: `markdown::visible_text`.
 
-use exav_render::markdown::visible_text;
+use exav_render::markdown::{Visible, visible_text as with_links};
+
+fn visible_text(md: &str, max_len: usize) -> Visible {
+    with_links(md, max_len, 4096)
+}
 
 fn text(md: &str) -> String {
     visible_text(md, 1 << 20).text
@@ -41,6 +45,18 @@ fn a_table_row_is_a_line_with_its_cells_apart_by_tabs() {
         text("| A | B |\n|---|---|\n| 1 | 2 |\n| 3 |\n"),
         "A\tB\n1\t2\n3\t\n"
     );
+}
+
+#[test]
+fn links_past_the_bound_are_left_out_and_say_so() {
+    let md = "[a](https://a.test/) [b](https://b.test/) [c](https://c.test/)\n";
+    let kept = with_links(md, 1 << 20, 3);
+    assert_eq!(kept.links.len(), 3);
+    assert!(!kept.truncated && !kept.links_cut);
+    let cut = with_links(md, 1 << 20, 2);
+    assert_eq!(cut.links.len(), 2);
+    assert!(cut.truncated && cut.links_cut);
+    assert!(cut.text.contains("c (https://c.test/)"));
 }
 
 #[test]

@@ -212,6 +212,14 @@ fn limits_bound_what_is_kept() {
         panic!("no mtext");
     };
     assert_eq!(m.text, "abcdefgh");
+    // The warning says how far the limit is.
+    assert!(
+        d.warnings
+            .iter()
+            .any(|w| w.message == "a text was cut to the string limit of 8 bytes"),
+        "{:?}",
+        d.warnings
+    );
 }
 
 #[test]

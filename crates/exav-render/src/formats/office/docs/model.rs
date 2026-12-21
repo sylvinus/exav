@@ -3,6 +3,9 @@
 //! named by its id, lengths are in twips, font sizes in half points, drawing
 //! sizes in EMU.
 
+pub use crate::formats::office::common::key::Key;
+use crate::formats::office::common::pictures::Pictures;
+
 pub type Emu = i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -747,7 +750,9 @@ impl Default for Section {
 
 #[derive(Clone, Debug)]
 pub struct Note {
-    pub id: u32,
+    /// The note's number, a place in its list plus one. A key: a lookup of a
+    /// note by its number that scans the notes is counted in tests.
+    pub id: Key<u32>,
     pub content: Vec<Block>,
 }
 
@@ -788,6 +793,8 @@ pub struct Document {
     pub endnotes: Vec<Note>,
     pub comments: Vec<Comment>,
     pub media: Vec<Media>,
+    /// Where the pictures of `media` are, for [`Document::add_media`].
+    pub(crate) pictures: Pictures,
     pub settings: Settings,
     pub warnings: Vec<String>,
 }
@@ -795,15 +802,44 @@ pub struct Document {
 impl Document {
     /// The index of a picture in `media`, adding it when new (by content).
     pub fn add_media(&mut self, ext: &'static str, data: Vec<u8>) -> usize {
-        if let Some(i) = self
-            .media
-            .iter()
-            .position(|m| m.ext == ext && m.data == data)
-        {
-            return i;
-        }
+        let hash = match self.pictures.find(ext, &data, &|i| {
+            self.media[i].ext == ext && self.media[i].data == data
+        }) {
+            Ok(i) => return i,
+            Err(hash) => hash,
+        };
         self.media.push(Media { ext, data });
+        self.pictures.added(hash, self.media.len() - 1);
         self.media.len() - 1
+    }
+
+    /// Adds an empty footnote or endnote and returns its number, so that the
+    /// notes inside it number after it. Fill it with [`Document::set_note`].
+    pub fn reserve_note(&mut self, endnote: bool) -> u32 {
+        let list = self.notes_mut(endnote);
+        let id = list.len() as u32 + 1;
+        list.push(Note {
+            id: Key::new(id),
+            content: vec![],
+        });
+        id
+    }
+
+    /// Sets the content of a note reserved by [`Document::reserve_note`]: its
+    /// number is its place in the list plus one, so no scan finds it.
+    pub fn set_note(&mut self, endnote: bool, id: u32, content: Vec<Block>) {
+        let at = (id as usize).checked_sub(1);
+        if let Some(note) = at.and_then(|at| self.notes_mut(endnote).get_mut(at)) {
+            note.content = content;
+        }
+    }
+
+    fn notes_mut(&mut self, endnote: bool) -> &mut Vec<Note> {
+        if endnote {
+            &mut self.endnotes
+        } else {
+            &mut self.footnotes
+        }
     }
 
     pub fn warn(&mut self, w: impl Into<String>) {
@@ -871,7 +907,21 @@ fn over<T: Clone>(a: &mut Option<T>, b: &Option<T>) {
     }
 }
 
+/// Deleted and inserted text is drawn in this colour, whoever made the change.
+const REVISION_COLOR: u32 = 0xC00000;
+
 impl RunProps {
+    /// A tracked change, as an editor shows it: in [`REVISION_COLOR`], the
+    /// deleted text struck through, the inserted text underlined.
+    pub fn revision(&mut self, deleted: bool) {
+        self.color = Some(Color::Rgb(REVISION_COLOR));
+        if deleted {
+            self.strike = Some(true);
+        } else {
+            self.underline = Some("single");
+        }
+    }
+
     /// `o`'s set properties over these.
     pub fn overlay(&mut self, o: &RunProps) {
         over(&mut self.style, &o.style);
@@ -910,5 +960,38 @@ impl RunProps {
         over(&mut self.rtl, &o.rtl);
         over(&mut self.cs, &o.cs);
         over(&mut self.border, &o.border);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::office::common::key::COMPARED;
+
+    /// A picture is found by a hash of its bytes: one that comes again
+    /// compares one key, and a new one compares none (now and then one that
+    /// meets another hash's tag); never one for each picture before it.
+    #[test]
+    fn many_pictures_are_kept_once_without_a_scan() {
+        const PICTURES: usize = 20_000;
+        // The second half of the pictures repeat the first.
+        let bytes = |i: usize| ((i % (PICTURES / 2)) as u32).to_le_bytes().to_vec();
+        let mut doc = Document::default();
+        COMPARED.with(|c| c.set(0));
+        for i in 0..PICTURES {
+            assert_eq!(doc.add_media("png", bytes(i)), i % (PICTURES / 2));
+        }
+        // The same bytes with another extension are another picture.
+        assert_eq!(doc.add_media("gif", bytes(0)), PICTURES / 2);
+        let compared = COMPARED.with(|c| c.get());
+        assert_eq!(doc.media.len(), PICTURES / 2 + 1);
+        assert!(
+            compared >= (PICTURES / 2) as u64,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 2 * PICTURES as u64,
+            "{compared} comparisons for {PICTURES} pictures"
+        );
     }
 }

@@ -59,6 +59,12 @@ ALLOWED = {
         "(`[u8]`) or read where it lies (`dyn ByteSource`), with a lowercased "
         "view or not: per byte"
     ),
+    "<exav_core::engine::SigEngine>::walk_candidates": (
+        "the sweep and the verification of its hits over an object held (`[u8]`) "
+        "or read where it lies (`dyn ByteSource`), one instance of each: the per-byte "
+        "loops are in it, and the callbacks are `dyn`, so it is not compiled again "
+        "for each scan that asks"
+    ),
     "exav_core::engine::verify": "the verification of a match, per byte, as the matcher",
     "exav_core::engine::gap_split_match": "a match with gaps, per byte, as the matcher",
     "<exav_core::engine::Verifier": "the verification of a match, per byte, as the matcher",
@@ -198,26 +204,28 @@ def symbols(path):
 
 def without_generics(name):
     """`name` without the generics of its path: `a::b::<T>`, and the type
-    arguments of the type an impl is for; `<a::B<T> as c::D<U>>::f` becomes
-    `<a::B as c::D>::f`."""
+    arguments of the type an impl is for; `<a::B<T> as c::D<U>>::f::<V>`
+    becomes `<a::B as c::D>::f`."""
     out = []
     depth = 0
-    # An impl's `<Self as Trait>` is part of the key, its arguments are not.
-    keep = 1 if name.startswith("<") else 0
+    # An impl's leading `<Self as Trait>` is part of the key, its arguments
+    # are not; the generics that follow it are dropped like any other.
+    lead = name.startswith("<")
     for ch in name:
         if ch == "<":
             depth += 1
-            if depth <= keep:
+            if lead and depth == 1:
                 out.append(ch)
             continue
         if ch == ">":
-            if depth <= keep:
+            if lead and depth == 1:
                 out.append(ch)
+                lead = False
             depth -= 1
             continue
-        if depth <= keep:
+        if depth == 0 or (lead and depth == 1):
             out.append(ch)
-    return "".join(out).removesuffix("::")
+    return "".join(out).replace("::::", "::").removesuffix("::")
 
 
 def check(path, list_all):

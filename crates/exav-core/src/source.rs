@@ -9,17 +9,15 @@
 //! presigned URL) can be scanned without downloading it whole: only the
 //! ranges the scanner touches are fetched.
 
+/// Most bytes one HTTP range request fetches, unless the caller says
+/// otherwise (the default of `ScanOptions::http_request_bytes`).
+pub(crate) const HTTP_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+
 #[cfg(feature = "http")]
 mod http {
     use std::io::{self, Read, Seek, SeekFrom};
 
-    /// Bytes fetched by a range request that does not continue the previous
-    /// one, unless the caller says otherwise: the block of the cache that
-    /// reads through the reader, so that a block is one request.
-    pub const BLOCK: u64 = 1024 * 1024;
-
-    /// Most bytes one range request fetches, unless the caller says otherwise.
-    pub const MAX_BLOCK: u64 = 8 * 1024 * 1024;
+    use super::HTTP_REQUEST_BYTES;
 
     /// How a source is fetched, past the sizes of its requests.
     #[derive(Debug, Clone)]
@@ -261,9 +259,15 @@ mod http {
 
     impl HttpRangeReader {
         /// Open a URL, probing its length and range support with a single
-        /// `bytes=0-0` request.
+        /// `bytes=0-0` request. A request that does not continue the previous
+        /// one fetches the default block of the object cache, so that a block
+        /// is one request.
         pub fn open(url: &str) -> io::Result<Self> {
-            Self::open_with(url, BLOCK, MAX_BLOCK)
+            Self::open_with(
+                url,
+                crate::unpack::source::BLOCK_SIZE as u64,
+                HTTP_REQUEST_BYTES,
+            )
         }
 
         /// [`Self::open`] with the size of a request that does not continue
@@ -349,6 +353,22 @@ mod http {
         }
     }
 
+    /// ureq's default TLS settings (webpki roots, certificate checks,
+    /// rustls's protocol versions) with the ring provider, which ureq, built
+    /// without its `rustls` feature, leaves unset.
+    ///
+    /// rustls 0.23.48 deprecates the ring provider (no post-quantum key
+    /// exchange). It stays: the other one, aws-lc-rs, is a much larger C
+    /// library.
+    #[allow(deprecated)]
+    fn tls_config() -> ureq::tls::TlsConfig {
+        ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .build()
+    }
+
     /// The first answer for `url`, asked for its first byte, redirects
     /// followed under `config`; the agent that asked, and the URL that
     /// answered.
@@ -387,6 +407,7 @@ mod http {
         };
         let agent = ureq::Agent::with_parts(
             ureq::Agent::config_builder()
+                .tls_config(tls_config())
                 .user_agent(concat!("exav/", env!("CARGO_PKG_VERSION")))
                 .max_redirects(0)
                 .http_status_as_error(false)
@@ -437,6 +458,40 @@ mod http {
         url: &str,
         opts: &crate::ScanOptions,
     ) -> io::Result<(Box<dyn crate::spill::SpillReader>, u64)> {
+        Ok(match open_http_object(url, opts)? {
+            HttpObject::Held { bytes, size } => (Box::new(io::Cursor::new(bytes)), size),
+            HttpObject::Source(reader, size) => (reader, size),
+        })
+    }
+
+    /// An http(s) object as [`open_http`] makes it.
+    pub enum HttpObject {
+        /// In memory: all of the object, or its first bytes when `size` is
+        /// larger (the transfer stopped at `--max-input-bytes`).
+        Held { bytes: Vec<u8>, size: u64 },
+        /// Read where it lies, with its size: by range requests, or from a
+        /// spill file.
+        Source(Box<dyn crate::spill::SpillReader>, u64),
+    }
+
+    impl HttpObject {
+        /// Scan the object as [`crate::scan_seekable`] scans a source of its
+        /// size. One held in memory is scanned where it lies, not copied.
+        pub fn scan(
+            self,
+            db: &crate::Scanner,
+            opts: &crate::ScanOptions,
+        ) -> io::Result<crate::ScanReport> {
+            match self {
+                HttpObject::Held { bytes, size } => Ok(crate::scan_held(db, &bytes, size, opts)),
+                HttpObject::Source(reader, size) => crate::scan_seekable(db, reader, size, opts),
+            }
+        }
+    }
+
+    /// [`open_http`], keeping an object held in memory as the bytes the
+    /// transfer made.
+    pub fn open_http_object(url: &str, opts: &crate::ScanOptions) -> io::Result<HttpObject> {
         let (agent, url, resp) = probe(url, &opts.http_config())?;
         if resp.status() == 200 {
             return download(&url, resp, opts);
@@ -456,7 +511,7 @@ mod http {
             && opts.max_scan_size.is_none_or(|m| len <= m)
         {
             match copy_to(&mut r, spill.as_ref(), None, len) {
-                Ok((back, n)) if n == len => return Ok((back, len)),
+                Ok((back, n)) if n == len => return Ok(HttpObject::Source(back, len)),
                 Ok((_, n)) => {
                     return Err(io::Error::other(format!(
                         "{}: {n} of its {len} bytes came",
@@ -468,7 +523,7 @@ mod http {
                 Err(Stop::Read(e)) => return Err(e),
             }
         }
-        Ok((Box::new(r), len))
+        Ok(HttpObject::Source(Box::new(r), len))
     }
 
     /// Why a copy into a spill file stopped.
@@ -527,7 +582,7 @@ mod http {
         url: &str,
         resp: ureq::http::Response<ureq::Body>,
         opts: &crate::ScanOptions,
-    ) -> io::Result<(Box<dyn crate::spill::SpillReader>, u64)> {
+    ) -> io::Result<HttpObject> {
         let declared = resp.body().content_length();
         let keep = opts.max_scan_size.unwrap_or(u64::MAX);
         let mut body = resp.into_body().into_reader();
@@ -536,13 +591,13 @@ mod http {
         let want = usize::try_from(hold.saturating_add(1)).unwrap_or(usize::MAX);
         let mut held = read_held(&mut body, want)?;
         if held.len() as u64 <= hold {
-            let len = held.len() as u64;
-            return Ok((Box::new(io::Cursor::new(held)), len));
+            let size = held.len() as u64;
+            return Ok(HttpObject::Held { bytes: held, size });
         }
         if keep <= opts.limits.max_buffer_bytes {
             held.truncate(held.len() - 1);
             let size = declared.unwrap_or(0).max(keep.saturating_add(1));
-            return Ok((Box::new(io::Cursor::new(held)), size));
+            return Ok(HttpObject::Held { bytes: held, size });
         }
         let refused = |why: &str| {
             io::Error::other(format!(
@@ -555,8 +610,8 @@ mod http {
             return Err(refused("no spill file to download it to"));
         };
         match copy_to(&mut body, spill.as_ref(), Some(&held), keep) {
-            Ok((back, n)) if n <= keep => Ok((back, n)),
-            Ok((back, n)) => Ok((back, declared.unwrap_or(0).max(n))),
+            Ok((back, n)) if n <= keep => Ok(HttpObject::Source(back, n)),
+            Ok((back, n)) => Ok(HttpObject::Source(back, declared.unwrap_or(0).max(n))),
             Err(Stop::Read(e)) => Err(e),
             Err(Stop::Spill(e)) => Err(refused(&format!(
                 "a spill file that would not take it: {e}"
@@ -709,12 +764,12 @@ mod http {
 }
 
 #[cfg(feature = "http")]
-pub use http::{HttpConfig, HttpRangeReader, open_http};
+pub use http::{HttpConfig, HttpObject, HttpRangeReader, open_http, open_http_object};
 
 #[cfg(all(test, feature = "http"))]
 mod tests {
     use super::http::{Refuse, probe_with};
-    use super::{HttpConfig, HttpRangeReader, open_http};
+    use super::{HttpConfig, HttpObject, HttpRangeReader, open_http, open_http_object};
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
     use std::net::{IpAddr, SocketAddr, TcpListener};
     use std::sync::Arc;
@@ -816,6 +871,29 @@ mod tests {
             redirect_to_private: private,
             ..HttpConfig::default()
         }
+    }
+
+    /// An `https://` URL starts a TLS handshake: the agent has a crypto
+    /// provider (ureq is built without one of its own), so what reaches the
+    /// server is a ClientHello, and the failed handshake is an error.
+    #[test]
+    fn https_starts_a_tls_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/obj", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut head = [0u8; 3];
+            conn.read_exact(&mut head).unwrap();
+            head
+        });
+        let config = HttpConfig {
+            timeout: Some(std::time::Duration::from_secs(10)),
+            ..config(true)
+        };
+        let probed = probe_with(&url, &config, Box::<DefaultResolver>::default(), None);
+        assert!(probed.is_err(), "nothing answers the handshake");
+        // A handshake record, TLS 1.x.
+        assert_eq!(server.join().unwrap()[..2], [0x16, 0x03]);
     }
 
     /// An object that changes between requests is an error, not a scan of a
@@ -1097,6 +1175,45 @@ mod tests {
         );
     }
 
+    /// A body a server sends whole, within `--max-object-bytes`, reaches the
+    /// scan as the bytes the transfer made, with the verdict a source of its
+    /// size gets, and the head of one past `--max-input-bytes` that is kept.
+    #[test]
+    fn a_body_sent_whole_is_scanned_where_it_was_read() {
+        let db = crate::Scanner::builtin();
+        let mut infected = crate::unpack::eicar().to_vec();
+        infected.extend_from_slice(&body(5000));
+        for (name, bytes, keep) in [
+            ("clean", body(5000), None),
+            ("infected", infected.clone(), None),
+            ("clean, past the input limit", body(5000), Some(1000)),
+            ("infected, past the input limit", infected, Some(1000)),
+        ] {
+            let b = bytes.clone();
+            let (base, _) = serve_fn(move |_, _| whole(&b, ""));
+            let opts = crate::ScanOptions {
+                max_scan_size: keep,
+                spill: mem_spill(),
+                ..holding(1 << 20)
+            };
+            let object = open_http_object(&format!("{base}/obj"), &opts).unwrap();
+            assert!(matches!(object, HttpObject::Held { .. }), "{name}");
+            let got = object.scan(&db, &opts).unwrap();
+            let want = crate::scan_seekable(
+                &db,
+                std::io::Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(
+                format!("{:?}", got.verdict),
+                format!("{:?}", want.verdict),
+                "{name}"
+            );
+        }
+    }
+
     /// An object past `--max-input-bytes` is not downloaded into a spill file:
     /// only its head is scanned.
     #[test]
@@ -1374,7 +1491,10 @@ mod tests {
         assert_eq!(r.bytes_fetched, fetched + 10_000);
         // The defaults are the ones `open` has.
         assert_eq!(
-            (super::http::BLOCK, super::http::MAX_BLOCK),
+            (
+                crate::unpack::source::BLOCK_SIZE as u64,
+                super::HTTP_REQUEST_BYTES
+            ),
             (1 << 20, 8 << 20)
         );
     }

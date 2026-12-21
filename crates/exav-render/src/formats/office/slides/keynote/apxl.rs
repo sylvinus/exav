@@ -373,6 +373,7 @@ impl<'a> Reader<'a> {
             shapes,
             hidden: false,
             show_master_shapes: true,
+            notes: Vec::new(),
         })
     }
 

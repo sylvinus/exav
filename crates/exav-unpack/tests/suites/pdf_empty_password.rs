@@ -98,6 +98,60 @@ fn rc4_40_decrypts_with_the_object_and_generation_key() {
     assert!(recovers_eicar("eicar_rc4_r2_gen1.pdf"));
 }
 
+fn members(fixture: &str) -> Vec<exav_unpack::Entry> {
+    let p = format!(
+        "{}/tests/fixtures/pdf/{fixture}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let blob = std::fs::read(&p).unwrap_or_else(|e| panic!("read {p}: {e}"));
+    extract(Format::Pdf, &blob, &mut Budget::new(Limits::default())).unwrap()
+}
+
+fn holds(entries: &[exav_unpack::Entry], text: &[u8]) -> bool {
+    entries
+        .iter()
+        .any(|e| e.data.windows(text.len()).any(|w| w == text))
+}
+
+/// A page, a metadata stream and a script, written by hand, then
+/// `qpdf --object-streams=generate --encrypt "" "" 128 --use-aes=y --`
+/// (qpdf 12.2). The cross-reference stream is not encrypted: decrypted
+/// anyway it did not inflate, and said so.
+#[test]
+fn the_cross_reference_stream_of_an_encrypted_pdf_is_read_as_it_is() {
+    let entries = members("qpdf_xref_stream_aes128.pdf");
+    assert!(holds(&entries, b"PAGE-MARKER-ONE"));
+    assert!(holds(&entries, b"META-MARKER-XMP-DATA"));
+    assert!(
+        entries.iter().all(|e| e.unsupported.is_none()),
+        "{:?}",
+        entries
+            .iter()
+            .map(|e| (&e.name, e.unsupported))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// The same file written by `qpdf --encrypt "" "" 128 --use-aes=y
+/// --cleartext-metadata --` (no object streams): `/EncryptMetadata false`, the
+/// metadata stream is not encrypted and was decrypted into noise.
+#[test]
+fn metadata_is_read_as_it_is_when_the_document_leaves_it_clear() {
+    let entries = members("qpdf_cleartext_metadata_aes128.pdf");
+    assert!(holds(&entries, b"META-MARKER-XMP-DATA"));
+    assert!(holds(&entries, b"PAGE-MARKER-ONE"));
+}
+
+/// The AES-128 file of `qpdf --encrypt "" "" 128 --use-aes=y --` with its
+/// `/StmF` changed to `/Identity` and the page's `/Filter` to `[/Crypt
+/// /FlateDecode]` with `/DecodeParms [<</Name /StdCF>> null]`: only that
+/// stream is encrypted, by the filter it names.
+#[test]
+fn a_stream_with_a_crypt_filter_is_decrypted_by_the_filter_it_names() {
+    let entries = members("qpdf_named_crypt_filter_aes128.pdf");
+    assert!(holds(&entries, b"PAGE-MARKER-ONE"));
+}
+
 /// A truncated/corrupt FlateDecode stream must still yield the bytes inflated
 /// before the error: a payload in the recoverable prefix must not be discarded.
 #[test]

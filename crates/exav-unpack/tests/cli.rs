@@ -305,9 +305,8 @@ fn an_absolute_member_name_is_rerooted_under_the_output_directory() {
 fn a_member_cut_by_the_scan_budget_is_said_so_in_words() {
     use std::io::Write;
     let sc = Scratch::new("budget-cut");
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let deflated = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let mut z = exav_unpack::zip_write::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let deflated = exav_unpack::zip_write::FileOptions::default();
     z.start_file("big.txt", deflated).unwrap();
     z.write_all(&vec![b'a'; 200 << 10]).unwrap();
     let f = sc.write("big.zip", &z.finish().unwrap().into_inner());
@@ -574,6 +573,41 @@ fn a_chain_of_links_does_not_walk_out_of_the_extraction_directory() {
     );
 }
 
+/// A tar hard link is made a hard link to the file its target was written to,
+/// as GNU tar makes it; one to a name no member was written as is an error.
+#[cfg(unix)]
+#[test]
+fn a_tar_hard_link_is_linked_to_its_target() {
+    use std::os::unix::fs::MetadataExt;
+    let sc = Scratch::new("hardlink");
+    let t = sc.write(
+        "a.tar",
+        &tar_of(&[
+            ("dir/a.txt", b'0', 0o644, 0, "", b"content"),
+            ("dir/b.txt", b'1', 0o644, 0, "dir/a.txt", b""),
+        ]),
+    );
+    let out = sc.subdir("out");
+    let o = run(&[s(&t), "-d", s(&out)]);
+    assert_eq!(code(&o), 0, "stderr: {}", stderr(&o));
+    let (a, b) = (out.join("dir/a.txt"), out.join("dir/b.txt"));
+    assert_eq!(std::fs::read(&b).unwrap(), b"content");
+    assert_eq!(
+        std::fs::metadata(&a).unwrap().ino(),
+        std::fs::metadata(&b).unwrap().ino(),
+        "one file, two names"
+    );
+    let missing = sc.write(
+        "missing.tar",
+        &tar_of(&[("b.txt", b'1', 0o644, 0, "never.txt", b"")]),
+    );
+    let out2 = sc.subdir("out2");
+    let o = run(&[s(&missing), "-d", s(&out2)]);
+    assert_ne!(code(&o), 0, "{}", stderr(&o));
+    assert!(stderr(&o).contains("cannot hard link"), "{}", stderr(&o));
+    assert!(!out2.join("b.txt").exists());
+}
+
 /// tar keeps what unzip restores: the time, the permission bits, the links.
 #[cfg(unix)]
 #[test]
@@ -662,9 +696,8 @@ fn test_decodes_everything_and_writes_nothing() {
 fn a_member_over_the_ratio_is_left_out_and_the_others_come_out() {
     use std::io::Write;
     let sc = Scratch::new("ratio");
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let deflated = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let mut z = exav_unpack::zip_write::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let deflated = exav_unpack::zip_write::FileOptions::default();
     z.start_file("zeros.bin", deflated).unwrap();
     z.write_all(&vec![0u8; 1 << 20]).unwrap();
     z.start_file("after.txt", deflated).unwrap();
@@ -741,16 +774,15 @@ fn a_7z_member_that_fails_its_crc_fails_the_test() {
 /// A ZIP of stored members, each ZipCrypto-encrypted with its password if it
 /// has one.
 fn zip_locked(members: &[(&str, &[u8], Option<&str>)]) -> Vec<u8> {
+    use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
     use std::io::Write;
-    use zip::unstable::write::FileOptionsExt;
-    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body, pw) in members {
-        let mut opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+        let mut opts = FileOptions::default().method(Method::Stored);
         if let Some(pw) = pw {
-            opts = opts.with_deprecated_encryption(pw.as_bytes()).unwrap();
+            opts = opts.zipcrypto(pw.as_bytes());
         }
-        w.start_file(*name, opts).unwrap();
+        w.start_file(name, opts).unwrap();
         w.write_all(body).unwrap();
     }
     w.finish().unwrap().into_inner()
@@ -965,9 +997,20 @@ fn a_real_rar_volume_set_extracts_from_any_part() {
 fn a_rar_volume_set_past_the_memory_limit_extracts() {
     let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
     // Marker, an archive header, and a stored member whose size is in the
-    // first field of its header.
+    // first field of its header. Each header opens with the CRC-16 of the
+    // rest of it.
+    let block = |head: Vec<u8>| {
+        let mut crc = !0u32;
+        for &b in &head {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        [((!crc & 0xffff) as u16).to_le_bytes().to_vec(), head].concat()
+    };
     let mut arc = b"Rar!\x1a\x07\x00".to_vec();
-    arc.extend_from_slice(&[0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]);
+    arc.extend(block(vec![0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]));
     let mut fields = (data.len() as u32).to_le_bytes().to_vec();
     fields.extend_from_slice(&(data.len() as u32).to_le_bytes());
     fields.push(0);
@@ -976,9 +1019,10 @@ fn a_rar_volume_set_past_the_memory_limit_extracts() {
     fields.extend_from_slice(&7u16.to_le_bytes());
     fields.extend_from_slice(&[0; 4]);
     fields.extend_from_slice(b"big.bin");
-    arc.extend_from_slice(&[0, 0, 0x74, 0, 0x80]);
-    arc.extend_from_slice(&((7 + fields.len()) as u16).to_le_bytes());
-    arc.extend(fields);
+    let mut head = vec![0x74, 0, 0x80];
+    head.extend_from_slice(&((7 + fields.len()) as u16).to_le_bytes());
+    head.extend(fields);
+    arc.extend(block(head));
     arc.extend_from_slice(&data);
 
     let vols = rar4_volumes(&arc);
@@ -1144,6 +1188,10 @@ fn rar4_volumes(arc: &[u8]) -> Vec<Vec<u8>> {
                     h[7..11].copy_from_slice(&(half.len() as u32).to_le_bytes());
                     if j == 0 {
                         h[16..20].copy_from_slice(&crc(half).to_le_bytes());
+                    }
+                    let head_crc = (crc(&h[2..]) & 0xffff) as u16;
+                    h[..2].copy_from_slice(&head_crc.to_le_bytes());
+                    if j == 0 {
                         vols.last_mut().unwrap().extend(h);
                     } else {
                         let mut v = MAGIC.to_vec();
@@ -1190,6 +1238,111 @@ fn an_unrecognised_format_fails_rather_than_reporting_an_empty_archive() {
     assert_eq!(code(&o), 9, "stderr: {}", stderr(&o));
     assert!(stderr(&o).contains("not an archive"), "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
+}
+
+/// A message with a text part and an attachment that decodes to
+/// `hello ATTACHED inside`, whose first header is `first`.
+fn mail(first: &str) -> Vec<u8> {
+    format!(
+        "{first}\r\nFrom: a@example.com\r\nSubject: report\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n\
+         --B1\r\nContent-Type: text/plain\r\n\r\nplain body line\r\n\
+         --B1\r\nContent-Type: application/octet-stream\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n\
+         aGVsbG8gQVRUQUNIRUQgaW5zaWRlCg==\r\n--B1--\r\n"
+    )
+    .into_bytes()
+}
+
+/// A message has no magic: the listing types it as the scanner does, a file
+/// that starts with `Received:` as one that starts with `From:`, and gives its
+/// parts under the names and decoded as the scanner has them.
+#[test]
+fn a_mail_is_listed_and_extracted_by_its_parts() {
+    let sc = Scratch::new("mail");
+    for (name, first) in [("a.eml", "From: b@example.com"), ("r.eml", "Received: x")] {
+        let f = sc.write(name, &mail(first));
+        let o = run(&["-Z1", s(&f)]);
+        assert_eq!(code(&o), 0, "{name}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "email-part-1\nemail-part-2\n", "{name}");
+        let out = sc.subdir(&format!("out-{name}"));
+        let o = run(&[s(&f), "-d", s(&out)]);
+        assert_eq!(code(&o), 0, "{name}: {}", stderr(&o));
+        assert_eq!(
+            std::fs::read(out.join("email-part-2")).unwrap(),
+            b"hello ATTACHED inside\n",
+            "{name}"
+        );
+    }
+}
+
+/// A mailbox is listed message by message, whatever its size: within
+/// `--max-object-bytes` (held in memory) as past it.
+#[test]
+fn a_mailbox_is_listed_message_by_message() {
+    let sc = Scratch::new("mbox");
+    let mut mbox =
+        b"From a@x.example Mon Jan  1 00:00:00 2024\nFrom: a@x.example\n\nbody one\n\n".to_vec();
+    mbox.extend_from_slice(b"From b@y.example Mon Jan  1 00:00:01 2024\n");
+    mbox.extend_from_slice(&mail("From: b@y.example"));
+    let f = sc.write("m.mbox", &mbox);
+    for limit in [&[][..], &["--max-object-bytes", "300"]] {
+        let o = run(&[&["-Z1"], limit, &[s(&f)]].concat());
+        assert_eq!(code(&o), 0, "{limit:?}: {}", stderr(&o));
+        assert_eq!(
+            stdout(&o),
+            "mbox-0/email-part-0\nmbox-1/email-part-1\nmbox-1/email-part-2\n",
+            "{limit:?}"
+        );
+    }
+}
+
+/// A line of a message's text that starts with `From ` does not end it unless a
+/// message follows: the parts after it are the message's own in the listing,
+/// and the next real separator still starts the next message.
+#[test]
+fn a_from_line_in_the_text_of_a_message_does_not_split_a_mailbox() {
+    let sc = Scratch::new("mbox-from");
+    let first = String::from_utf8(mail("From: b@example.com"))
+        .unwrap()
+        .replace(
+            "plain body line\r\n",
+            "plain body line\r\nFrom the start of the year\r\n",
+        );
+    let mut mbox = b"From a@x.example Mon Jan  1 00:00:00 2024\n".to_vec();
+    mbox.extend_from_slice(first.as_bytes());
+    mbox.extend_from_slice(b"\nFrom b@y.example Mon Jan  1 00:00:01 2024\n");
+    mbox.extend_from_slice(&mail("Received: x"));
+    let f = sc.write("m.mbox", &mbox);
+    for limit in [&[][..], &["--max-object-bytes", "300"]] {
+        let o = run(&[&["-Z1"], limit, &[s(&f)]].concat());
+        assert_eq!(code(&o), 0, "{limit:?}: {}", stderr(&o));
+        assert_eq!(
+            stdout(&o),
+            "mbox-0/email-part-1\nmbox-0/email-part-2\n\
+             mbox-1/email-part-1\nmbox-1/email-part-2\n",
+            "{limit:?}"
+        );
+    }
+}
+
+/// A script with a `From:` line is not a message, whatever its first line is
+/// shaped as.
+#[test]
+fn a_script_with_a_from_line_is_not_a_mail() {
+    let sc = Scratch::new("script");
+    for (name, shebang) in [("a.sh", "#!/bin/sh"), ("b.sh", "#!/bin/sh:")] {
+        let body =
+            format!("{shebang}\nFrom: a@b\nTo: c@d\nSubject: x\nMIME-Version: 1.0\n\necho hi\n");
+        let f = sc.write(name, body.as_bytes());
+        let o = run(&["-Z1", s(&f)]);
+        assert_eq!(code(&o), 9, "{name}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("not an archive"),
+            "{name}: {}",
+            stderr(&o)
+        );
+    }
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -1297,6 +1450,30 @@ fn recursive_lists_the_members_of_the_archives_inside() {
     assert_eq!(stdout(&o), "inner.zip!a.txt\ninner.zip!dir/c.txt\n");
     let o = run(&["-Z1", "-r", s(&f), "*", "-x", "*c.txt"]);
     assert_eq!(stdout(&o), "inner.zip!a.txt\nb.txt\n");
+}
+
+/// A tar.gz without its gzip trailer: the tar inside decodes whole, the gzip
+/// stream does not end. Opened, the tar is still an error, as it is unopened.
+#[cfg(unix)]
+#[test]
+fn recursive_says_an_opened_archive_was_decoded_in_part() {
+    let sc = Scratch::new("rpart");
+    let tar = tar_of(&[
+        ("a.txt", b'0', 0o644, 0, "", b"alpha"),
+        ("b.txt", b'0', 0o644, 0, "", b"beta"),
+    ]);
+    let gz = gzip_of(&tar);
+    let f = sc.write("cut.tar.gz", &gz[..gz.len() - 8]);
+    let flat = run(&["-t", s(&f)]);
+    assert_eq!(code(&flat), 2, "{}", stderr(&flat));
+    let o = run(&["-tr", s(&f)]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("!a.txt") && stdout(&o).contains("!b.txt"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stderr(&o).contains("error:"), "{}", stderr(&o));
 }
 
 #[test]
@@ -1437,6 +1614,25 @@ fn recursive_stops_at_the_depth_limit_and_says_so() {
     );
 }
 
+/// A picture at the depth limit is an error only when it holds a picture: a
+/// JPEG with nothing stored in it has nothing left unread.
+#[cfg(feature = "pictures")]
+#[test]
+fn recursive_does_not_stop_at_the_limit_for_a_picture_that_holds_none() {
+    let sc = Scratch::new("rpicture");
+    // SOI, a frame, a scan, EOI.
+    let mut jpeg = vec![
+        0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0,
+    ];
+    jpeg.extend_from_slice(&[
+        3, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0, 0, 1, 2, 3, 0xFF, 0xD9,
+    ]);
+    let f = sc.write("photos.zip", &zip_indexed(&[("a.jpg", &jpeg)]));
+    let o = run(&["-Z1", "-r", "--max-unpack-depth", "1", s(&f)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o), "a.jpg\n");
+}
+
 /// A member of an archive inside that ends early is an error of the run, as one
 /// of the archive itself is, and what was decoded is still written.
 #[test]
@@ -1467,10 +1663,12 @@ fn recursive_reports_a_stream_that_ends_early() {
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
 }
 
-/// An archive over the limit, decoded as it is read, cannot be opened with
-/// nowhere to put it: it is said, and the run exits with an error.
+/// An archive over the limit, decoded as it is read, with nowhere to put it is
+/// opened by decoding it again where a read needs it: listed as with a spill
+/// file, and what it costs is charged to the scan, which ends with a limit
+/// when there is not enough.
 #[test]
-fn recursive_says_an_archive_over_the_limit_cannot_be_opened() {
+fn recursive_opens_an_archive_over_the_limit_with_nowhere_to_put_it() {
     let sc = Scratch::new("rbigarc");
     let filler: Vec<u8> = (0..100_000u32).map(|i| b'a' + (i % 26) as u8).collect();
     let inner = zip_indexed(&[("deep.txt", &filler)]);
@@ -1484,18 +1682,31 @@ fn recursive_says_an_archive_over_the_limit_cannot_be_opened() {
         "off",
         s(&f),
     ]);
-    assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "big.gz!gzip-content!deep.txt\n");
+    // Read from its start, it costs what the scan may feed to the matcher.
+    let o = run(&[
+        "-p",
+        "-r",
+        "--max-object-bytes",
+        "64K",
+        "--spill-dir",
+        "off",
+        "--object-cache-bytes",
+        "8K",
+        "--object-cache-block-bytes",
+        "4K",
+        "--max-extracted-bytes",
+        FOR_A_SPILL,
+        s(&f),
+    ]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    // The flag of this tool, not the scanner's.
     assert!(
-        stderr(&o).contains("big.gz!gzip-content: ")
-            && stderr(&o).contains("it is a container, and its members were not examined"),
+        stderr(&o).contains("--max-extracted-bytes sets it"),
         "{}",
         stderr(&o)
     );
-    assert_eq!(stdout(&o), "", "nothing of it is listed as a file");
-    // With room for it, it is opened.
-    let o = run(&["-Z1", "-r", "--spill-dir", "off", s(&f)]);
-    assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert_eq!(stdout(&o), "big.gz!gzip-content!deep.txt\n");
 }
 
 /// The archive of `recursive_opens_an_archive_over_the_limit_through_a_spill_file`:
@@ -1507,15 +1718,16 @@ fn archive_in_a_gzip_in_a_zip() -> (Vec<u8>, Vec<u8>) {
 }
 
 /// An archive inside a member over the limit is opened through a spill file
-/// when there is one, which is the default: listed, tested, piped and
-/// extracted as one under the limit is.
+/// when there is one, which is the default, and by decoding it again where a
+/// read needs it when there is none: listed, tested, piped and extracted as
+/// one under the limit is.
 #[test]
-fn recursive_opens_an_archive_over_the_limit_through_a_spill_file() {
+fn recursive_opens_an_archive_over_the_limit_through_a_spill_file_or_without() {
     let sc = Scratch::new("rspill");
     let (outer, filler) = archive_in_a_gzip_in_a_zip();
     let f = sc.write("outer.zip", &outer);
     let spill = sc.subdir("spill");
-    for dir in [None, Some(s(&spill))] {
+    for dir in [None, Some(s(&spill)), Some("off")] {
         let mut base = vec!["-r", "--max-object-bytes", "64K"];
         if let Some(dir) = dir {
             base.extend(["--spill-dir", dir]);
@@ -1554,10 +1766,10 @@ fn recursive_opens_an_archive_over_the_limit_through_a_spill_file() {
     assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0);
 }
 
-/// A spill past `--max-total-spill-bytes` is a container that was not opened, and
-/// says so; `off` is no ceiling.
+/// A container past `--max-total-spill-bytes` is opened by decoding it again,
+/// and so is one with room: listed alike.
 #[test]
-fn recursive_says_a_container_past_the_spill_budget_was_not_opened() {
+fn recursive_opens_a_container_past_the_spill_budget_by_decoding_it_again() {
     let sc = Scratch::new("rspillmax");
     let (outer, _) = archive_in_a_gzip_in_a_zip();
     let f = sc.write("outer.zip", &outer);
@@ -1570,13 +1782,8 @@ fn recursive_says_a_container_past_the_spill_budget_was_not_opened() {
         "10K",
         s(&f),
     ]);
-    assert_eq!(code(&o), 2, "{}{}", stdout(&o), stderr(&o));
-    assert!(
-        stderr(&o).contains("big.gz!gzip-content: ") && stderr(&o).contains("spill budget"),
-        "{}",
-        stderr(&o)
-    );
-    assert_eq!(stdout(&o), "");
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "big.gz!gzip-content!deep.txt\n");
     for room in ["off", "0", "1M"] {
         let o = run(&[
             "-Z1",
@@ -1591,6 +1798,12 @@ fn recursive_says_a_container_past_the_spill_budget_was_not_opened() {
         assert_eq!(stdout(&o), "big.gz!gzip-content!deep.txt\n", "{room}");
     }
 }
+
+/// What `--max-extracted-bytes` lets `-p -r` of `archive_in_a_gzip_in_a_zip`
+/// take with a cache of two 4 KiB blocks: three times the inner archive with a
+/// spill file or held, which is more than it takes where the member's front is
+/// decoded again for each block read of it.
+const FOR_A_SPILL: &str = "600K";
 
 /// Each limit has a variable, named as the scanner names it, that does what
 /// the option does, and the option wins over it.
@@ -1616,21 +1829,57 @@ fn a_limit_is_read_from_its_variable_and_the_option_wins() {
             "EXAV_MAX_OBJECT_BYTES",
             "64K",
             ["--max-object-bytes", "64K"],
-            vec!["-Z1", "-r", "--spill-dir", "off", big],
+            vec![
+                "-p",
+                "-r",
+                "--spill-dir",
+                "off",
+                "--object-cache-bytes",
+                "8K",
+                "--object-cache-block-bytes",
+                "4K",
+                "--max-extracted-bytes",
+                FOR_A_SPILL,
+                big,
+            ],
             ["--max-object-bytes", "1G"],
         ),
         (
             "EXAV_SPILL_DIR",
             "off",
             ["--spill-dir", "off"],
-            vec!["-Z1", "-r", "--max-object-bytes", "64K", big],
+            vec![
+                "-p",
+                "-r",
+                "--max-object-bytes",
+                "64K",
+                "--object-cache-bytes",
+                "8K",
+                "--object-cache-block-bytes",
+                "4K",
+                "--max-extracted-bytes",
+                FOR_A_SPILL,
+                big,
+            ],
             ["--spill-dir", spill],
         ),
         (
             "EXAV_MAX_TOTAL_SPILL_BYTES",
             "10K",
             ["--max-total-spill-bytes", "10K"],
-            vec!["-Z1", "-r", "--max-object-bytes", "64K", big],
+            vec![
+                "-p",
+                "-r",
+                "--max-object-bytes",
+                "64K",
+                "--object-cache-bytes",
+                "8K",
+                "--object-cache-block-bytes",
+                "4K",
+                "--max-extracted-bytes",
+                FOR_A_SPILL,
+                big,
+            ],
             ["--max-total-spill-bytes", "off"],
         ),
         (
@@ -1724,21 +1973,48 @@ fn a_limit_is_read_from_its_variable_and_the_option_wins() {
 }
 
 /// What a member that is decoded as it is read can be, when it is too long to
-/// look at from its end, is not known: it is written as it is, and the run says
-/// so.
+/// look at from its end and is not read, is not known: the run says so.
 #[test]
 fn recursive_says_when_a_member_over_the_limit_could_not_be_checked() {
     let sc = Scratch::new("runchecked");
     let text: Vec<u8> = (0..(5u32 << 20)).map(|i| b'a' + (i % 26) as u8).collect();
     let f = sc.write("outer.zip", &zip_indexed(&[("big.gz", &gzip_of(&text))]));
-    let o = run(&["-p", "-r", "--max-object-bytes", "64K", s(&f)]);
+    let o = run(&["-Z1", "-r", "--max-object-bytes", "64K", s(&f)]);
     assert_eq!(code(&o), 1, "{}", stderr(&o));
-    assert_eq!(stdout(&o).as_bytes(), &text[..]);
     assert!(
         stderr(&o).contains("caution: big.gz!gzip-content: ")
             && stderr(&o).contains("was not checked"),
         "{}",
         stderr(&o)
+    );
+}
+
+/// A member over the limit that is read to its end is told by its end: one
+/// that is a container there is decoded again and opened, and none that is not
+/// is said to be unchecked.
+#[test]
+fn recursive_opens_a_member_over_the_limit_that_its_end_tells_is_a_container() {
+    let sc = Scratch::new("rendtells");
+    let mut disk: Vec<u8> = (0..(10u32 << 20)).map(|i| b'a' + (i % 26) as u8).collect();
+    disk[100..119].copy_from_slice(b"PAYLOAD-IN-THE-DISK");
+    // The footer of a fixed VHD, as the reader takes one.
+    let mut footer = vec![0u8; 512];
+    footer[0..8].copy_from_slice(b"conectix");
+    footer[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+    footer[48..56].copy_from_slice(&(disk.len() as u64).to_be_bytes());
+    footer[60..64].copy_from_slice(&2u32.to_be_bytes());
+    let mut vhd = disk.clone();
+    vhd.extend_from_slice(&footer);
+    let f = sc.write("outer.zip", &zip_indexed(&[("disk.gz", &gzip_of(&vhd))]));
+    let o = run(&["-t", "-r", "--max-object-bytes", "64K", s(&f)]);
+    // Its disk is over the limit, and no filesystem: said, as it is for any
+    // disk, where it was not said before the VHD was found.
+    let said = format!("{}{}", stdout(&o), stderr(&o));
+    assert!(
+        said.contains("disk.gz!gzip-content!<disk>")
+            && said.contains("the disk is larger than the buffer limit")
+            && !said.contains("was not checked"),
+        "{said}"
     );
 }
 
@@ -1987,4 +2263,42 @@ fn a_listing_into_a_closed_pipe_ends_quietly() {
     assert!(!err.contains("panicked"), "{err}");
     assert!(!err.contains("failed printing"), "{err}");
     assert_ne!(status.code(), Some(101), "{err}");
+}
+
+/// An archive and an output directory whose names are not UTF-8 are opened as
+/// they are named, not a crash at start; `-d` takes its directory joined to it
+/// or as the next argument.
+// Linux only: macOS refuses a file name that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_argument_that_is_not_utf8_is_opened() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let sc = Scratch::new("non-utf8");
+    let archive = sc.path().join(OsStr::from_bytes(b"caf\xe9.zip"));
+    std::fs::write(&archive, zip_of(&[("one.txt", b"hello")])).unwrap();
+
+    let listed = Command::new(BIN).arg("-Z1").arg(&archive).output().unwrap();
+    assert_eq!(code(&listed), 0, "stderr: {}", stderr(&listed));
+    assert_eq!(stdout(&listed), "one.txt\n");
+
+    let out_dir = sc.path().join(OsStr::from_bytes(b"out\xe9"));
+    std::fs::create_dir(&out_dir).unwrap();
+    let mut joined = b"-d".to_vec();
+    joined.extend_from_slice(out_dir.as_os_str().as_bytes());
+    for dir_args in [
+        vec![std::ffi::OsString::from_vec(joined)],
+        vec!["-d".into(), out_dir.clone().into_os_string()],
+    ] {
+        let o = Command::new(BIN)
+            .arg("-o")
+            .arg(&archive)
+            .args(&dir_args)
+            .output()
+            .unwrap();
+        assert_eq!(code(&o), 0, "stderr: {}", stderr(&o));
+        assert_eq!(std::fs::read(out_dir.join("one.txt")).unwrap(), b"hello");
+        std::fs::remove_file(out_dir.join("one.txt")).unwrap();
+    }
 }

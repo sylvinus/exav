@@ -7,6 +7,7 @@
 
 use super::formula::{self, Env, Val};
 use super::sheet::{Cell, Sheet};
+use crate::formats::office::common::key::Key;
 use crate::formats::office::slides::error::Result;
 use crate::formats::office::slides::limits::Budget;
 use std::cell::{Cell as StdCell, RefCell};
@@ -142,6 +143,10 @@ pub struct Tree<'a> {
     /// The node of a master shape, by master and shape id: what `Sheet.N!`
     /// in the formula of an inherited cell names.
     by_master: HashMap<(u32, u32), usize>,
+    /// The shapes of the masters met so far by id (the first of each, in
+    /// the order of a search down the tree), made when a master is first
+    /// searched.
+    shapes_of: HashMap<u32, HashMap<Key<u32>, &'a Sheet>>,
     memo: RefCell<HashMap<(usize, String), Option<Val>>>,
     steps: StdCell<u32>,
     depth: StdCell<u32>,
@@ -152,17 +157,16 @@ const MAX_EVALS: u32 = 2_000_000;
 /// Nesting of groups and of masters instantiated in masters.
 const MAX_NESTING: u32 = 48;
 
-fn find_shape(shapes: &[Sheet], id: u32, depth: u32) -> Option<&Sheet> {
+/// Adds the shapes down the tree to `out` by id, the first of each in the
+/// order of a search from the top, as far as groups nest.
+fn index_shapes<'a>(shapes: &'a [Sheet], out: &mut HashMap<Key<u32>, &'a Sheet>, depth: u32) {
     if depth > MAX_NESTING {
-        return None;
+        return;
     }
-    shapes.iter().find_map(|s| {
-        if s.id == id {
-            Some(s)
-        } else {
-            find_shape(&s.shapes, id, depth + 1)
-        }
-    })
+    for s in shapes {
+        out.entry(Key::new(s.id)).or_insert(s);
+        index_shapes(&s.shapes, out, depth + 1);
+    }
 }
 
 impl<'a> Tree<'a> {
@@ -180,6 +184,7 @@ impl<'a> Tree<'a> {
             nodes: vec![],
             roots: vec![],
             by_master: HashMap::new(),
+            shapes_of: HashMap::new(),
             memo: RefCell::new(HashMap::new()),
             steps: StdCell::new(0),
             depth: StdCell::new(0),
@@ -235,10 +240,17 @@ impl<'a> Tree<'a> {
         let own: &'a [Sheet] = inst.map(|s| &s.shapes[..]).unwrap_or(&[]);
         let mut used = vec![false; own.len()];
         let mut kids = vec![];
+        // The own shapes by the master shape they stand for, the first of each.
+        let mut stand_for: HashMap<Key<u32>, usize> = HashMap::new();
+        if !inherited.is_empty() {
+            for (i, c) in own.iter().enumerate() {
+                if let (Some(id), None) = (c.master_shape, c.master) {
+                    stand_for.entry(Key::new(id)).or_insert(i);
+                }
+            }
+        }
         for mc in inherited {
-            let pos = own
-                .iter()
-                .position(|c| c.master_shape == Some(mc.id) && c.master.is_none());
+            let pos = stand_for.get(&Key::new(mc.id)).copied();
             kids.push(match pos {
                 Some(p) => {
                     used[p] = true;
@@ -253,7 +265,16 @@ impl<'a> Tree<'a> {
             }
             // A MasterShape that is not a direct child of the master shape.
             let ms = match (c.master, c.master_shape, master) {
-                (None, Some(id), Some(m)) => find_shape(&masters[&m].shapes, id, 0),
+                (None, Some(id), Some(m)) => self
+                    .shapes_of
+                    .entry(m)
+                    .or_insert_with(|| {
+                        let mut index = HashMap::new();
+                        index_shapes(&masters[&m].shapes, &mut index, 0);
+                        index
+                    })
+                    .get(&Key::new(id))
+                    .copied(),
                 _ => None,
             };
             kids.push(self.add(Some(c), ms, master, budget, depth + 1)?);
@@ -979,5 +1000,95 @@ pub(crate) mod tests {
         let page = shapes("<S><Shape ID='1'/><Shape ID='2'/><Shape ID='3'/></S>");
         let mut b = Budget::new(Limits::default().with_max_shapes(2));
         assert!(Tree::build(&d, &masters, &page, &mut b).is_err());
+    }
+
+    /// The master shapes an instance's own shapes stand for are found by a
+    /// hash map: one comparison for each, and now and then one for a shape
+    /// that meets another id's tag; never one for each shape before it.
+    #[test]
+    fn own_shapes_find_the_master_shapes_they_stand_for_without_a_scan() {
+        use crate::formats::office::common::key::COMPARED;
+        const SHAPES: u32 = 5_000;
+        // A master of one shape holding SHAPES shapes, and an instance whose
+        // own shapes stand for them, in the opposite order.
+        let master = shapes(&format!(
+            "<S><Shape ID='1'><Shapes>{}</Shapes></Shape></S>",
+            (0..SHAPES)
+                .map(|i| format!("<Shape ID='{}'/>", 10 + i))
+                .collect::<String>()
+        ));
+        let page = shapes(&format!(
+            "<S><Shape ID='9' Master='7'><Shapes>{}</Shapes></Shape></S>",
+            (0..SHAPES)
+                .rev()
+                .map(|i| format!("<Shape ID='{}' MasterShape='{}'/>", 100 + i, 10 + i))
+                .collect::<String>()
+        ));
+        let d = Doc::default();
+        let masters: HashMap<u32, Master> = [(7, Master { shapes: master })].into();
+        COMPARED.with(|c| c.set(0));
+        let t = tree(&d, &masters, &page);
+        let compared = COMPARED.with(|c| c.get());
+        // The children come in the master's order, each with the own shape
+        // that stands for it.
+        let kids = &t.nodes[t.roots[0]].children;
+        assert_eq!(kids.len(), SHAPES as usize);
+        for (i, &k) in kids.iter().enumerate() {
+            let ids: Vec<u32> = t.nodes[k].layers.iter().map(|l| l.id).collect();
+            assert_eq!(ids, [100 + i as u32, 10 + i as u32]);
+        }
+        assert!(
+            compared >= u64::from(SHAPES),
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 4 * u64::from(SHAPES),
+            "{compared} comparisons for {SHAPES} shapes"
+        );
+    }
+
+    /// The master shape an own shape names that is not a child of the shape
+    /// its master gives is found by an index of the master made once, not by
+    /// a search down the master for each.
+    #[test]
+    fn own_shapes_find_deeper_master_shapes_without_a_search_of_the_master() {
+        use crate::formats::office::common::key::COMPARED;
+        const SHAPES: u32 = 5_000;
+        // A master of one shape, holding a group of SHAPES shapes; the
+        // instance's own shapes name those, which its master does not give
+        // it as children.
+        let master = shapes(&format!(
+            "<S><Shape ID='1'><Shapes><Shape ID='2'><Shapes>{}</Shapes></Shape></Shapes></Shape></S>",
+            (0..SHAPES)
+                .map(|i| format!("<Shape ID='{}'/>", 10 + i))
+                .collect::<String>()
+        ));
+        let page = shapes(&format!(
+            "<S><Shape ID='9' Master='7'><Shapes>{}</Shapes></Shape></S>",
+            (0..SHAPES)
+                .map(|i| format!("<Shape ID='{}' MasterShape='{}'/>", 100 + i, 10 + i))
+                .collect::<String>()
+        ));
+        let d = Doc::default();
+        let masters: HashMap<u32, Master> = [(7, Master { shapes: master })].into();
+        COMPARED.with(|c| c.set(0));
+        let t = tree(&d, &masters, &page);
+        let compared = COMPARED.with(|c| c.get());
+        // The group comes first, then the own shapes, each with the master
+        // shape it names.
+        let kids = &t.nodes[t.roots[0]].children;
+        assert_eq!(kids.len(), SHAPES as usize + 1);
+        for i in 0..SHAPES as usize {
+            let ids: Vec<u32> = t.nodes[kids[1 + i]].layers.iter().map(|l| l.id).collect();
+            assert_eq!(ids, [100 + i as u32, 10 + i as u32]);
+        }
+        assert!(
+            compared >= u64::from(SHAPES),
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 4 * u64::from(SHAPES),
+            "{compared} comparisons for {SHAPES} shapes"
+        );
     }
 }

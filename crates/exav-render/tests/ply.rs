@@ -9,7 +9,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use exav_render::mesh::Scene;
-use exav_render::ply::{Error, read};
+use exav_render::ply::{Error, Limits, read, read_with};
 use mesh_common::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -181,6 +181,52 @@ fn a_cube_is_the_same_in_ascii_and_both_binary_orders() {
             assert_eq!(&colors[i * 3..i * 3 + 3], &color_of(v), "vertex {v}");
         }
     }
+}
+
+#[test]
+fn a_cube_is_measured() {
+    let m = parse(&cube(Enc::Ascii)).stats().expect("figures");
+    assert_eq!((m.triangles, m.vertices, m.shells), (12, 8, 1));
+    assert!(m.closed() && !m.partial);
+    assert_near(m.volume.unwrap(), 1.0, "volume");
+    assert_near(m.area, 6.0, "area");
+}
+
+#[test]
+fn a_face_of_no_area_is_not_drawn_but_closes_the_crack_it_lies_on() {
+    for enc in [Enc::Ascii, Enc::Little, Enc::Big] {
+        let read_with = |sliver| {
+            let faces: Vec<Vec<usize>> = cracked_faces(sliver).iter().map(|f| f.to_vec()).collect();
+            parse(&file(
+                enc,
+                &[
+                    vertex_element(&CRACKED, false),
+                    face_element(&faces, "uchar", "int"),
+                ],
+            ))
+        };
+        assert_the_sliver_closes_the_crack(&read_with(false), &read_with(true));
+    }
+}
+
+#[test]
+fn faces_of_no_area_count_against_the_budget() {
+    // One triangle and five of no area (a corner twice).
+    let mut faces = vec![vec![0, 1, 2]];
+    faces.extend(vec![vec![0, 0, 1]; 5]);
+    let bytes = file(
+        Enc::Ascii,
+        &[
+            vertex_element(&CRACKED, false),
+            face_element(&faces, "uchar", "int"),
+        ],
+    );
+    let s = read(&bytes, 3).unwrap();
+    assert_eq!(s.triangles() + s.undrawn.len(), 3);
+    assert_eq!(s.warnings.truncated, 1);
+    let s = read(&bytes, 6).unwrap();
+    assert_eq!((s.triangles(), s.undrawn.len()), (1, 5));
+    assert_eq!(s.warnings.truncated, 0);
 }
 
 #[test]
@@ -416,10 +462,7 @@ fn headers_as_some_writers_make_them_are_read() {
     let text = "ply\nformat ascii 1.0\nelement face 0\nproperty list uchar int vertex_indices\n\
                 element vertex 1\nproperty float x\nproperty float y\nproperty float z\n\
                 end_header\n0 0 0\n";
-    assert!(matches!(
-        read(text.as_bytes(), 10).unwrap_err(),
-        Error::Unsupported(_)
-    ));
+    assert_eq!(parse(text.as_bytes()).points, [0.0; 3]);
     // Faces with something in them still need the vertices first.
     let text = text.replace("element face 0", "element face 1");
     let e = read(format!("{text}3 0 0 0\n").as_bytes(), 10).unwrap_err();
@@ -439,23 +482,70 @@ fn vertices_with_no_z_are_flat() {
 }
 
 #[test]
-fn a_point_cloud_is_reported_as_unsupported() {
-    let bytes = file(Enc::Little, &[vertex_element(&CUBE, true)]);
-    let e = read(&bytes, 100).unwrap_err();
-    assert!(matches!(e, Error::Unsupported(_)));
-    assert!(e.to_string().contains("point cloud"), "{e}");
+fn a_point_cloud_is_read_as_points() {
+    let flat: Vec<f32> = CUBE.iter().flatten().map(|&v| v as f32).collect();
+    for enc in [Enc::Ascii, Enc::Little, Enc::Big] {
+        let s = parse(&file(enc, &[vertex_element(&CUBE, true)]));
+        assert_eq!(s.points, flat);
+        let colors: Vec<u8> = (0..8).flat_map(color_of).collect();
+        assert_eq!(s.point_colors, Some(colors));
+        assert_eq!(s.bounds, Some([[0.; 3], [1.; 3]]));
+        assert!(s.batches.is_empty());
+        assert_eq!(s.triangles(), 0);
+        assert_eq!(s.warnings, Default::default());
+    }
+    // No colours in the file, none in the scene.
+    let s = parse(&file(Enc::Little, &[vertex_element(&CUBE, false)]));
+    assert_eq!(s.points.len(), 24);
+    assert_eq!(s.point_colors, None);
     // A face element that holds no faces is the same.
-    let bytes = file(
+    let s = parse(&file(
         Enc::Ascii,
         &[
             vertex_element(&CUBE, false),
             face_element(&[], "uchar", "int"),
         ],
-    );
-    assert!(matches!(
-        read(&bytes, 100).unwrap_err(),
-        Error::Unsupported(_)
     ));
+    assert_eq!(s.points, flat);
+}
+
+#[test]
+fn a_point_cloud_drops_unusable_points_and_stops_at_the_budget() {
+    let mut points = CUBE.to_vec();
+    points[2] = [f64::NAN, 0.0, 0.0];
+    let bytes = file(Enc::Little, &[vertex_element(&points, true)]);
+    let s = read(&bytes, 100).unwrap();
+    assert_eq!(s.points.len(), 21);
+    assert_eq!(s.warnings.invalid, 1);
+    // The colours stay with their points.
+    let kept: Vec<u8> = [0, 1, 3, 4, 5, 6, 7]
+        .into_iter()
+        .flat_map(color_of)
+        .collect();
+    assert_eq!(s.point_colors, Some(kept));
+    // The points have a limit of their own, and the triangles' is not theirs.
+    let points = |max_triangles, max_points| {
+        read_with(
+            &bytes,
+            &Limits {
+                max_triangles,
+                max_points,
+            },
+        )
+        .unwrap()
+    };
+    let s = points(0, 3);
+    assert_eq!((s.points.len(), s.warnings.truncated), (9, 1));
+    assert_eq!(s.point_colors.map(|c| c.len()), Some(9));
+    let s = points(3, 100);
+    assert_eq!((s.points.len(), s.warnings.truncated), (21, 0));
+    let s = points(100, 0);
+    assert_eq!((s.points.len(), s.warnings.truncated), (0, 1));
+    assert_eq!(s.bounds, None);
+    // Nothing usable is not a scene.
+    let nothing = [[f64::NAN; 3], [f64::INFINITY; 3]];
+    let e = read(&file(Enc::Little, &[vertex_element(&nothing, false)]), 100).unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e}");
 }
 
 #[test]

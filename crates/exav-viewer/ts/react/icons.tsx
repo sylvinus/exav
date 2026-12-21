@@ -17,6 +17,16 @@ export const ChevronRight = () => (
     <path d="m9 18 6-6-6-6" />
   </Svg>
 );
+export const ChevronUp = () => (
+  <Svg size={20}>
+    <path d="m18 15-6-6-6 6" />
+  </Svg>
+);
+export const ChevronDown = () => (
+  <Svg size={20}>
+    <path d="m6 9 6 6 6-6" />
+  </Svg>
+);
 export const Close = () => (
   <Svg size={20}>
     <path d="M18 6 6 18M6 6l12 12" />

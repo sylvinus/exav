@@ -16,6 +16,7 @@
 //! ```
 
 use super::extract_each;
+use exav_unpack::tree::ReasonKind;
 use exav_unpack::{Budget, Entry, Format, Limits};
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -165,13 +166,17 @@ fn a_full_sixteen_bit_table_decodes() {
 
 #[test]
 fn an_oversized_stream_is_reported_not_truncated_silently() {
-    // Holding a member larger than the buffer limit must fail as a limit rather
-    // than hand back a silently shortened member.
+    // A member larger than the buffer limit comes back as an entry that says it
+    // went over the size limit, with no data, rather than a shortened member.
     let z = fixture("bigreset.b16.Z");
     let mut limits = Limits::default();
     limits.max_buffer_bytes = 4096;
     let mut b = Budget::new(limits);
-    let err = exav_unpack::extract(Format::Lzw, &z.as_slice(), &mut b)
-        .expect_err("an over-budget .Z must be reported");
-    assert!(!err.is_corrupt(), "a limit, not corruption: {err:?}");
+    let entries = exav_unpack::extract(Format::Lzw, &z.as_slice(), &mut b)
+        .expect("an over-limit member is an entry, not an error");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let e = &entries[0];
+    assert!(e.unsupported.is_some(), "not reported: {e:?}");
+    assert_eq!(e.reason_kind, Some(ReasonKind::OVER_SIZE));
+    assert!(e.data.is_empty(), "{} bytes kept", e.data.len());
 }

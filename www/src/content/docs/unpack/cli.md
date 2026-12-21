@@ -67,6 +67,10 @@ exav-unpack only:
   --max-extracted-bytes SIZE|off
                      stop past SIZE decoded bytes in all (default 64G);
                      --max-size is the older name
+  --max-hole-bytes SIZE|off
+                     stop past SIZE bytes of holes in all, the unwritten
+                     stretches of the sparse files of a disk image, which do
+                     not count in --max-extracted-bytes (default 64G)
   --max-object-bytes SIZE|off
                      largest member or container held in memory whole (1G);
                      --max-memory is the older name. With -r, a member that is
@@ -88,10 +92,12 @@ exav-unpack only:
                      container inside a member over --max-object-bytes is
                      written to so that it can be opened (default: the system
                      temporary directory); off writes nothing, and such a
-                     container is reported unreadable
+                     container is read by decoding its member again from the
+                     start each time a read goes back
   --max-total-spill-bytes SIZE|off
                      most the spill files open at once may hold (default 2G);
-                     a container that would pass it is reported unreadable
+                     a container that would pass it is read by decoding its
+                     member again, as under --spill-dir off
   --object-cache-bytes SIZE
                      memory of the cache over the archive on disk, shared by
                      the parts of a split archive; an archive that fits in it
@@ -167,8 +173,10 @@ for a password, 2 for any other (damage, a limit).
   as it is decoded; one that is an archive is written to an anonymous
   temporary file (`--spill-dir`) and opened from there, and the file is deleted
   when the archive has been handled. With `--spill-dir off`, or past
-  `--max-total-spill-bytes`, it cannot be opened with nowhere to put it, and is
-  reported, exit 2. A member that is decoded as it is read is held whole,
+  `--max-total-spill-bytes`, nothing is written: it is opened over the member
+  decoded again from its start each time a read goes back, which counts toward
+  the total `--max-extracted-bytes` allows (the run ends with an error, exit 2,
+  past it). A member that is decoded as it is read is held whole,
   whatever `--max-object-bytes` is, when it ends or fails within 4 MiB + 1 KiB:
   the start that is read to tell what it is. An executable larger than the
   limit is not checked for being packed, which is said (exit 1).
@@ -185,8 +193,15 @@ for a password, 2 for any other (damage, a limit).
   than the library's, since what is decoded goes to disk rather than staying in
   memory. They are named as the scanner's are, and take `off` or `0` for no
   limit as its flags do (the depth has none); `--max-size` and `--max-memory` are the
-  older names of the first two and still work. See
+  older names of the first two and still work. The command has no
+  `--max-matcher-bytes`: the bytes decoded again when a read goes back are held
+  to `--max-extracted-bytes` too, and a run that reaches the limit names that
+  flag. See
   [the safety model](/unpack/#the-safety-model).
+- `--max-hole-bytes`: the holes of the sparse files of a disk image, the
+  stretches the volume never wrote, written out as zeros, 64 GiB of them in
+  all by default. They count here rather than in `--max-extracted-bytes`, so a
+  large sparse file does not end the extraction of the rest of the volume.
 - `--max-compression-ratio`: a member that decodes to more than this many times
   its size in the archive (1000 by default) is left out once it is past
   `--max-object-bytes`, and the other members are still read. The limit is
@@ -196,12 +211,13 @@ for a password, 2 for any other (damage, a limit).
 - `--spill-dir`, `--max-total-spill-bytes`: with `-r`, where a container inside a
   member over `--max-object-bytes` is written so that it can be opened (the
   system temporary directory), and the most the spill files open at once may
-  hold (2 GiB). `off` for the directory writes nothing; for the size, no
-  ceiling.
+  hold (2 GiB). `off` for the directory writes nothing, and the container is
+  opened over its member decoded again where a read needs it, as it is when the
+  size is past; for the size, no ceiling.
 - Each of these limits is also read from the environment, named as the
   scanner names it: `EXAV_MAX_EXTRACTED_BYTES`, `EXAV_MAX_OBJECT_BYTES`,
   `EXAV_MAX_MEMBERS`, `EXAV_MAX_COMPRESSION_RATIO`, `EXAV_MAX_UNPACK_DEPTH`,
-  `EXAV_OBJECT_CACHE_BYTES`,
+  `EXAV_MAX_HOLE_BYTES`, `EXAV_OBJECT_CACHE_BYTES`,
   `EXAV_OBJECT_CACHE_BLOCK_BYTES`, `EXAV_SPILL_DIR`, `EXAV_MAX_TOTAL_SPILL_BYTES`. The
   option wins over the variable.
 - `--object-cache-bytes`, `--object-cache-block-bytes`: the memory of the cache
@@ -224,7 +240,10 @@ On purpose:
   the target being followed through the links already made, and nothing is
   written through a link already there. A member name's `..` and
   root (`/`, a drive letter) are dropped, so every file lands under the
-  extraction directory. Links are made last, once every member is out.
+  extraction directory. Links are made last, once every member is out. A tar
+  hard link is made a hard link to the file its target member was written
+  to, as GNU tar makes it; one whose target is no file in the extraction
+  directory is an error.
 - Every member is `extracting:`, whatever its compression.
 - A split archive is read from any of its parts.
 - A name that could end a line, move the cursor or reorder text (a control
@@ -247,4 +266,5 @@ held in memory whole, except for the formats
 executable (UPX, or a PE the emulator unpacks): one larger than that is not
 checked for being packed, and the run says so (exit 9). With `-r`, a member
 that is an archive is held in memory to be opened, up to the same limit, and
-past it is written to a spill file.
+past it is written to a spill file, or decoded again where a read needs it when
+there is none.

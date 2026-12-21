@@ -7,8 +7,8 @@ mod mesh_common;
 use std::fmt::Write;
 use std::time::Duration;
 
-use exav_render::mesh::Scene;
-use exav_render::obj::{Error, read};
+use exav_render::mesh::{AlphaMode, Scene, TextureLimits, Warnings};
+use exav_render::obj::{Error, images, libraries, read, read_with};
 use mesh_common::*;
 
 fn parse(text: &str) -> Scene {
@@ -38,7 +38,14 @@ fn a_cube_of_quads_is_twelve_triangles_enclosing_one() {
     assert_near(area(&s), 6.0, "area");
     assert_eq!(extent(&s), [[0.; 3], [1.; 3]]);
     assert_eq!(s.bounds, Some([[0.; 3], [1.; 3]]));
-    assert_eq!(s.warnings, Default::default());
+    // The library is not given, and the file uses a material from it.
+    assert_eq!(
+        s.warnings,
+        Warnings {
+            libraries_missing: 1,
+            ..Default::default()
+        }
+    );
     assert_sound(&s);
     // No vertex colours, and so none in the batch.
     assert!(s.batches[0].colors.is_none());
@@ -51,6 +58,44 @@ fn a_cube_of_quads_is_twelve_triangles_enclosing_one() {
             + (f64::from(p[k + 2]) - 0.5) * f64::from(n[k + 2]);
         assert!(out > 0.0);
     }
+}
+
+#[test]
+fn a_cube_is_measured() {
+    let m = parse(&cube("")).stats().expect("figures");
+    assert_eq!((m.triangles, m.vertices, m.shells), (12, 8, 1));
+    assert!(m.closed() && !m.partial);
+    assert_near(m.volume.unwrap(), 1.0, "volume");
+    assert_near(m.area, 6.0, "area");
+}
+
+fn triangles_of(points: &[P], faces: &[[usize; 3]]) -> String {
+    let mut s = String::new();
+    vertices(&mut s, points);
+    for f in faces {
+        writeln!(s, "f {} {} {}", f[0] + 1, f[1] + 1, f[2] + 1).unwrap();
+    }
+    s
+}
+
+#[test]
+fn a_face_of_no_area_is_not_drawn_but_closes_the_crack_it_lies_on() {
+    let read_with = |sliver| parse(&triangles_of(&CRACKED, &cracked_faces(sliver)));
+    assert_the_sliver_closes_the_crack(&read_with(false), &read_with(true));
+}
+
+#[test]
+fn faces_of_no_area_count_against_the_budget() {
+    // One triangle and five of no area (a corner twice).
+    let mut faces = vec![[0, 1, 2]];
+    faces.extend([[0, 0, 1]; 5]);
+    let text = triangles_of(&CRACKED, &faces);
+    let s = read(text.as_bytes(), 3).unwrap();
+    assert_eq!(s.triangles() + s.undrawn.len(), 3);
+    assert_eq!(s.warnings.truncated, 1);
+    let s = read(text.as_bytes(), 6).unwrap();
+    assert_eq!((s.triangles(), s.undrawn.len()), (1, 5));
+    assert_eq!(s.warnings.truncated, 0);
 }
 
 #[test]
@@ -474,4 +519,168 @@ fn a_long_name_is_cut() {
         "n".repeat(100_000)
     ));
     assert_eq!(s.elements[0].name.len(), 128);
+}
+
+/// The header of a PNG of this size: all the reader looks at.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    v.extend(w.to_be_bytes());
+    v.extend(h.to_be_bytes());
+    v.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    v
+}
+
+/// A unit square, and a texture coordinate for each corner that is its place.
+const SQUARE: &str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n";
+
+/// A coloured, a textured and a see-through material of one library.
+const LIBRARY: &str = "newmtl red\nKd 1 0 0\nnewmtl wall\nKd 0.5 0.5 0.5\nmap_Kd wall.png\n\
+                       newmtl glass\nKd 0 0 1\nd 0.5\n";
+
+fn dressed() -> String {
+    format!(
+        "mtllib m.mtl\n{SQUARE}usemtl red\nf 1/1 2/2 3/3 4/4\nusemtl wall\nf 1/1 2/2 3/3 4/4\n\
+         usemtl glass\nf 1 2 3 4\n"
+    )
+}
+
+#[test]
+fn a_material_library_gives_the_faces_its_colour_opacity_and_image() {
+    let file = png(8, 4);
+    let files: [(&str, &[u8]); 2] = [("m.mtl", LIBRARY.as_bytes()), ("wall.png", &file)];
+    let s = read_with(
+        dressed().as_bytes(),
+        usize::MAX,
+        &files,
+        &TextureLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(s.warnings, Default::default());
+    assert_eq!(s.batches.len(), 3);
+    let (red, wall, glass) = (&s.batches[0], &s.batches[1], &s.batches[2]);
+    // A colour is the vertices' colours, on the plain material.
+    assert_eq!(red.material, None);
+    assert!(
+        red.colors
+            .as_ref()
+            .unwrap()
+            .chunks(3)
+            .all(|c| c == [255, 0, 0])
+    );
+    // An image is the colour of the surface, in place of `Kd`.
+    let map = s.materials[wall.material.unwrap() as usize].base.unwrap();
+    assert_eq!(map.image, 0);
+    assert!(wall.colors.is_none());
+    assert_eq!(s.images.len(), 1);
+    assert_eq!(s.images[0].data, file);
+    // The coordinates are the ones of the file, turned to start at the top.
+    assert_eq!(wall.uvs[0].len(), wall.positions.len() / 3 * 2);
+    for (p, uv) in wall.positions.chunks(3).zip(wall.uvs[0].chunks(2)) {
+        assert_eq!(uv, [p[0], 1.0 - p[1]]);
+    }
+    assert!(wall.uvs[1].is_empty());
+    // Opacity.
+    let m = &s.materials[glass.material.unwrap() as usize];
+    assert_eq!((m.alpha, m.opacity), (AlphaMode::Blend, 0.5));
+    assert!(m.double_sided && !m.textured());
+    assert!(
+        glass
+            .colors
+            .as_ref()
+            .unwrap()
+            .chunks(3)
+            .all(|c| c == [0, 0, 255])
+    );
+    assert!(glass.uvs[0].is_empty());
+}
+
+#[test]
+fn a_missing_library_or_image_leaves_the_faces_in_one_colour_and_is_counted() {
+    let obj = dressed();
+    let limits = TextureLimits::default();
+    // No library: nothing is known of the materials.
+    let s = read_with(obj.as_bytes(), usize::MAX, &[], &limits).unwrap();
+    assert_eq!(s.warnings.libraries_missing, 1);
+    assert!(s.materials.is_empty() && s.images.is_empty());
+    assert_eq!(s.batches.len(), 1);
+    assert!(s.batches[0].colors.is_none());
+    assert_eq!(s.triangles(), 6);
+    // The library, not the image: its `Kd` is the colour, and the image counted.
+    let files: [(&str, &[u8]); 1] = [("m.mtl", LIBRARY.as_bytes())];
+    let s = read_with(obj.as_bytes(), usize::MAX, &files, &limits).unwrap();
+    assert_eq!(s.warnings.libraries_missing, 0);
+    assert_eq!(s.warnings.textures_unreadable, 1);
+    // It joins the coloured faces of the plain material: red, then grey.
+    let plain = &s.batches[0];
+    assert_eq!(plain.material, None);
+    let colors = plain.colors.as_ref().unwrap();
+    assert_eq!(colors.len(), 3 * 12);
+    assert!(colors[..18].chunks(3).all(|c| c == [255, 0, 0]));
+    assert!(colors[18..].chunks(3).all(|c| c == [128; 3]));
+    // A library that no material is used from is not missed.
+    let s = read_with(
+        b"mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        usize::MAX,
+        &[],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(s.warnings.libraries_missing, 0);
+}
+
+#[test]
+fn the_files_an_obj_needs_are_listed_and_found_by_the_names_it_writes() {
+    let obj = "mtllib a.mtl\nmtllib a.mtl b c.mtl\n# mtllib not.mtl\n";
+    assert_eq!(
+        libraries(obj.as_bytes()),
+        ["a.mtl", "a.mtl b c.mtl", "b", "c.mtl"]
+    );
+    let first = "newmtl x\nmap_Kd one.png\nnewmtl y\nmap_Kd -clamp on two.png\n";
+    let second = "newmtl z\nmap_Kd one.png\nnewmtl w\nKd 1 1 1\n";
+    assert_eq!(
+        images(&[("a", first.as_bytes()), ("b", second.as_bytes())]),
+        ["one.png", "two.png"]
+    );
+    // A name with spaces is one file; else each word is a library, and one
+    // that is not given is counted.
+    let face = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl x\nf 1 2 3\n";
+    let limits = TextureLimits::default();
+    let lib = "newmtl x\nKd 0 1 0\n";
+    let read = |head: &str, files: &[(&str, &[u8])]| {
+        read_with(
+            format!("{head}\n{face}").as_bytes(),
+            usize::MAX,
+            files,
+            &limits,
+        )
+        .unwrap()
+    };
+    let s = read("mtllib my lib.mtl", &[("my lib.mtl", lib.as_bytes())]);
+    assert_eq!(s.warnings.libraries_missing, 0);
+    assert!(s.batches[0].colors.is_some());
+    let s = read("mtllib a.mtl b.mtl", &[("b.mtl", lib.as_bytes())]);
+    assert_eq!(s.warnings.libraries_missing, 1);
+    assert!(s.batches[0].colors.is_some());
+}
+
+#[test]
+fn the_texture_limits_hold_the_images_of_an_obj() {
+    let file = png(100, 40);
+    let files: [(&str, &[u8]); 2] = [("m.mtl", LIBRARY.as_bytes()), ("wall.png", &file)];
+    let limits = TextureLimits {
+        max_size: 50,
+        ..TextureLimits::default()
+    };
+    let s = read_with(dressed().as_bytes(), usize::MAX, &files, &limits).unwrap();
+    assert_eq!(s.images[0].target, (50, 20));
+    assert_eq!(s.warnings.textures_scaled, 1);
+    // An image past the bytes a model may decode is left out, and its map goes.
+    let limits = TextureLimits {
+        max_bytes: 100,
+        ..TextureLimits::default()
+    };
+    let s = read_with(dressed().as_bytes(), usize::MAX, &files, &limits).unwrap();
+    assert!(s.images.is_empty());
+    assert_eq!(s.warnings.textures_over_bytes, 1);
+    assert!(s.materials.iter().all(|m| m.base.is_none()));
 }

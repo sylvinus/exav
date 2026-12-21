@@ -110,8 +110,12 @@ pub fn read_with_limits(
             .map_err(|h| format!("cvd gunzip: {}", h.reason))?
             .into_iter()
             .next()
-            .map(|e| e.data)
-            .ok_or_else(|| "cvd: empty gzip payload".to_string())?
+            .ok_or_else(|| "cvd: empty gzip payload".to_string())
+            .and_then(|e| match (e.unsupported, e.reason_kind) {
+                // Left out for its size: the database is not whole.
+                (Some(why), Some(_)) => Err(format!("cvd gunzip: {why}")),
+                _ => Ok(e.data),
+            })?
     } else {
         if payload.len() as u64 > limits.max_tar_bytes {
             return Err(format!(
@@ -127,11 +131,14 @@ pub fn read_with_limits(
         .map_err(|h| format!("cvd tar: {}", h.reason))?
         .into_iter()
         .filter(|e| !e.name.is_empty())
-        .map(|e| DbFile {
-            name: e.name,
-            data: e.data,
+        .map(|e| match (e.unsupported, e.reason_kind) {
+            (Some(why), Some(_)) => Err(format!("cvd tar: {}: {why}", e.name)),
+            _ => Ok(DbFile {
+                name: e.name,
+                data: e.data,
+            }),
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((header, files))
 }
 

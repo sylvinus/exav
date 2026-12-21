@@ -385,12 +385,15 @@ pub struct Drawing {
     /// The thumbnail the writer saved with the drawing, when it saved one
     /// a browser can show.
     pub preview: Option<Preview>,
-    /// The hyperlinks on the drawing's objects, each distinct one once (DWG
-    /// only: the DXF reader does not read them).
+    /// The hyperlinks on the drawing's objects, each distinct one once.
     pub hyperlinks: Vec<Hyperlink>,
     pub warnings: Vec<Warning>,
     /// Warnings past [`Limits::max_warnings`](super::Limits), counted only.
     pub warnings_dropped: usize,
+    /// The message of the first [`WarningKind::LimitReached`] warning, kept
+    /// whether or not `warnings` had room for it: a drawing left out data at
+    /// a limit when this is `Some`.
+    pub limit_reached: Option<String>,
 }
 
 pub use exav_unpack::dwg::Hyperlink;

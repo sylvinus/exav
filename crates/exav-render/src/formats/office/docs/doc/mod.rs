@@ -73,6 +73,27 @@ pub(crate) struct SectionSpan {
     pub grpprl: Vec<u8>,
 }
 
+/// The sections but the last by the position their text ends at, the first of
+/// each: which section a paragraph ends.
+#[derive(Default)]
+pub(crate) struct SectionEnds(HashMap<Key<u32>, usize>);
+
+impl SectionEnds {
+    pub(crate) fn of(sections: &[SectionSpan]) -> SectionEnds {
+        let mut at = HashMap::new();
+        let all_but_last = sections.len().saturating_sub(1);
+        for (i, s) in sections.iter().enumerate().take(all_but_last) {
+            at.entry(Key::new(s.cp1)).or_insert(i);
+        }
+        SectionEnds(at)
+    }
+
+    /// The section (but the last) that ends before `cp_after`.
+    pub(crate) fn ending_at(&self, cp_after: u32) -> Option<usize> {
+        self.0.get(&Key::new(cp_after)).copied()
+    }
+}
+
 pub(crate) struct Reader<'a> {
     pub b: &'a mut Budget,
     pub doc: Document,
@@ -91,6 +112,8 @@ pub(crate) struct Reader<'a> {
     pub rpr_cache: HashMap<u16, RunProps>,
     pub ppr_cache: HashMap<u16, ParaProps>,
     pub sections: Vec<SectionSpan>,
+    /// `sections` by where they end, made when the conversion starts.
+    pub section_ends: SectionEnds,
     pub ftn_ref: Vec<u32>,
     pub ftn_txt: Vec<u32>,
     pub edn_ref: Vec<u32>,
@@ -106,6 +129,8 @@ pub(crate) struct Reader<'a> {
     pub spa_hdr: Vec<Spa>,
     pub txbx_main: Plc,
     pub txbx_hdr: Plc,
+    /// What the anchors of the shapes above are looked up in.
+    pub floats: draw::Floats,
     pub hdd: Plc,
     pub bookmark_names: Vec<String>,
     pub depth: u32,
@@ -129,7 +154,7 @@ pub(crate) fn read(input: &[u8], budget: &mut Budget) -> Result<Document> {
     if matches!(u16_at(&wd, 0), 0xA5DB | 0xA5DC) {
         return word6::read(wd, budget);
     }
-    let fib = Fib::read(&wd)?;
+    let fib = fib::read(&wd)?;
     // XOR obfuscation (fObfuscated) is only set together with fEncrypted.
     if fib.encrypted {
         return Err(Error::Encrypted);
@@ -200,6 +225,7 @@ impl<'a> Reader<'a> {
             rpr_cache: HashMap::new(),
             ppr_cache: HashMap::new(),
             sections: vec![],
+            section_ends: SectionEnds::default(),
             ftn_ref: vec![],
             ftn_txt: vec![],
             edn_ref: vec![],
@@ -213,6 +239,7 @@ impl<'a> Reader<'a> {
             spa_hdr: vec![],
             txbx_main: empty(),
             txbx_hdr: empty(),
+            floats: draw::Floats::default(),
             hdd: empty(),
             bookmark_names: vec![],
             depth: 0,
@@ -537,6 +564,13 @@ impl Reader<'_> {
         self.txbx_main = read_plc(&self.tbl, o, l, 22);
         let (o, l) = self.fib.at(idx::PLCF_HDR_TXBX_TXT);
         self.txbx_hdr = read_plc(&self.tbl, o, l, 22);
+        self.floats = draw::Floats::new(
+            &self.spa_main,
+            &self.spa_hdr,
+            self.base_hdd(),
+            &self.txbx_main,
+            &self.txbx_hdr,
+        );
     }
 
     /// Base of each document part in CP space.
@@ -573,5 +607,41 @@ mod tests {
         assert_eq!(p.data, vec![vec![1, 2], vec![3, 4]]);
         let p = read_plc(&d[..12], 0, 12, 0);
         assert_eq!(p.cps, vec![0, 5, 9]);
+    }
+
+    /// The section a paragraph ends is found by a hash map: one comparison
+    /// for each paragraph that ends one, and now and then one for a paragraph
+    /// that meets another position's tag; never one for each section before
+    /// it.
+    #[test]
+    fn many_sections_are_found_by_where_they_end_without_a_scan() {
+        use crate::formats::office::common::key::COMPARED;
+        const SECTIONS: u32 = 20_000;
+        let sections: Vec<SectionSpan> = (0..SECTIONS)
+            .map(|i| SectionSpan {
+                cp1: 10 * (i + 1),
+                grpprl: vec![],
+            })
+            .collect();
+        COMPARED.with(|c| c.set(0));
+        let ends = SectionEnds::of(&sections);
+        for i in 0..SECTIONS {
+            let end = 10 * (i + 1);
+            // The last section is not one a paragraph ends.
+            assert_eq!(
+                ends.ending_at(end),
+                (i + 1 < SECTIONS).then_some(i as usize)
+            );
+            assert_eq!(ends.ending_at(end + 5), None);
+        }
+        let compared = COMPARED.with(|c| c.get());
+        assert!(
+            compared >= u64::from(SECTIONS) - 1,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 4 * u64::from(SECTIONS),
+            "{compared} comparisons for {SECTIONS} sections"
+        );
     }
 }

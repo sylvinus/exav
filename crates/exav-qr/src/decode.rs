@@ -61,7 +61,11 @@ pub struct RawData {
 impl RawData {
     /// Push a new bit into the bit stream
     pub fn push(&mut self, bit: bool) {
-        assert!((self.len / 8) < MAX_PAYLOAD_SIZE);
+        // Past the end the bit is dropped: a grid of the largest version holds
+        // fewer bits than this does.
+        if (self.len / 8) >= MAX_PAYLOAD_SIZE {
+            return;
+        }
         let bitpos = (self.len & 7) as u8;
         let bytepos = self.len >> 3;
 
@@ -81,14 +85,16 @@ pub struct CorrectedDataStream {
 
 impl CorrectedDataStream {
     pub fn bits_remaining(&self) -> usize {
-        assert!(self.bit_len >= self.ptr);
-        self.bit_len - self.ptr
+        self.bit_len.saturating_sub(self.ptr)
     }
 
     pub fn take_bits(&mut self, nbits: usize) -> usize {
         let mut ret = 0;
-        let max_len = ::std::cmp::min(self.bits_remaining(), nbits);
-        assert!(max_len <= mem::size_of::<usize>() * 8);
+        // No more than a `usize` holds.
+        let max_len = ::std::cmp::min(
+            ::std::cmp::min(self.bits_remaining(), nbits),
+            mem::size_of::<usize>() * 8,
+        );
         for _ in 0..max_len {
             let b = self.data[self.ptr >> 3];
             let bitpos = self.ptr & 7;
@@ -372,7 +378,9 @@ fn codestream_ecc(meta: &MetaData, ds: RawData) -> DeQRResult<CorrectedDataStrea
 }
 
 fn correct_block(block: &mut [u8], ecc: &RSParameters) -> DeQRResult<()> {
-    assert!(ecc.bs > ecc.dw);
+    if ecc.bs <= ecc.dw {
+        return Err(DeQRError::DataEcc);
+    }
 
     let npar = ecc.bs - ecc.dw;
     let mut sigma_deriv = [GF256::ZERO; 64];
@@ -587,7 +595,8 @@ fn mask_bit(mask: u16, y: usize, x: usize) -> bool {
         5 => 0 == ((y * x) % 2 + (y * x) % 3),
         6 => ((y * x) % 2 + (y * x) % 3).is_multiple_of(2),
         7 => ((y * x) % 3 + (y + x) % 2).is_multiple_of(2),
-        _ => panic!("Unknown mask value"),
+        // The format information holds three bits: no other mask is read.
+        _ => false,
     }
 }
 
@@ -1101,5 +1110,36 @@ mod tests {
         let mut out = Vec::new();
         decode_payload(&meta, stream_of(&bits), &mut out).expect("a complete count indicator");
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn what_the_tables_never_hold_is_no_panic() {
+        // A mask the format information cannot name.
+        assert!(!mask_bit(8, 1, 1));
+        // A block whose parity is not longer than its data.
+        let ecc = RSParameters {
+            bs: 2,
+            dw: 3,
+            ns: 1,
+        };
+        assert_eq!(
+            correct_block(&mut [0; 4], &ecc).err(),
+            Some(DeQRError::DataEcc)
+        );
+        // Bits past the end of what a grid holds, and more than a word asked for.
+        let mut raw = RawData {
+            data: [0; MAX_PAYLOAD_SIZE],
+            len: MAX_PAYLOAD_SIZE * 8,
+        };
+        raw.push(true);
+        assert_eq!(raw.len, MAX_PAYLOAD_SIZE * 8);
+        let mut stream = CorrectedDataStream {
+            data: [0xff; MAX_PAYLOAD_SIZE],
+            ptr: 0,
+            bit_len: 200,
+        };
+        assert_eq!(stream.take_bits(100), usize::MAX);
+        stream.ptr = 300;
+        assert_eq!(stream.bits_remaining(), 0);
     }
 }

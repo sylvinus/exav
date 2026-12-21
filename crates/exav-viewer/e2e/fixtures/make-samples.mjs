@@ -135,9 +135,9 @@ function pixels() {
     }
   return px;
 }
-function png(px) {
-  const raw = Buffer.alloc((W * 3 + 1) * H);
-  for (let y = 0; y < H; y++) px.copy(raw, y * (W * 3 + 1) + 1, y * W * 3, (y + 1) * W * 3);
+function png(px, w = W, h = H) {
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) px.copy(raw, y * (w * 3 + 1) + 1, y * w * 3, (y + 1) * w * 3);
   const chunk = (type, data) => {
     const len = Buffer.alloc(4);
     len.writeUInt32BE(data.length);
@@ -147,11 +147,13 @@ function png(px) {
     return Buffer.concat([len, td, crc]);
   };
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(W, 0);
-  ihdr.writeUInt32BE(H, 4);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
   ihdr.set([8, 2, 0, 0, 0], 8);
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
 }
+/** A PNG of one colour: the texture of the textured models. */
+const solid = (rgb, w = 4, h = 4) => png(Buffer.from(Array.from({ length: w * h }, () => rgb).flat()), w, h);
 /** TIFF, Deflate-compressed RGB in one strip: what most browsers do not draw. */
 function tiff(px) {
   const strip = zlib.deflateSync(px);
@@ -387,12 +389,30 @@ function indexed(parts) {
 function obj() {
   const parts = houseParts();
   const { vertices, faces } = indexed(parts);
-  const lines = ["# exav sample: a small house, Y up", "mtllib house.mtl", "o house"];
+  // It names no material library: it is opened alone, and a library it named
+  // that is not given with it would be said missing.
+  const lines = ["# exav sample: a small house, Y up", "o house"];
   for (const { v } of vertices) lines.push(`v ${v.join(" ")}`);
   parts.forEach((part, p) => {
     lines.push(`g ${part.name}`, `usemtl ${part.name}`);
     for (const f of faces.filter((f) => f.part === p)) lines.push(`f ${f.ids.map((i) => i + 1).join(" ")}`);
   });
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * textured.obj, textured.mtl and texture.png: a box of 2 x 1 x 2 whose faces
+ * name the one material of the library, which is blue (`Kd`) and has a red
+ * image (`map_Kd`). With the image given beside it the box is red, without it
+ * blue, and without the library grey, as a box with no material.
+ */
+function texturedObj() {
+  const corners = [[0, 0, 0], [2, 0, 0], [2, 1, 0], [0, 1, 0], [0, 0, 2], [2, 0, 2], [2, 1, 2], [0, 1, 2]];
+  const quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+  const lines = ["# exav sample: a textured box, Y up", "mtllib textured.mtl", "o box"];
+  for (const c of corners) lines.push(`v ${c.join(" ")}`);
+  lines.push("vt 0 0", "vt 1 0", "vt 1 1", "vt 0 1", "usemtl skin");
+  for (const q of quads) lines.push(`f ${q.map((i, k) => `${i + 1}/${k + 1}`).join(" ")}`);
   return lines.join("\n") + "\n";
 }
 
@@ -411,6 +431,23 @@ function ply() {
     for (const i of f.ids) at = body.writeInt32LE(i, at);
   }
   return Buffer.concat([Buffer.from(header), body]);
+}
+
+/**
+ * A PLY with no faces: 40 by 40 points on a wavy square, Y up, red, green and
+ * blue in thirds along X. A point cloud is drawn as points.
+ */
+function cloud() {
+  const n = 40;
+  const rows = [];
+  for (let i = 0; i < n; i++)
+    for (let j = 0; j < n; j++) {
+      const y = 4 + 3 * Math.sin(i / 6) * Math.cos(j / 6);
+      const colour = i < n / 3 ? [255, 0, 0] : i < (2 * n) / 3 ? [0, 255, 0] : [0, 0, 255];
+      rows.push(`${i} ${y.toFixed(3)} ${j} ${colour.join(" ")}`);
+    }
+  const header = `ply\nformat ascii 1.0\ncomment exav sample: a cloud of points, Y up\nelement vertex ${rows.length}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n`;
+  return header + rows.join("\n") + "\n";
 }
 
 /** The glTF document and its binary buffer; the annex is a node of its own, moved. */
@@ -512,8 +549,9 @@ function wav() {
 
 // ── IFC4: a storey with four walls and a slab ───────────────────────────────
 // `stray`: four posts at the corners too, and a beam left 1.2 km away, as
-// exports sometimes leave one.
-function ifc({ stray = false } = {}) {
+// exports sometimes leave one. `props`: the ground slab has a type, a
+// material, property sets and a quantity set, some of the texts hostile.
+function ifc({ stray = false, props = false } = {}) {
   let id = 0;
   const lines = [];
   const e = (s) => {
@@ -563,8 +601,196 @@ function ifc({ stray = false } = {}) {
     }
     elements.push(e(`IFCBEAM(${guid()},${owner},'Stray beam',$,$,${place(storeyPl, "1200.", "150.", "0.")},${solid(2, 0.3, 0.3)},$,.BEAM.)`));
   }
+  if (props) {
+    // The slab, which is under the middle of the view from above.
+    const slab = elements[4];
+    const single = (name, value, unit = "$") => e(`IFCPROPERTYSINGLEVALUE('${name}',$,${value},${unit})`);
+    const hostile = "<img src=x onerror=alert(1)> \\X2\\202E\\X0\\gnp.exe";
+    const common = e(
+      `IFCPROPERTYSET(${guid()},${owner},'Pset_SlabCommon',$,(${[
+        single("FireRating", "IFCLABEL('2HR')"),
+        single("IsExternal", "IFCBOOLEAN(.F.)"),
+        single("Thickness", "IFCPOSITIVELENGTHMEASURE(0.3)"),
+        single("Note", `IFCTEXT('${hostile}')`),
+        single("Report", `IFCTEXT('${"long text ".repeat(600)}')`),
+      ].join(",")}))`,
+    );
+    e(`IFCRELDEFINESBYPROPERTIES(${guid()},${owner},$,$,(${slab}),${common})`);
+    const quantities = e(
+      `IFCELEMENTQUANTITY(${guid()},${owner},'Qto_SlabBaseQuantities',$,$,(${[
+        e("IFCQUANTITYLENGTH('Perimeter',$,$,40.,$)"),
+        e("IFCQUANTITYAREA('GrossArea',$,$,96.,$)"),
+        e("IFCQUANTITYVOLUME('GrossVolume',$,$,28.8,$)"),
+        e("IFCQUANTITYCOUNT('Openings',$,$,0.,$)"),
+      ].join(",")}))`,
+    );
+    e(`IFCRELDEFINESBYPROPERTIES(${guid()},${owner},$,$,(${slab}),${quantities})`);
+    const typeSet = e(`IFCPROPERTYSET(${guid()},${owner},'Pset_SlabTypeCommon',$,(${single("Reference", "IFCIDENTIFIER('S-300')")}))`);
+    const type = e(`IFCSLABTYPE(${guid()},${owner},'Floor slab 300',$,$,(${typeSet}),$,$,$,.FLOOR.)`);
+    e(`IFCRELDEFINESBYTYPE(${guid()},${owner},$,$,(${slab}),${type})`);
+    const layers = ["Screed", "Concrete"].map((name, i) => e(`IFCMATERIALLAYER(${e(`IFCMATERIAL('${name}',$,$)`)},${i ? 250 : 50}.,$,$,$,$,$)`));
+    const layerSet = e(`IFCMATERIALLAYERSET((${layers.join(",")}),'Slab 300',$)`);
+    e(`IFCRELASSOCIATESMATERIAL(${guid()},${owner},$,$,(${slab}),${e(`IFCMATERIALLAYERSETUSAGE(${layerSet},.AXIS3.,.POSITIVE.,0.,$)`)})`);
+  }
   e(`IFCRELCONTAINEDINSPATIALSTRUCTURE(${guid()},${owner},$,$,(${elements.join(",")}),${storey})`);
   return `ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');\nFILE_NAME('house.ifc','2026-01-01T00:00:00',(''),(''),'exav','exav demo','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n${lines.join("\n")}\nENDSEC;\nEND-ISO-10303-21;\n`;
+}
+
+// ── 3MF: two boxes of 1 x 2 x 3 inches, side by side ────────────────────────
+// A box with a red and a blue face pair, as object 1; object 2 holds it twice,
+// the second 2 inches along x, and the build item is object 2: 3 x 2 x 3
+// inches, 12 cubic inches in two pieces, 24 triangles. `unit` is the model's
+// unit attribute.
+function threemf({ unit = "inch" } = {}) {
+  const NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+  const corners = [[0, 0, 0], [1, 0, 0], [1, 2, 0], [0, 2, 0], [0, 0, 3], [1, 0, 3], [1, 2, 3], [0, 2, 3]];
+  const quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+  const triangles = quads
+    .flatMap(([a, b, c, d], face) => [[a, b, c, face], [a, c, d, face]])
+    .map(([a, b, c, face]) => `<triangle v1="${a}" v2="${b}" v3="${c}" pid="5" p1="${face % 2}"/>`);
+  const model = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="${unit}" xml:lang="en-US" xmlns="${NS}">
+  <resources>
+    <basematerials id="5"><base name="Red" displaycolor="#C03030"/><base name="Blue" displaycolor="#3050C0"/></basematerials>
+    <object id="1" name="Box" type="model"><mesh>
+      <vertices>${corners.map(([x, y, z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join("")}</vertices>
+      <triangles>${triangles.join("")}</triangles>
+    </mesh></object>
+    <object id="2" name="Pair"><components>
+      <component objectid="1"/>
+      <component objectid="1" transform="1 0 0 0 1 0 0 0 1 2 0 0"/>
+    </components></object>
+  </resources>
+  <build><item objectid="2"/></build>
+</model>
+`;
+  const rels = `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>`;
+  const types = `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>`;
+  return zip([["[Content_Types].xml", types], ["_rels/.rels", rels], ["3D/3dmodel.model", model]]);
+}
+
+// ── 3MF as a slicer writes it, and with colour groups ───────────────────────
+// slicer.3mf: the production extension, as slicers use it. The root model has
+// one object of two components, each naming object 1 of 3D/Objects/part.model
+// (a box of 10 x 20 x 30 mm, with the UUIDs and metadata slicers add), the
+// second 20 mm along x; the build item moves it. 30 x 20 x 30 mm, 12,000 cubic
+// millimetres in two pieces, 24 triangles. With `other`, a third component
+// names an object of type other, as Bambu Studio writes them: not drawn, and
+// said.
+function threemfSlicer({ other = false } = {}) {
+  const NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+  const P = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
+  const corners = [[0, 0, 0], [10, 0, 0], [10, 20, 0], [0, 20, 0], [0, 0, 30], [10, 0, 30], [10, 20, 30], [0, 20, 30]];
+  const quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+  const triangles = quads.flatMap(([a, b, c, d]) => [[a, b, c], [a, c, d]]).map(([a, b, c]) => `<triangle v1="${a}" v2="${b}" v3="${c}"/>`);
+  const part = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="${NS}" xmlns:p="${P}" xmlns:Slicer="http://example.org/package/2021" requiredextensions="p">
+ <metadata name="Slicer:3mfVersion">1</metadata>
+ <resources>
+  <object id="1" p:UUID="00010000-81cb-4c03-9d28-80fed5dfa1dc" type="model"><mesh>
+   <vertices>${corners.map(([x, y, z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join("")}</vertices>
+   <triangles>${triangles.join("")}</triangles>
+  </mesh></object>${other ? `
+  <object id="3" p:UUID="00010001-81cb-4c03-9d28-80fed5dfa1dc" type="other"><mesh>
+   <vertices>${corners.map(([x, y, z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join("")}</vertices>
+   <triangles>${triangles.join("")}</triangles>
+  </mesh></object>` : ""}
+ </resources>
+ <build/>
+</model>
+`;
+  const root = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="${NS}" xmlns:p="${P}" xmlns:Slicer="http://example.org/package/2021" requiredextensions="p">
+ <metadata name="Application">Slicer-1.0</metadata>
+ <resources>
+  <object id="2" p:UUID="00000001-61cb-4c03-9d28-80fed5dfa1dc" type="model"><components>
+   <component p:path="/3D/Objects/part.model" objectid="1" p:UUID="00010000-b206-40ff-9872-83e8017abed1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+   <component p:path="/3D/Objects/part.model" objectid="1" p:UUID="00010001-b206-40ff-9872-83e8017abed1" transform="1 0 0 0 1 0 0 0 1 20 0 0"/>${other ? `
+   <component p:path="/3D/Objects/part.model" objectid="3" p:UUID="00010002-b206-40ff-9872-83e8017abed1" transform="1 0 0 0 1 0 0 0 1 0 40 0"/>` : ""}
+  </components></object>
+ </resources>
+ <build p:UUID="2c7c17d8-22b5-4d84-8a50-afdf3ec1c3ab">
+  <item objectid="2" p:UUID="00000003-b1ec-4553-aec9-835e5b724bb4" transform="1 0 0 0 1 0 0 0 1 100 100 0" printable="1"/>
+ </build>
+</model>
+`;
+  const rel = (target, id) => `<Relationship Target="${target}" Id="${id}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>`;
+  const rels = (r) => `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${r}</Relationships>`;
+  const types = `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>`;
+  return zip([
+    ["[Content_Types].xml", types],
+    ["_rels/.rels", rels(rel("/3D/3dmodel.model", "rel0"))],
+    ["3D/_rels/3dmodel.model.rels", rels(rel("/3D/Objects/part.model", "rel-1"))],
+    ["3D/3dmodel.model", root],
+    ["3D/Objects/part.model", part],
+    ["Metadata/model_settings.config", "<config/>"],
+  ]);
+}
+
+// colors.3mf: the materials extension's colour group. A box of 2 x 2 x 2 mm
+// with a colour at each of its eight corners, which every triangle names by
+// its corners' own numbers (p1 p2 p3): red, green and blue among them, blended
+// over the faces.
+function threemfColors() {
+  const NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+  const M = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02";
+  const corners = [[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [0, 0, 2], [2, 0, 2], [2, 2, 2], [0, 2, 2]];
+  const colors = ["#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF", "#FF8000", "#8000FF"];
+  const quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+  const triangles = quads
+    .flatMap(([a, b, c, d]) => [[a, b, c], [a, c, d]])
+    .map(([a, b, c]) => `<triangle v1="${a}" v2="${b}" v3="${c}" pid="4" p1="${a}" p2="${b}" p3="${c}"/>`);
+  const model = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="${NS}" xmlns:m="${M}">
+  <resources>
+    <m:colorgroup id="4">${colors.map((c) => `<m:color color="${c}FF"/>`).join("")}</m:colorgroup>
+    <object id="1" name="Colours" type="model"><mesh>
+      <vertices>${corners.map(([x, y, z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join("")}</vertices>
+      <triangles>${triangles.join("")}</triangles>
+    </mesh></object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>
+`;
+  const rels = `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>`;
+  const types = `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>`;
+  return zip([["[Content_Types].xml", types], ["_rels/.rels", rels], ["3D/3dmodel.model", model]]);
+}
+
+// textured.3mf: the materials extension's texture. A box of 2 x 2 x 2 mm whose
+// triangles name the four coordinates of a texture group, on a red PNG that is
+// a part of the package.
+function threemfTextured() {
+  const NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+  const M = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02";
+  const corners = [[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [0, 0, 2], [2, 0, 2], [2, 2, 2], [0, 2, 2]];
+  const quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+  const triangles = quads
+    .flatMap(([a, b, c, d]) => [[a, b, c, 0, 1, 2], [a, c, d, 0, 2, 3]])
+    .map(([a, b, c, p, q, r]) => `<triangle v1="${a}" v2="${b}" v3="${c}" pid="4" p1="${p}" p2="${q}" p3="${r}"/>`);
+  const model = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="${NS}" xmlns:m="${M}">
+  <resources>
+    <m:texture2d id="3" path="/3D/Textures/red.png" contenttype="image/png"/>
+    <m:texture2dgroup id="4" texid="3"><m:tex2coord u="0" v="0"/><m:tex2coord u="1" v="0"/><m:tex2coord u="1" v="1"/><m:tex2coord u="0" v="1"/></m:texture2dgroup>
+    <object id="1" name="Textured" type="model"><mesh>
+      <vertices>${corners.map(([x, y, z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join("")}</vertices>
+      <triangles>${triangles.join("")}</triangles>
+    </mesh></object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>
+`;
+  const rel = (target, id, type) => `<Relationship Target="${target}" Id="${id}" Type="${type}"/>`;
+  const rels = (...all) => `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${all.join("")}</Relationships>`;
+  const types = `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="png" ContentType="image/png"/></Types>`;
+  return zip([
+    ["[Content_Types].xml", types],
+    ["_rels/.rels", rels(rel("/3D/3dmodel.model", "rel0", "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"))],
+    ["3D/_rels/3dmodel.model.rels", rels(rel("/3D/Textures/red.png", "rel1", "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodeltexture"))],
+    ["3D/3dmodel.model", model],
+    ["3D/Textures/red.png", solid([255, 0, 0])],
+  ]);
 }
 
 const px = pixels();
@@ -636,19 +862,30 @@ write(
 );
 write("house.stl", stl());
 write("house.obj", obj());
+// A material library with a blue colour and a red image, and the image: beside
+// the OBJ, the box is red.
+write("textured.obj", texturedObj());
+write("textured.mtl", "newmtl skin\nKd 0 0 1\nmap_Kd texture.png\n");
+write("texture.png", solid([255, 0, 0]));
 write("house.ply", ply());
 write("house.glb", glb());
 write("house.gltf", gltf());
 // Files that must show the error state: a glTF whose buffer is another file,
-// a PLY with no faces, an OBJ that is a binary file.
+// an OBJ that is a binary file.
 write("external.gltf", gltf({ external: true }));
 // Its buffer: given beside it, the model is drawn.
 write("house.bin", gltfParts().bin);
-write("cloud.ply", "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 0 0\n0 1 0\n");
+write("cloud.ply", cloud());
 write("object.obj", Buffer.from([0x4c, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2e, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00]));
 write("chime.wav", wav());
 write("house.ifc", ifc());
 write("stray.ifc", ifc({ stray: true }));
+write("props.ifc", ifc({ props: true }));
+write("pair.3mf", threemf());
+write("slicer.3mf", threemfSlicer());
+write("slicer-other.3mf", threemfSlicer({ other: true }));
+write("colors.3mf", threemfColors());
+write("textured.3mf", threemfTextured());
 const plan = fs.readFileSync(path.join(here, "plan.dwg"));
 write("plan.dxf", fs.readFileSync(path.join(here, "plan.dxf")));
 write("plan.dwg", plan);

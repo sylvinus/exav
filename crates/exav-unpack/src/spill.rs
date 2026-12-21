@@ -2,8 +2,9 @@
 //!
 //! The library never writes to disk itself. A member too large to hold, or a
 //! view of an object too large to hold, has to go somewhere it can be read back
-//! at any offset. A host that allows that hands a [`Spill`] in. Without one,
-//! what would have needed it is reported as not fully scanned.
+//! at any offset. A host that allows that hands a [`Spill`] in. Without one, a
+//! member is decoded again where a read needs it, and what else would have
+//! needed it is reported as not fully scanned.
 //!
 //! [`DirSpill`] is a spill that writes to a directory.
 
@@ -104,24 +105,93 @@ pub fn spill_stream(
     reader: &mut dyn Read,
     cache: (usize, usize),
 ) -> Result<(Spilled, Option<std::io::Error>), String> {
-    let mut out = SpillBatch::new(spill.create()?);
+    let done = spool(Some(spill), reader, cache, 0, false);
+    done.spilled.map(|spilled| (spilled, done.error))
+}
+
+/// What [`spool`] made of a stream.
+pub struct Spooled {
+    /// The stream written to a spill file and read back, or why it could not
+    /// be: there was no spill, or it could not be made, written or read back.
+    pub spilled: Result<Spilled, String>,
+    /// The bytes read, when the stream was read to its end or its error (not
+    /// when a failed spill ended the read before).
+    pub len: u64,
+    /// The last bytes read, up to what was asked to keep.
+    pub tail: Vec<u8>,
+    /// The error that ended the stream, if one did.
+    pub error: Option<std::io::Error>,
+}
+
+/// [`spill_stream`] that also counts the stream and keeps its last `keep`
+/// bytes. With `go_on`, a spill that cannot be made or written does not stop
+/// the read: the rest is counted, so that the stream's length is known.
+pub fn spool(
+    spill: Option<&dyn Spill>,
+    reader: &mut dyn Read,
+    cache: (usize, usize),
+    keep: usize,
+    go_on: bool,
+) -> Spooled {
+    let mut out = match spill {
+        Some(spill) => spill.create().map(SpillBatch::new),
+        None => Err("spilling to disk is off".to_string()),
+    };
+    if !go_on && let Err(why) = out {
+        return Spooled {
+            spilled: Err(why),
+            len: 0,
+            tail: Vec::new(),
+            error: None,
+        };
+    }
     let mut buf = vec![0u8; CHUNK];
-    let mut failed = None;
+    let (mut len, mut tail, mut error) = (0u64, Vec::new(), None);
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => out.write(&buf[..n]),
+            Ok(n) => {
+                len += n as u64;
+                keep_tail(&mut tail, &buf[..n], keep);
+                if let Ok(batch) = &mut out {
+                    batch.write(&buf[..n]);
+                    if let Some(e) = batch.take_failure() {
+                        out = Err(e);
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
-                failed = Some(e);
+                error = Some(e);
                 break;
             }
         }
-        if let Some(e) = out.take_failure() {
-            return Err(e);
+        if out.is_err() && !go_on {
+            break;
         }
     }
-    Ok((out.finish(cache)?, failed))
+    let spilled = out.and_then(|batch| batch.finish(cache));
+    if keep > 0 && tail.len() > keep {
+        tail.drain(..tail.len() - keep);
+    }
+    Spooled {
+        spilled,
+        len,
+        tail,
+        error,
+    }
+}
+
+/// Append `more` to `tail`, which is cut to its last `keep` bytes now and then
+/// (so a copy is made once for about `keep` bytes read).
+fn keep_tail(tail: &mut Vec<u8>, more: &[u8], keep: usize) {
+    if keep == 0 {
+        return;
+    }
+    tail.extend_from_slice(more);
+    if tail.len() >= keep * 2 {
+        tail.drain(..tail.len() - keep);
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -585,6 +655,36 @@ mod tests {
             failed.map(|e| e.kind()),
             Some(std::io::ErrorKind::UnexpectedEof)
         );
+        assert_eq!(back.window(0, back.len()), &data[..]);
+    }
+
+    /// A stream that no spill takes is counted when the read goes on, with its
+    /// last bytes kept; one that goes to a spill is the same stream, written.
+    #[test]
+    fn a_stream_the_spill_cannot_take_is_counted_to_its_end_when_asked() {
+        let data: Vec<u8> = (0..3 * CHUNK + 5).map(|i| (i * 3) as u8).collect();
+        let cache = (64 * 1024, 8 << 20);
+        let small = MemSpill::with_file_limit(CHUNK);
+        let off: Option<&dyn Spill> = None;
+        for (spill, why) in [
+            (Some(&small as &dyn Spill), "spill budget"),
+            (off, "spilling to disk is off"),
+        ] {
+            let done = spool(spill, &mut Cursor::new(&data), cache, 100, true);
+            assert_eq!(done.spilled.err().as_deref(), Some(why));
+            assert_eq!(done.len, data.len() as u64);
+            assert_eq!(done.tail, data[data.len() - 100..]);
+            assert!(done.error.is_none());
+            // Not asked to go on, the read stops where the spill does.
+            let done = spool(spill, &mut Cursor::new(&data), cache, 100, false);
+            assert_eq!(done.spilled.err().as_deref(), Some(why));
+            assert!(done.len < data.len() as u64, "{}", done.len);
+        }
+        let whole = MemSpill::new();
+        let done = spool(Some(&whole), &mut Cursor::new(&data), cache, 100, true);
+        assert_eq!(done.len, data.len() as u64);
+        assert_eq!(done.tail, data[data.len() - 100..]);
+        let back = done.spilled.unwrap();
         assert_eq!(back.window(0, back.len()), &data[..]);
     }
 

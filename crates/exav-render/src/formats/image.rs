@@ -99,7 +99,7 @@ impl Format {
             return Some(Format::Webp);
         }
         #[cfg(feature = "ico")]
-        if data.starts_with(&[0, 0, 1, 0]) {
+        if ico_view::is_directory(data, 1) {
             return Some(Format::Ico);
         }
         #[cfg(feature = "pnm")]
@@ -181,11 +181,10 @@ impl Format {
 pub enum Error {
     /// Not a format this build decodes.
     Unsupported,
-    /// A corrupt image, one the decoders do not read, or one past
-    /// [`DECODE_MAX`] decoded. A decoder panicking on a crafted file is this
-    /// too.
+    /// A corrupt image, or one the decoders do not read. A decoder panicking
+    /// on a crafted file is this too.
     Undecodable,
-    /// Decoding it takes more than the limit asked for, under [`DECODE_MAX`].
+    /// Decoding it takes more than the limit asked for.
     TooLarge,
     /// A camera RAW file that holds no preview a decoder reads (`raw`).
     NoPreview,
@@ -326,15 +325,24 @@ impl Pixels {
     }
 }
 
-/// Decode `data` as `format`, within `max_alloc` bytes of pixels (at most
-/// [`DECODE_MAX`]). A decoder panic is caught and reported
-/// [`Error::Undecodable`].
+/// Decode `data` as `format`, within `max_alloc` bytes of pixels. A decoder panic is caught and reported
+/// [`Error::Undecodable`]. A truncated or damaged JPEG 2000 or JBIG2 file is
+/// refused (hayro's strict mode): this is what the scanner reads. The viewer
+/// shows what such a file holds ([`decode_any`]).
 pub fn decode(data: &[u8], format: Format, max_alloc: u64) -> Result<Pixels, Error> {
+    decode_with(data, format, max_alloc, true)
+}
+
+/// [`decode`], and with `strict` false a damaged JPEG 2000 or JBIG2 file is
+/// decoded as far as it goes.
+fn decode_with(data: &[u8], format: Format, max_alloc: u64, strict: bool) -> Result<Pixels, Error> {
+    #[cfg(not(any(feature = "jp2", feature = "jbig2")))]
+    let _ = strict;
     std::panic::catch_unwind(|| match format {
         #[cfg(feature = "jp2")]
-        Format::Jpeg2000 => jp2::decode(data, max_alloc),
+        Format::Jpeg2000 => jp2::decode(data, max_alloc, strict),
         #[cfg(feature = "jbig2")]
-        Format::Jbig2 => jbig2::decode(data, max_alloc),
+        Format::Jbig2 => jbig2::decode(data, max_alloc, strict),
         #[cfg(feature = "jxl")]
         Format::Jxl => jxl::decode(data, max_alloc),
         _ => decode_dynamic(data, format, max_alloc).map(Pixels::from_dynamic),
@@ -342,16 +350,13 @@ pub fn decode(data: &[u8], format: Format, max_alloc: u64) -> Result<Pixels, Err
     .unwrap_or(Err(Error::Undecodable))
 }
 
-/// Refuses a decode that needs more than `max_alloc` bytes (at most
-/// [`DECODE_MAX`]), as the `image` crate's limit does.
+/// Refuses a decode that needs more than `max_alloc` bytes, as the `image`
+/// crate's limit does.
 fn within(needed: u64, max_alloc: u64) -> Result<(), Error> {
-    let limit = max_alloc.min(DECODE_MAX);
-    if needed <= limit {
+    if needed <= max_alloc {
         Ok(())
-    } else if limit < DECODE_MAX {
-        Err(Error::TooLarge)
     } else {
-        Err(Error::Undecodable)
+        Err(Error::TooLarge)
     }
 }
 
@@ -397,28 +402,87 @@ fn ycc_to_rgb(mut samples: Vec<u8>) -> Vec<u8> {
 /// [`decode`], the format read from the first bytes. With the `raw` feature,
 /// a camera RAW file is shown by its largest embedded preview (`raw`),
 /// where [`Format::detect`] and [`decode`] read a TIFF-structured one as the
-/// TIFF it also is.
+/// TIFF it also is. A truncated or damaged JPEG 2000 or JBIG2 file shows what
+/// it holds.
 pub fn decode_any(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
-    #[cfg(feature = "raw")]
-    match raw::decode(data, max_alloc) {
-        Err(Error::Unsupported) => {}
-        other => return other,
+    decode_any_with(data, max_alloc, false)
+}
+
+/// [`decode_any`] for the scanner (the QR reading): a truncated or damaged
+/// JPEG 2000 or JBIG2 file is refused, as by [`decode`].
+pub fn decode_any_strict(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
+    decode_any_with(data, max_alloc, true)
+}
+
+/// The readers [`decode_any`] tries on a file, told by its first bytes (64 are
+/// enough). It dispatches on this and [`reads`] answers from it, so that what a
+/// caller asks before it holds a whole file is what the decode then does.
+#[derive(Clone, Copy)]
+struct Readers {
+    /// A camera RAW file: a family's signature, or a TIFF header.
+    raw: bool,
+    /// A cursor file, which is read as the icon file it is laid out as.
+    cursor: bool,
+    /// The format [`Format::detect`] names, or BigTIFF, which has a magic of
+    /// its own and which only the viewer reads.
+    format: Option<Format>,
+    /// A Targa file has no magic number, so no `Format`: it is told by its
+    /// header.
+    targa: bool,
+}
+
+impl Readers {
+    fn of(head: &[u8]) -> Readers {
+        let bigtiff = head.starts_with(b"II+\0") || head.starts_with(b"MM\0+");
+        let format = Format::detect(head).or(bigtiff.then_some(Format::Tiff));
+        Readers {
+            #[cfg(feature = "raw")]
+            raw: raw::may_be(head),
+            #[cfg(not(feature = "raw"))]
+            raw: false,
+            #[cfg(feature = "ico")]
+            cursor: ico_view::is_directory(head, 2),
+            #[cfg(not(feature = "ico"))]
+            cursor: false,
+            format,
+            targa: format.is_none() && tga_view::may_be(head),
+        }
     }
-    // A cursor is read as the icon file it is laid out as.
+}
+
+/// Whether [`decode_any`] tries a reader on a file that starts with `head`
+/// (64 bytes are enough): a RAW signature or a TIFF header, a cursor file, a
+/// format [`Format::detect`] names, BigTIFF, or the header of a Targa file. For
+/// a caller to ask before it holds the whole file. A file this says yes to may
+/// still not decode.
+pub fn reads(head: &[u8]) -> bool {
+    let r = Readers::of(head);
+    r.raw || r.cursor || r.format.is_some() || r.targa
+}
+
+fn decode_any_with(data: &[u8], max_alloc: u64, strict: bool) -> Result<Pixels, Error> {
+    let readers = Readers::of(data);
+    #[cfg(feature = "raw")]
+    if readers.raw {
+        match raw::decode(data, max_alloc) {
+            Err(Error::Unsupported) => {}
+            other => return other,
+        }
+    }
     #[cfg(feature = "ico")]
-    if data.starts_with(&[0, 0, 2, 0])
+    if readers.cursor
         && let Some(icon) = ico_view::cursor_as_icon(data)
     {
-        return decode_any(&icon, max_alloc);
+        return decode_any_with(&icon, max_alloc, strict);
     }
-    // BigTIFF has a magic of its own, which only the viewer reads.
-    let bigtiff = data.starts_with(b"II+\0") || data.starts_with(b"MM\0+");
-    let Some(format) = Format::detect(data).or(bigtiff.then_some(Format::Tiff)) else {
-        // No magic number, so no `Format`: a Targa file is told by its layout.
+    let Some(format) = readers.format else {
+        if !readers.targa {
+            return Err(Error::Unsupported);
+        }
         return std::panic::catch_unwind(|| tga_view::decode(data, max_alloc))
             .unwrap_or(Err(Error::Undecodable));
     };
-    let pixels = viewed_pixels(data, format, max_alloc)?;
+    let pixels = viewed_pixels(data, format, max_alloc, strict)?;
     Ok(if format == Format::Tiff {
         tiff_view::oriented(data, pixels)
     } else {
@@ -428,7 +492,12 @@ pub fn decode_any(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
 
 /// What `decode_any` shows of a file of this format, before a TIFF's
 /// orientation is applied.
-fn viewed_pixels(data: &[u8], format: Format, max_alloc: u64) -> Result<Pixels, Error> {
+fn viewed_pixels(
+    data: &[u8],
+    format: Format,
+    max_alloc: u64,
+    strict: bool,
+) -> Result<Pixels, Error> {
     // What the hashing decoder reads wrongly, or not as the eye would pick
     // (the image of an icon file with most colour), for the eye only.
     let viewed = std::panic::catch_unwind(|| match format {
@@ -442,7 +511,7 @@ fn viewed_pixels(data: &[u8], format: Format, max_alloc: u64) -> Result<Pixels, 
     if let Ok(Ok(pixels)) = viewed {
         return Ok(pixels);
     }
-    let decoded = decode(data, format, max_alloc);
+    let decoded = decode_with(data, format, max_alloc, strict);
     // What the hashing decoder refuses, for the eye only.
     if decoded == Err(Error::Undecodable) {
         let viewed = std::panic::catch_unwind(|| match format {
@@ -462,9 +531,8 @@ fn viewed_pixels(data: &[u8], format: Format, max_alloc: u64) -> Result<Pixels, 
 }
 
 fn decode_dynamic(data: &[u8], format: Format, max_alloc: u64) -> Result<DynamicImage, Error> {
-    let limit = max_alloc.min(DECODE_MAX);
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(limit);
+    limits.max_alloc = Some(max_alloc);
     // JPEG and TIFF go through `image`'s own decoders, built without SIMD
     // (`image_codecs`); the rest through `image`.
     let decoded = match format {
@@ -483,7 +551,7 @@ fn decode_dynamic(data: &[u8], format: Format, max_alloc: u64) -> Result<Dynamic
         }
     };
     decoded.map_err(|e| match e {
-        image::ImageError::Limits(_) if limit < DECODE_MAX => Error::TooLarge,
+        image::ImageError::Limits(_) => Error::TooLarge,
         _ => Error::Undecodable,
     })
 }
@@ -520,6 +588,8 @@ fn image_format(f: Format) -> Option<ImageFormat> {
 mod bmp_view;
 #[cfg(feature = "dds")]
 mod dds_view;
+#[cfg(feature = "qr")]
+pub mod frames;
 #[cfg(feature = "qr")]
 mod header;
 #[cfg(feature = "ico")]

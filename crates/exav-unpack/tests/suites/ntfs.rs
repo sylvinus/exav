@@ -392,8 +392,9 @@ fn volume_with_a_list(entries: usize, kind: u32) -> Vec<u8> {
 #[test]
 fn a_record_named_by_a_list_thousands_of_times_is_read_once() {
     for kind in [0x30, 0x80] {
-        let start = std::time::Instant::now();
-        let e = members(&volume_with_a_list(40_000, kind));
+        let volume = volume_with_a_list(40_000, kind);
+        exav_unpack::work::reset();
+        let e = members(&volume);
         assert!(
             e.iter()
                 .any(|x| x.name.starts_with("<mft-record-") && x.unsupported.is_none()),
@@ -402,11 +403,10 @@ fn a_record_named_by_a_list_thousands_of_times_is_read_once() {
                 .map(|x| (&x.name, x.unsupported))
                 .collect::<Vec<_>>()
         );
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(1),
-            "kind {kind:#x}: {:?}",
-            start.elapsed()
-        );
+        // The table's first record, and the one the list names, read once.
+        let read = exav_unpack::work::count(exav_unpack::work::Work::MftRecords);
+        assert!(read > 0, "the count reaches the records");
+        assert!(read <= 8, "kind {kind:#x}: {read} records read");
     }
 }
 
@@ -414,8 +414,9 @@ fn a_record_named_by_a_list_thousands_of_times_is_read_once() {
 /// is reported as not read whole, never passed off as its first extent.
 #[test]
 fn a_list_naming_more_extents_than_exav_follows_is_reported() {
-    let start = std::time::Instant::now();
-    let e = members(&volume_with_a_list(70_000, 0x80));
+    let volume = volume_with_a_list(70_000, 0x80);
+    exav_unpack::work::reset();
+    let e = members(&volume);
     let file = e
         .iter()
         .find(|x| x.name.starts_with("<mft-record-"))
@@ -425,11 +426,11 @@ fn a_list_naming_more_extents_than_exav_follows_is_reported() {
         "{:?}",
         file.unsupported
     );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    // The list is not followed: the table's first record, and none for the
+    // list's entries.
+    let read = exav_unpack::work::count(exav_unpack::work::Work::MftRecords);
+    assert!(read > 0, "the count reaches the records");
+    assert!(read <= 8, "{read} records read");
 }
 
 /// A volume of 2 KiB sectors and clusters and 1 MiB records (the format's
@@ -746,7 +747,11 @@ fn volume_with_extents(records: usize, runs_each: usize) -> Vec<u8> {
 #[test]
 fn the_runs_of_all_the_extents_of_a_file_are_bounded() {
     let start = std::time::Instant::now();
-    let e = members(&volume_with_extents(4000, 280));
+    // 1.12 million runs of 24 bytes: past what a buffer limit of 16 MiB holds
+    // of them.
+    let mut limits = Limits::default();
+    limits.max_buffer_bytes = 16 << 20;
+    let (e, _) = walked(Format::Ntfs, &volume_with_extents(4000, 280), limits);
     let file = e
         .iter()
         .find(|x| x.name == "<mft-record-16>")
@@ -759,7 +764,8 @@ fn the_runs_of_all_the_extents_of_a_file_are_bounded() {
             )
         });
     assert!(
-        file.unsupported.is_some_and(|r| r.contains("more extents")),
+        file.unsupported
+            .is_some_and(|r| r.contains("more extents") && r.contains("--max-object-bytes")),
         "{:?}",
         file.unsupported
     );

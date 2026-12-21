@@ -255,6 +255,7 @@ fn a_dng_shows_its_largest_preview() {
             orientation: 1,
             jpeg: true,
             found: 2,
+            developed: false,
         }
     );
     assert_quadrants(&p, AS_STORED, "preview-jpeg.dng");
@@ -630,13 +631,12 @@ fn a_preview_declared_enormous_is_not_allocated() {
     let mut d = fixture("fujifilm-o1.raf");
     let sof = d.array_windows().position(|w| *w == [0xFF, 0xC0]).unwrap();
     d[sof + 5..sof + 9].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-    // Past a limit that is the caller's, it is a size; past the decoder's own,
-    // the image is undecodable.
+    // Past the limit the caller gives, it is a size, whatever that limit is.
     assert_eq!(
         assert_survives(&d, "frame size").err(),
         Some(Error::TooLarge)
     );
-    assert_eq!(raw::decode(&d, DECODE_MAX).err(), Some(Error::Undecodable));
+    assert_eq!(raw::decode(&d, DECODE_MAX).err(), Some(Error::TooLarge));
 }
 
 /// An uncompressed preview is read when it is stored as TIFF stores it,

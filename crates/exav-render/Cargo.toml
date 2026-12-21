@@ -54,9 +54,9 @@ lzma-rust2 = { version = "0.25", default-features = false, features = ["std"], o
 # BC1 to BC7 blocks for the viewer's DDS fallback (`decode_any`): safe, no
 # dependencies, MIT.
 bcdec_rs = { version = "=0.2.0", optional = true }
-hayro-jpeg2000 = { version = "=0.4.1", default-features = false, features = ["std"], optional = true }
-hayro-jbig2 = { version = "=0.3.1", default-features = false, features = ["std"], optional = true }
-hayro-ccitt = { version = "=0.4.0", optional = true }
+hayro-jpeg2000 = { version = "=0.5.0", default-features = false, features = ["std"], optional = true }
+hayro-jbig2 = { version = "=0.4.0", default-features = false, features = ["std"], optional = true }
+hayro-ccitt = { version = "=0.5.0", optional = true }
 # JPEG XL: zenjxl-decoder, a fork of the libjxl team's jxl-rs that is
 # `#![forbid(unsafe_code)]` unless its `allow-unsafe` feature is on, with
 # limits on pixels and memory. Built without its SIMD (the default
@@ -67,14 +67,11 @@ zenjxl-decoder = { version = "=0.3.10", default-features = false, optional = tru
 # sections and objects, which the drawing model (`cad`) is read from (`dwg`);
 # the office converters' (`_office`); and, with no format at all, the
 # description of a PDF image's samples (`raster`).
-exav-unpack = { path = "../exav-unpack", version = "0.0.3", default-features = false, optional = true }
+exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, optional = true }
 # Markdown: CommonMark with tables and strikethrough, read as events. Without
 # its `html` and `simd` features: no markup is made, and its only `unsafe`
 # (the SIMD scanners) is off.
 pulldown-cmark = { version = "=0.13.6", default-features = false, optional = true }
-# The office converters (`office-*`): packages are read, and the XLSX, PPTX
-# and DOCX written, as ZIP. Below 9.1 as in exav-unpack.
-zip = { version = ">=9.0.5, <9.1", default-features = false, features = ["deflate-flate2"], optional = true }
 # ODF's XML. 0.41 bounds namespace declarations per element and checks
 # duplicate attributes in linear time (RUSTSEC-2026-0194, -0195).
 quick-xml = { version = "0.42", optional = true }
@@ -83,7 +80,7 @@ encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc
 # QR codes in images (`qr`): rqrr vendored without `unsafe` and without its
 # dependencies. Without its `img` integration: the search holds a grey image of
 # its own, and stops at a deadline, a memory budget and caps by itself.
-exav-qr = { path = "../exav-qr", version = "0.0.3", default-features = false, optional = true }
+exav-qr = { path = "../exav-qr", version = "0.0.4", default-features = false, optional = true }
 
 [features]
 default = ["image", "webp", "ico", "pnm", "qoi", "dds", "ff", "hdr", "jp2", "jbig2", "ccitt", "raw"]
@@ -113,8 +110,10 @@ jbig2 = ["dep:hayro-jbig2"]
 ccitt = ["dep:hayro-ccitt"]
 # Camera RAW files (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW, 3FR,
 # IIQ, X3F...), shown by the largest JPEG or RGB preview they embed
-# (`image::raw`). The sensor data is not decoded.
-raw = ["image"]
+# (`image::raw`), found by exav-unpack's RAW reader, which the scanner lists the
+# same previews with, or developed from the sensor data at half its size when
+# the preview is a thumbnail and the layout is one that is read.
+raw = ["image", "dep:exav-unpack", "exav-unpack/pictures"]
 # JPEG XL, first frame, as 8-bit grey or RGBA. Not a default: libclamav does
 # not decode it, so the scanner's image hash has no use for it, and it is the
 # largest decoder here.
@@ -133,9 +132,12 @@ stl = []
 obj = []
 ply = []
 gltf = []
+# 3MF (`threemf`): the ZIP package through exav-unpack's package reader, the
+# model's XML through quick-xml.
+threemf = ["dep:exav-unpack", "exav-unpack/zip", "dep:quick-xml"]
 # Markdown into a tree of blocks and inlines (`markdown`), as data: no HTML
-# is ever made.
-markdown = ["dep:pulldown-cmark"]
+# is ever made. exav-unpack for the characters a link target may not hold.
+markdown = ["dep:pulldown-cmark", "dep:exav-unpack"]
 # JSON and XML indented and a diff's lines marked, as data (`text_view`), for
 # the viewer's text pages. No dependency.
 text-view = []
@@ -151,16 +153,17 @@ text-pdf = ["text", "exav-unpack/text-pdf"]
 raster = ["image", "dep:exav-unpack"]
 # The payloads of the QR codes in an image (`qr`), read by exav-qr from the
 # pixels `image` decodes, or `raster` builds (the CCITT and JBIG2 images of a
-# PDF through `ccitt` and `jbig2`). Not a default.
+# PDF through `ccitt` and `jbig2`). Not a default. With `text-pdf` too, the
+# pages of a PDF are read for the codes they draw (`qr::search`, `scene`).
 qr = ["image", "raster", "ccitt", "jbig2", "dep:exav-qr"]
 # And the office formats' the XML parts do not reach, from what `office`
 # reads: DOC, XLS, PPT, RTF, Word 2003 XML, SpreadsheetML 2003, SYLK, flat
 # OpenDocument, Numbers, Pages, Keynote.
 text-office = ["text", "office"]
 # What every office converter shares (`formats::office::common`): ZIP
-# packages, ODF's XML, style sheets, and the readers of exav-unpack (compound
-# files, BIFF, code pages, HTML, BinHex). Not a feature to ask for.
-_office = ["dep:zip", "dep:flate2", "dep:quick-xml", "dep:encoding_rs", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/binhex", "exav-unpack/html"]
+# packages, style sheets, and the readers of exav-unpack (compound files,
+# BIFF, OfficeArt, XML, code pages, HTML, BinHex). Not a feature to ask for.
+_office = ["dep:flate2", "dep:encoding_rs", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/binhex", "exav-unpack/html", "exav-unpack/xml", "exav-unpack/zip", "exav-unpack/zip-write"]
 # Spreadsheets into XLSX (`sheets`): Excel 2 to 2003, ODS, FODS, OTS, Apple
 # Numbers, XML Spreadsheet 2003, HTML tables and SYLK. Also the chart writer
 # the presentations use for ODF charts.
@@ -185,15 +188,13 @@ office-test-util = ["_office", "exav-unpack/test-util"]
 
 [dev-dependencies]
 serde_json = "1"
-# The writers of compound files and encrypted workbooks the converters' own
-# tests build their inputs with.
-exav-unpack = { path = "../exav-unpack", default-features = false, features = ["ole", "offcrypto", "test-util"] }
+# The writers of compound files, ZIP packages and encrypted workbooks the
+# converters' own tests build their inputs with.
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["ole", "offcrypto", "test-util", "zip-write"] }
 # The drawing fixtures are gzipped.
 flate2 = "1.1.10"
 # The DWG oracle test names local corpus files by hash.
 sha2 = "0.11"
-# The packages the text tests read.
-zip = { version = ">=9.0.5, <9.1", default-features = false, features = ["deflate-flate2"] }
 # Draws the QR codes the `qr` tests read.
 qrcode = { version = "0.14", default-features = false }
 
@@ -242,6 +243,10 @@ name = "ifc_oracle"
 required-features = ["ifc"]
 
 [[test]]
+name = "ifc_properties"
+required-features = ["ifc"]
+
+[[test]]
 name = "stl"
 required-features = ["stl"]
 
@@ -256,6 +261,14 @@ required-features = ["ply"]
 [[test]]
 name = "gltf"
 required-features = ["gltf"]
+
+[[test]]
+name = "threemf"
+required-features = ["threemf"]
+
+[[test]]
+name = "threemf_memory"
+required-features = ["threemf"]
 
 [[test]]
 name = "jxl"
@@ -299,7 +312,7 @@ required-features = ["office-slides"]
 
 [[test]]
 name = "office_text_slides"
-required-features = ["office-slides"]
+required-features = ["office-slides", "office-test-util"]
 
 [[test]]
 name = "office_slides_vsdx"

@@ -23,6 +23,11 @@ pub struct Decoder {
 
     skip_bits: usize,
     in_buf: Vec<u8>,
+    /// Bytes taken off the front of `in_buf` so far.
+    drained: usize,
+    /// The most `in_buf` has held.
+    #[cfg(test)]
+    peak: usize,
 
     eof: bool,
 }
@@ -59,9 +64,21 @@ impl Decoder {
 
             skip_bits: 0,
             in_buf: Vec::new(),
+            drained: 0,
+            #[cfg(test)]
+            peak: 0,
 
             eof: false,
         }
+    }
+
+    /// Where the stream ends, in bytes from the first byte written to this
+    /// [`Decoder`], once its end marker has been read: the byte the next
+    /// stream starts at, as a stream ends padded to a whole byte.
+    #[cfg_attr(not(feature = "bzip2"), allow(dead_code))]
+    pub fn stream_end(&self) -> Option<usize> {
+        let (_, block) = self.header_block.as_ref()?;
+        Some(self.drained + block.end_bit()?.div_ceil(8))
     }
 
     /// A [`Decoder`] for NSIS's bzip2: no stream header, the 900 KiB block
@@ -105,6 +122,10 @@ impl Decoder {
                 let written = space.min(buf.len());
 
                 self.in_buf.extend_from_slice(&buf[..written]);
+                #[cfg(test)]
+                {
+                    self.peak = self.peak.max(self.in_buf.len());
+                }
 
                 let minimum = (self.skip_bits / 8) + max_compressed_block(header);
                 if buf.is_empty() || self.in_buf.len() >= minimum {
@@ -159,23 +180,24 @@ impl Decoder {
                     if !buf.is_empty() {
                         self.eof = ready_for_read;
                     }
+                    // The end of the stream was read: no more input is needed,
+                    // and the buffer may be full of what follows it, which
+                    // leaves no room for any.
+                    if self.eof {
+                        return Ok(ReadState::Eof);
+                    }
+
+                    // The block is all given: the bytes before its end are not
+                    // read again, and the buffer does not grow with the stream.
+                    let bytes = self.skip_bits / 8;
+                    self.in_buf.drain(..bytes);
+                    self.drained += bytes;
+                    self.skip_bits -= bytes * 8;
 
                     return Ok(ReadState::NeedsWrite(self.space()));
                 }
 
-                if read == 0 && !buf.is_empty() {
-                    self.eof = true;
-                }
-
                 self.skip_bits = reader.position();
-
-                if block.is_not_ready() {
-                    let bytes = self.skip_bits / 8;
-
-                    self.in_buf.drain(..bytes);
-
-                    self.skip_bits -= bytes * 8;
-                }
 
                 Ok(ReadState::Read(read))
             }

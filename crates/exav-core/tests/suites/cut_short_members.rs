@@ -12,9 +12,10 @@
 //! (ALZ, EGG, HWP3, XAR) are laid out by hand; their deflate streams are
 //! flate2's.
 
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 
-use exav_core::{ScanOptions, Scanner, Verdict, analyze};
+use exav_core::{ScanOptions, Scanner, Verdict, analyze, scan_seekable};
+use exav_unpack::zip_write::{FileOptions, ZipWriter};
 
 #[derive(Clone, Copy, Debug)]
 enum Want {
@@ -160,6 +161,134 @@ fn a_upx_block_cut_short_or_damaged_is_scanned_as_far_as_it_goes() {
         ("dmg30%".into(), dmg(&d, block, 30), NotClean),
         ("dmg60%".into(), dmg(&d, block, 60), Found),
     ]);
+}
+
+/// The same ELF unpacks to 70416 bytes, EICAR at 31988, in a first chain that
+/// ends at 62912. With room for 64 KiB (the packed file is 54092 bytes) what
+/// fits is scanned, and EICAR is found; with room for 20000 bytes, which end
+/// before it, nothing is found and the limit is the verdict, not OK.
+#[test]
+fn a_upx_image_past_the_room_is_scanned_as_far_as_it_fits() {
+    let db = Scanner::builtin();
+    let d = fixture("upx_lzma.elf");
+    let mut room = ScanOptions::default();
+    room.limits.max_buffer_bytes = 64 << 10;
+    let v = analyze(&db, &d, &room).verdict;
+    assert!(
+        matches!(&v, Verdict::Infected { signature, .. }
+            if signature.to_ascii_uppercase().contains("EICAR")),
+        "{v:?}"
+    );
+    room.limits.max_buffer_bytes = u64::MAX;
+    room.limits.max_extracted_bytes = 20000;
+    let v = analyze(&db, &d, &room).verdict;
+    assert!(matches!(v, Verdict::LimitsExceeded { .. }), "{v:?}");
+}
+
+/// The same ELF far past the object limit (a megabyte of bytes after it, a
+/// limit that holds what it unpacks to, not the file) is typed from its start
+/// and unpacked where its blocks are: EICAR is found, as when it is held in
+/// memory, where the whole of it was refused.
+#[test]
+fn a_upx_elf_past_the_object_limit_is_unpacked() {
+    let mut d = fixture("upx_lzma.elf");
+    d.resize(d.len() + (1 << 20), 0x90);
+    let mut opts = ScanOptions::default();
+    opts.limits.max_buffer_bytes = 128 << 10;
+    opts.object_cache_block_bytes = 4096;
+    opts.object_cache_bytes = 16 * 4096;
+    let v = scan_seekable(
+        &Scanner::builtin(),
+        Cursor::new(d.clone()),
+        d.len() as u64,
+        &opts,
+    )
+    .unwrap()
+    .verdict;
+    assert!(
+        matches!(&v, Verdict::Infected { signature, .. }
+            if signature.to_ascii_uppercase().contains("EICAR")),
+        "{v:?}"
+    );
+}
+
+/// A self-extractor: the UPX-packed ELF above as the stub (the string is in
+/// the stub only unpacked) and a clean ZIP appended as the archive. Typed
+/// `Sfx`, which the walk reads as its archive.
+fn upx_stub_with_zip(stub: &[u8]) -> Vec<u8> {
+    upx_stub_with_archive(stub, b"nothing to see here\n")
+}
+
+/// [`upx_stub_with_zip`] with `member` as the content of the archive.
+fn upx_stub_with_archive(stub: &[u8], member: &[u8]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("readme.txt", FileOptions::default())
+        .unwrap();
+    zip.write_all(member).unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    let blob = [stub, &zip].concat();
+    assert_eq!(
+        exav_core::unpack::detect(&&blob[..]),
+        Some(exav_core::unpack::Format::Sfx)
+    );
+    blob
+}
+
+/// The stub of a self-extractor is read as UPX as well as the archive: a
+/// detection in what the stub unpacks to is found, and located in the stub.
+#[test]
+fn a_upx_packed_stub_of_a_self_extractor_is_scanned_unpacked() {
+    let db = Scanner::builtin();
+    let elf = fixture("upx_lzma.elf");
+    let eicar = exav_core::unpack::eicar();
+    assert!(!elf.windows(eicar.len()).any(|w| w == eicar), "packed");
+    let blob = upx_stub_with_zip(&elf);
+    let (report, location) = exav_core::scan_seekable_located(
+        &db,
+        std::io::Cursor::new(blob.clone()),
+        blob.len() as u64,
+        &ScanOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(&report.verdict, Verdict::Infected { signature, .. }
+            if signature.to_ascii_uppercase().contains("EICAR")),
+        "{:?}",
+        report.verdict
+    );
+    assert_eq!(location.as_deref(), Some("upx-decompressed"));
+}
+
+/// A stub that does not unpack (here its packed data damaged) is a reason of
+/// the scan that names the stub, as it is when the same stub is read alone,
+/// and the archive is still scanned: a detection in it is found.
+#[test]
+fn a_upx_stub_that_does_not_unpack_is_a_reason_of_the_scan() {
+    let elf = fixture("upx_lzma.elf");
+    let first = elf.windows(4).position(|w| w == b"UPX!").unwrap() - 4 + 24;
+    let second = first + 12 + u32_le(&elf, first + 4);
+    let block = (second + 12, second + 12 + u32_le(&elf, second + 4));
+    let damaged = dmg(&elf, block, 30);
+    let db = Scanner::builtin();
+    let opts = ScanOptions::default();
+    assert_ne!(
+        analyze(&db, &damaged, &opts).verdict,
+        Verdict::Clean,
+        "the stub read alone must meet the damage"
+    );
+    let blob = upx_stub_with_zip(&damaged);
+    match analyze(&db, &blob, &opts).verdict {
+        Verdict::Unscannable { reason } | Verdict::LimitsExceeded { reason } => {
+            assert!(reason.contains("self-extractor stub"), "{reason}")
+        }
+        other => panic!("the stub that does not unpack is a reason: {other:?}"),
+    }
+    let blob = upx_stub_with_archive(&damaged, exav_core::unpack::eicar());
+    assert!(
+        matches!(&analyze(&db, &blob, &opts).verdict, Verdict::Infected { signature, .. }
+            if signature.to_ascii_uppercase().contains("EICAR")),
+        "the archive is scanned"
+    );
 }
 
 /// A qcow2 image of compressed 4 KiB clusters, EICAR near the end of the
@@ -466,6 +595,36 @@ fn a_deflated_member_cut_short_or_damaged_is_scanned_as_far_as_it_goes() {
         }
     }
     run(cases);
+}
+
+/// A RAR5 archive (`rar -m3`) of one member, `dropper.txt`: EICAR, then 16 KB
+/// of text, in 4958 compressed bytes that start at offset 64. A cut member is
+/// scanned as far as it decodes and is not reported: cut before the bytes
+/// that code EICAR (the first 161 of them) the file is OK, cut after them it
+/// is FOUND, whatever else of the member is missing.
+#[test]
+fn a_rar_member_cut_after_its_payload_is_found() {
+    let d = exav_core::unpack::read_fixture(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../exav-unpack/tests/fixtures/rar5/eicar_then_text.rar"
+    ))
+    .unwrap();
+    let data = 64;
+    run([
+        (20, Clean),
+        (90, Clean),
+        (170, Found),
+        (1000, Found),
+        (3000, Found),
+        (4950, Found),
+    ]
+    .map(|(at, want)| {
+        (
+            format!("cut {at} into the data"),
+            d[..data + at].to_vec(),
+            want,
+        )
+    }));
 }
 
 /// An EGG block that decodes in full and then fails its CRC-32 hides

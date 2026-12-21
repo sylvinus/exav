@@ -8,12 +8,22 @@
 //!   page, sheet and defined names, external references;
 //! - [`formula`] writes a token array as Excel's formula text.
 
+// The records alone are also what a password-protected workbook is found by
+// (feature `offcrypto`).
+#[cfg(feature = "ole")]
 mod book;
+#[cfg(feature = "ole")]
 pub mod formula;
+#[cfg(feature = "ole")]
 mod ftab;
 mod record;
 
+#[cfg(feature = "ole")]
 pub use book::{Book, BoundSheet, ExtSheet5, Name, Supbook};
+#[cfg(feature = "ole")]
 pub use formula::{Ctx, Decoded, error_name};
+#[cfg(feature = "ole")]
 pub use ftab::{function, function_name};
-pub use record::{BOF_IDS, CONTINUE, Rec, Records, bof_type, bof_version, records};
+pub use record::{
+    BOF_IDS, CONTINUE, FILEPASS, Rec, Records, bof_type, bof_version, filepass_at, records,
+};

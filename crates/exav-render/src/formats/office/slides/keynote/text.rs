@@ -51,11 +51,22 @@ impl<'t, T: Copy> Cursor<'t, T> {
     /// The entry in force at character `at`, which is not below the one
     /// asked before.
     fn at(&mut self, at: u32) -> Option<T> {
+        #[cfg(test)]
+        ENTRIES_LOOKED_AT.with(|c| c.set(c.get() + 1));
         while self.t.get(self.next).is_some_and(|e| e.0 <= at) {
             self.next += 1;
+            #[cfg(test)]
+            ENTRIES_LOOKED_AT.with(|c| c.set(c.get() + 1));
         }
         self.next.checked_sub(1).map(|i| self.t[i].1)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The table entries the cursors have looked at on this thread, for the
+    /// tests that count them.
+    pub(super) static ENTRIES_LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A PostScript font name to a family and its weight and slant:

@@ -78,6 +78,18 @@ fn counts_past_the_file_are_refused() {
     assert!(members(&blob).is_err());
 }
 
+/// A header with more data than is read is a limit of the scan, not damage.
+#[test]
+fn a_header_over_the_data_read_is_a_limit() {
+    let mut blob = hello();
+    blob[108..112].copy_from_slice(&(2u32 << 20).to_be_bytes());
+    let mut limits = Limits::default();
+    limits.max_buffer_bytes = 1 << 20;
+    let hit = extract(Format::Rpm, &blob, &mut Budget::new(limits)).unwrap_err();
+    assert!(!hit.is_corrupt(), "{}", hit.reason);
+    assert!(hit.reason.contains("--max-object-bytes"), "{}", hit.reason);
+}
+
 /// An RPM of the old kind (a signature that is not a header) is reported, not
 /// read as if it had one.
 #[test]

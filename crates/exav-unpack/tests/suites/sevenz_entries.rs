@@ -76,9 +76,13 @@ fn header_only(files: u32, props: usize) -> Vec<u8> {
 #[test]
 fn a_header_of_many_properties_over_many_files_is_read_in_linear_time() {
     let blob = header_only(100_000, 100_000);
-    let start = std::time::Instant::now();
+    exav_unpack::work::reset();
     let _ = extract(Format::SevenZip, &blob, &mut Budget::new(Limits::default()));
-    assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+    // The bits of the sets are looked at once each (a pass of the entries), not
+    // again for each of the 100,000 properties.
+    let looked = exav_unpack::work::count(exav_unpack::work::Work::HeaderBits);
+    assert!(looked > 0, "the count reaches the header's sets");
+    assert!(looked <= 2 * 100_000, "{looked} bits looked at");
 }
 
 /// A coder of a forged folder: method id, inputs, outputs.

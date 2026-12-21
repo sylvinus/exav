@@ -12,6 +12,7 @@ import {
   odp,
   ods,
   odt,
+  pages,
   pagemaker,
   ppt,
   publisher,
@@ -101,7 +102,7 @@ const TEXT = {
     docs: "Documentation",
     licences: "Licences",
     upload: "Drop files here, or click to choose",
-    formats: "PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STL, OBJ, PLY and glTF models, video, audio and archives. Or pick a sample on the left.",
+    formats: "PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STL, OBJ, PLY, glTF and 3MF models, video, audio and archives. Or pick a sample on the left.",
   },
   fr: {
     tagline: "Des fichiers affichés dans le navigateur. Rien de ce que vous ouvrez ici ne quitte votre appareil.",
@@ -112,7 +113,7 @@ const TEXT = {
     docs: "Documentation",
     licences: "Licences",
     upload: "Déposez des fichiers ici, ou cliquez pour les choisir",
-    formats: "PDF, images, plans DWG et DXF, Word, Excel, PowerPoint, CSV, texte, Markdown, JSON et XML, maquettes IFC, STL, OBJ, PLY et glTF, vidéo, audio et archives. Ou choisissez un exemple à gauche.",
+    formats: "PDF, images, plans DWG et DXF, Word, Excel, PowerPoint, CSV, texte, Markdown, JSON et XML, maquettes IFC, STL, OBJ, PLY, glTF et 3MF, vidéo, audio et archives. Ou choisissez un exemple à gauche.",
   },
 } satisfies Record<Locale, Record<string, string>>;
 
@@ -153,14 +154,36 @@ const CONVERTER = {
   ...(QUERY.get("externalConverter") || __EXTERNAL_CONVERTER__ ? { externalConverter: QUERY.get("externalConverter") ?? __EXTERNAL_CONVERTER__! } : {}),
 };
 
+/**
+ * How the canvases take the keys and the wheel, in the page and in the frame (the browser tests):
+ * `?arrowKeys=vertical` leaves Left and Right to the page; `?keyboard=off` takes no key;
+ * `?wheel=pan` moves the view, `?wheel=page` leaves the plain wheel to the page (images too).
+ */
+const WHEEL = QUERY.get("wheel");
+const WHEEL_OPTION = WHEEL === "pan" || WHEEL === "page" ? { wheel: WHEEL as "pan" | "page" } : {};
+const INPUT = {
+  ...(QUERY.get("arrowKeys") === "vertical" ? { arrowKeys: "vertical" as const } : {}),
+  ...(QUERY.get("keyboard") === "off" ? { keyboard: false } : {}),
+  ...WHEEL_OPTION,
+};
+
+/** `?textKinds=plain,markdown&textExtensions=.txt,.md`: which text opens (the browser tests). */
+const list = (name: string) => QUERY.get(name)?.split(",").filter(Boolean);
+const TEXT_OPTIONS = {
+  ...(list("textKinds") && { kinds: list("textKinds") as ("plain" | "markdown" | "json" | "xml" | "html" | "diff")[] }),
+  ...(list("textExtensions") && { extensions: list("textExtensions") }),
+};
+
 const SANDBOX = {
   url: `${BASE}frame/index.html`,
-  options: { conversion: CONVERTER },
+  options: { conversion: CONVERTER, cad: INPUT, ifc: INPUT, model: INPUT, image: WHEEL_OPTION, text: TEXT_OPTIONS },
   origins: { media: [__DEMO_ORIGIN__], connect: [__DEMO_ORIGIN__] },
   delivery: DELIVERY,
   formats: BUILTIN_ORDER,
   // `?sniffBytes=0`: files are told by their name and type alone (the browser tests).
   ...(QUERY.get("sniffBytes") ? { sniffBytes: Number(QUERY.get("sniffBytes")) } : {}),
+  // `?frameTimeoutMs=600`: how long the frame may go without answering a ping (the browser tests).
+  ...(QUERY.get("frameTimeoutMs") ? { frameTimeoutMs: Number(QUERY.get("frameTimeoutMs")) } : {}),
 };
 
 /** `?url=<address>`: a file by its address, opened first. */
@@ -172,12 +195,26 @@ const HIGHLIGHTS = HIGHLIGHT ? { highlights: [{ id: "quote", text: HIGHLIGHT, la
 
 /** `?cad=monochrome`: drawings in ink, as plotted; `?rasterTile=64`: pictures drawn in small tiles (the browser tests). */
 const CAD = {
+  ...INPUT,
   ...(QUERY.get("cad") === "monochrome" ? { monochrome: true } : {}),
   ...(QUERY.get("rasterTile") ? { rasterTile: Number(QUERY.get("rasterTile")) } : {}),
 };
 
-/** `?rasterTile=64` and `?rasterSupersample=2`: the models' pictures drawn in small tiles, or supersampled (the browser tests). */
+/**
+ * `?rasterTile=64` and `?rasterSupersample=2`: the models' pictures drawn in small tiles, or supersampled;
+ * `?maxBufferBytes=100`: the most bytes of a glTF's buffer files; `?maxTriangles=10`: the most triangles read;
+ * `?maxPropertyBytes=300`: the most bytes of names and values an IFC element's properties may come to;
+ * `?maxPoints=3`, `?maxTextureBytes=1000`, `?maxTextureSize=16` and `?maxTextures=1`: the limits of a point cloud and of a glTF's textures (the browser tests).
+ */
 const MODEL = {
+  ...INPUT,
+  ...(QUERY.get("maxBufferBytes") ? { maxBufferBytes: Number(QUERY.get("maxBufferBytes")) } : {}),
+  ...(QUERY.get("maxTriangles") ? { maxTriangles: Number(QUERY.get("maxTriangles")) } : {}),
+  ...(QUERY.get("maxPoints") ? { maxPoints: Number(QUERY.get("maxPoints")) } : {}),
+  ...(QUERY.get("maxTextureBytes") ? { maxTextureBytes: Number(QUERY.get("maxTextureBytes")) } : {}),
+  ...(QUERY.get("maxTextureSize") ? { maxTextureSize: Number(QUERY.get("maxTextureSize")) } : {}),
+  ...(QUERY.get("maxTextures") ? { maxTextures: Number(QUERY.get("maxTextures")) } : {}),
+  ...(QUERY.get("maxPropertyBytes") ? { maxPropertyBytes: Number(QUERY.get("maxPropertyBytes")) } : {}),
   ...(QUERY.get("rasterTile") ? { rasterTile: Number(QUERY.get("rasterTile")) } : {}),
   ...(QUERY.get("rasterSupersample") ? { rasterSupersample: Number(QUERY.get("rasterSupersample")) } : {}),
 };
@@ -226,8 +263,8 @@ export function App() {
   // One plugin list for the page: `ViewerProvider` starts a viewer per list.
   const plugins = useMemo(
     () => [
-      ...allPlugins({ cad: CAD, ifc: MODEL, model: MODEL }),
-      ...[rtf(CONVERTER), doc(CONVERTER), odt(CONVERTER), ppt(CONVERTER), odp(CONVERTER), keynote(CONVERTER), xls(CONVERTER), ods(CONVERTER), numbers(CONVERTER)],
+      ...allPlugins({ cad: CAD, ifc: MODEL, model: MODEL, image: WHEEL_OPTION, text: TEXT_OPTIONS }),
+      ...[rtf(CONVERTER), doc(CONVERTER), odt(CONVERTER), pages(CONVERTER), ppt(CONVERTER), odp(CONVERTER), keynote(CONVERTER), xls(CONVERTER), ods(CONVERTER), numbers(CONVERTER)],
       ...[odg(CONVERTER), visio(CONVERTER), coreldraw(CONVERTER), publisher(CONVERTER), pagemaker(CONVERTER), freehand(CONVERTER), quarkxpress(CONVERTER), zonerdraw(CONVERTER), wpg(CONVERTER)],
     ],
     [],

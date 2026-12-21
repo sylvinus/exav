@@ -116,10 +116,19 @@ pub fn parse(src: &str) -> Document {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Visible {
     pub text: String,
-    /// `max_len` was reached: the rest of the document is left out.
+    /// `max_len` was reached: the rest of the document is left out. Also set
+    /// when links were left out (`links_cut`; the text is then whole).
     pub truncated: bool,
+    /// Links past the bound on links were left out of `links`.
+    pub links_cut: bool,
+    /// Why the text is not all of the document's, when a reader stopped for a
+    /// cause other than `max_len` and the bound on links: in words that name
+    /// the flag of the limit reached, say the bound is fixed, or say what
+    /// happened. `truncated` is set with it.
+    pub cut: Option<String>,
     /// Each link whose label is not its target, as `(label, target)`, for a
-    /// check of what a link says against where it goes. At most 4096.
+    /// check of what a link says against where it goes. At most the bound on
+    /// links the caller gives.
     pub links: Vec<(String, String)>,
     /// The parts of the text, in order, as a label and the bytes of `text`
     /// they cover (a sheet, a slide): to say where a match is. Empty for a
@@ -146,15 +155,18 @@ fn newline(out: &mut String) {
 /// a reader is being led to.
 ///
 /// Reads events and builds no tree, so nesting costs nothing. The text is cut
-/// at `max_len` bytes (a reference used many times repeats its target). The
-/// caller bounds the length of `src`.
-pub fn visible_text(src: &str, max_len: usize) -> Visible {
+/// at `max_len` bytes (a reference used many times repeats its target), and
+/// at most `max_links` links are kept in [`Visible::links`]. The caller bounds
+/// the length of `src`.
+pub fn visible_text(src: &str, max_len: usize, max_links: u64) -> Visible {
+    let max_links = usize::try_from(max_links).unwrap_or(usize::MAX);
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let mut out = String::new();
     // Where each open link's label starts, and its target.
     let mut links: Vec<(usize, String)> = Vec::new();
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut truncated = false;
+    let mut links_cut = false;
     for event in Parser::new_ext(src, options) {
         match event {
             Event::Text(s) | Event::Code(s) | Event::Html(s) | Event::InlineHtml(s) => {
@@ -169,11 +181,13 @@ pub fn visible_text(src: &str, max_len: usize) -> Visible {
                 if let Some((start, url)) = links.pop() {
                     let label = out.get(start..).unwrap_or("");
                     if label != url && label != url.strip_prefix("mailto:").unwrap_or(&url) {
-                        if pairs.len() < 4096 {
+                        if pairs.len() < max_links {
                             pairs.push((
                                 label.trim().chars().take(2048).collect(),
                                 url.chars().take(2048).collect(),
                             ));
+                        } else {
+                            links_cut = true;
                         }
                         out.push_str(" (");
                         out.push_str(&url);
@@ -214,7 +228,9 @@ pub fn visible_text(src: &str, max_len: usize) -> Visible {
     }
     Visible {
         text: out,
-        truncated,
+        truncated: truncated || links_cut,
+        links_cut,
+        cut: None,
         links: pairs,
         sections: Vec::new(),
         unreadable: None,
@@ -293,15 +309,8 @@ fn safe_target(dest: &str) -> bool {
     if !web && !lower.starts_with("mailto:") {
         return false;
     }
-    let bad = |c: char| {
-        let c = c as u32;
-        c <= 0x20
-            || (0x7f..=0x9f).contains(&c)
-            || c == 0x2028
-            || c == 0x2029
-            || (0x202a..=0x202e).contains(&c)
-            || (0x2066..=0x2069).contains(&c)
-    };
+    // White space, and what a name may not show (the bidirectional marks among them).
+    let bad = |c: char| c <= ' ' || exav_unpack::tree::unsafe_to_show(c);
     if dest.chars().any(bad) {
         return false;
     }

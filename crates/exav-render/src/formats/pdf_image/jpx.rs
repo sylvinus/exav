@@ -21,6 +21,12 @@ pub struct JpxParams {
     pub smask_in_data: bool,
     /// Decode at 1 / 2^`reduce_power` of the size.
     pub reduce_power: u32,
+    /// pdf.js 6.5's `padComponents`: exactly `num_components` channels, zero
+    /// where the image has fewer, and the layouts its decoder gives that 6.4's
+    /// does not: two components, five or more, two as RGBA with no alpha
+    /// wanted (6.4: no pixels), and components all subsampled alike at the
+    /// image's size (6.4: their own).
+    pub pad_components: bool,
 }
 
 /// A decoded JPX image, in the layout pdf.js reads: `components` bytes a
@@ -37,8 +43,8 @@ const JP2_SIGNATURE: &[u8] = b"\0\0\0\x0cjP  \r\n\x87\n";
 const SOC_SIZ: &[u8] = &[0xFF, 0x4F, 0xFF, 0x51];
 
 /// Decodes `data`. `Ok(None)` is a decode that gives pdf.js no pixels without
-/// an error, as its own decoder does for a layout it does not produce (two
-/// components and no alpha wanted, for one).
+/// an error, as its own decoder does for a layout it does not produce (with
+/// `pad_components` off: two components and no alpha wanted, for one).
 pub fn decode_jpx(
     data: &[u8],
     params: JpxParams,
@@ -66,7 +72,15 @@ pub fn decode_jpx(
     if params.reduce_power > 0 && !siz.reducible(params.reduce_power) {
         return Err(Error::new("Failed to decode the image at a reduced size"));
     }
-    let full = (siz.width, siz.height);
+    // hayro-jpeg2000 gives the size of the components, not of the image, when
+    // they are all subsampled alike. pdf.js 6.4's decoder does too; 6.5's
+    // brings them to the image's size.
+    let shrink = if params.pad_components {
+        siz.shrink()
+    } else {
+        (1, 1)
+    };
+    let full = siz.extent(shrink, 0);
     let target = (params.reduce_power > 0).then(|| {
         let shift = params.reduce_power.min(31);
         ((full.0 >> shift).max(1), (full.1 >> shift).max(1))
@@ -78,7 +92,7 @@ pub fn decode_jpx(
     };
     // In a JP2 file of its own with no colour specification: hayro-jpeg2000
     // then takes any number of components as they are (a bare codestream of
-    // five or more it refuses).
+    // three with subsampled chroma it would convert from YCC).
     let wrapped = bare_jp2(codestream);
     let image =
         Image::new(&wrapped, &settings).map_err(|_| Error::new("Failed to read the header"))?;
@@ -87,10 +101,26 @@ pub fn decode_jpx(
     let n = siz.components.len();
     // Every component as `f32` in the decoder, then as bytes, then the
     // components wanted.
-    let needed = pixels
+    let mut needed = pixels
         .saturating_mul(n as u64)
         .saturating_mul(5)
         .saturating_add(pixels.saturating_mul(4));
+    // The size pdf.js's decoder brings every component to.
+    let (out_width, out_height) = if shrink == (1, 1) {
+        (width, height)
+    } else {
+        if (width, height) != siz.extent(shrink, params.reduce_power) || pixels == 0 {
+            return Err(Error::new("Failed to decode the image"));
+        }
+        let size = siz.extent((1, 1), params.reduce_power);
+        // Every component again at that size, as `i32`.
+        needed = needed.saturating_add(
+            u64::from(size.0)
+                .saturating_mul(u64::from(size.1))
+                .saturating_mul(4 * n as u64),
+        );
+        size
+    };
     if needed > max_alloc {
         return Err(Error::new("Image too large"));
     }
@@ -101,7 +131,6 @@ pub fn decode_jpx(
     if interleaved.len() as u64 != pixels * n as u64 {
         return Err(Error::new("Failed to decode the image"));
     }
-    let pixels = pixels as usize;
 
     // One plane per component, at the precision pdf.js's decoder works in:
     // 8-bit, or the raw values for an indexed image.
@@ -131,6 +160,13 @@ pub fn decode_jpx(
             }
         })
         .collect();
+    drop(interleaved);
+    if shrink != (1, 1) {
+        for (plane, info) in planes.iter_mut().zip(&siz.components) {
+            plane.values = siz.upsample(&plane.values, info, params.reduce_power);
+        }
+    }
+    let pixels = out_width as usize * out_height as usize;
 
     let mut space = boxes.colour;
     if !params.indexed {
@@ -160,10 +196,10 @@ pub fn decode_jpx(
             convert(&mut planes, space);
             let count = planes.len();
             let grey = space == Colour::Grey || count < 3;
-            if grey && count == 1 {
-                Some(grey_rgba(&planes[0].values, None))
-            } else if grey && params.smask_in_data && count >= 2 {
+            if grey && params.smask_in_data && count >= 2 {
                 Some(grey_rgba(&planes[0].values, Some(&planes[1].values)))
+            } else if grey && (count == 1 || params.pad_components) {
+                Some(grey_rgba(&planes[0].values, None))
             } else if grey {
                 None
             } else {
@@ -171,14 +207,26 @@ pub fn decode_jpx(
             }
         }
     } else {
-        match (params.num_components as usize).min(count) {
-            k @ (1 | 3 | 4) => Some(interleave(&channels(&planes, k), None, pixels)),
+        let wanted = params.num_components as usize;
+        let k = wanted.min(count);
+        match k {
+            1 | 3 | 4 if k == wanted || !params.pad_components => {
+                Some(interleave(&channels(&planes, k), None, pixels))
+            }
+            _ if params.pad_components => {
+                // `wanted` is the PDF's, however few components the file has.
+                let total = pixels
+                    .checked_mul(wanted)
+                    .filter(|&t| t as u64 <= max_alloc)
+                    .ok_or(Error::new("Image too large"))?;
+                Some(pad(&channels(&planes, k), wanted, total))
+            }
             _ => None,
         }
     };
     Ok(out.map(|data| JpxImage {
-        width,
-        height,
+        width: out_width,
+        height: out_height,
         components: (data.len() / pixels.max(1)) as u32,
         data,
     }))
@@ -207,6 +255,17 @@ fn interleave(planes: &[&[i32]], alpha: Option<u8>, pixels: usize) -> Vec<u8> {
         }
         if let Some(a) = alpha {
             out.push(a);
+        }
+    }
+    out
+}
+
+/// `total` bytes of `wanted` channels a pixel: the planes given, then zeros.
+fn pad(planes: &[&[i32]], wanted: usize, total: usize) -> Vec<u8> {
+    let mut out = vec![0; total];
+    for (c, plane) in planes.iter().enumerate() {
+        for (i, &v) in plane.iter().enumerate() {
+            out[i * wanted + c] = clamp(v);
         }
     }
     out
@@ -500,8 +559,6 @@ fn bare_jp2(codestream: &[u8]) -> Vec<u8> {
 }
 
 struct Siz {
-    width: u32,
-    height: u32,
     components: Vec<Component>,
     grid: Grid,
 }
@@ -553,8 +610,6 @@ fn read_siz(cs: &[u8]) -> Result<Siz, Error> {
         return Err(bad());
     }
     Ok(Siz {
-        width: x - x0,
-        height: y - y0,
         components,
         grid: Grid {
             x,
@@ -567,12 +622,74 @@ fn read_siz(cs: &[u8]) -> Result<Siz, Error> {
 }
 
 impl Siz {
+    /// The factors hayro-jpeg2000 divides the image's size by: the
+    /// components' subsampling when it is the same for all of them, else 1.
+    fn shrink(&self) -> (u32, u32) {
+        let of = |c: &Component| (u32::from(c.dx), u32::from(c.dy));
+        let first = self.components.first().map_or((1, 1), of);
+        if self.components.iter().all(|c| of(c) == first) {
+            first
+        } else {
+            (1, 1)
+        }
+    }
+
+    /// The size at 1 / 2^`reduce` of a component subsampled by `d`, as
+    /// OpenJPEG gives it; `(1, 1)` is the image's.
+    fn extent(&self, d: (u32, u32), reduce: u32) -> (u32, u32) {
+        let reduce = reduce.min(31);
+        let axis = |origin: u32, end: u32, d: u32| {
+            let at = |v: u32| {
+                u64::from(v)
+                    .div_ceil(u64::from(d.max(1)))
+                    .div_ceil(1 << reduce)
+            };
+            (at(end) - at(origin)) as u32
+        };
+        (
+            axis(self.grid.offset.0, self.grid.x, d.0),
+            axis(self.grid.offset.1, self.grid.y, d.1),
+        )
+    }
+
+    /// A component's samples at the image's size: each place of the image
+    /// takes the sample of the component that covers it on the reference
+    /// grid, as pdf.js's decoder does. `values` are as large as the
+    /// component (`extent`), and not empty.
+    fn upsample(&self, values: &[i32], info: &Component, reduce: u32) -> Vec<i32> {
+        let reduce = reduce.min(31);
+        let d = (u32::from(info.dx), u32::from(info.dy));
+        let (from, to) = (self.extent(d, reduce), self.extent((1, 1), reduce));
+        // For each place along an axis, the sample of the component.
+        let along = |origin: u32, d: u32, size: u32, places: u32| -> Vec<usize> {
+            let d = u64::from(d.max(1));
+            let start = u64::from(origin).div_ceil(1 << reduce);
+            let first = u64::from(origin).div_ceil(d).div_ceil(1 << reduce);
+            (0..u64::from(places))
+                .map(|i| {
+                    ((start + i) / d)
+                        .saturating_sub(first)
+                        .min(u64::from(size) - 1) as usize
+                })
+                .collect()
+        };
+        let columns = along(self.grid.offset.0, d.0, from.0, to.0);
+        let rows = along(self.grid.offset.1, d.1, from.1, to.1);
+        let mut out = Vec::with_capacity(columns.len() * rows.len());
+        for &row in &rows {
+            let line = &values[row * from.0 as usize..][..from.0 as usize];
+            out.extend(columns.iter().map(|&c| line[c]));
+        }
+        out
+    }
+
     /// Whether hayro-jpeg2000 0.4.1 can decode the image at 1 / 2^`power` of
     /// its size (or less reduced). Its reduced decode places the samples with
     /// full-resolution coordinates, which agree only with no image area
     /// offset, and for a subsampled component only in a single tile;
     /// otherwise it panics or leaves samples out. It also panics on a column
-    /// of tiles that is empty at that size.
+    /// of tiles that is empty at that size. (0.5.0 no longer panics on these
+    /// layouts; whether it places their samples right is not checked.)
     fn reducible(&self, power: u32) -> bool {
         let g = &self.grid;
         let x = u64::from(g.x);
@@ -682,6 +799,7 @@ mod tests {
             indexed: false,
             smask_in_data: false,
             reduce_power: 0,
+            pad_components: false,
         };
         let err = decode_jpx(&cs, params, 1 << 30).unwrap_err();
         assert_eq!(err.to_string(), "Too many tiles");
@@ -702,8 +820,6 @@ mod tests {
             columns: 3,
         };
         let siz = Siz {
-            width: 64,
-            height: 64,
             components: vec![Component {
                 precision: 8,
                 signed: false,

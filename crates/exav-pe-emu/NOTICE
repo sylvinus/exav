@@ -7,6 +7,18 @@ components the exav binaries link are in the NOTICE file at the root of the
 exav repository: https://github.com/sylvinus/exav/blob/main/NOTICE
 
 
+yara-x, BSD-3-Clause (source derivative)
+----------------------------------------
+
+The rule of `Reading::YaraX` in src/pe/map.rs, which maps an address in memory
+to a file offset as yara-x does, is ported from yara-x's `pe/rva2off.rs`, and
+carries an attribution comment. The license is also in LICENSE-YARA-X.
+
+Upstream: https://github.com/VirusTotal/yara-x
+
+Copyright (c) 2024. The YARA-X Authors. All Rights Reserved.
+
+
 Microsoft API documentation, CC BY 4.0 (export name lists)
 ----------------------------------------------------------
 

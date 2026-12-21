@@ -168,6 +168,49 @@ fn a_pdf_is_searched_as_its_text_besides_its_streams() {
     assert_eq!(code(&run(&["-F", "Pay to evil.example"], &f)), 1);
 }
 
+/// The text made of a document is cut at four times the document and a share
+/// of `--max-object-bytes` (64 KiB at the default), which the file is reported
+/// unreadable for, naming the flag; with the limit off it is not cut.
+#[test]
+fn a_text_cut_at_four_times_the_document_follows_the_object_limit() {
+    // Some 9 KB of Markdown whose reference, used a thousand times, makes
+    // some 108 KB of text: past the 101,632 bytes of the default and not past
+    // the 167,168 of a limit twice as large.
+    let mut md = format!("[x]: http://e.example/{}\n\n", "a".repeat(2000));
+    md.push_str(&"[a][x] ".repeat(1000));
+    let s = Scratch::new("cap");
+    let f = s.write("repeat.md", md.as_bytes());
+    let cut = |limit: &str| {
+        let o = run(
+            &[
+                "--text",
+                "-F",
+                "words the file lacks",
+                "--max-object-bytes",
+                limit,
+            ],
+            &f,
+        );
+        (code(&o), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let said = |room: usize| {
+        format!(
+            "visible text cut at {} bytes (four times the document and a share of \
+             --max-object-bytes)",
+            4 * md.len() + room
+        )
+    };
+    for (limit, room) in [("256M", 64 << 10), ("64M", 16 << 10), ("16M", 4 << 10)] {
+        let (status, err) = cut(limit);
+        assert_eq!(status, 3, "{limit}: {err}");
+        assert!(err.contains(&said(room)), "{limit}: {err}");
+    }
+    for limit in ["512M", "off"] {
+        let (status, err) = cut(limit);
+        assert_eq!((status, err.as_str()), (1, ""), "{limit}");
+    }
+}
+
 #[test]
 fn other_files_are_searched_as_they_are() {
     let s = Scratch::new("other");

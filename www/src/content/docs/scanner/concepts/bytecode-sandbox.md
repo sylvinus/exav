@@ -58,7 +58,8 @@ exav removes these failure modes by construction:
 | A malformed or hostile `.cbc` | A fallible parser with no panics; a program not fully understood is never executed |
 
 The worst a hostile or buggy `.cbc` can do to exav is be skipped or be stopped.
-A program exav stops before it finished (out of instructions or call depth, an
+A program exav stops before it finished (out of instructions or call depth, a
+function whose frame is past a share of `--max-object-bytes`, an
 opcode or API exav does not model, more than 256 MiB written to one extracted
 file, a read of the PE header data `__clambc_pedata` on a PE that exav has no
 header data for, or a VM panic) makes the scan `LIMITS-EXCEEDED` unless

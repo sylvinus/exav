@@ -144,6 +144,9 @@ Kubernetes API rejection after apply.
 {{- fail "exav-chart: signatures.sources entries must not contain a comma; the chart joins the list with commas." -}}
 {{- end -}}
 {{- end -}}
+{{- if or (regexMatch ":3310([^0-9]|$)" .Values.probes.healthListen) (and .Values.icap.enabled (regexMatch ":1344([^0-9]|$)" .Values.probes.healthListen)) -}}
+{{- fail "exav-chart: probes.healthListen must not use the port of a scan listener (3310, or 1344 with icap.enabled)." -}}
+{{- end -}}
 {{- range .Values.extraEnv -}}
 {{- if or (eq .name "EXAV_ALLOW_SHUTDOWN") (eq .name "EXAV_ALLOW_HTTP_SCAN") -}}
 {{- fail "exav-chart: extraEnv must not set EXAV_ALLOW_SHUTDOWN or EXAV_ALLOW_HTTP_SCAN." -}}

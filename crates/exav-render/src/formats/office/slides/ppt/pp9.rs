@@ -129,29 +129,24 @@ pub fn tag_records<'a>(prog_tags: &Rec<'a>) -> Vec<Rec<'a>> {
     vec![]
 }
 
-/// The picture bullets of a BlipCollection9Container, each with its index.
-pub fn bullet_pictures<'a>(coll: &Rec<'a>) -> Vec<(u16, Rec<'a>)> {
+/// The picture bullets of a BlipCollection9Container, each with its index. A
+/// metafile that inflates to more than `max_metafile` bytes is left out.
+pub fn bullet_pictures<'a>(coll: &Rec<'a>, max_metafile: u64) -> Vec<(u16, Rec<'a>)> {
     let mut out = vec![];
     for e in coll.children().filter(|e| e.typ == BLIP_ENTITY9).take(256) {
         // The type and an unused byte, then a picture or a BSE holding it.
         let Some(block) = e.data.get(2..).and_then(|d| read_at(d, 0)) else {
             continue;
         };
-        let rec = if block.typ == 0xF007 {
-            let name_len = block.data.get(33).copied().unwrap_or(0) as usize;
-            match block
-                .data
-                .get(36 + name_len..)
-                .filter(|r| r.len() >= 8)
-                .and_then(|r| read_at(r, 0))
-            {
+        let rec = if block.typ == escher::BSE {
+            match escher::bse_picture(&block) {
                 Some(r) => r,
                 None => continue,
             }
         } else {
             block
         };
-        if escher::blip(&rec).is_some() {
+        if escher::blip(&rec, max_metafile).is_some() {
             out.push((e.inst, rec));
         }
     }

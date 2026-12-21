@@ -55,3 +55,7 @@ cargo test -p exav-unpack --test all --target wasm32-wasip1 -- extreme
 cargo test --lib -p exav-core \
   --no-default-features --features "all-formats,decrypt,dlp,phishing" \
   --target wasm32-wasip1 "$@"
+
+# 3) The PE reader and the x86 emulator: offsets and sizes read from a hostile
+#    header, and the emulator's 32-bit address arithmetic, on a 32-bit `usize`.
+cargo test --lib -p exav-pe-emu --target wasm32-wasip1 "$@"

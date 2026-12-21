@@ -25,6 +25,12 @@ describe("wheelAction", () => {
     }
   });
 
+  it("does nothing on a plain wheel when it is left to the page, and still zooms on Ctrl or ⌘", () => {
+    expect(wheelAction(wheel({ deltaY: 100 }), "page", 0.08, 500)).toBeNull();
+    expect(wheelAction(wheel({ deltaX: 3, deltaY: 40, deltaMode: 1 }), "page", 0.08, 500)).toBeNull();
+    for (const key of ["ctrlKey", "metaKey"] as const) expect(wheelAction(wheel({ deltaY: -10, [key]: true }), "page", 0.08, 500)).toEqual({ zoom: Math.exp(0.1) });
+  });
+
   it("clamps a mouse notch, so that one click is not a zoom by 2.7", () => {
     expect(wheelAction(wheel({ deltaY: -100, ctrlKey: true }), "zoom", 0.08, 500)).toEqual({ zoom: Math.exp(0.3) });
     expect(wheelAction(wheel({ deltaY: 100, ctrlKey: true }), "zoom", 0.08, 500)).toEqual({ zoom: Math.exp(-0.3) });
@@ -121,5 +127,32 @@ describe("a surface's wheel", () => {
     expect(surface.get()).toMatchObject({ scale: 1, x: -5, y: -40 });
     send({ deltaY: -100, ctrlKey: true });
     expect(surface.get().scale).toBeCloseTo(Math.exp(0.3));
+  });
+
+  it("leaves a plain wheel to the page with wheel: page, which hears it, and still zooms with Ctrl or ⌘", () => {
+    const { surface, send } = make({ wheel: "page" });
+    const heard: boolean[] = [];
+    const hear = (e: WheelEvent) => heard.push(e.defaultPrevented);
+    window.addEventListener("wheel", hear);
+    try {
+      expect(send({ deltaX: 5, deltaY: -100 })).toBe(true);
+      expect(surface.get()).toMatchObject({ scale: 1, x: 0, y: 0 });
+      // A pinch is the picture's: taken, and zooming.
+      expect(send({ deltaY: -100, ctrlKey: true })).toBe(false);
+      expect(surface.get().scale).toBeCloseTo(Math.exp(0.3));
+      const zoomed = surface.get().scale;
+      expect(send({ deltaY: -100, metaKey: true })).toBe(false);
+      expect(surface.get().scale).toBeGreaterThan(zoomed);
+      expect(heard).toEqual([false, true, true]);
+    } finally {
+      window.removeEventListener("wheel", hear);
+    }
+  });
+
+  it("takes the plain wheel, to zoom or pan, so the page does not scroll", () => {
+    for (const wheel of [undefined, "zoom", "pan"] as const) {
+      const { send } = make(wheel ? { wheel } : {});
+      expect(send({ deltaY: 100 }), String(wheel)).toBe(false);
+    }
   });
 });

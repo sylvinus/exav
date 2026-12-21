@@ -272,12 +272,17 @@ fn decode_block(algo: u8, raw: &[u8], uncomp: u64, cap: u64) -> Option<crate::Sa
             let prop_len = le_u16(raw, 2)? as usize;
             let props_at = 4;
             let props = *raw.get(props_at)?;
-            let dict = crate::bounded_dict(le_u32(raw, props_at + 1)?, cap);
+            // A block that is decoded makes at most `cap` bytes, so its window
+            // fits in what a scan may allocate; one cut by the end of the file
+            // is read with the window that does.
+            let (dict, _) = crate::lzma_window(le_u32(raw, props_at + 1)?, uncomp, cap);
             let stream = raw.get(props_at + prop_len..)?;
             // LZMA1 carries no end marker here, so the decoder is told how much
             // to produce; `uncomp` comes from the block header the CRC covers.
-            let lzma = lzma_rust2::LzmaStream::new_with_props(uncomp, props, dict, None).ok()?;
-            Some(salvage(super::lzma::SansIo::new(stream, lzma), cap))
+            Some(salvage(
+                super::lzma::member_reader(stream, uncomp, props, dict)?,
+                cap,
+            ))
         }
         // ESTsoft's own algorithm. The spec does not document it; the decoder is
         // ported from the one permissively licensed implementation (see

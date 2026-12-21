@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import { compoundFile } from "../test/compound.js";
 import { zipOf } from "../test/zip-members.js";
-import { openTailReader, type TailReader } from "./zip-engine.js";
-import { officeKinds, trimZipTail, zipDirectory } from "./zip.js";
+import { openTailReader, type TailReader, type ZipTailRead } from "./zip-engine.js";
+import { officeFormat, readZip, trimZipTail, zipDirectory } from "./zip.js";
 
 // The ZIP reader in this process: the page has it in a worker.
 vi.mock("./zip-engine.js", async () => ({ openTailReader: vi.fn((await import("../test/sniff.js")).openTailReader) }));
@@ -69,11 +69,31 @@ describe("zipDirectory", () => {
   });
 });
 
+describe("readZip", () => {
+  it("finds a directory, or no ZIP at all: a file cut short has no end record", async () => {
+    expect((await readZip(zipOf([["a", 1]]))).absent).toBe(false);
+    const whole = zip();
+    expect((await readZip(whole)).directory?.end).toBe(whole.length);
+    // The start of a ZIP, then what a download that stopped leaves.
+    const cut = Uint8Array.from([0x50, 0x4b, 3, 4, ...new Array<number>(500).fill(1)]);
+    expect(await readZip(cut)).toEqual({ directory: null, absent: true });
+    expect(await readZip(whole.subarray(0, whole.length - 3))).toEqual({ directory: null, absent: true });
+  });
+
+  it("does not say absent where the reader gave up: a directory further back than it is asked for", async () => {
+    const asks = vi.fn(async () => ({ found: false, needs: 0, end: -1, names: [], sizes: [] }) as ZipTailRead);
+    vi.mocked(openTailReader).mockImplementationOnce(() => ({ read: asks, format: async () => "", close() {} }));
+    // It asks for bytes it was given already.
+    expect(await readZip(zipOf([["a", 1]]))).toEqual({ directory: null, absent: false });
+    expect(asks).toHaveBeenCalled();
+  });
+});
+
 describe("zipDirectory's reader", () => {
   const trapped = (): TailReader & { closed: boolean } => ({
     closed: false,
     read: () => Promise.reject(new WebAssembly.RuntimeError("unreachable")),
-    kinds: () => Promise.reject(new WebAssembly.RuntimeError("unreachable")),
+    format: () => Promise.reject(new WebAssembly.RuntimeError("unreachable")),
     close() {
       this.closed = true;
     },
@@ -86,7 +106,7 @@ describe("zipDirectory's reader", () => {
       const inner = real();
       return {
         read: (tail, size) => inner.read(tail, size),
-        kinds: (bytes, names) => inner.kinds(bytes, names),
+        format: (converter, bytes, names) => inner.format(converter, bytes, names),
         close() {
           closes += 1;
           inner.close();
@@ -114,7 +134,7 @@ describe("zipDirectory's reader", () => {
     const slow: TailReader & { closed: boolean } = {
       closed: false,
       read: () => new Promise(() => {}),
-      kinds: () => new Promise(() => {}),
+      format: () => new Promise(() => {}),
       close() {
         this.closed = true;
       },
@@ -127,11 +147,14 @@ describe("zipDirectory's reader", () => {
   });
 });
 
-describe("officeKinds", () => {
-  it("tells a ZIP by its directory and a compound file by its streams", async () => {
-    expect(await officeKinds(zipOf([["[Content_Types].xml", 1], ["word/document.xml", 1]]))).toEqual(["docx"]);
-    expect(await officeKinds(compoundFile(["Workbook", "WordDocument"]))).toEqual(["doc", "xls"]);
-    expect(await officeKinds(new TextEncoder().encode("a,b\n1,2\n"))).toEqual([]);
+describe("officeFormat", () => {
+  it("tells a ZIP by its directory and a compound file by its streams, for each converter", async () => {
+    expect(await officeFormat("docs", zipOf([["[Content_Types].xml", 1], ["word/document.xml", 1]]))).toBe("docx");
+    expect(await officeFormat("docs", compoundFile(["Workbook", "WordDocument"]))).toBe("doc");
+    expect(await officeFormat("sheets", compoundFile(["Workbook", "WordDocument"]))).toBe("xls");
+    expect(await officeFormat("slides", compoundFile(["Workbook", "WordDocument"]))).toBeNull();
+    expect(await officeFormat("docs", new TextEncoder().encode("a,b\n1,2\n"))).toBeNull();
+    expect(await officeFormat("docs", new TextEncoder().encode("{\\rtf1"))).toBe("rtf");
   });
 
   it("gives a compound file whole, its directory being anywhere in it", async () => {
@@ -139,23 +162,38 @@ describe("officeKinds", () => {
     const real = (await import("../test/sniff.js")).openTailReader;
     vi.mocked(openTailReader).mockImplementationOnce(() => {
       const inner = real();
-      return { ...inner, kinds: (bytes, names) => (given.push(bytes.length), inner.kinds(bytes, names)) };
+      return { ...inner, format: (converter, bytes, names) => (given.push(bytes.length), inner.format(converter, bytes, names)) };
     });
     const file = compoundFile(["WordDocument"]);
-    await officeKinds(file);
+    await officeFormat("docs", file);
     expect(given).toEqual([file.length]);
   });
 
-  it("says it does not know a compound file the reader fails on, gives no kinds for anything else, and fails when the session ended", async () => {
-    const dead: TailReader = { read: () => Promise.reject(new Error("dead")), kinds: () => Promise.reject(new Error("dead")), close() {} };
+  it("gives the start of any other file, as much of it as the rules look at", async () => {
+    const given: number[] = [];
+    const real = (await import("../test/sniff.js")).openTailReader;
+    vi.mocked(openTailReader).mockImplementationOnce(() => {
+      const inner = real();
+      return { ...inner, format: (converter, bytes, names) => (given.push(bytes.length), inner.format(converter, bytes, names)) };
+    });
+    await officeFormat("docs", new Uint8Array(100_000));
+    expect(given).toEqual([16384]);
+  });
+
+  it("reads a compound file the reader fails on as the converter its name chose, anything else as none, and fails when the session ended", async () => {
+    const dead: TailReader = { read: () => Promise.reject(new Error("dead")), format: () => Promise.reject(new Error("dead")), close() {} };
     vi.mocked(openTailReader).mockImplementationOnce(() => dead);
-    expect(await officeKinds(compoundFile(["WordDocument"]))).toBeNull();
+    expect(await officeFormat("docs", compoundFile(["WordDocument"]))).toBe("doc");
     vi.mocked(openTailReader).mockImplementationOnce(() => dead);
-    expect(await officeKinds(new TextEncoder().encode("{\\rtf1"))).toEqual([]);
+    expect(await officeFormat("slides", compoundFile(["WordDocument"]))).toBe("ppt");
+    vi.mocked(openTailReader).mockImplementationOnce(() => dead);
+    expect(await officeFormat("sheets", compoundFile(["WordDocument"]))).toBe("xls");
+    vi.mocked(openTailReader).mockImplementationOnce(() => dead);
+    expect(await officeFormat("docs", new TextEncoder().encode("{\\rtf1"))).toBeNull();
     vi.mocked(openTailReader).mockImplementationOnce(() => dead);
     const stop = new AbortController();
     stop.abort();
-    await expect(officeKinds(compoundFile(["WordDocument"]), stop.signal)).rejects.toThrow("dead");
+    await expect(officeFormat("docs", compoundFile(["WordDocument"]), stop.signal)).rejects.toThrow("dead");
   });
 });
 

@@ -38,6 +38,8 @@ WATCHED = [
     r"exav_core::walk_members",
     r"exav_core::scan_child",
     r"exav_core::scan_object",
+    r"exav_core::scan_file",
+    r"exav_core::scan_archive",
     r"exav_core::member_content_scan",
     r"exav_core::visit_member",
     r"exav_core::Members as ",

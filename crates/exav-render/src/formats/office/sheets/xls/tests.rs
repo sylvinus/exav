@@ -1,6 +1,7 @@
 //! Whole workbooks: the fixture as Excel 97 saved it, encrypted here with
 //! the default password; and BIFF2 to BIFF5 files built record by record.
 
+use crate::formats::office::common::key::COMPARED;
 use crate::formats::office::sheets::error::Error;
 use crate::formats::office::sheets::limits::{Budget, Limits};
 use crate::formats::office::sheets::model::*;
@@ -315,27 +316,179 @@ fn notes_find_their_objects_in_one_pass() {
         n.extend([1, 0, 0, 0, 1, 0, 1, 0, 0, b'a']);
         body.extend(rec(0x001C, &n));
     }
-    let t = std::time::Instant::now();
+    COMPARED.with(|c| c.set(0));
     let wb = read(&biff8(&body)).unwrap();
-    assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
     assert_eq!(wb.sheets[0].comments.len(), 1 << 16);
+    // The objects are found by a hash map: one comparison for each object that
+    // repeats an id (they all do), and now and then one for a note that meets
+    // another id's tag; never one for each object made before it.
+    let (objects, notes) = (1u64 << 16, (1u64 << 16) + 1);
+    let compared = COMPARED.with(|c| c.get());
+    assert!(
+        compared >= objects - 1,
+        "the count reaches the objects: {compared}"
+    );
+    assert!(
+        compared <= objects + notes,
+        "{compared} comparisons for {objects} objects and {notes} notes"
+    );
 }
 
 #[test]
 fn comments_find_their_authors_in_one_pass() {
     let mut wb = Workbook::new(Style::default());
     let mut s = Sheet::new("S".into());
+    // Half as many authors as comments: the second half repeat the first.
     for i in 0..1u32 << 17 {
         s.comments.push(Comment {
             row: i,
             col: 0,
-            author: i.to_string(),
+            author: (i % (1 << 16)).to_string(),
             text: String::new(),
             visible: false,
         });
     }
     wb.sheets.push(s);
-    let t = std::time::Instant::now();
+    COMPARED.with(|c| c.set(0));
     crate::formats::office::sheets::xlsx::write(&wb, u64::MAX).unwrap();
-    assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+    // The authors are numbered by a hash map: one comparison for each comment
+    // that repeats an author, and now and then one for a comment that meets
+    // another author's tag; never one for each author made before it.
+    let compared = COMPARED.with(|c| c.get());
+    assert!(
+        compared >= 1 << 16,
+        "the count reaches the authors: {compared}"
+    );
+    assert!(
+        compared <= 2 << 17,
+        "{compared} comparisons for {} comments",
+        1 << 17
+    );
+}
+
+/// An HLINK of the cell (`r`, `c`) with a location.
+fn hlink(r: u16, c: u16) -> Vec<u8> {
+    let mut d = vec![];
+    for v in [r, r, c, c] {
+        d.extend(v.to_le_bytes());
+    }
+    d.extend([0; 16]);
+    d.extend(2u32.to_le_bytes());
+    // Flags: a location, of one character and its end.
+    d.extend(0x8u32.to_le_bytes());
+    d.extend(2u32.to_le_bytes());
+    d.extend([b'a', 0, 0, 0]);
+    rec(0x01B8, &d)
+}
+
+/// The tooltip of the hyperlink at the cell (`r`, `c`).
+fn tooltip(r: u16, c: u16) -> Vec<u8> {
+    let mut d = vec![0, 0];
+    for v in [r, r, c, c] {
+        d.extend(v.to_le_bytes());
+    }
+    d.extend([b't', 0, 0, 0]);
+    rec(0x0800, &d)
+}
+
+#[test]
+fn tooltips_find_their_hyperlinks_in_one_pass() {
+    // Many hyperlinks; a tooltip for each of the first half, and as many for
+    // cells that have none.
+    const LINKS: u16 = 20_000;
+    let cell = |i: u16| (i / 256, i % 256);
+    let mut body = vec![];
+    for i in 0..LINKS {
+        let (r, c) = cell(i);
+        body.extend(hlink(r, c));
+    }
+    for i in 0..LINKS {
+        let (r, c) = cell(i);
+        body.extend(tooltip(if i < LINKS / 2 { r } else { r + 1000 }, c));
+    }
+    COMPARED.with(|c| c.set(0));
+    let wb = read(&biff8(&body)).unwrap();
+    let links = &wb.sheets[0].hyperlinks;
+    assert_eq!(links.len(), LINKS as usize);
+    for (i, h) in links.iter().enumerate() {
+        let expected = (i < (LINKS / 2) as usize).then_some("t");
+        assert_eq!(h.tooltip.as_deref(), expected, "hyperlink {i}");
+    }
+    // The hyperlinks are found by a hash map: one comparison for each tooltip
+    // of a hyperlink there is, and now and then one for a tooltip that meets
+    // another cell's tag; never one for each hyperlink before it.
+    let compared = COMPARED.with(|c| c.get());
+    assert!(
+        compared >= u64::from(LINKS / 2),
+        "the count reaches the hyperlinks: {compared}"
+    );
+    assert!(
+        compared <= 2 * u64::from(LINKS),
+        "{compared} comparisons for {LINKS} hyperlinks and tooltips"
+    );
+}
+
+/// A CF header with the id `id` as BIFF8 stores it (shifted by one), of one
+/// range, and a top 10 rule after it.
+fn cf_header_and_rule(id: u16) -> Vec<u8> {
+    let mut d = vec![1, 0];
+    d.extend((id << 1).to_le_bytes());
+    d.extend([0; 8]);
+    d.extend(1u16.to_le_bytes());
+    for v in [0u16, 0, 0, 0] {
+        d.extend(v.to_le_bytes());
+    }
+    let mut out = rec(0x01B0, &d);
+    // Type 5, no formulas, a DXF of no flags, three bytes, flags, the rank.
+    let mut rule = vec![5, 0, 0, 0, 0, 0];
+    rule.extend([0; 6]);
+    rule.extend([0; 3]);
+    rule.extend([1, 10, 0]);
+    out.extend(rec(0x01B1, &rule));
+    out
+}
+
+/// A CFEX naming the header `id` and giving its first rule `priority`.
+fn cf_ext(id: u16, priority: u16) -> Vec<u8> {
+    let mut d = vec![0; 12];
+    d.extend(0u32.to_le_bytes());
+    d.extend(id.to_le_bytes());
+    d.extend(0u16.to_le_bytes());
+    d.extend([0, 0]);
+    d.extend(priority.to_le_bytes());
+    d.extend([0, 0, 0]);
+    rec(0x087B, &d)
+}
+
+#[test]
+fn conditional_format_extensions_find_their_headers_in_one_pass() {
+    // Many headers; an extension for each, and as many for ids no header has.
+    const HEADERS: u16 = 20_000;
+    let mut body = vec![];
+    for i in 0..HEADERS {
+        body.extend(cf_header_and_rule(i));
+    }
+    for i in 0..HEADERS {
+        body.extend(cf_ext(i, 1 + i % 1000));
+        body.extend(cf_ext(30_000 + i % 1000, 5));
+    }
+    COMPARED.with(|c| c.set(0));
+    let wb = read(&biff8(&body)).unwrap();
+    let formats = &wb.sheets[0].cond_formats;
+    assert_eq!(formats.len(), HEADERS as usize);
+    for (i, f) in formats.iter().enumerate() {
+        assert_eq!(f.rules[0].priority, 1 + (i as u32) % 1000, "header {i}");
+    }
+    // The headers are found by a hash map: one comparison for each extension
+    // of a header there is, and now and then one for an extension that meets
+    // another id's tag; never one for each header before it.
+    let compared = COMPARED.with(|c| c.get());
+    assert!(
+        compared >= u64::from(HEADERS),
+        "the count reaches the headers: {compared}"
+    );
+    assert!(
+        compared <= 4 * u64::from(HEADERS),
+        "{compared} comparisons for {HEADERS} headers"
+    );
 }

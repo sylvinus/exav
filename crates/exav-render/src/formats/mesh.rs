@@ -1,19 +1,35 @@
-//! Triangle meshes ready for a GPU, the output of the IFC, STL, OBJ, PLY and
-//! glTF readers.
+//! Triangle meshes ready for a GPU, the output of the IFC, STL, OBJ, PLY,
+//! glTF and 3MF readers.
 //!
 //! A [`Scene`] holds its triangles in [`Batch`]es, one per class and colour,
 //! so that a renderer draws a model in few calls; each [`Element`] says
 //! which index ranges of which batches are its own, for picking and
 //! highlighting. Positions are `f32` relative to [`Scene::origin`], which
 //! keeps a georeferenced model, kilometres from zero, precise to the
-//! millimetre. Z is up for IFC and STL; OBJ, PLY and glTF keep the axes of
-//! the file (glTF is Y up).
+//! millimetre. Z is up for IFC, STL and 3MF; OBJ, PLY and glTF keep the axes
+//! of the file (glTF is Y up).
 
 // The scene builder (welding, smoothing, outlines) is the IFC reader's; the
 // others fill their one batch themselves.
 #![cfg_attr(not(feature = "ifc"), allow(dead_code))]
 
 use std::collections::{BTreeMap, HashMap};
+
+#[cfg(any(feature = "gltf", feature = "obj", feature = "threemf"))]
+mod dress;
+mod material;
+mod stats;
+
+#[cfg(any(feature = "gltf", feature = "obj", feature = "threemf"))]
+pub(crate) use dress::Materials;
+pub use material::{
+    AlphaMode, DEFAULT_MAX_TEXTURE_BYTES, DEFAULT_MAX_TEXTURE_SIZE, DEFAULT_MAX_TEXTURES, Image,
+    Map, Material, TextureLimits, Wrap,
+};
+pub use stats::{Stats, measure};
+
+/// Sets of texture coordinates a batch can carry (`TEXCOORD_0` and `_1`).
+pub const UV_SETS: usize = 2;
 
 /// What a reader produced.
 #[derive(Debug, Default, Clone)]
@@ -26,16 +42,84 @@ pub struct Scene {
     /// The spatial structure (IFC: project, site, building, storeys),
     /// parents before their children.
     pub nodes: Vec<Node>,
-    /// Smallest and largest corner of the triangles, relative to `origin`.
+    /// Smallest and largest corner of the triangles (or point), relative to `origin`.
     pub bounds: Option<[[f32; 3]; 2]>,
     /// The box to frame the model by, relative to `origin`: around its
     /// elements, less those far from the rest. Set by the IFC reader only;
     /// `None` for the others and for a model without elements.
     pub framing: Option<[[f32; 3]; 2]>,
+    /// Triangles of the file that have no area, which the readers of
+    /// STL, OBJ, PLY, glTF and 3MF do not put in the batches (they draw
+    /// nothing): their corners, kept for the figures (see [`measure`]), which
+    /// count them and let them close an edge that a T-junction leaves open.
+    /// They count against the triangle budget like the drawn ones.
+    pub undrawn: Vec<[[f32; 3]; 3]>,
+    /// A point cloud (a PLY file without faces): xyz per point, relative to
+    /// `origin`, within `bounds`. Empty for the other models. The points are
+    /// counted against their own limit, not the triangles'.
+    pub points: Vec<f32>,
+    /// RGB per point, when the file colours them.
+    pub point_colors: Option<Vec<u8>>,
+    /// The unit of the coordinates, for a format that states it in the file
+    /// (3MF). `None` for the others: IFC is in metres, glTF is in metres by
+    /// its specification, and STL, OBJ and PLY say nothing.
+    pub unit: Option<LengthUnit>,
+    /// What batches are drawn with: [`Batch::material`] indexes it. Only
+    /// glTF, OBJ and 3MF have any.
+    pub materials: Vec<Material>,
+    /// The images the materials' maps are made of, those the limits allow.
+    pub images: Vec<Image>,
     pub warnings: Warnings,
 }
 
+/// A unit of length a file may give its coordinates in: the six 3MF names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LengthUnit {
+    Micron,
+    Millimeter,
+    Centimeter,
+    Inch,
+    Foot,
+    Meter,
+}
+
+impl LengthUnit {
+    /// The size of the unit in metres.
+    pub fn metres(self) -> f64 {
+        match self {
+            LengthUnit::Micron => 1e-6,
+            LengthUnit::Millimeter => 1e-3,
+            LengthUnit::Centimeter => 1e-2,
+            LengthUnit::Inch => 0.0254,
+            LengthUnit::Foot => 0.3048,
+            LengthUnit::Meter => 1.0,
+        }
+    }
+
+    /// The name 3MF writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            LengthUnit::Micron => "micron",
+            LengthUnit::Millimeter => "millimeter",
+            LengthUnit::Centimeter => "centimeter",
+            LengthUnit::Inch => "inch",
+            LengthUnit::Foot => "foot",
+            LengthUnit::Meter => "meter",
+        }
+    }
+}
+
 impl Scene {
+    /// Area, volume, pieces and open edges of the triangles, in the units of
+    /// the coordinates, and how many the file has (the undrawn ones are
+    /// counted and close edges, nothing more); `None` for a scene of no
+    /// triangle. Not made by the
+    /// readers: it costs a sort of the corners, which a caller may do after
+    /// showing the scene (see [`measure`]).
+    pub fn stats(&self) -> Option<Stats> {
+        measure(self)
+    }
+
     /// Triangles in all batches.
     pub fn triangles(&self) -> usize {
         self.batches.iter().map(|b| b.indices.len() / 3).sum()
@@ -62,6 +146,14 @@ pub struct Batch {
     pub indices: Vec<u32>,
     /// RGB per vertex, when the file colours facets one by one (STL).
     pub colors: Option<Vec<u8>>,
+    /// Index into [`Scene::materials`]: a batch is the triangles of one
+    /// material, so that it is one draw. `None` for the triangles that the
+    /// vertices' colours say everything of, both sides drawn: the other
+    /// formats' and the plain ones of glTF, OBJ and 3MF.
+    pub material: Option<u32>,
+    /// uv per vertex, for each set of texture coordinates the batch's
+    /// material has a map on; empty for the others.
+    pub uvs: [Vec<f32>; UV_SETS],
     /// Pairs of xyz: the creases and the open borders, for an outline.
     pub edges: Vec<f32>,
 }
@@ -120,6 +212,18 @@ pub struct Warnings {
     pub truncated: u32,
     /// The file ends early or has unreadable records.
     pub damaged: bool,
+    /// Images the file names that cannot be used: not there, not a PNG, JPEG
+    /// or WebP, or with no size in its header.
+    pub textures_unreadable: u32,
+    /// Images scaled down to [`TextureLimits::max_size`].
+    pub textures_scaled: u32,
+    /// Images left out for [`TextureLimits::max_bytes`].
+    pub textures_over_bytes: u32,
+    /// Images left out for [`TextureLimits::max_count`].
+    pub textures_over_count: u32,
+    /// OBJ: the material libraries the file names (`mtllib`) that were not
+    /// given or could not be read, in a file that uses materials.
+    pub libraries_missing: u32,
 }
 
 /// Most triangles a scene may hold by default: about 330 MB of buffers.
@@ -263,6 +367,13 @@ pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The faces compared with a corner to shade it on this thread, for the
+    /// tests that count them.
+    static FACES_COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Welds coincident vertices, shades faces smooth across shallow angles and
 /// flat across creases, and collects the creases (and a surface's open
 /// borders) as outline segments.
@@ -363,6 +474,8 @@ fn finish(part: &Part) -> Finished {
             let mut s = [0.0f64; 3];
             let faces = &around[start[v as usize] as usize..start[v as usize + 1] as usize];
             let window = &faces[..faces.len().min(MAX_SHADED_FACES)];
+            #[cfg(test)]
+            FACES_COMPARED.with(|c| c.set(c.get() + window.len() as u64));
             for &j in window {
                 let m = face_n[j as usize];
                 if dot(n, m) >= cos_crease {
@@ -487,8 +600,7 @@ mod tests {
     /// A fan of 100,000 faces around one vertex compared each corner with
     /// every face at the vertex, ten billion dot products.
     #[test]
-    #[cfg_attr(target_family = "wasm", ignore = "timing")]
-    fn a_fan_of_many_faces_around_one_vertex_is_shaded_in_bounded_time() {
+    fn a_fan_of_many_faces_around_one_vertex_is_shaded_in_bounded_work() {
         let n = 100_000u32;
         let mut positions = vec![[0.0, 0.0, 0.0]];
         for k in 0..n {
@@ -503,9 +615,15 @@ mod tests {
             solid: false,
             edges: false,
         };
-        let t = std::time::Instant::now();
+        FACES_COMPARED.with(|c| c.set(0));
         let f = finish(&part);
-        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+        // Each corner is compared with at most `MAX_SHADED_FACES` faces.
+        let compared = FACES_COMPARED.with(|c| c.get());
+        assert!(compared > 0, "the count reaches the corners");
+        assert!(
+            compared <= u64::from(n) * (MAX_SHADED_FACES as u64 + 8),
+            "{compared} faces compared"
+        );
         assert_eq!(f.indices.len(), 3 * n as usize);
         // A flat fan: every normal is the plane's.
         for nrm in f.normals.chunks(3) {

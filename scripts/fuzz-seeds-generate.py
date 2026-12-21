@@ -1169,6 +1169,8 @@ def text():
         head = f"ply\nformat binary_{tag}_endian 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 2\nproperty list uchar uint vertex_indices\nend_header\n"
         body = b"".join(struct.pack(order + "6f3B", i, 0, 0, 0, 0, 1, i * 20, 5, 9) for i in range(4)) + struct.pack(order + "BIII", 3, 0, 1, 2) + struct.pack(order + "BIII", 3, 1, 2, 3)
         put("mesh", f"ply_{tag}", head.encode() + body)
+    # A PLY with no faces: a point cloud, with colours.
+    put("mesh", "ply_points", b"ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n1 1 1 9 9 9\n")
     # IFC: a STEP file with the entity kinds the engine draws.
     ifc = ("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\nFILE_NAME('a.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n"
            "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCPROJECT('0',$,'P',$,$,$,$,$,$);\n#2=IFCCARTESIANPOINT((0.,0.,0.));\n"

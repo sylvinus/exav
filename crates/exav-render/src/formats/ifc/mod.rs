@@ -27,6 +27,7 @@ mod grid;
 mod items;
 mod math;
 mod profiles;
+mod props;
 mod solids;
 mod spline;
 pub mod step;
@@ -37,6 +38,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use self::math::{V3, Xf, cross, unit};
+pub use self::props::{Details, Item, Limits as PropertyLimits, Props, Set, SetKind, TypeInfo};
 pub use self::step::is_ifc;
 use self::step::{StepFile, Value};
 use super::mesh::{DEFAULT_MAX_TRIANGLES, Element, Node, Part, Scene, SceneBuilder, Warnings};
@@ -804,11 +806,25 @@ const SUBTRACTIONS: &[&[u8]] = &[
 /// Reads an IFC file.
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<Scene, Error> {
     let f = StepFile::parse(bytes).map_err(Error::Step)?;
+    Ok(read_file(&f, limits))
+}
+
+/// Keeps an IFC file, indexed, to answer for single elements (see
+/// [`Props`]), without reading its geometry. Reading takes far more memory
+/// than answering does: a caller that wants both can [`read`] the file, let
+/// that memory go, and `open` it.
+pub fn open(bytes: Vec<u8>) -> Result<Props, Error> {
+    let f = StepFile::parse(&bytes).map_err(Error::Step)?;
+    let index = f.detach();
+    Ok(Props::new(bytes, index))
+}
+
+fn read_file(f: &StepFile<'_>, limits: &Limits) -> Scene {
     let work = limits
         .max_triangles
         .saturating_mul(4)
         .saturating_add(1_000_000);
-    let mut r = Reader::new(&f, work);
+    let mut r = Reader::new(f, work);
     let mut out = SceneBuilder::new(limits.max_triangles);
     out.scene.warnings.damaged = f.damaged;
 
@@ -1054,5 +1070,5 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Scene, Error> {
         .saturating_add(out.scene.warnings.truncated);
     warnings.damaged |= out.scene.warnings.damaged;
     out.scene.warnings = warnings;
-    Ok(out.scene)
+    out.scene
 }

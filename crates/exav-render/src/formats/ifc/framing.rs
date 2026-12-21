@@ -126,6 +126,12 @@ fn framing_box(boxes: &[Box6]) -> Option<Box6> {
     Some(region)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The tree nodes looked at on this thread, for the tests that count them.
+    static NODES_LOOKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A k-d tree over the six coordinates of boxes, laid out in an array: the
 /// node of the range `a..b` is at its middle, its children are the ranges
 /// on either side. Boxes are taken out as they join the region.
@@ -194,6 +200,8 @@ impl<'a> Tree<'a> {
         if self.left[mid] == 0 {
             return 0;
         }
+        #[cfg(test)]
+        NODES_LOOKED_AT.with(|c| c.set(c.get() + 1));
         // The least distance any box of the subtree can have to the region.
         let least = norm([0, 1, 2].map(|i| {
             let (low, high) = (self.low[mid][i], self.high[mid][i]);
@@ -219,7 +227,6 @@ impl<'a> Tree<'a> {
 mod tests {
     use super::*;
     use crate::formats::mesh::{Batch, Element, Range};
-    use std::time::Instant;
 
     /// A building: rooms of 4 x 4 x 3 m on a 5 m grid, `n` by `n`, on two floors.
     fn building(n: usize) -> Vec<Box6> {
@@ -323,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_100000_elements_in_under_a_second() {
+    fn frames_100000_elements_in_work_linear_in_their_number() {
         // A building of 56,000 rooms, and a chain of 22,000 markers 300 m
         // apart leading away from it on each side, the farthest first. The
         // reach is about 560 m, so each marker joins only once the one
@@ -349,11 +356,18 @@ mod tests {
             boxes.extend([east(i), west(i)]);
         }
         let scene = scene(&boxes);
-        let start = Instant::now();
+        NODES_LOOKED_AT.with(|c| c.set(0));
         let framed = scene_framing(&scene);
-        let took = start.elapsed();
         let end = 300.0 * 21_999.0 + 251.0;
         assert_eq!(framed, Some([[-end, 0.0, 0.0], [end, 174.0, 120.0]]));
-        assert!(took.as_secs_f64() < 1.0, "framed in {took:?}");
+        // A round looks at the nodes on the way to the markers it joins: about
+        // 34 for each box in all. A pass over the boxes for each of the 44,000
+        // markers would be 44,000 for each box.
+        let looked = NODES_LOOKED_AT.with(|c| c.get());
+        assert!(looked > 0, "the count reaches the tree");
+        assert!(
+            looked <= 64 * boxes.len() as u64,
+            "{looked} nodes looked at"
+        );
     }
 }

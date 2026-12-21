@@ -129,7 +129,7 @@ impl Odt<'_> {
             Some("right") => Some(Jc::Right),
             _ => None,
         };
-        if let Some(l) = tp.twips("table/fo:margin-left") {
+        if let Some(l) = tp.margin("table", "left").and_then(odf::twips) {
             table.props.indent = Some(l);
         }
         if tp
@@ -213,13 +213,13 @@ impl Odt<'_> {
                                     (col..col + w).filter_map(|i| table.grid.get(i)).sum(),
                                 ));
                                 c.content = vec![Block::Para(Para::default())];
-                                self.b.cell()?;
+                                self.b.table_cell()?;
                                 row.cells.push(c);
                             }
                             col += 1;
                             continue;
                         }
-                        self.b.cell()?;
+                        self.b.table_cell()?;
                         let c = self.cell(cell, &cols, col, span, rspan, &table.grid)?;
                         covered_left = span - 1;
                         if rspan > 1 {

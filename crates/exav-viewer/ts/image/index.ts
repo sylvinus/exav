@@ -4,10 +4,13 @@
  * resolution. With `wasmDecoders`, the formats browsers do not draw (TIFF in
  * most of them, BMP variants, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000,
  * JBIG2, JPEG XL, and camera RAW files, shown by the largest preview they
- * embed) are decoded by exav-render's memory-safe decoders in WebAssembly.
+ * embed, or developed from the sensor data at half its size when that
+ * preview is a thumbnail) are decoded by exav-render's memory-safe decoders
+ * in WebAssembly.
  */
 import { MATCHERS, WASM_IMAGES } from "../core/formats.js";
 import type { DetailSource, FormatMatcher, FormatPlugin, ImageSurface, OverlayHost, ViewerFile } from "../core/types.js";
+import type { CanvasWheel } from "../core/wheel.js";
 
 export interface ImageOptions<Meta = unknown> {
   /** Per file: redraws the visible region sharp past the raster's resolution. */
@@ -35,10 +38,12 @@ export interface ImageOptions<Meta = unknown> {
   wheelStep?: number;
   /**
    * What a plain wheel or two-finger scroll does: "zoom" about the pointer
-   * (default), or "pan" the sheet, as a document reader scrolls. With either,
-   * Ctrl or ⌘ with the wheel (a trackpad pinch) zooms.
+   * (default), "pan" the sheet, as a document reader scrolls, or "page": the
+   * picture takes nothing and the page scrolls. With any, Ctrl or ⌘ with the
+   * wheel (a trackpad pinch) zooms. The same words as the drawings' and the
+   * models' `wheel`.
    */
-  wheel?: "zoom" | "pan";
+  wheel?: CanvasWheel;
   /** Stillness before the detail is redrawn. Default 150 ms. */
   detailDelayMs?: number;
   /** Screen px drawn sharp beyond each edge. Default 64. */

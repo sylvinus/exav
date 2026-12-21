@@ -6,21 +6,77 @@
 //! reconstructed PDF as a single member for the engine to recurse into.
 //!
 //! Parsing is a plain byte scan, fully bounds-checked so truncated/hostile
-//! input cannot panic. A chunk's character references are read, as an XML
-//! reader does; CDATA sections and comments in a chunk are not.
+//! input cannot panic. An XDP in UTF-16 is scanned as its UTF-8 text. A chunk
+//! is read as an XML reader reads it: its
+//! character references resolved, the text of its CDATA sections kept, its
+//! comments dropped.
 //!
 //! The format is also found by a string in a text ([`looks_like_xdp`]): a text
 //! whose root is not an XDP's and whose chunks are not base64 has no PDF, and
 //! is only a text.
 
+use std::borrow::Cow;
+
 use crate::*;
 use base64::Engine;
+
+/// The byte order of `data` when it is UTF-16 XML: `true` for big endian. By
+/// its byte-order mark, or, without one, by a `<` and a NUL as its first two
+/// characters (XML 1.0, appendix F). UTF-32's mark is not UTF-16's.
+fn utf16_order(data: &[u8]) -> Option<bool> {
+    match data {
+        [0xFF, 0xFE, 0, 0, ..] => None,
+        [0xFF, 0xFE, ..] => Some(false),
+        [0xFE, 0xFF, ..] => Some(true),
+        [b'<', 0, c, 0, ..] if *c != 0 => Some(false),
+        [0, b'<', 0, c, ..] if *c != 0 => Some(true),
+        _ => None,
+    }
+}
+
+/// `data` as UTF-8 when it is UTF-16, from its byte-order mark on: the tags
+/// and the base64 of an XDP are ASCII, which UTF-16 spreads over two bytes.
+/// Any other `data` as it is. At most the first `max` bytes of a UTF-16 one.
+fn utf8_of(data: &[u8], max: usize) -> Cow<'_, [u8]> {
+    let Some(big) = utf16_order(data) else {
+        return Cow::Borrowed(data);
+    };
+    let body = data.get(..max).unwrap_or(data);
+    let body = match body {
+        [0xFF, 0xFE, rest @ ..] | [0xFE, 0xFF, rest @ ..] => rest,
+        _ => body,
+    };
+    let (pairs, _) = body.as_chunks::<2>();
+    let units = pairs.iter().map(|&p| {
+        if big {
+            u16::from_be_bytes(p)
+        } else {
+            u16::from_le_bytes(p)
+        }
+    });
+    let text: String = char::decode_utf16(units)
+        .map(|c| c.unwrap_or('\u{fffd}'))
+        .collect();
+    Cow::Owned(text.into_bytes())
+}
+
+/// The first 64 KiB of `data` as UTF-8 (UTF-16 as characters, not bytes).
+fn head_of(data: &[u8]) -> Cow<'_, [u8]> {
+    let text = utf8_of(data, 2 * 65536);
+    match text {
+        Cow::Borrowed(d) => Cow::Borrowed(&d[..d.len().min(65536)]),
+        Cow::Owned(mut o) => {
+            o.truncate(65536);
+            Cow::Owned(o)
+        }
+    }
+}
 
 /// Whether `data` names XDP's tags anywhere in its first 64 KiB: `<pdf` and
 /// `<chunk`, or `<xdp`.
 pub(crate) fn looks_like_xdp(data: &[u8]) -> bool {
-    let head = &data[..data.len().min(65536)];
-    let has = |needle: &[u8]| memchr::memmem::find(head, needle).is_some();
+    let head = head_of(data);
+    let has = |needle: &[u8]| memchr::memmem::find(&head, needle).is_some();
     (has(b"<pdf") && has(b"<chunk")) || has(b"<xdp")
 }
 
@@ -28,8 +84,7 @@ pub(crate) fn looks_like_xdp(data: &[u8]) -> bool {
 /// the root element every XDP an Adobe tool writes opens with. A bare `<xdp`
 /// is a string in a text.
 pub(crate) fn has_adobe_root(data: &[u8]) -> bool {
-    let head = &data[..data.len().min(65536)];
-    memchr::memmem::find(head, b"<xdp:xdp").is_some()
+    memchr::memmem::find(&head_of(data), b"<xdp:xdp").is_some()
 }
 
 /// Whether the root element of `data`, past the XML declaration, processing
@@ -86,24 +141,79 @@ fn declaration_len(s: &[u8]) -> Option<usize> {
     None
 }
 
-/// Where the next `<chunk>` start tag is in `data` from `pos`: `<chunk` then
-/// `>`, `/` or whitespace, not `<chunks>` or `<chunk-id>`.
+/// Whether `s` starts with a `<chunk>` start tag: `<chunk` then `>`, `/` or
+/// whitespace, not `<chunks>` or `<chunk-id>`.
+fn is_chunk_tag(s: &[u8]) -> bool {
+    s.starts_with(b"<chunk")
+        && s.get(6)
+            .is_none_or(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+}
+
+/// Where the next `<chunk>` start tag is in `data` from `pos`.
 fn next_chunk(data: &[u8], mut pos: usize) -> Option<usize> {
     loop {
         let at = pos + memchr::memmem::find(&data[pos..], b"<chunk")?;
-        match data.get(at + 6) {
-            Some(&b) if b != b'>' && b != b'/' && !b.is_ascii_whitespace() => pos = at + 6,
-            _ => return Some(at),
+        if is_chunk_tag(&data[at..]) {
+            return Some(at);
         }
+        pos = at + 6;
     }
 }
 
+/// The comment or CDATA section `s` starts with: its length up to the end of
+/// its close (or to the end of `s` when it is not closed), and for a CDATA
+/// section the text in it.
+fn markup(s: &[u8]) -> Option<(usize, Option<&[u8]>)> {
+    let (open, close, cdata): (&[u8], &[u8], bool) = if s.starts_with(b"<!--") {
+        (b"<!--", b"-->", false)
+    } else if s.starts_with(b"<![CDATA[") {
+        (b"<![CDATA[", b"]]>", true)
+    } else {
+        return None;
+    };
+    let inner = &s[open.len()..];
+    let (text, len) = match memchr::memmem::find(inner, close) {
+        Some(e) => (&inner[..e], open.len() + e + close.len()),
+        None => (inner, s.len()),
+    };
+    Some((len, cdata.then_some(text)))
+}
+
+/// Where the body of a chunk that starts at `from` ends: `Ok` at its
+/// `</chunk`, the comments and CDATA sections in it passed over, or at the
+/// end of `data` for a truncated document; `Err` at a chunk start tag met
+/// first, which is the element the one before only named.
+fn body_end(data: &[u8], from: usize) -> Result<usize, usize> {
+    let mut i = from;
+    while let Some(r) = memchr::memchr(b'<', &data[i..]) {
+        let at = i + r;
+        let rest = &data[at..];
+        if rest.starts_with(b"</chunk") {
+            return Ok(at);
+        }
+        if is_chunk_tag(rest) {
+            return Err(at);
+        }
+        i = at + markup(rest).map_or(1, |(len, _)| len);
+    }
+    Ok(data.len())
+}
+
 /// Appends the text of a chunk's body to `out`, as the base64 decoder reads
-/// it: character references resolved, whitespace dropped. A reference that
-/// is not to an ASCII character is kept as written, which does not decode.
+/// it: character references resolved, the text of CDATA sections taken as it
+/// is, comments dropped, whitespace dropped. A reference that is not to an
+/// ASCII character is kept as written, which does not decode.
 fn chunk_text(body: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
     while i < body.len() {
+        if body[i] == b'<'
+            && let Some((len, text)) = markup(&body[i..])
+        {
+            let text = text.unwrap_or_default();
+            out.extend(text.iter().filter(|b| !b.is_ascii_whitespace()));
+            i += len;
+            continue;
+        }
         if body[i] == b'&'
             && let Some((c, len)) = char_ref(&body[i..])
         {
@@ -145,6 +255,8 @@ fn char_ref(s: &[u8]) -> Option<(u8, usize)> {
 }
 
 pub(crate) fn extract_xdp(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
+    let text = utf8_of(data, usize::MAX);
+    let data: &[u8] = &text;
     let rooted = root_is_xdp(data);
     // Collect the base64 text of every <chunk>…</chunk>.
     let mut b64: Vec<u8> = Vec::new();
@@ -163,15 +275,13 @@ pub(crate) fn extract_xdp(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
         // The body ends at the next "</chunk" (or EOF for a truncated doc). A
         // chunk that starts before it is the element; the one before was a
         // string.
-        let body_end = memchr::memmem::find(&data[body_start..], b"</chunk")
-            .map(|r| body_start + r)
-            .unwrap_or(data.len());
-        if let Some(inner) = next_chunk(data, body_start)
-            && inner < body_end
-        {
-            pos = inner;
-            continue;
-        }
+        let body_end = match body_end(data, body_start) {
+            Ok(end) => end,
+            Err(inner) => {
+                pos = inner;
+                continue;
+            }
+        };
         let from = b64.len();
         chunk_text(&data[body_start..body_end], &mut b64);
         // In a text, a chunk that is not base64 is words, not part of a PDF.
@@ -237,6 +347,43 @@ mod tests {
         assert_eq!(entries[0].data, pdf);
     }
 
+    /// An XDP in UTF-16 is typed and read, by its byte-order mark or, without
+    /// one, by its first characters.
+    #[test]
+    fn a_utf16_xdp_is_typed_and_read() {
+        let pdf = b"%PDF-1.4 MALWARETEST in UTF-16";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pdf);
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+             <xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><pdf><document>\
+             <chunk>{b64}</chunk></document></pdf></xdp:xdp>"
+        );
+        let le: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> = xml.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (what, bytes) in [
+            (
+                "little endian with a mark",
+                [&[0xFF, 0xFE][..], &le].concat(),
+            ),
+            ("big endian with a mark", [&[0xFE, 0xFF][..], &be].concat()),
+            ("little endian", le),
+            ("big endian", be),
+        ] {
+            assert!(looks_like_xdp(&bytes) && has_adobe_root(&bytes), "{what}");
+            assert_eq!(
+                crate::detect_head(&bytes),
+                crate::Settled::Is(Format::Xdp),
+                "{what}"
+            );
+            let mut budget = Budget::new(Limits::default());
+            let entries = extract(Format::Xdp, &bytes, &mut budget).unwrap();
+            assert_eq!(entries.len(), 1, "{what}");
+            assert_eq!(entries[0].data, pdf, "{what}");
+        }
+        // UTF-32's mark is not UTF-16's.
+        assert!(!looks_like_xdp(b"\xFF\xFE\0\0<\0\0\0x\0\0\0d\0\0\0p\0\0\0"));
+    }
+
     #[test]
     fn xdp_multi_chunk_concatenated() {
         // Two chunks whose base64 concatenates to the full PDF (whitespace and
@@ -261,6 +408,24 @@ mod tests {
         let xdp = format!(
             "<?xml version=\"1.0\"?>\n<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">\
              <pdf><document><chunk>{a}&#10;&#xD;&#x0a;{b}&#13;</chunk></document></pdf></xdp:xdp>"
+        );
+        let mut budget = Budget::new(Limits::default());
+        let entries = extract(Format::Xdp, &xdp.as_bytes(), &mut budget).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data, pdf);
+    }
+
+    /// A chunk's text in a CDATA section is read, and a comment in it is
+    /// dropped, as an XML reader has them, a `</chunk>` inside either too.
+    #[test]
+    fn cdata_and_comments_in_a_chunk_are_read_as_xml_has_them() {
+        let pdf = b"%PDF-1.4 MALWARETEST in a CDATA section";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pdf);
+        let (a, b) = b64.split_at(12);
+        let xdp = format!(
+            "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><pdf><document>\
+             <chunk><![CDATA[{a}]]><!-- </chunk> not the end -->\n{b}\
+             <![CDATA[]]></chunk></document></pdf></xdp:xdp>"
         );
         let mut budget = Budget::new(Limits::default());
         let entries = extract(Format::Xdp, &xdp.as_bytes(), &mut budget).unwrap();

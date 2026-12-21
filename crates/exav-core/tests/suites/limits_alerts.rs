@@ -15,6 +15,7 @@
 //! different alert.
 
 use exav_core::{ScanOptions, Scanner, Verdict, analyze, loader};
+use exav_unpack::zip_write::{FileOptions, ZipWriter};
 use std::io::Write;
 
 fn scanner() -> Scanner {
@@ -25,13 +26,10 @@ fn scanner() -> Scanner {
 
 /// A ZIP holding more members than the file-count budget allows.
 fn zip_with_members(n: usize) -> Vec<u8> {
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for i in 0..n {
-        z.start_file(
-            format!("m{i}.txt"),
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
+        z.start_file(&format!("m{i}.txt"), FileOptions::default())
+            .unwrap();
         z.write_all(b"padding padding padding\n").unwrap();
     }
     z.finish().unwrap().into_inner()
@@ -100,12 +98,9 @@ fn the_recursion_budget_reports_its_own_name() {
     // Nested ZIPs deeper than the recursion budget.
     let mut blob = b"payload payload payload\n".to_vec();
     for i in 0..8 {
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        z.start_file(
-            format!("n{i}.zip"),
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        z.start_file(&format!("n{i}.zip"), FileOptions::default())
+            .unwrap();
         z.write_all(&blob).unwrap();
         blob = z.finish().unwrap().into_inner();
     }
@@ -182,15 +177,90 @@ fn the_emulation_budget_reports_its_own_name() {
     }
 }
 
+/// `spinning_packed_pe` with `name` on its first section, a packer's marker, so
+/// the packer is identified and the stub still recovers nothing.
+#[cfg(any(feature = "pe-emu", feature = "all-formats"))]
+pub(crate) fn marked_spinning_pe(name: &[u8]) -> Vec<u8> {
+    let mut d = spinning_packed_pe();
+    let first_section = 0x80 + 4 + 20 + 0xe0;
+    d[first_section..first_section + 8].fill(0);
+    d[first_section..first_section + name.len()].copy_from_slice(name);
+    d
+}
+
+/// `spinning_packed_pe` with a UPX PackHeader (NRV2B, 64 KiB from 32 bytes of
+/// zeros) that does not decode: the UPX reader runs the stub instead.
+#[cfg(any(feature = "pe-emu", feature = "all-formats"))]
+fn upx_spinning_pe() -> Vec<u8> {
+    let mut d = spinning_packed_pe();
+    let at = 0x500;
+    d[at..at + 4].copy_from_slice(b"UPX!");
+    d[at + 6] = 2; // NRV2B
+    d[at + 16..at + 20].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    d[at + 20..at + 24].copy_from_slice(&32u32.to_le_bytes());
+    d
+}
+
+/// A stub a budget cuts before it recovers anything: the scan ends on that
+/// limit (`flag` is named), unless `--detect packed` is on, which reports the
+/// packer it identified. Through the PE packer reader (ASPack, and UPX with its
+/// header stripped) and through the UPX reader (a header that does not decode),
+/// which name UPX alike.
+#[cfg(any(feature = "pe-emu", feature = "all-formats"))]
+fn assert_cut_stub_is_a_limit_or_its_packer(mut opts: ScanOptions, flag: &str) {
+    let db = scanner();
+    for (case, blob, packer) in [
+        ("aspack sections", marked_spinning_pe(b".aspack"), "ASPack"),
+        ("upx sections", marked_spinning_pe(b"UPX0"), "UPX"),
+        ("upx header", upx_spinning_pe(), "UPX"),
+    ] {
+        opts.alert_packed = false;
+        match analyze(&db, &blob, &opts).verdict {
+            Verdict::LimitsExceeded { reason } => {
+                assert!(reason.contains(flag), "{case}: {reason}")
+            }
+            other => panic!("{case}: expected LIMITS-EXCEEDED, got {other:?}"),
+        }
+        opts.alert_packed = true;
+        match analyze(&db, &blob, &opts).verdict {
+            Verdict::Infected { signature, .. } => {
+                assert_eq!(signature, format!("Heuristics.Packed.{packer}"), "{case}")
+            }
+            other => panic!("{case}: expected the packer's name, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(any(feature = "pe-emu", feature = "all-formats"))]
+#[test]
+fn a_stub_cut_by_the_stub_budget_still_names_its_packer() {
+    let mut opts = ScanOptions::default();
+    opts.limits.max_pe_stub_steps = 10_000;
+    assert_cut_stub_is_a_limit_or_its_packer(opts, "--max-pe-stub-steps");
+}
+
+/// Both ways the scan-wide budget ends a stub: run out during it, or before it
+/// starts.
+#[cfg(any(feature = "pe-emu", feature = "all-formats"))]
+#[test]
+fn a_stub_cut_by_the_scan_wide_budget_still_names_its_packer() {
+    for steps in [10_000, 0] {
+        let mut opts = ScanOptions::default();
+        opts.limits.max_pe_emulation_steps = steps;
+        assert_cut_stub_is_a_limit_or_its_packer(opts, "--max-pe-emulation-steps");
+    }
+}
+
 /// A bound a reader notes on a member, here an SWF movie whose LZMA dictionary
-/// is over the object limit, is reported as the walk's own stops are.
+/// is over 64 MiB and the object limit, and that makes enough output to reach
+/// back into it, is reported as the walk's own stops are.
 #[test]
 fn a_bound_a_reader_notes_on_a_member_is_its_alert() {
     let mut swf = b"ZWS\x0d".to_vec();
-    swf.extend_from_slice(&(1u32 << 20).to_le_bytes()); // FileLength
+    swf.extend_from_slice(&(1u32 << 27).to_le_bytes()); // FileLength
     swf.extend_from_slice(&16u32.to_le_bytes()); // the LZMA data's length
     swf.push(0x5d); // lc, lp, pb
-    swf.extend_from_slice(&(1u32 << 20).to_le_bytes()); // the dictionary
+    swf.extend_from_slice(&(1u32 << 27).to_le_bytes()); // the dictionary
     swf.extend_from_slice(&[0; 16]);
     let db = scanner();
     let mut opts = ScanOptions::default();
@@ -221,16 +291,12 @@ fn a_real_detection_still_beats_the_limit_alert() {
     l.add_named_bytes("t.ndb", format!("Test.Real:0:*:{hex}\n").as_bytes(), true);
     let db = l.build().expect("db");
 
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    z.start_file("hit.txt", zip::write::SimpleFileOptions::default())
-        .unwrap();
+    let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    z.start_file("hit.txt", FileOptions::default()).unwrap();
     z.write_all(b"exav-limit-precedence-marker").unwrap();
     for i in 0..40 {
-        z.start_file(
-            format!("f{i}.txt"),
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
+        z.start_file(&format!("f{i}.txt"), FileOptions::default())
+            .unwrap();
         z.write_all(b"padding\n").unwrap();
     }
     let blob = z.finish().unwrap().into_inner();

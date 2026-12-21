@@ -5,11 +5,11 @@ use super::fib::{self, idx};
 use super::props::*;
 use super::sprm::parse;
 use super::tables::{Tap, parse_tap};
-use super::{Reader, Run as FkpRun};
+use super::{Reader, Run as FkpRun, SectionEnds};
 use crate::formats::office::common::bytes::u16_at;
+use crate::formats::office::docs::cost::PARA_BYTES;
 use crate::formats::office::docs::error::Result;
 use crate::formats::office::docs::fields::parse_hyperlink;
-use crate::formats::office::docs::limits::PARA_BYTES;
 use crate::formats::office::docs::model::*;
 use std::collections::HashSet;
 
@@ -115,9 +115,6 @@ struct TableBuilder {
     cur: Vec<Block>,
 }
 
-/// Deleted and inserted text is drawn in this colour, whoever made the change.
-const REVISION_COLOR: u32 = 0xC00000;
-
 /// The headers or footers `src` has that `dst` has not.
 fn inherit(dst: &mut HeaderFooter, src: HeaderFooter, title_page: bool, facing: bool) {
     dst.default = dst.default.take().or(src.default);
@@ -135,6 +132,7 @@ impl Reader<'_> {
         self.build_lists();
         // Sections and their headers first: the body puts each on the
         // paragraph that ends it.
+        self.section_ends = SectionEnds::of(&self.sections);
         let n = self.sections.len();
         for i in 0..n {
             let mut s = self.section_props(i);
@@ -452,7 +450,7 @@ impl Reader<'_> {
             }
             let content = self.story_blocks(a, b, Story::Footnote)?;
             self.doc.footnotes.push(Note {
-                id: i as u32 + 1,
+                id: Key::new(i as u32 + 1),
                 content,
             });
         }
@@ -469,7 +467,7 @@ impl Reader<'_> {
             }
             let content = self.story_blocks(a, b, Story::Endnote)?;
             self.doc.endnotes.push(Note {
-                id: i as u32 + 1,
+                id: Key::new(i as u32 + 1),
                 content,
             });
         }
@@ -665,7 +663,7 @@ impl Reader<'_> {
                         Some(t) => {
                             t.cur.push(block);
                             if role == Role::CellEnd {
-                                self.b.cell()?;
+                                self.b.table_cell()?;
                                 let cell = std::mem::take(&mut t.cur);
                                 t.cells.push(cell);
                             }
@@ -689,11 +687,7 @@ impl Reader<'_> {
 
     /// The section (but the last) that ends before `cp_after`.
     fn section_ending_at(&self, cp_after: u32) -> Option<usize> {
-        let n = self.sections.len();
-        self.sections
-            .iter()
-            .take(n.saturating_sub(1))
-            .position(|s| s.cp1 == cp_after)
+        self.section_ends.ending_at(cp_after)
     }
 
     fn para_rec(&mut self, ps: u32, pe: u32, story: Story) -> Result<ParaRec> {
@@ -860,12 +854,7 @@ impl Reader<'_> {
             apply_chp_list(&mut rp, &mut aux, g, &cx);
             // Tracked changes, as an editor shows them.
             if aux.deleted || aux.inserted {
-                rp.color = Some(Color::Rgb(REVISION_COLOR));
-                if aux.deleted {
-                    rp.strike = Some(true);
-                } else {
-                    rp.underline = Some("single");
-                }
+                rp.revision(aux.deleted);
             }
             if let Some(c) = aux.istd {
                 rp.style = self.style_id_for(c);

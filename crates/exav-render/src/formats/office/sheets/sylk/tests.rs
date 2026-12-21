@@ -180,8 +180,11 @@ fn many_formats_are_styled_in_one_pass() {
         s += &format!("F;SM{i};X1;Y{}\r\n", i + 1);
     }
     s += "E\r\n";
-    let t = std::time::Instant::now();
+    COMPARED.with(|c| c.set(0));
     let wb = read_bytes(s.as_bytes());
-    assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+    // Looking a format up compares a few: a scan of the 4096 remembered ones
+    // for each cell would compare hundreds of millions.
+    let compared = COMPARED.with(|c| c.get());
+    assert!(compared < 2_000_000, "{compared} formats compared");
     assert_eq!(wb.sheets[0].cells.len(), 200_000);
 }

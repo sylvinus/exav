@@ -6,11 +6,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import init, { contentType, contentTypes as listed, inspect, officeKinds, packageKinds as listedKinds, zipOfficeKinds, zipTail } from "../../wasm/exav_viewer_sniff.js";
+import init, { contentType, contentTypes as listed, inspect, officeFormat, officeKinds, packageKinds as listedKinds, zipOfficeKinds, zipTail } from "../../wasm/exav_viewer_sniff.js";
 import type { Finding, OfficeFinding } from "../core/detect.js";
 import type { PackageLimits } from "../core/types.js";
 import { packNames } from "../office/pack-names.js";
-import type { TailReader, ZipTailRead } from "../office/zip-engine.js";
+import type { Converter, TailReader, ZipTailRead } from "../office/zip-engine.js";
 
 const wasm = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "wasm", "exav_viewer_sniff_bg.wasm");
 let ready: Promise<unknown> | null = null;
@@ -57,9 +57,16 @@ export function zipNamesNow(bytes: Uint8Array): string[] {
   }
 }
 
-/** What the container of a whole file says it may be, as `officeKinds` of `ts/office/zip.ts` finds it; after `start`. */
+/** What the container of a whole file says it may be (`officeKinds`); after `start`. */
 export function officeKindsNow(bytes: Uint8Array): string[] {
   return officeKinds(bytes, packNames(bytes[0] === 0x50 && bytes[1] === 0x4b ? zipNamesNow(bytes) : []));
+}
+
+/** What a whole file is to `converter`, as `officeFormat` of `ts/office/zip.ts` finds it, null for neither; after `start`. */
+export function officeFormatNow(converter: Converter, bytes: Uint8Array): string | null {
+  const compound = bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0;
+  const zip = bytes[0] === 0x50 && bytes[1] === 0x4b;
+  return officeFormat(converter, compound ? bytes : bytes.subarray(0, 16384), packNames(zip ? zipNamesNow(bytes) : [])) || null;
 }
 
 /** Every type `sniffInWorker` can give. */
@@ -85,9 +92,9 @@ export function openTailReader(): TailReader {
         read.free();
       }
     },
-    async kinds(bytes, names) {
+    async format(converter, bytes, names) {
       await started();
-      return officeKinds(bytes, packNames(names));
+      return officeFormat(converter, bytes, packNames(names));
     },
     close() {},
   };

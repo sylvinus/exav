@@ -269,6 +269,9 @@ struct AesBlock {
     block: usize,
     good: Option<usize>,
     wrong: Vec<bool>,
+    /// A password was not tried: the scan's bound on key derivations was
+    /// reached.
+    stopped: bool,
     proof: Option<Proof>,
 }
 
@@ -313,10 +316,7 @@ fn proof_of(archive: &super::header::Archive, before: &[u64], block_idx: usize) 
 fn opens(reader: &mut dyn Read, proof: &Proof, budget: &mut Budget) -> Result<bool, LimitHit> {
     let end = proof.start.saturating_add(proof.size);
     if end > budget.remaining_scan() {
-        return Err(LimitHit::of_kind(
-            LimitKind::MaxScanSize,
-            format!("scanned bytes > {}", budget.limits.max_scanned_bytes),
-        ));
+        return Err(budget.scan_spent());
     }
     let (opened, read) = read_proof(reader, proof, end);
     if !opened {
@@ -462,6 +462,11 @@ pub(crate) fn walk(
     stream_sevenz(src, budget, visit)
 }
 
+/// An encrypted member or header whose passwords were not all tried: the scan
+/// reached its bound on key derivations.
+const KDF_STOPPED: &str = "7z: encrypted, the passwords were not all tried, the scan's bound on \
+                           key derivations (--max-kdf-rounds) was reached";
+
 /// Streaming 7z extraction (pattern A): each file's solid block is built as a
 /// forward-only `Read` over its packed bytes in the source; the file is emitted
 /// by skipping to its offset and handing the visitor a window of `size` bytes.
@@ -475,12 +480,9 @@ fn stream_sevenz(
 ) -> Result<Option<()>, LimitHit> {
     use crate::stream::{MemberMeta, emit_stream};
     let kdf = std::sync::Arc::clone(&budget.kdf);
-    let archive = match super::header::parse_archive_with(
-        src,
-        &budget.passwords,
-        &kdf,
-        budget.limits.max_buffer_bytes,
-    ) {
+    let tried = kdf.refusals();
+    let passwords = budget.passwords.clone();
+    let archive = match super::header::parse_archive_with(src, &passwords, &kdf, budget) {
         Ok(a) => a,
         Err(e) => {
             let reason = e.reason.as_str();
@@ -490,12 +492,18 @@ fn stream_sevenz(
                 || reason.contains("encrypted header");
             if is_encrypted {
                 budget.count_entry()?;
+                let stopped = kdf.refusals() > tried;
                 let meta = MemberMeta {
                     name: "encrypted.7z".to_string(),
                     comp_size: src.len() as u64,
                     size: None,
                     encrypted: true,
-                    unsupported: Some("7z: encrypted header, unsupported codec"),
+                    unsupported: Some(if stopped {
+                        KDF_STOPPED
+                    } else {
+                        "7z: encrypted header, unsupported codec"
+                    }),
+                    reason_kind: stopped.then_some(crate::tree::ReasonKind::KDF_BOUND),
                     ..MemberMeta::default()
                 };
                 return Ok(visit(&meta, None, budget));
@@ -604,6 +612,7 @@ fn stream_sevenz(
                     block: block_idx,
                     good: None,
                     wrong: vec![false; passwords.len()],
+                    stopped: false,
                     proof: proof_of(&archive, &before, block_idx),
                 });
             }
@@ -624,6 +633,7 @@ fn stream_sevenz(
                     // A decoder that cannot be built with this password (the
                     // key is out of reach, the properties are bad) is as good
                     // as one that fails on its bytes.
+                    let tried = kdf.refusals();
                     let opened = match block_reader(
                         block,
                         src,
@@ -636,6 +646,7 @@ fn stream_sevenz(
                         Ok(mut r) => opens(r.as_mut(), proof, budget)?,
                         Err(_) => false,
                     };
+                    state.stopped |= kdf.refusals() > tried;
                     if opened {
                         state.good = Some(i);
                         break;
@@ -651,7 +662,12 @@ fn stream_sevenz(
                     comp_size: file.size,
                     size: Some(file.size),
                     encrypted: true,
-                    unsupported: Some("7z: wrong or missing password"),
+                    unsupported: Some(if state.stopped {
+                        KDF_STOPPED
+                    } else {
+                        "7z: wrong or missing password"
+                    }),
+                    reason_kind: state.stopped.then_some(crate::tree::ReasonKind::KDF_BOUND),
                     ..MemberMeta::default()
                 };
                 if let Some(t) = visit(&meta, None, budget) {

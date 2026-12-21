@@ -11,6 +11,14 @@ pub(crate) fn walk(
     stream_cab(&mut crate::source::Reader::new(src), budget, visit)
 }
 
+/// Where the cabinet that `src` starts with ends, counted from its start: the
+/// size its header gives, when `src` holds that much.
+pub(crate) fn archive_len(src: &dyn crate::source::ByteSource) -> Option<u64> {
+    let head = src.window(0, 12);
+    let size = u64::from(u32::from_le_bytes(head.get(8..12)?.try_into().ok()?));
+    (head.starts_with(b"MSCF") && (36..=src.len() as u64).contains(&size)).then_some(size)
+}
+
 /// Streaming cab extraction (pattern A): each CFFOLDER is decoded as a
 /// forward-only [`FolderReader`] and each file is handed the visitor as a
 /// `take(uncompressed_size)` window; the decompressed folder is never buffered.
@@ -65,10 +73,10 @@ pub(crate) fn stream_cab<R: Read + Seek>(
             // A member starting before the reader shares bytes with the one
             // before it: MSI cabinets list a file installed under two names
             // twice at one offset. Decode the folder again from its start. The
-            // bytes decoded twice are charged to the scan budget, which bounds
-            // a cabinet built to force a restart per member.
+            // bytes decoded twice are charged to the scan budget as the skip
+            // below decodes them, which bounds a cabinet built to force a
+            // restart per member.
             if want < pos {
-                budget.charge_scan(want)?;
                 drop(reader);
                 reader = FolderReader::new(
                     &mut *source,
@@ -81,9 +89,13 @@ pub(crate) fn stream_cab<R: Read + Seek>(
             }
             // A member the cabinet's own directory names exists; when this
             // reader cannot reach it, reporting is the whole difference between
-            // "no malware here" and "did not look".
-            let (skipped, failed) = skip_forward(&mut reader, want - pos);
-            pos += skipped;
+            // "no malware here" and "did not look". What it decodes to reach
+            // it (a gap, what the member before left unread) is charged to the
+            // scan as it goes: an offset the directory makes up does not send
+            // the reader through a folder for nothing.
+            let skip = crate::stream::skip_decoded(&mut reader, want - pos, budget)?;
+            pos += skip.n;
+            let failed = skip.failed.is_some();
             stalled = failed;
             if pos < want {
                 budget.count_entry()?;
@@ -113,12 +125,12 @@ pub(crate) fn stream_cab<R: Read + Seek>(
             let r = {
                 let mut window = (&mut reader).take(f.uncompressed_size as u64);
                 let out = emit_stream(&meta_m, &mut window, budget, visit)?;
-                // Drain any bytes the visitor left so `pos` advances by the full
-                // size and the next file lands at the right offset.
-                stalled = std::io::copy(&mut window, &mut std::io::sink()).is_err();
+                // The reader is where the visitor left it. What it left unread
+                // is decoded by the skip to the next file, which charges it,
+                // and not at all after the last.
+                pos = want + f.uncompressed_size as u64 - window.limit();
                 out
             };
-            pos = want + f.uncompressed_size as u64;
             if let Some(t) = r {
                 return Ok(Some(t));
             }
@@ -150,23 +162,6 @@ pub(crate) fn stream_cab<R: Read + Seek>(
     Ok(None)
 }
 
-/// Read and discard up to `n` bytes; returns how many were skipped, and whether
-/// the reader failed rather than ended.
-fn skip_forward<R: Read>(r: &mut R, n: u64) -> (u64, bool) {
-    let mut skipped = 0u64;
-    let mut buf = [0u8; 8192];
-    while skipped < n {
-        let want = ((n - skipped).min(buf.len() as u64)) as usize;
-        match r.read(&mut buf[..want]) {
-            Ok(0) => break,
-            Ok(k) => skipped += k as u64,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return (skipped, true),
-        }
-    }
-    (skipped, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +186,106 @@ mod tests {
             }
             self.inner.seek(to)
         }
+    }
+
+    /// A cabinet of one MSZIP folder holding `files`, each name and its size,
+    /// the bytes of each zeros but for its first.
+    fn zeros_in_a_folder(files: &[(&str, usize)]) -> Vec<u8> {
+        let mut builder = ::cab::CabinetBuilder::new();
+        let folder = builder.add_folder(::cab::CompressionType::MsZip);
+        for (name, _) in files {
+            folder.add_file(*name);
+        }
+        let mut w = builder.build(Cursor::new(Vec::new())).unwrap();
+        for (_, size) in files {
+            let mut f = w.next_file().unwrap().expect("a file");
+            let mut data = vec![0u8; *size];
+            data[0] = 1;
+            f.write_all(&data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    /// Where the entry of the file `k` is in the directory of a cabinet whose
+    /// names are one letter each: its size, then its offset in the folder.
+    fn entry_of(cab: &[u8], k: usize) -> usize {
+        u32::from_le_bytes(cab[16..20].try_into().unwrap()) as usize + k * 18
+    }
+
+    /// The scan of `cab` by a visitor that reads nothing of any member, under
+    /// `max` bytes of scan: how it ended and what it was charged.
+    fn declined(cab: &[u8], max: u64) -> (Result<Option<()>, LimitHit>, u64) {
+        let mut budget = Budget::new(crate::Limits {
+            max_scanned_bytes: max,
+            scanned_bytes_flag: "--flag",
+            ..crate::Limits::default()
+        });
+        let mut source = Cursor::new(cab.to_vec());
+        let end = stream_cab(&mut source, &mut budget, &mut |_, _, _| None::<()>);
+        (end, budget.scanned.get())
+    }
+
+    /// An offset in the directory that sends the reader past bytes of the
+    /// folder is charged as they are decoded: a cabinet of a few KB cannot
+    /// make a scan decode megabytes for nothing.
+    #[test]
+    fn a_gap_before_a_file_is_charged_as_it_is_decoded() {
+        let mut cab = zeros_in_a_folder(&[("a", 100), ("z", 4 << 20), ("b", 16)]);
+        assert!(cab.len() < 20_000, "{} bytes of cabinet", cab.len());
+        // The big file is listed as an empty one: the 4 MiB it holds are a gap
+        // between the end of the first file and the start of the last.
+        let z = entry_of(&cab, 1);
+        cab[z..z + 4].copy_from_slice(&0u32.to_le_bytes());
+        let (end, charged) = declined(&cab, u64::MAX);
+        assert!(matches!(end, Ok(None)), "{end:?}");
+        assert_eq!(charged, 100 + (4 << 20));
+        let (end, charged) = declined(&cab, 1 << 20);
+        let hit = end.expect_err("the gap goes past the scan limit");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+        // Stopped as the limit was crossed, a chunk past it at most.
+        assert!(charged < (1 << 20) + 32 * 1024, "{charged}");
+    }
+
+    /// What a visitor leaves unread of a file is decoded by the reader to reach
+    /// the next, and charged; after the last file it is not decoded at all.
+    #[test]
+    fn what_a_visitor_leaves_unread_is_charged_when_the_reader_goes_on() {
+        let cab = zeros_in_a_folder(&[("a", 4 << 20), ("b", 16)]);
+        let (end, charged) = declined(&cab, u64::MAX);
+        assert!(matches!(end, Ok(None)), "{end:?}");
+        assert_eq!(charged, 4 << 20);
+        let (end, _) = declined(&cab, 1 << 20);
+        let hit = end.expect_err("the rest of the first file goes past the scan limit");
+        assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+        let cab = zeros_in_a_folder(&[("a", 16), ("b", 4 << 20)]);
+        let (end, charged) = declined(&cab, u64::MAX);
+        assert!(matches!(end, Ok(None)), "{end:?}");
+        assert_eq!(charged, 16);
+    }
+
+    /// A visitor that reads every file is charged what it reads and no more:
+    /// nothing is left to decode between the files.
+    #[test]
+    fn a_visitor_that_reads_every_file_is_charged_their_sizes_and_no_more() {
+        let cab = zeros_in_a_folder(&[("a", 1000), ("b", 70_000), ("c", 5)]);
+        let mut budget = Budget::new(crate::Limits::default());
+        let mut source = Cursor::new(cab);
+        let mut seen = Vec::new();
+        stream_cab(&mut source, &mut budget, &mut |meta, content, _| {
+            if let Some(crate::Member::Stream(r)) = content {
+                let mut all = Vec::new();
+                r.read_to_end(&mut all).unwrap();
+                seen.push((meta.name.clone(), all.len()));
+            }
+            None::<()>
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [("a".into(), 1000), ("b".into(), 70_000), ("c".into(), 5)]
+        );
+        assert_eq!(budget.scanned.get(), 71_005);
     }
 
     /// A folder that cannot be opened is an unreadable cabinet: damage, like

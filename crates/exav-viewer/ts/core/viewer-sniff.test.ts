@@ -30,7 +30,7 @@ const zip = bytes([0x50, 0x4b, 0x03, 0x04, 0x14, 0, 0, 0]);
 const centralDirectory = (file: Uint8Array): number => file.findIndex((_, i) => file[i] === 0x50 && file[i + 1] === 0x4b && file[i + 2] === 1 && file[i + 3] === 2);
 
 /** The built-in matcher of a format, its plugin recording what it was given. */
-function plugin(id: "pdf" | "image" | "archive" | "text" | "docx") {
+function plugin(id: "pdf" | "image" | "archive" | "text" | "docx" | "3mf") {
   const mounted: string[] = [];
   const p: FormatPlugin = {
     id,
@@ -399,6 +399,25 @@ describe("a ZIP-based file whose directory goes past a limit", () => {
     expect(ok.mounted).toEqual([]);
     expect(await open(file, "b.docx", { maxExtractedBytes: 300 })).toBe("ready");
     expect(await open(file, "c.docx", { maxExtractedBytes: 0 })).toBe("ready");
+  });
+
+  it("is refused for a 3MF too, which is a package of members like an Office file", async () => {
+    const model = plugin("3mf");
+    const file = storedZip([
+      ["_rels/.rels", new Uint8Array(100)],
+      ["3D/3dmodel.model", new Uint8Array(200)],
+    ]);
+    const code = async (limits: Partial<ViewerConfig>) => {
+      const s = mount(createViewer({ plugins: [model.plugin], ...limits }), { id: "m", name: "m.3mf", source: { bytes: file } });
+      await tick();
+      const status = s.status.get();
+      return status.phase === "error" ? status.error.code : status.phase;
+    };
+    expect(await code({ maxExtractedBytes: 299 })).toBe("too_large");
+    expect(model.mounted).toEqual([]);
+    expect(await code({ maxExtractedBytes: 300 })).toBe("ready");
+    expect(await code({ maxExtractedBytes: 0 })).toBe("ready");
+    expect(model.mounted).toEqual(["m.3mf", "m.3mf"]);
   });
 
   it("is refused for a member past maxCompressionRatio, and opened when it is 0", async () => {

@@ -39,11 +39,12 @@ remain:
   sweep and YARA are fed from one read. Left: the walk that looks for what
   follows an unbounded gap, a YARA regexp whose first atom comes late re-reading
   what lies before it, and a PE's image read twice.
-- **Packed PEs past the limit.** A PE's structure is read from its image, so a
-  small executable with a large overlay gets the full PE checks. A PE whose
-  image is over the limit, ELF and Mach-O executables, and the readers that
-  hold a packed PE whole (NSIS, AutoIt, UPX, PE packers) are still
-  `LIMITS-EXCEEDED`.
+- **Executables past the limit.** A PE's structure is read from its image, so
+  a small executable with a large overlay gets the full PE checks. A PE whose
+  image is over the limit (and with it the run of a packer's stub), YARA's
+  `elf` module on an ELF whose image is, and a record of an AutoIt script or a
+  block of a UPX file that is itself over it are still `LIMITS-EXCEEDED`
+  unless something is found.
 
 ## Streaming the containers read whole
 
@@ -64,14 +65,12 @@ bounded object, so streaming it would save little memory; raising
 - A trained static model (the current static scorer is a hand-weighted
   heuristic, not a trained classifier).
 - Broader fuzzy/similarity matching.
-- Widening what the PE stub emulator can follow. Together with the static
-  decoders, the [x86 interpreter](/scanner/concepts/pe-emulation/) already unpacks most
+- Widening what the PE stub emulator can follow. The
+  [x86 interpreter](/scanner/concepts/pe-emulation/) already unpacks most
   packers in the measured corpus, but a stub
   can still outrun it: an instruction outside the implemented set, a Windows
   export with no implementation, an anti-emulation trick. Each is reported and
   counted, so the list of what to add is measured.
-- Verifying Authenticode signatures cryptographically. Parsing, digest checks
-  and `.crb` matching exist today.
 - **Volume sets met inside a container.** RAR, ZIP and CAB volume sets are
   joined when their volumes sit next to each other on disk, or arrive together
   at the daemon (see [split archives](/scanner/guides/daemon/#split-archives)),
@@ -92,15 +91,15 @@ bounded object, so streaming it would save little memory; raising
 ## Documents, search and the viewer
 
 The viewer opens JPEG XL (a fork of the libjxl team's jxl-rs, `forbid(unsafe_code)`
-and built without SIMD), camera RAW previews, and converts the old Office
+and built without SIMD), camera RAW files, and converts the old Office
 formats in the browser. What is not done:
 
 - **The text-document converter is a prototype.** On the project's test files,
   32% of the pages of DOC files come out close to a reference rendering,
-  against 50% for DOCX drawn natively. Open decisions: falling back to the
-  external converter for what it reports unsupported (Pages '09, Word 1 and
-  2), making it the default even where an external converter is set, keeping
-  tracked changes in DOC, and Pages tables, pictures and headers.
+  against 50% for DOCX drawn natively. What it reports unsupported (Pages '09,
+  Word 1 and 2) goes on to the external converter where one is set. Open
+  decisions: making it the default even where an external converter is set,
+  keeping tracked changes in DOC, and Pages tables, pictures and headers.
 - **Presentations.** PowerPoint 2, 3 and 4 are recognised and reported
   unsupported. PowerPoint 95 pictures, freeforms and arcs are left out. The
   first slide could be drawn while the rest converts. Binary Visio, CorelDRAW,
@@ -110,8 +109,7 @@ formats in the browser. What is not done:
   Markdown, HTML, the XML parts of Office and OpenDocument files with their
   hyperlinks, an email's headers, IFC names and property values, DXF and DWG
   (a DWG's hyperlinks too), and, behind opt-in features, PDF and the legacy and flat office formats; QR
-  codes in images are read behind an opt-in feature. Still to do: the labels
-  of PDF links, the speaker notes of PPT and FODP files, and matches located
+  codes in images are read with `--qr`. Still to do: matches located
   by page and by drawing entity. PDF text and the office readers are not
   defaults because of hayro's `unsafe` and the size of the readers. OCR for
   images and scanned pages is proposed.
@@ -120,9 +118,12 @@ formats in the browser. What is not done:
   not resolved (external references are, from the files around the drawing),
   and 3D is out of scope. IFC geometry has
   [known gaps](/subprojects/exav-render/#ifc-and-stl-models). glTF with Draco
-  or meshopt, and PLY point clouds, are not drawn.
-- **Camera RAW.** The sensor data is never decoded, so a file with no preview
-  (most phones' DNG, Minolta MRW, CR3 whose preview is HEIF) shows an error.
+  or meshopt are not drawn.
+- **Camera RAW.** The sensor data is developed (at half size) for a file with
+  no preview or only a thumbnail, when it is DNG, CR2, MRW, ORF, NEF or other
+  TIFF/EP files of uncompressed samples, or RAF of uncompressed X-Trans
+  samples. Compressed layouts and CR3 keep their previews, and a file of them
+  with no preview shows an error.
 - **Other viewer gaps.** Replacing a document in a sandboxed frame starts the
   zoom and position over. Archives left out on purpose: email, OLE
   containers, OpenDocument and EPUB, packers and installers. Text previews

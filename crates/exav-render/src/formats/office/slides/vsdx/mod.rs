@@ -573,6 +573,7 @@ pub(crate) fn read(mut z: Zip, budget: &mut Budget) -> Result<Presentation> {
             shapes,
             hidden: false,
             show_master_shapes: true,
+            notes: Vec::new(),
         });
     }
     Ok(p)

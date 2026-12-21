@@ -34,8 +34,10 @@ One viewer for the components inside it.
 ## ViewerBody
 
 One file, filling its parent (give the parent a height). Its rails (a PDF's
-sections; a drawing's layouts, ground and layers) sit on its right, folded
-under 1024 px. A button among the zoom buttons folds and unfolds them.
+sections; a drawing's layouts, ground and layers; an IFC model's categories and
+storeys; the Part panel of an STL, OBJ, PLY, glTF or 3MF model, with its size
+and figures) sit on its right, open on a wide screen and folded under 1024 px.
+A button among the zoom buttons folds and unfolds them.
 
 | Prop | |
 |---|---|
@@ -103,10 +105,10 @@ import { SandboxedViewer, SandboxedViewerProvider } from "@exav/viewer/react/san
 <SandboxedViewer sandbox={{ url: "https://viewer-frame.example-files.com/exav-frame/index.html" }} file={file} locale="fr" />
 ```
 
-`sandbox` is `{ url, formats?, options?, confirmLink?, linkQuietMs?, startTimeoutMs?, sniffTimeoutMs?, sniffBytes?, maxExtractedBytes?, maxMembers?, maxCompressionRatio?, delivery?, origins?, keys?, theme? }`
+`sandbox` is `{ url, formats?, options?, confirmLink?, linkQuietMs?, startTimeoutMs?, frameTimeoutMs?, sniffTimeoutMs?, sniffBytes?, maxExtractedBytes?, maxMembers?, maxCompressionRatio?, delivery?, origins?, keys?, theme?, maxMessageBytes?, maxMessageItems?, maxMessagesPerSecond?, maxItemsPerSecond?, maxTextChars?, maxPathChars?, maxUrlChars?, maxListItems?, maxHighlights?, maxWarnings? }`
 ([Core API](/viewer/api/#the-viewer-in-a-sandboxed-frame), [Security](/viewer/security/)),
 read once. The question before a document's link opens is the `link_confirm`
-string; `confirmLink` replaces it. `SandboxedViewerProvider` takes the
+string (`link_confirm_mail` for a `mailto:` one); `confirmLink` replaces it. `SandboxedViewerProvider` takes the
 provider's `locale`, `translate` and `components`.
 
 In the sandboxed mode the rails, pager, archive list and dialog are the
@@ -132,9 +134,36 @@ const [index, setIndex] = useState<number | null>(null);
   index={index}               // null: closed
   onIndexChange={setIndex}
   width="full"                // or "page": at most 72rem wide
+  arrows="canvas"             // or "dialog": see below
   actions={(item) => <ShareButton item={item} />}
 />;
 ```
+
+`arrows` says who takes Left and Right when a model or a drawing has the
+focus (a click gives it):
+
+- `"canvas"`, the default: the canvas moves its view with them, and the
+  dialog takes the keys no canvas took.
+- `"dialog"`: the dialog always goes to the previous and next file, and the
+  canvas keeps Up, Down, Shift and an arrow, `+`, `-` and `0`. A text box
+  keeps its arrow keys, and so does a key with Ctrl, Alt or Meta.
+
+The canvases have the same choice in their own options, `arrowKeys: "all"`
+(the default) or `"vertical"`, on `dwg()`, `dxf()`, `ifc()`, `stl()`, `obj()`,
+`ply()`, `gltf()` and `threemf()`. A canvas set to `"vertical"` leaves Left
+and Right to the page, where the dialog takes them with either value of
+`arrows`; it is the one to use for a host with a dialog of its own. In a
+sandboxed frame the canvas is not in the page, so `arrows` does not reach it:
+set `sandbox={{ url, options: { cad: { arrowKeys: "vertical" }, ifc: { arrowKeys: "vertical" }, model: { arrowKeys: "vertical" } } }}`.
+
+Two more options of the same plugins, and of `options.cad`, `options.ifc` and
+`options.model` of a sandbox, leave the canvas to the host. `keyboard: false`
+makes a canvas take no key (and take no focus), so that the host's own `+`,
+`-` and `0` stay its own. `wheel: "page"` leaves a plain wheel to the page,
+which scrolls (a dialog's body, a long page holding a viewer), and `"pan"`
+moves the view with it; Ctrl or ⌘ with the wheel, a pinch, zooms either way.
+The default is `"zoom"`, where the canvas takes the wheel. See
+[Keyboard](/viewer/api/#keyboard) and [Wheel](/viewer/api/#wheel).
 
 `download.resolveUrl` signs a URL when the button is pressed (the server
 names the file: `download=` is ignored across origins). Without it the

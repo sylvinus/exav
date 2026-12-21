@@ -76,7 +76,7 @@ const write = (to: string, bytes: Buffer) => {
 };
 
 const { assets, manifest } = collectAssets(root, { externalConverter });
-for (const a of assets) write(path.join(out, a.path), fs.readFileSync(a.source));
+for (const a of assets) write(path.join(out, a.path), a.bytes ?? fs.readFileSync(a.source));
 write(path.join(out, "manifest.json"), Buffer.from(JSON.stringify(manifest)));
 console.log(`${assets.length} files in ${out}`);
 if (frameDir) {

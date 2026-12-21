@@ -176,7 +176,8 @@ fn declared_member_bomb(dirs: u16, dir_files: u16) -> Vec<u8> {
 
 #[test]
 fn a_table_declaring_more_members_than_the_walk_bound_is_reported_not_built() {
-    let blob = declared_member_bomb(1, u16::MAX);
+    // Two directories of 65535: past the 100,000 members of `--max-members`.
+    let blob = declared_member_bomb(2, u16::MAX);
     assert_eq!(detect(&blob), Some(Format::IshieldZ));
     let e = members(&blob);
     assert_eq!(

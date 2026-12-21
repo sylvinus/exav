@@ -39,8 +39,8 @@ pub(crate) use rarity::{GramStats, anchor_score};
 #[cfg(feature = "yara")]
 pub(crate) use sweep::Sweeper;
 #[cfg(test)]
-pub(crate) use sweep::{MIN_SKIP_RUN, NO_RUN_COLLAPSE, SWEEP_WINDOW};
-pub(crate) use sweep::{sweep, sweep_fed};
+pub(crate) use sweep::{MIN_SKIP_RUN, NO_RUN_COLLAPSE};
+pub(crate) use sweep::{SWEEP_WINDOW, sweep, sweep_fed};
 
 use crate::byte_source::ByteSource;
 
@@ -1041,6 +1041,7 @@ mod tests {
                             &active,
                             src,
                             Some(&mut fed),
+                            None,
                             &mut |p, v, s, l, n| {
                                 got.extend((s..s + n).map(|s| (p, v, s, l)));
                                 true
@@ -1057,7 +1058,14 @@ mod tests {
                     let mut rec = Recorder::default();
                     let reached_end = {
                         let mut fed = Fed::new(&mut rec, src);
-                        sweep_fed(&g, &active, src, Some(&mut fed), &mut |_, _, _, _, _| false)
+                        sweep_fed(
+                            &g,
+                            &active,
+                            src,
+                            Some(&mut fed),
+                            None,
+                            &mut |_, _, _, _, _| false,
+                        )
                     };
                     assert_eq!(
                         reached_end,
@@ -1076,6 +1084,66 @@ mod tests {
             cut_short > 20,
             "too few stopped sweeps stopped early ({cut_short})"
         );
+    }
+
+    /// A sweep tells `after` of each window it swept, in order: each starts
+    /// where the last said the next would, with the bytes of the object, and
+    /// what lies between a window's end and the next start is a run of the
+    /// window's last byte. The window a stopped sweep stopped in is not told.
+    #[test]
+    fn a_sweep_tells_of_each_window_it_swept() {
+        let mut next = rng(0x7e1d_44a9_0c5b_e362);
+        let (mut windows, mut runs) = (0, 0);
+        for round in 0..60 {
+            let (anchors, hay) = random_case(&mut next);
+            let g = index(&anchors);
+            let held: &[u8] = &hay;
+            let cache =
+                BlockCache::with_sizes(std::io::Cursor::new(hay.clone()), 61, 4 * 61).unwrap();
+            for active in [[true, true, true], [false, true, false]] {
+                let want = searched(&anchors, &hay, &active);
+                for (src, what) in [(&held as &dyn ByteSource, "held"), (&cache, "cache")] {
+                    let seen = |stop: bool| {
+                        let mut seen: Vec<(usize, Vec<u8>, usize)> = Vec::new();
+                        let mut after =
+                            |at: usize, w: &[u8], end: usize| seen.push((at, w.to_vec(), end));
+                        let whole = sweep_fed(
+                            &g,
+                            &active,
+                            src,
+                            None,
+                            Some(&mut after),
+                            &mut |_, _, _, _, _| !stop,
+                        );
+                        (seen, whole)
+                    };
+                    let (all, whole) = seen(false);
+                    assert!(whole);
+                    let mut expect = 0;
+                    for (at, w, end) in &all {
+                        let ctx = format!("round {round} {active:?} {what} at {at}");
+                        assert_eq!(*at, expect, "{ctx}");
+                        assert_eq!(&hay[*at..*at + w.len()], &w[..], "{ctx}");
+                        let run = &hay[*at + w.len()..*end];
+                        assert!(
+                            run.iter().all(|b| Some(b) == w.last()),
+                            "{ctx}: a skipped part is no run"
+                        );
+                        runs += !run.is_empty() as usize;
+                        expect = *end;
+                    }
+                    assert_eq!(expect, hay.len(), "round {round} {active:?} {what}");
+                    windows += all.len();
+                    let (stopped, whole) = seen(true);
+                    assert_eq!(whole, want.is_empty(), "round {round} {active:?} {what}");
+                    if !want.is_empty() {
+                        assert!(stopped.len() < all.len(), "round {round} {active:?} {what}");
+                        assert!(all.starts_with(&stopped), "round {round} {active:?} {what}");
+                    }
+                }
+            }
+        }
+        assert!(windows > 200 && runs > 5, "{windows} windows, {runs} runs");
     }
 
     /// A run of one byte over many windows is read once, by the sweep, and
@@ -1098,6 +1166,7 @@ mod tests {
                 &[true],
                 &src,
                 Some(&mut fed),
+                None,
                 &mut |_, _, _, _, n| {
                     hits += n;
                     true

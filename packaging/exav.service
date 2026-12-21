@@ -54,6 +54,9 @@ ExecStart=/usr/bin/exav --listen /run/clamav/clamd.ctl -d /var/lib/clamav
 ExecReload=/bin/kill -USR2 $MAINPID
 Restart=on-failure
 RestartSec=2
+# Each worker asks the kernel to kill it first when memory runs out, and the
+# supervisor replaces it. The default, stop, would stop the whole service.
+OOMPolicy=continue
 
 # Run as the existing clamav user (present from a ClamAV install).
 User=clamav

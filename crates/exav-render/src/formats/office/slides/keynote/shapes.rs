@@ -363,6 +363,12 @@ pub(super) fn xfrm(d: Msg) -> (Xfrm, f64, f64) {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The drawables read on this thread, for the tests that count them.
+    pub(super) static DRAWABLES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A drawable by identifier, or `None` when it is not one this converts.
 pub fn drawable(
     r: &mut Reader,
@@ -371,6 +377,8 @@ pub fn drawable(
     budget: &mut Budget,
     depth: u32,
 ) -> Result<Option<Shape>> {
+    #[cfg(test)]
+    DRAWABLES_READ.with(|c| c.set(c.get() + 1));
     if depth > 32 {
         return Ok(None);
     }

@@ -1,4 +1,4 @@
-//! Minimal, allocation-free DER (ASN.1) reader, **vendored** to keep the tree
+//! Minimal, allocation-free DER (ASN.1) reader, written here to keep the tree
 //! `unsafe`-free and dependency-light (no `der`/`rsa`/`nom`/`x509` crates). Only
 //! the definite-length subset needed for Authenticode / X.509 is implemented;
 //! every operation is bounds-checked and panic-free (no indexing, no slicing

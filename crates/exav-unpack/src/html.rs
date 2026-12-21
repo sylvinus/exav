@@ -13,6 +13,7 @@
 //! [`decode`] is the other half: the bytes of a page as text, in the encoding
 //! its byte order mark or `<meta>` names.
 
+use crate::work::Key;
 use html5gum::{HtmlString, State, StringReader, Token as Gum, Tokenizer};
 use std::borrow::Cow;
 
@@ -184,15 +185,22 @@ pub fn without_downlevel(tokens: Vec<Token>) -> Vec<Token> {
         _ => None,
     };
     let mut out = Vec::with_capacity(tokens.len());
-    // For each conditional open, whether it hides its content.
-    let mut open: Vec<bool> = vec![];
+    // For each conditional open, whether it hides its content (a key, so that a
+    // test counts the comparisons made on them), and how many of them do.
+    let mut open: Vec<Key<bool>> = vec![];
+    let mut hiding = 0usize;
     for t in tokens {
         match marker(&t) {
-            Some(Some(hide)) => open.push(hide),
-            Some(None) => {
-                open.pop();
+            Some(Some(hide)) => {
+                open.push(Key::new(hide));
+                hiding += usize::from(hide);
             }
-            None if open.iter().any(|&h| h) => {}
+            Some(None) => {
+                if open.pop() == Some(Key::new(true)) {
+                    hiding -= 1;
+                }
+            }
+            None if hiding > 0 => {}
             None => out.push(t),
         }
     }
@@ -390,6 +398,41 @@ mod tests {
                 Token::Text("f".into()),
                 Token::Comment("[if gte mso 9]><xml/><![endif]".into()),
             ]
+        );
+    }
+
+    /// A token is told hidden or not by a count of the open conditionals that
+    /// hide, kept as they open and close: the only comparisons are one for
+    /// each conditional that closes, where a look at every open one for each
+    /// token would make as many as there are tokens times conditionals open.
+    #[test]
+    fn open_conditionals_are_not_scanned_for_each_token() {
+        use crate::work::{self, Work};
+        const OPEN: usize = 4_000;
+        let comment = |c: &str| Token::Comment(c.into());
+        let shown = || Token::Text("shown".into());
+        // Many conditionals open that hide nothing, a hidden part, then many
+        // tokens, then the conditionals close.
+        let mut tokens: Vec<Token> = (0..OPEN).map(|_| comment("[if x]")).collect();
+        tokens.extend([
+            comment("[if !vml]"),
+            Token::Text("hidden".into()),
+            comment("[endif]"),
+        ]);
+        tokens.extend((0..OPEN).map(|_| shown()));
+        tokens.extend((0..OPEN).map(|_| comment("[endif]")));
+        let count = tokens.len() as u64;
+        work::reset();
+        let out = without_downlevel(tokens);
+        let compared = work::count(Work::KeyComparisons);
+        assert_eq!(out, (0..OPEN).map(|_| shown()).collect::<Vec<_>>());
+        assert!(
+            compared > OPEN as u64,
+            "the count reaches the closing of each conditional: {compared}"
+        );
+        assert!(
+            compared <= count,
+            "{compared} comparisons for {count} tokens"
         );
     }
 

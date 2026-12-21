@@ -307,3 +307,50 @@ fn hostile_documents() {
         let _ = read(doc.as_bytes(), &mut Budget::new(Limits::default()));
     }
 }
+
+/// 16,000 columns in three styles and two rows of 16,100 cells with none of
+/// their own: a cell takes the style of its column by a search of the column
+/// definitions, not by walking them from the first for each cell. The count of
+/// what the search looked at stays a few for each cell, where a walk would look
+/// at each definition before the column's.
+#[test]
+fn a_cell_finds_the_style_of_its_column_without_a_walk() {
+    use crate::formats::office::common::covering::PROBES;
+    const STYLED: u32 = 16_000;
+    const CELLS: u32 = 16_100;
+    let styles = r##"<Style ss:ID="Default" ss:Name="Normal"/><Style ss:ID="c0"><Font ss:Bold="1"/></Style><Style ss:ID="c1"><Font ss:Italic="1"/></Style><Style ss:ID="c2"><Interior ss:Color="#FFFF00" ss:Pattern="Solid"/></Style>"##;
+    let columns: String = (0..STYLED)
+        .map(|c| format!(r#"<Column ss:StyleID="c{}"/>"#, c % 3))
+        .collect();
+    let row = format!(
+        "<Row>{}</Row>",
+        r#"<Cell><Data ss:Type="Number">1</Data></Cell>"#.repeat(CELLS as usize)
+    );
+    let doc = book(
+        styles,
+        &format!(r#"<Worksheet ss:Name="S"><Table>{columns}{row}{row}</Table></Worksheet>"#),
+    );
+    PROBES.with(|c| c.set(0));
+    let wb = read_str(&doc);
+    let probes = PROBES.with(|c| c.get());
+    let s = &wb.sheets[0];
+    let style_of = |r: u32, c: u32| s.cells[&(r, c)].style;
+    let (a, b, c) = (style_of(0, 0), style_of(0, 1), style_of(0, 2));
+    assert!(a != b && b != c && a != c);
+    for r in 0..2 {
+        for col in 0..CELLS {
+            let want = if col < STYLED {
+                [a, b, c][(col % 3) as usize]
+            } else {
+                0
+            };
+            assert_eq!(style_of(r, col), want, "cell {r},{col}");
+        }
+    }
+    let cells = u64::from(2 * CELLS);
+    assert!(probes >= cells, "the count reaches the searches: {probes}");
+    assert!(
+        probes <= 32 * cells,
+        "{probes} entries looked at for {cells} cells"
+    );
+}

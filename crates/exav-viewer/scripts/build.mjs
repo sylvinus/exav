@@ -6,33 +6,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { wasmFiles } from "./wasm-modules.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tsc = path.join(root, "node_modules", "typescript", "bin", "tsc");
 
-for (const f of [
-  "exav_viewer_image.js",
-  "exav_viewer_image_bg.wasm",
-  "exav_viewer_dwg.js",
-  "exav_viewer_dwg_bg.wasm",
-  "exav_viewer_model.js",
-  "exav_viewer_model_bg.wasm",
-  "exav_viewer_text.js",
-  "exav_viewer_text_bg.wasm",
-  "exav_viewer_sheets.js",
-  "exav_viewer_sheets_bg.wasm",
-  "exav_viewer_slides.js",
-  "exav_viewer_slides_bg.wasm",
-  "exav_viewer_docs.js",
-  "exav_viewer_docs_bg.wasm",
-  "exav_viewer_table.js",
-  "exav_viewer_table_bg.wasm",
-  "exav_viewer_sniff.js",
-  "exav_viewer_sniff_bg.wasm",
-  "openjpeg_nowasm_fallback.js",
-  "jbig2_nowasm_fallback.js",
-  "pdf_decoders.js",
-]) {
+for (const f of [...wasmFiles(), "pdf_decoders.js"]) {
   if (!fs.existsSync(path.join(root, "wasm", f))) {
     console.error(`wasm/${f} is missing: run npm run build:wasm first`);
     process.exit(1);

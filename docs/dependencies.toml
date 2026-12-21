@@ -5,6 +5,9 @@
 # - [[patch]]    a `[patch]` entry.
 # - [[vendored]] source copied or ported into the tree: where from, which
 #                version, and what lets it go back to a dependency (or be dropped).
+# - [[switch]]   a default Cargo feature left off (or an optional one turned on)
+#                to remove `unsafe` code: the version it was measured on and the
+#                `unsafe` each feature holds, which the script takes off its totals.
 #
 # `track` says where the script looks for upstream's newest release: "crates",
 # "github" (owner/repo), "pypi", or "none" (a port of a file with no releases).
@@ -47,11 +50,6 @@ why = "libclamav's version, for CCITT strips of a TIFF (decoder parity, see imag
 until = "as image."
 
 [[pin]]
-crate = "zip"
-why = "Below 9.1: from 9.1.0 it depends on `getrandom` whatever its features (salts for the AES archives it writes; exav writes none), and from 9.4.2 on `zeroize` and `constant_time_eq`."
-until = "exav-unpack's PKZIP 1.x methods and the converters' package reading and writing move to exav's own ZIP code (next cycle), or zip makes those crates optional."
-
-[[pin]]
 crate = "weezl"
 why = "0.1.12 where libclamav has 0.1.10: only a debug assertion that a TIFF LZW strip without a clear code tripped is corrected; it decodes the same."
 until = "as image."
@@ -73,7 +71,7 @@ until = "as hayro-jpeg2000."
 
 [[pin]]
 crate = "hayro-ccitt"
-why = "hayro-jbig2's own MMR decoder, at the version it builds with."
+why = "CCITT fax (a PDF's CCITTFaxDecode, and the TIFF fax that the TIFF decoder does not read), and hayro-jbig2's own MMR decoder, at the version it builds with."
 until = "as hayro-jpeg2000."
 
 [[pin]]
@@ -88,7 +86,7 @@ until = "as hayro-interpret."
 
 [[pin]]
 crate = "html5gum"
-why = "HTML tokens for the shared reader; 0.x, pinned with `=` so `cargo install` builds what was tested."
+why = "HTML tokens for the shared reader; 0.x, pinned with `=` so `cargo install` builds what was tested. 0.9.0 has no changelog; its tokens and extracted text were diffed against 0.8.4 over the pages the text suites use, the HTML files of the repository, crafted tokenizer cases and every named and numeric character reference, with no difference."
 until = "1.0, or a reason to follow its releases."
 
 [[pin]]
@@ -111,6 +109,78 @@ crate = "wasm-bindgen"
 why = "Must equal the version of the wasm-bindgen CLI that generates the glue."
 until = "never pinned apart from the CLI: bump both together."
 
+# ---------------------------------------------------------------- switches
+#
+# `version` is the release of the crate the counts were taken on: the script
+# flags an entry whose crate is locked at another one, and takes nothing off for it.
+# `off` maps each feature that must be off to the `unsafe` tokens that exist
+# for it, as the script counts them (the lexer of scripts/rustlex.py: not comments
+# or strings, nor code compiled for tests only): in the items and files that only
+# that feature compiles. `on` does the same for a feature that removes `unsafe`
+# when it is on. What is left is what the crate holds with the features as
+# recorded. The script
+# takes the number off its totals for a build in which `cargo tree` shows the
+# feature as recorded, and flags the entry for a build in which it is not
+# (another crate turned a feature on, or left it off). Count again when
+# `version` changes. A count of 0 records a setting to keep: the script checks
+# the feature, and the version flag says when a new release needs a look.
+# The counts in `why` are of tokens in the source, as the script counts; a count
+# of the macro-expanded source is labelled as such.
+
+[[switch]]
+crate = "base64"
+version = "0.23.1"
+off = { simd-unsafe = 20 }
+manifests = ["crates/exav-core/Cargo.toml", "crates/exav-unpack/Cargo.toml"]
+setting = "default-features = false, features = [\"std\"]: `simd-unsafe` off"
+why = "`simd-unsafe` (a default feature) is the only source of `unsafe` in the crate, which is `forbid(unsafe_code)` without it. The script finds 20 `unsafe` tokens in 0.23.1, all in engine/simd.rs (its tests have none), and none is compiled with the feature off. Its other mentions of `simd-unsafe` are the name in `cfg` attributes, which are not tokens. exav only uses the `GeneralPurpose` engine, never the `Simd` one. ureq and ureq-proto already ask for it off. Holds in the root, fuzz and unpack-wasm locks."
+until = "never: nothing in exav needs the SIMD engines."
+
+[[switch]]
+crate = "delharc"
+version = "0.8.0"
+on = { no-unsafe-assertions = 4 }
+manifests = ["crates/exav-unpack/Cargo.toml"]
+setting = "features = [\"no-unsafe-assertions\"]"
+why = "Removes the `assert_unchecked` hints (release builds only: their `cfg` is `not(debug_assertions)`). The script finds 10 `unsafe` tokens in 0.8.0: 4 for the feature (one block each in decode.rs, decode/lhv1/dyntree.rs, statictree.rs and header/parser.rs) and 6 left (`from_utf8_unchecked` 3, `assume_init_mut` 2, `set_len` 1). Macro-expanded, the hints are 30 calls (62 keywords before, 32 after). LHA decoding is about 5 to 15 percent slower in a release build (120 MB text as lh5 and as lh7, measured 2026-11-21)."
+until = "LHA on exav's own reader (the delharc, chrono and iana-time-zone item in docs/BACKLOG.md)."
+
+[[switch]]
+crate = "regex-automata"
+version = "0.4.19"
+off = { dfa-search = 27 }
+manifests = ["crates/exav-core/Cargo.toml"]
+setting = "default-features = false, with every default feature but `dfa` (so `dfa-build`, `dfa-search` and `dfa-onepass` are not asked for)"
+why = "All of the crate's `dfa` module `unsafe` is behind `dfa-search`. The script finds 55 `unsafe` tokens in 0.4.19, the same in each file as in 0.4.18: 27 in the five files of src/dfa/ that only `dfa-search` compiles (accel 2, automaton 4, dense 7, search 8, sparse 6) and 28 in hybrid, util/lazy, util/pool and util/wire. Macro-expanded on 0.4.18, with meta, hybrid and the NFAs: 53 with it, 26 without. `regex` turns on only `dfa-onepass`, which has none. Still on in every build that has exav-core's yara feature: bstr's default `unicode` feature enables `dfa-search`, and yara-x-parser takes bstr with its defaults, so the switch does not lower the count until bstr is gone. A build-time copy with `dfa` on also exists for logos-codegen (a proc macro, not linked). No speed change measured on YARA regexps, PCRE subsignatures and wildcard hex signatures over 250 MB (2026-11-21)."
+until = "the yara-x-parser vendoring without bstr (docs/BACKLOG.md): then `dfa-search` goes off and the 27 keywords with it."
+
+[[switch]]
+crate = "elf"
+version = "0.8.0"
+off = { std = 0, alloc = 0, to_str = 0 }
+manifests = ["crates/exav-unpack/Cargo.toml"]
+setting = "default-features = false, always on: `std`, `alloc` and `to_str` off"
+why = "Decodes the records of an ELF (header, program and section headers, symbols, dynamic entries, relocations) for YARA's `elf` module, and the header and the two header tables for the `EP`, `Sn`, `SL` and `SEn` offsets of an ELF, the extent of its image, the bytes of it a scan holds and what follows it. The crate is `forbid(unsafe_code)`, has no dependencies, and is MIT or Apache-2.0 (released 2025-05-14). The tables are located by exav's own code (crates/exav-unpack/src/elf.rs, the one ELF reader, and exav-core's YARA module src/yara/modules/elf.rs through it, over a window of the object read through the crate's `ParseAt` decoders). `std` is not needed (only the `ElfStream` reader and error traits), `to_str` only names constants."
+until = "never: the crate is what the ELF readers decode with."
+
+[[switch]]
+crate = "ureq"
+version = "3.5.2"
+off = { rustls = 0 }
+manifests = ["crates/exav-core/Cargo.toml", "crates/exav-update/Cargo.toml"]
+setting = "default-features = false, features = [\"gzip\", \"rustls-no-provider\", \"rustls-webpki-roots\"]: `rustls` off"
+why = "ureq's `rustls` feature is `rustls-no-provider`, the webpki roots and a crypto provider: ring up to 3.5, aws-lc-rs from 3.6, which brings aws-lc-sys (0.47.0: 11,285 `unsafe` tokens as the script counts, in a 64 MB source tree, 47 MB of it C, headers and assembly). The crate is `forbid(unsafe_code)` and the script finds 0 tokens in 3.5.2 and 3.6.0, so the count is 0: this records a setting to keep. exav asks for `rustls-no-provider` and the roots, and gives each agent the ring provider of its own `rustls` dependency (`tls_config` in exav-core's source.rs and in exav-update). Checked on 2026-12-12 with a local listener: the ClientHello of that build is the one the default 3.5.2 build sends, apart from the order of its extensions, which rustls shuffles for every connection; on ureq 3.6.0 only the order of the key-exchange groups differs (rustls 0.23.48, see rustls). `gzip` is kept because the default has it. `cargo deny check bans` (deny.toml) fails when aws-lc-rs or aws-lc-sys is in a lock file."
+until = "ureq's `rustls` feature takes ring again, or the HTTP and TLS stack item of docs/BACKLOG.md (0.0.5) picks another stack."
+
+[[switch]]
+crate = "rustls"
+version = "0.23.46"
+off = { aws_lc_rs = 0 }
+manifests = ["crates/exav-core/Cargo.toml", "crates/exav-update/Cargo.toml"]
+setting = "default-features = false, features = [\"ring\"]: `aws_lc_rs` off (ureq asks for `logging`, `std` and `tls12`)"
+why = "`aws_lc_rs` is a default feature, and `prefer-post-quantum` and `fips` turn it on; it brings aws-lc-rs and aws-lc-sys (see ureq). The crate is `forbid(unsafe_code)` and the script finds 0 tokens in 0.23.46 and 0.23.48, so the count is 0: this records a setting to keep. The ring provider is what exav-core and exav-update give their agents. From 0.23.48, which ureq 3.6 asks for, rustls marks it deprecated (no post-quantum key exchange) and lists secp384r1 first among its key-exchange groups, so the key share of the ClientHello is secp384r1 and no longer x25519; the `allow(deprecated)` of `tls_config` is for that."
+until = "as ureq."
+
 # ---------------------------------------------------------------- patches
 
 [[patch]]
@@ -132,8 +202,11 @@ path = "crates/exav-core/src/fancy_regex"
 upstream = "fancy-regex"
 track = "crates"
 version = "0.19.2"
+# To 0.21.0: what it adds to this copy is the hard variable lookbehind (PR 331,
+# not ported) and the two nested-repeat fixes named below.
+reviewed = "0.21.0"
 kind = "adapted copy"
-why = "Backtracking engine for PCRE lookaround, backreferences and atomic groups. Carries two upstream pull requests unreleased when taken (278 and 292, both in 0.20.0), seven fixes from 0.20.1 and 0.20.2 ported by hand, exav's own optimizer guard, size analysis fix and work accounting (README)."
+why = "Backtracking engine for PCRE lookaround, backreferences and atomic groups. Carries two upstream pull requests unreleased when taken (278 and 292, both in 0.20.0), seven fixes from 0.20.1 and 0.20.2 ported by hand, pull requests 340 (in 0.21.0) and 346 (on main, unreleased) ported by hand (a repeated group that a backreference or a conditional reads is not folded), exav's own optimizer guard, size analysis fix and work accounting (README). PR 331 not ported."
 return_when = "a release has saturating size arithmetic in analyze.rs and compile.rs and the optimizer guard, and the work accounting can live outside the engine; the README lists the steps back, checked by cargo test -p exav-core pcre against the crate."
 
 [[vendored]]
@@ -141,6 +214,9 @@ path = "crates/exav-render/src/image_codecs/jpeg.rs"
 upstream = "image"
 track = "crates"
 version = "0.25.9"
+# 0.25.10 (2026-03-10) read on 2026-12-11: src/codecs/jpeg/decoder.rs is the
+# same file as in 0.25.9.
+reviewed = "0.25.10"
 kind = "adapted copy"
 why = "image's JPEG decoder over zune-jpeg built without its SIMD code, which `image` cannot turn off."
 return_when = "zune-jpeg's SIMD is a feature image can leave off, or the SIMD `unsafe` is gone."
@@ -150,6 +226,12 @@ path = "crates/exav-render/src/image_codecs/tiff_image.rs"
 upstream = "image"
 track = "crates"
 version = "0.25.9"
+# 0.25.10 read on 2026-12-11: src/codecs/tiff.rs adds planar files
+# (PlanarConfiguration 2, which needs tiff 0.11), the encoder and the name of
+# the ICC tag; the code that reads a chunky file is as in 0.25.9, and so is
+# expand_bits of src/utils/mod.rs. Not taken: the hash must equal that of
+# 0.25.9's decoder, which refuses planar files.
+reviewed = "0.25.10"
 kind = "adapted copy"
 why = "image's TIFF decoder, as jpeg.rs."
 return_when = "as jpeg.rs."
@@ -159,6 +241,13 @@ path = "crates/exav-render/src/image_codecs/tiff"
 upstream = "tiff"
 track = "crates"
 version = "0.10.3"
+# 0.11.3 (2026-02-10) read on 2026-12-11: CHANGES.md of 0.11.0 to 0.11.3 and the
+# 93 commits from v0.10.3 to v0.11.3. The two panics it fixes (an empty
+# SampleFormat tag, the asserts on the LZW reader's NoProgress) are fixed in this
+# copy already and have tests (formats/image/tests.rs). The rest is planar files,
+# ExtraSamples, YCbCr subsampling, WebP strips and the encoder and tag API: it
+# changes what is decoded, so what is hashed, or it is code exav does not use.
+reviewed = "0.11.3"
 kind = "adapted copy"
 why = "The tiff decoder over zune-jpeg 0.4 without SIMD, with `half` and `zerocopy` kept out."
 return_when = "as jpeg.rs."
@@ -168,9 +257,30 @@ path = "crates/exav-imagehash/src/pillow.rs"
 upstream = "pillow"
 track = "pypi"
 version = "12.3.0"
+# 13.0.0 read on 2026-12-11 (src/libImaging/Resample.c and Convert.c,
+# src/PIL/Image.py, the release notes): rgb2l and L24 are unchanged. The choice
+# of the first pass of a resize moves into C: the vertical pass runs first when
+# the height shrinks by more than twice what the width does (12.3.0: only for a
+# height over 100 times the width), which can change a grey level and so a hash
+# bit. Not taken, the hashes would change. The rest is two new filters, locks and
+# memory handling.
+reviewed = "13.0.0"
 kind = "port"
 why = "Pillow's resampler and grey conversions, for ClamAV's imagehash preset."
 return_when = "never: ClamAV's hash is defined by this algorithm."
+
+[[vendored]]
+path = "crates/exav-imagehash/src/lanczos.rs"
+upstream = "image"
+track = "crates"
+version = "0.25.9"
+# 0.25.10 read on 2026-12-19: src/imageops/sample.rs differs only in the blur
+# and in is_multiple_of; `resize`, `vertical_sample` and `horizontal_sample` are
+# the same as in 0.25.9.
+reviewed = "0.25.10"
+kind = "adapted copy"
+why = "image's Lanczos3 resize (src/imageops/sample.rs) for one 8-bit grey channel over contiguous rows, with the same f32 operations in the same order, so ClamAV's hash is unchanged and the resize is several times faster."
+return_when = "image resizes a grey image as fast with the same bytes, which its f32 four-channel passes do not."
 
 [[vendored]]
 path = "crates/exav-imagehash/src/dct.rs"
@@ -201,7 +311,7 @@ version = "1.5.0"
 reviewed = "1.5.2"
 kind = "port"
 why = "PPMd var.I rev.1 (ZIP method 98) with the sub-allocator rewritten over a bounds-checked byte arena."
-return_when = "the next early pass: ppmd-rust 1.5.2 is forbid(unsafe_code), which was the reason for the arena rewrite, and its Ppmd8Decoder agrees with this copy on the corpus and on mutated streams; a late pass does not un-vendor. The wrapper must keep reporting a stream cut short (Ppmd8Decoder reads the end of its input as the end of the data)."
+return_when = "ppmd-rust allocates its model as cheaply as this copy: 1.5.2 writes the whole model when it allocates it (`resize`), 38 ms for a member that declares 256 MiB, where this copy's `vec![0; n]` is zeroed lazily (measured 2026-11-19). Otherwise 1.5.2 qualifies: forbid(unsafe_code), and its Ppmd8Decoder delivers the same bytes as this copy on the repository's method-98 streams, cut at many points, and on 16,000 mutated ones. The wrapper must keep reporting a stream cut short (Ppmd8Decoder reads the end of its input as the end of the data), and read it a byte at a time (a failing read drops what it decoded)."
 
 [[vendored]]
 path = "crates/exav-unpack/src/formats/udif.rs"
@@ -222,7 +332,7 @@ track = "crates"
 version = "0.6.0"
 kind = "adapted copy"
 why = "CAB reader without write support, with bounds checks added for two panics on malformed cabinets (rust-cab on GitHub), and without byteorder."
-return_when = "upstream fixes the panics. Two are fixed on its main branch (PR 42) and the third is its open issue 43; no release since 0.6.0."
+return_when = "upstream fixes the panics. Two are fixed on its main branch (PR 42, merged 2026-07-19) and the third is its open issue 43 (2026-07-26); no release since 0.6.0 (2024-04-05)."
 
 [[vendored]]
 path = "crates/exav-unpack/src/formats/arj_parse"
@@ -231,8 +341,12 @@ track = "crates"
 # 0.6.0 and 0.6.1 differ only in formatting in the ARJ and ZOO code; 0.6.1 was
 # the release when the copy was taken.
 version = "0.6.1"
+# To 0.8.1: the bounded allocation, the back-pointer check and the ZOO last
+# entry are in this copy; the bound on a match's length past the declared size
+# is not taken (exav scans what decodes).
+reviewed = "0.8.1"
 kind = "adapted copy"
-why = "ARJ reader. Depending on unarc-rs brings a second `zip` with default features, which unifies in codecs that bypass the per-member budget."
+why = "ARJ reader. Depending on unarc-rs brings in `zip` with default features, which unifies in codecs that bypass the per-member budget."
 return_when = "unarc-rs no longer depends on zip's default codecs."
 
 [[vendored]]
@@ -240,6 +354,7 @@ path = "crates/exav-unpack/src/formats/zoo_parse.rs"
 upstream = "unarc-rs"
 track = "crates"
 version = "0.6.1"
+reviewed = "0.8.1"
 kind = "adapted copy"
 why = "ZOO structures, as arj_parse."
 return_when = "as arj_parse."
@@ -249,6 +364,9 @@ path = "crates/exav-unpack/src/formats/bzip2_rs"
 upstream = "bzip2-rs"
 track = "crates"
 version = "0.1.2"
+# Main (2024-12-28) read, nothing taken: its issue 12 (a read into an empty
+# buffer) is open upstream and fixed here. There is no release to put in
+# `reviewed`.
 kind = "adapted copy"
 why = "Pure-Rust bzip2 decoder; the streaming decoder buffers a whole compressed block (upstream issue 13), plus a mode for NSIS's headerless bzip2."
 return_when = "never while upstream stays unreleased since 2021."
@@ -273,6 +391,8 @@ track = "github"
 version = "v3.8.8"
 # To v3.8.11: the decompression core only refuses output past the declared
 # size, which exav scans on purpose (docs/QUIRKS.md); the rest is header parsing.
+# Master to 2026-12-06 read too: the window growth and the failure handling of
+# the decode tables need no change here.
 reviewed = "v3.8.11"
 kind = "port"
 why = "RAR5 decompression core, from archive_read_support_format_rar5.c. Changed from upstream: a streaming member reader that reads one block of input at a time and hands each decode step's output over, and a window sized by the caller's limit."
@@ -295,7 +415,8 @@ path = "crates/exav-unpack/src/formats/lzfse.rs"
 upstream = "lzfse/lzfse"
 track = "github"
 # Its decoder files last changed in 2016, before this tag (2017-03-08), and
-# master has not touched them since.
+# master has not touched them since. Its head, e634ca58b482, is the revision
+# the decoder was last compared with.
 version = "lzfse-1.0"
 kind = "port"
 why = "LZFSE and LZVN decoder of Apple's reference implementation, decoding a whole buffer into a capped one."
@@ -306,6 +427,7 @@ path = "crates/exav-unpack/src/formats/decmpfs.rs"
 upstream = "cmpfs"
 track = "crates"
 version = "0.1.0"
+reviewed = "0.1.1"
 kind = "port"
 why = "decmpfs (files macOS compresses) for HFS+ and APFS, over exav's own LZFSE and LZVN and its bounds; cmpfs brings lzfse_rust, lzvn-core and thiserror."
 return_when = "never: the HFS+ and APFS readers around it are in-tree."
@@ -351,10 +473,11 @@ path = "crates/exav-unpack/src/formats/inno.rs"
 upstream = "dscharrer/innoextract"
 track = "github"
 # 1.9 is the last release; the layouts of the Inno versions after 6.1 are on
-# its main branch.
+# its main branch: the 6.3.x and 6.4.0 ones come from master up to 6e9e34ed0
+# (2025-02-06), the later ones from the pull request named below.
 version = "1.9"
 kind = "port"
-why = "Inno Setup installers, from the C++ tool: loader table, setup header and data entries by version, setup-1 chunks and the x86 filters. Changed from upstream: members streamed within exav's bounds; LZMA through lzma-rust2."
+why = "Inno Setup installers, from the C++ tool: loader table, setup header and data entries by version, setup-1 chunks and the x86 filters. Inno Setup 6.4.2 to 7.0.2 and the loader table revision 2 are from pull request 210 (open), commits 67d95c40e742 (loader), 9f3cee2dd8e1 (versions, header), cc1444754d1a (data entry flags, only the 6.4.3 part; its encryption header and signing keys count), 6c584226b9ad (6.5.0 header fields), 5cb290709b28 (6.5.2 chunk offset of 64 bits) and 65c61e140738 (6.5.2 and 6.6.x header colours and image opacity; the rest of it and 1f1c5ce97d4b only change lists exav skips), b7388dfd161f (the 8-byte stored size of a block from 6.7.0; its other hunks are 64-bit widening exav already has) and 0254c3f11e34 (6.7.0 header: five more strings, two more colours, two more bytes; the rest of it and 0e92dbc4b09 only change lists and flag sets exav skips), b152f283d (7.0.0.1: only the version; its run entry string is in a list exav skips) and e48636159 (7.0.0.3: the 4-byte compiled script version in the setup header; the file, registry and run entry bitness bytes are in lists exav skips); the pull request's head is 376a13e7c41c; its files carry innoextract's header, so they come under the same zlib licence. Changed from upstream: members streamed within exav's bounds; LZMA through lzma-rust2."
 return_when = "never: a port from C++."
 
 [[vendored]]
@@ -362,8 +485,13 @@ path = "crates/exav-core/src/yara"
 upstream = "yara-x"
 track = "crates"
 # 1.19 to 1.23 compared: the one fix to what exav took is in (math.abs of the
-# smallest integer is undefined).
+# smallest integer is undefined). 1.24.0 and 1.25.0 read on 2026-12-12: the pe, elf
+# and dotnet parsers, `verify_base64`, the ordinal and TLSH tables; math, string,
+# time and hash are the same files as in 1.23.0. Taken from 1.25.0: the ELF name and
+# count caps and the section `full_name` cut at 1,024 bytes; found against `yr`
+# 1.25.0: 16 .NET GUIDs at most and U+FFFD in ELF names that are not UTF-8.
 version = "1.23"
+reviewed = "1.25.0"
 kind = "derived"
 why = "The native YARA engine; the pe, elf, dotnet, math, hash and string modules and the compiler's base64 handling derive from yara-x's (per-file headers). yara-x-parser is a regular dependency."
 return_when = "never: yara-x's runtime would bring a WASM runtime and a JIT (docs/DEPENDENCIES.md)."
@@ -383,9 +511,160 @@ path = "crates/exav-qr"
 upstream = "rqrr"
 track = "crates"
 version = "0.11.0"
+# Its open PR 63 (the last alignment centre of version 21 is 94) is taken.
+reviewed = "0.11.0"
 kind = "adapted copy"
-why = "QR code detection and decoding for exav-render's `qr` feature (off by default), a port of quirc. Changed from upstream: its lru cache and its g2p fields (GF(16), GF(256)) are code of this crate, which takes lru, hashbrown, foldhash and g2p's proc macro out of the tree and leaves the crate `forbid(unsafe_code)`; its search counts its steps and its memory in its own loops and stops at a deadline, a memory budget and caps on finder patterns and candidate grids (src/limits.rs); the helpers that write images to a path are removed; clippy and rustfmt fixes. The `img` feature (`ImageBuffer` for the `image` crate's grey images) is removed: the crate has no dependency, and `image` (png) is a dev-dependency for the capstone tests."
+why = "QR code detection and decoding for exav-render's `qr` feature (a default of exav and exav-grep), a port of quirc. Changed from upstream: its lru cache and its g2p fields (GF(16), GF(256)) are code of this crate, which takes lru, hashbrown, foldhash and g2p's proc macro out of the tree and leaves the crate `forbid(unsafe_code)`; its search counts its steps and its memory in its own loops and stops at a deadline, a memory budget and caps on finder patterns and candidate grids (src/limits.rs); the helpers that write images to a path are removed; clippy and rustfmt fixes. The `img` feature (`ImageBuffer` for the `image` crate's grey images) is removed: the crate has no dependency, and `image` (png) is a dev-dependency for the capstone tests."
 return_when = "a release of rqrr without `unsafe` in its dependencies (lru and g2p replaced or free of it); the header of each changed file says what was changed."
+
+[[vendored]]
+path = "crates/exav-unpack/src/formats/autoit.rs"
+upstream = "nazywam/AutoIt-Ripper"
+track = "github"
+# The file entered the tree on 2026-07-08; v1.2.0 (2026-03-07) was the release then.
+version = "v1.2.0"
+reviewed = "v1.2.0"
+kind = "port"
+why = "Compiled AutoIt3 scripts (EA05, EA06): record layout, keystreams, LZSS and token stream, from the Python reference. The tables of autoit_data.rs are copied from autoit_data.py (equal to master on 2026-12-09)."
+return_when = "never: a port from Python."
+
+[[vendored]]
+path = "crates/exav-unpack/src/formats/ppmd7/rangedec.rs"
+upstream = "libarchive/libarchive"
+track = "github"
+version = "v3.8.8"
+# v3.8.11 (2026-10-30) read on 2026-12-11: archive_ppmd7.c and its two private
+# headers are the same files as in v3.8.8, and so are the PPMd block header and
+# the PPMd decoding loop of archive_read_support_format_rar.c. What changed in
+# that file is the SFX scan, size checks on headers and symlinks, a seek check,
+# the growth of the code tree and checks in the RAR3 filters, none of it ported
+# here.
+reviewed = "v3.8.11"
+kind = "port"
+why = "The RAR variant of the PPMd7 range decoder and the PPMd block header of RAR3 (rar3_unpack.rs), from archive_ppmd7.c and archive_read_support_format_rar.c (BSD-2-Clause; not from UnRAR). No commit on archive_ppmd7.c since 2025-12."
+return_when = "never: a port from C."
+
+[[vendored]]
+path = "crates/exav-core/src/yara/modules/tlsh.rs"
+upstream = "trendmicro/tlsh"
+track = "github"
+# V_TABLE and TOPVAL equal v_table of src/tlsh_impl.cpp and topval of
+# src/tlsh_util.cpp at 4.12.1, compared on 2026-12-11 (the two files downloaded
+# and read as data). They were taken through yara-x 1.23, and equal yara-x
+# 1.25.0's (compared on 2026-12-12).
+version = "4.12.1"
+reviewed = "4.12.1"
+kind = "port"
+why = "The TLSH Pearson table and the table of lengths, in yara-x's variant of the digest (`elf.telfhash()`); the algorithm differs from the reference in three results (file header). Derived through yara-x."
+return_when = "never: the digest is defined by yara-x's telfhash."
+
+[[vendored]]
+path = "crates/exav-render/src/formats/office/sheets/numbers/functions.rs"
+upstream = "numbers-parser"
+track = "pypi"
+version = "4.23.2"
+kind = "generated tables"
+why = "Numbers' function indexes, generated by crates/exav-render/scripts/office/sheets/numbers_functions.py from functionmap.py. Regenerates identical from 4.23.2 (checked 2026-12-09)."
+return_when = "never: regenerate when Numbers adds functions."
+
+[[vendored]]
+path = "crates/exav-render/src/formats/office/sheets/numbers/fonts.rs"
+upstream = "numbers-parser"
+track = "pypi"
+version = "4.23.2"
+kind = "generated tables"
+why = "PostScript names of macOS fonts, from fontmap.py by crates/exav-render/scripts/office/sheets/numbers_fonts.py. Ours holds three FoundersGroteskCond lines that 4.23.2 does not."
+return_when = "never."
+
+[[vendored]]
+path = "crates/exav-unpack/src/formats/sevenz"
+upstream = "sevenz-rust2"
+track = "crates"
+# The reader was written on 2026-07-08 beside sevenz-rust2 0.20.2, the version of
+# the lock then (it is a dev-dependency now, in the tests as a fixture writer and
+# an oracle). Its CHANGELOG from 0.20.2 to 0.27.0 and the unreleased list were
+# read on 2026-12-11: the hardening of the reader (caps on coders and streams,
+# saturating counts, a block without packed streams, a header without files info)
+# is in ours; the writer, extraction, limits and path items do not apply. The
+# unreleased list checks the CRC of an encoded header against a wrong password;
+# ours now prefers the password whose header has the folder's CRC (header.rs,
+# `open_header`), written here from that line of the list, not from its code.
+version = "0.20.2"
+reviewed = "0.27.0"
+kind = "reference"
+why = "The 7z reader's structure follows sevenz-rust2, re-implemented in-tree (forbid(unsafe_code), own PPMd7). Its releases list fixes for damaged and odd archives of the same format (0.24.2 to 0.26.0); the coder, stream and counting classes are checked against ours; black-box tests against 7-Zip found two gaps (zero sub-streams, an absent SubStreamsInfo), both fixed."
+return_when = "never: written here."
+
+[[vendored]]
+path = "crates/exav-unpack/src/formats/hwp3.rs"
+upstream = "ddoleye/java-hwp"
+track = "none"
+# a1a799b2c588 (2019-09-28) was the head of the repository, which has no tag, when
+# the file entered the tree on 2026-07-23, and it still is. Its
+# HwpTextExtractorV3.java skips 96 bytes after the 30 of the signature, reads the
+# password flag, skips 26, reads the compression flag, skips 1, reads the length of
+# the info block and skips 1008 and that length: the offsets of `at` in the file.
+version = "a1a799b"
+kind = "reference"
+why = "The preamble offsets of HWP 3.0 (Apache-2.0); no code."
+return_when = "never."
+
+[[vendored]]
+path = "crates/exav-unpack/src/formats/screnc.rs"
+upstream = "Didier Stevens decode-vbe.py"
+track = "none"
+# decode-vbe.py 0.0.2 (2016-03-29), unchanged in DidierStevensSuite since 2016-04-16
+# (commit 35b0e55ff0cc). Its dDecode (119 rows) and dCombination (64) equal DECODE
+# and COMBINATION of the file, compared on 2026-12-11.
+version = "0.0.2"
+kind = "reference"
+why = "The Script Encoder substitution tables (public domain)."
+return_when = "never: fixed published constants."
+
+[[vendored]]
+path = "crates/exav-unpack/src/formats/nsis.rs"
+upstream = "kichik/nsis"
+track = "github"
+# The version first used is not recorded (the file entered the tree on 2026-07-08).
+# Source/exehead/fileform.h read on 2026-12-12 at v309, v311, v312, v313 and master,
+# the same file but for the copyright year: the firstheader the file reads (its
+# fields, signature and no-CRC flag) is v313's. The blocks after it are not in
+# fileform.h.
+version = "v313"
+kind = "reference"
+why = "The firstheader of an NSIS installer, from NSIS's format header; the data blocks after it from public reverse-engineering."
+return_when = "never."
+
+[[vendored]]
+path = "crates/exav-core/src/pe.rs"
+upstream = "yara-x"
+track = "crates"
+# 1.24.0 and 1.25.0 read on 2026-12-12, as for crates/exav-core/src/yara: the
+# import loop and `rva_to_offset` are unchanged since 1.23.0, and the ordinal
+# tables equal 1.25.0's.
+version = "1.23"
+reviewed = "1.25.0"
+kind = "derived"
+why = "The import loop, name checks and RVA routines of the pe module, src/pe/ordinals.rs (tables, also in libyara 4.5.2) and crates/exav-pe-emu/src/pe/map.rs (pe/rva2off.rs). Same upstream and licence as exav-core/src/yara."
+return_when = "never."
+
+[[vendored]]
+path = "crates/exav-pe-emu/src/exports"
+upstream = "MicrosoftDocs/sdk-api"
+track = "none"
+version = "9e0d205d747b5e0f08019cc7e202112c3aa1f68c"
+kind = "data copy"
+why = "Export name lists of kernel32, ntdll, user32, advapi32 (CC BY 4.0), extracted by crates/exav-pe-emu/scripts/gen-exports.py; windows-driver-docs-ddi at 7515063cea4c for one name."
+return_when = "never: regenerate by the script at a newer commit."
+
+[[vendored]]
+path = "crates/exav-render/fonts/newstroke.bene"
+upstream = "NewStroke via fontobene-converters"
+track = "none"
+version = "1.1"
+kind = "data copy"
+why = "Stroke font for SHX text (CC0-1.0)."
+return_when = "never."
 
 # ---------------------------------------------------------------- reviews
 #
@@ -394,10 +673,19 @@ return_when = "a release of rqrr without `unsafe` in its dependencies (lru and g
 # `pass = "early"`, for the late pass to compare with. `crates` and `unsafe`
 # are for the shipped default build (the CLI for the root workspace, the union
 # of the wasm modules for the viewer); `*_all` with every feature on. `unsafe`
-# counts the keyword in each crate's src/ with comments stripped, so it
-# includes code a feature turns off: read it as surface, and compare it with
-# the last entry, not with zero.
-# The fuzz workspace is not shipped and is not recorded.
+# counts the `unsafe` tokens of each crate's code (scripts/rustlex.py, as
+# scripts/stats.py counts: not comments or strings, nor tests, benches, examples
+# or code compiled for tests only), so it includes code a feature turns off: read
+# it as surface, and compare it with the last entry, not with zero.
+# `unsafe_after` and `unsafe_all_after` are the same counts without what the
+# `[[switch]]` entries record for the features that are off in the build.
+# Both the tokens and these two fields start with the late pass of the release in
+# progress. The entries before it counted the word `unsafe` in the text of src/
+# with comments stripped, which also counts strings (the name of a feature in a
+# `cfg`) and test code, so they are higher: the same tree of 2026-11-25 is 4437
+# by that count and 4227 by tokens (root, default; every feature 7212 and 6513;
+# unpack-wasm 2170 and 2044; viewer 3343 and 2878).
+# The fuzz workspace is not shipped: its entries are for its own lock file.
 
 [[review]]
 workspace = "root"
@@ -542,4 +830,63 @@ crates = 73
 unsafe = 3863
 crates_all = 73
 unsafe_all = 3863
+twice = 3
+
+# Late pass of 0.0.4: cargo update in the four workspaces, holding back the
+# releases under 14 days old, except serde_json 1.0.157 (three RUSTSEC advisories
+# on 1.0.154) and serde 1.0.230 and pin-project-lite 0.2.19 (their older releases
+# are yanked). The entries above count the word `unsafe`, these count tokens
+# (see the note before the first entry), so the two are not comparable. Against
+# the tree before the update the root's default tree is unchanged, and the others
+# gain tokens in patch releases of crates they already held: root every feature
+# +21 (archmage +10, zlib-rs +7, bytes +3, regex +1, zeroize +1, hashbrown -1),
+# fuzz +20 (the same without zeroize), unpack-wasm +10 (zlib-rs +7,
+# pin-project-lite +3) and viewer +17 (archmage +10, zlib-rs +7).
+
+[[review]]
+workspace = "root"
+date = "2026-12-11"
+release = "0.0.4"
+crates = 120
+unsafe = 4227
+unsafe_after = 4203
+crates_all = 172
+unsafe_all = 6534
+unsafe_all_after = 6510
+twice = 6
+
+[[review]]
+workspace = "fuzz"
+date = "2026-12-11"
+release = "0.0.4"
+crates = 159
+unsafe = 6739
+unsafe_after = 6715
+crates_all = 159
+unsafe_all = 6739
+unsafe_all_after = 6715
+twice = 6
+
+[[review]]
+workspace = "unpack-wasm"
+date = "2026-12-11"
+release = "0.0.4"
+crates = 59
+unsafe = 2054
+unsafe_after = 2030
+crates_all = 60
+unsafe_all = 2054
+unsafe_all_after = 2030
+twice = 0
+
+[[review]]
+workspace = "viewer"
+date = "2026-12-11"
+release = "0.0.4"
+crates = 67
+unsafe = 2895
+unsafe_after = 2895
+crates_all = 67
+unsafe_all = 2895
+unsafe_all_after = 2895
 twice = 3

@@ -6,19 +6,18 @@
 //! writer; with that feature alone, none of the workbook readers is compiled.
 // Without `office-sheets` the readers are compiled for the presentations'
 // charts only (`office-slides`), and most of them is unused.
-#![cfg_attr(not(feature = "office-sheets"), allow(dead_code))]
+#![cfg_attr(not(feature = "office-sheets"), allow(dead_code, unused_imports))]
 
 mod charts;
+mod cost;
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
 pub(crate) mod css;
 #[cfg(feature = "office-csv")]
 mod csv;
-mod error;
 mod fonts;
 mod geom;
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
 pub(crate) mod html;
-mod limits;
 mod model;
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
 mod numbers;
@@ -39,6 +38,9 @@ mod xlsx;
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
 mod xmlss;
 
+// The error and the limits are shared with `docs` and `slides`.
+use super::common::{error, limits};
+pub use super::detect::{Detected, HEAD};
 pub use error::Error;
 pub use limits::Limits;
 
@@ -93,6 +95,50 @@ impl Format {
     }
 }
 
+/// What a file is to this converter, by its start (`head`, [`HEAD`] bytes of
+/// it at most are looked at) and by what its container says it may be:
+/// `kinds` are the formats of `officeKinds` of the viewer's sniff module
+/// (`exav_viewer::sniff`), none for a compound file that could not be looked
+/// into. A compound file or a ZIP is told by them alone; anything else by its
+/// bytes: a BIFF2 to BIFF4 worksheet's first record, flat OpenDocument, SYLK,
+/// SpreadsheetML 2003 and HTML tables. Not what Excel can open from a `.xls`
+/// name (CSV, DIF, dBase and the like): another converter's.
+#[cfg(any(feature = "office-sheets", feature = "office-slides"))]
+pub fn detect(head: &[u8], kinds: Option<&[&str]>) -> Option<Detected<Format>> {
+    use super::detect::{Container, ascii_head, container, flat_odf, has_html_tag, is_biff};
+    let order = ["xls", "xlsx", "numbers", "ods"];
+    match container(head, kinds, &order) {
+        Container::Unread => return Some(Detected::Convert(Format::Xls)),
+        Container::Kind(i) => {
+            return i.map(|i| match i {
+                0 => Detected::Convert(Format::Xls),
+                1 => Detected::Package,
+                2 => Detected::Convert(Format::Numbers),
+                _ => Detected::Convert(Format::Ods),
+            });
+        }
+        Container::Neither => {}
+    }
+    if is_biff(head) {
+        return Some(Detected::Convert(Format::Xls));
+    }
+    if flat_odf(head, &["opendocument.spreadsheet"]) {
+        return Some(Detected::Convert(Format::Fods));
+    }
+    // The text formats Excel opens whatever their name says.
+    let text = ascii_head(head, 4096);
+    if text.starts_with("id;") {
+        return Some(Detected::Convert(Format::Sylk));
+    }
+    if text.contains("urn:schemas-microsoft-com:office:spreadsheet")
+        && text.contains("workbook")
+        && !text.contains("<html")
+    {
+        return Some(Detected::Convert(Format::SpreadsheetMl));
+    }
+    has_html_tag(&text).then_some(Detected::Convert(Format::Html))
+}
+
 /// A converted document.
 #[derive(Debug)]
 pub struct Converted {
@@ -120,7 +166,11 @@ pub fn text(
     limits: &Limits,
     cap: usize,
 ) -> Result<crate::formats::office::text::Text, Error> {
-    Ok(text::of(&read(input, format, limits)?.0, cap))
+    Ok(text::of(
+        &read(input, format, limits)?.0,
+        cap,
+        limits.max_links,
+    ))
 }
 
 /// Reads `input` into the model, within `limits`, and says how much of the
@@ -209,9 +259,84 @@ fn finish(mut wb: model::Workbook, limits: &Limits, used: u64) -> Result<Convert
     if !fits {
         return Err(Error::TooLarge("memory"));
     }
+    // An XLSX has a sheet at least: an empty workbook is one empty sheet.
+    if wb.sheets.is_empty() {
+        wb.sheets.push(model::Sheet::new("Sheet1".into()));
+    }
     let xlsx = xlsx::write(&wb, left)?;
     Ok(Converted {
         xlsx,
         warnings: wb.warnings,
     })
+}
+
+#[cfg(all(test, any(feature = "office-sheets", feature = "office-slides")))]
+mod detect_tests {
+    use super::*;
+
+    fn is(head: &[u8], format: Format) -> bool {
+        detect(head, Some(&[])) == Some(Detected::Convert(format))
+    }
+
+    #[test]
+    fn a_container_tells_a_compound_file_and_a_zip() {
+        let cfb = [0xd0, 0xcf, 0x11, 0xe0, 0, 0];
+        let xls = Some(Detected::Convert(Format::Xls));
+        assert_eq!(detect(&cfb, Some(&["doc", "xls"])), xls);
+        assert_eq!(detect(&cfb, Some(&["doc"])), None);
+        assert_eq!(detect(&cfb, None), xls);
+        let zip = |kinds: &[&str]| detect(b"PK\x03\x04", Some(kinds));
+        assert_eq!(zip(&["xlsx"]), Some(Detected::Package));
+        assert_eq!(
+            zip(&["numbers", "pages"]),
+            Some(Detected::Convert(Format::Numbers))
+        );
+        assert_eq!(zip(&["ods"]), Some(Detected::Convert(Format::Ods)));
+        assert_eq!(zip(&["docx"]), None);
+    }
+
+    #[test]
+    fn a_bare_worksheet_is_a_biff_record() {
+        assert!(is(
+            &[0x09, 0x00, 0x04, 0x00, 0x02, 0x00, 0x10, 0x00],
+            Format::Xls
+        ));
+        assert!(is(
+            &[0x09, 0x04, 0x06, 0x00, 0x00, 0x00, 0x10, 0x00],
+            Format::Xls
+        ));
+        assert!(!is(&[0x09, 0x08, 0x06, 0x00], Format::Xls));
+        assert!(!is(&[0x09, 0x04, 0x26, 0x00], Format::Xls));
+    }
+
+    #[test]
+    fn the_text_formats_excel_opens_are_told_by_their_start() {
+        let fods = br#"<?xml version="1.0"?><office:document office:mimetype="application/vnd.oasis.opendocument.spreadsheet">"#;
+        assert!(is(fods, Format::Fods));
+        assert!(is(b"\n<HTML><table>", Format::Html));
+        assert!(is(b"<table border=1><tr>", Format::Html));
+        let ssml = br#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet">"#;
+        assert!(is(ssml, Format::SpreadsheetMl));
+        // UTF-16 with its byte order mark.
+        let utf16: Vec<u8> = [
+            &[0xFF, 0xFE][..],
+            &ssml.iter().flat_map(|&b| [b, 0]).collect::<Vec<u8>>(),
+        ]
+        .concat();
+        assert!(is(&utf16, Format::SpreadsheetMl));
+        assert!(is(b"ID;PWXL;N;E\r\nC;Y1;X1;K1\r\nE\r\n", Format::Sylk));
+        // A page with a workbook in it is a page.
+        assert!(is(
+            br#"<html><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet">"#,
+            Format::Html
+        ));
+        for no in [
+            &b"ID,Name\n1,Ann"[..],
+            b"a,b,c\n1,2,3",
+            br#"<?xml version="1.0"?><svg/>"#,
+            b"",
+        ] {
+            assert_eq!(detect(no, Some(&[])), None);
+        }
+    }
 }

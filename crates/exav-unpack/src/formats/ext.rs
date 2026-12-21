@@ -32,6 +32,7 @@
 // plain one fails the build, so the next edit cannot add the unchecked kind.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use super::ext_super::{Geometry, geometry};
@@ -45,9 +46,6 @@ const ROOT: u32 = 2;
 
 /// The most directories a path passes through.
 const MAX_DEPTH: usize = 256;
-
-/// The most runs of blocks one file or directory is followed through.
-const MAX_RUNS: usize = 1 << 20;
 
 /// The most blocks of an extent tree or block map one file is followed through.
 const MAX_TREE_NODES: u32 = 1 << 16;
@@ -103,6 +101,11 @@ struct Fs {
     large_dir: bool,
     /// Descriptor blocks read, by block.
     descs: HashMap<u64, Vec<u8>>,
+    /// The most runs of blocks one file or directory is followed through:
+    /// what the buffer limit holds of them.
+    max_runs: usize,
+    /// A file or directory had more runs than that.
+    over_runs: Cell<bool>,
 }
 
 /// An inode.
@@ -507,7 +510,11 @@ impl Map<'_> {
             return Flow::Done;
         }
         // Runs come in order and do not overlap; one that does is not a map.
-        if run.logical < self.next || self.runs.len() >= MAX_RUNS {
+        if run.logical < self.next {
+            return Flow::Bad;
+        }
+        if self.runs.len() >= self.fs.max_runs {
+            self.fs.over_runs.set(true);
             return Flow::Bad;
         }
         self.next = run.logical.saturating_add(run.len);
@@ -721,6 +728,8 @@ fn open(v: &mut Vol) -> Option<Fs> {
         backup: [u64::from(le32(&sb, 0x24C)), u64::from(le32(&sb, 0x250))],
         large_dir: incompat & INCOMPAT_LARGEDIR != 0,
         descs: HashMap::new(),
+        max_runs: v.max.checked_div(std::mem::size_of::<Run>()).unwrap_or(0),
+        over_runs: Cell::new(false),
     };
     // A volume whose root is not a directory is none that can be walked.
     let root = fs.inode(v, ROOT)?;
@@ -818,6 +827,13 @@ pub(crate) fn walk_volume(
         }
         stack.extend(below.into_iter().rev());
     }
+    if fs.over_runs.get() {
+        return Err(LimitHit::new(
+            "ext walk: a file or directory has more runs of blocks than the buffer limit \
+             holds (--max-object-bytes); the rest of it was not scanned"
+                .into(),
+        ));
+    }
     if damaged {
         return Err(LimitHit::corrupt(
             "ext walk: the volume is damaged; the files before the damage were scanned".into(),
@@ -851,6 +867,8 @@ mod tests {
             backup: [0; 2],
             large_dir: false,
             descs: HashMap::new(),
+            max_runs: 1 << 20,
+            over_runs: Cell::new(false),
         }
     }
 
@@ -897,6 +915,21 @@ mod tests {
             .map(|r| (r.logical, r.phys, r.len, r.zero))
             .collect();
         (runs, !matches!(flow, Flow::Bad))
+    }
+
+    /// The runs of one file are held up to what the buffer limit holds
+    /// (`--max-object-bytes`, 24 bytes a run); one past it is noted so that
+    /// the walk reports a limit, not damage.
+    #[test]
+    fn the_runs_of_a_file_are_bounded_by_the_buffer_limit() {
+        let mut f = fs(1024);
+        let leaf = node(0, &[(0, 4, 100), (10, 4, 200), (20, 4, 300)]);
+        f.max_runs = 3;
+        let (r, ok) = runs(&f, vec![], &leaf, 100);
+        assert!((r.len(), ok, f.over_runs.get()) == (3, true, false));
+        f.max_runs = 2;
+        let (r, ok) = runs(&f, vec![], &leaf, 100);
+        assert!((r.len(), ok, f.over_runs.get()) == (2, false, true));
     }
 
     #[test]

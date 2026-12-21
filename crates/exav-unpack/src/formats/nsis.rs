@@ -24,8 +24,10 @@
 //! attacker-controlled, so arithmetic saturates, slices are clamped, block count
 //! is capped, and each decode is bounded by the [`Budget`].
 
+use crate::source::Reader;
 use crate::*;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read};
+use std::ops::Range;
 
 /// 16-byte firstheader signature: LE `0xDEADBEEF` then ASCII `"NullsoftInst"`.
 pub(crate) const NSIS_SIG: [u8; 16] = [
@@ -43,8 +45,23 @@ fn u32le(d: &[u8], off: usize) -> u32 {
 }
 
 /// The firstheader offset (its `flags` field, 4 bytes before the signature).
-fn find_firstheader(data: &[u8]) -> Option<usize> {
-    memchr::memmem::find(data, &NSIS_SIG)?.checked_sub(4)
+fn find_firstheader(src: &dyn ByteSource) -> Option<usize> {
+    src.find(&NSIS_SIG, 0, src.len())?.checked_sub(4)
+}
+
+/// The bytes of `src` that [`walk`] reads: the firstheader and the data after
+/// it, as far as the header says they run.
+pub(crate) fn extent(src: &dyn ByteSource) -> Option<(u64, u64)> {
+    let fh = find_firstheader(src)?;
+    let first = src.window(fh, FIRSTHEADER_LEN);
+    if first.len() < FIRSTHEADER_LEN {
+        return None;
+    }
+    let end = fh
+        .saturating_add(u32le(&first, 0x18) as usize)
+        .min(src.len())
+        .max(fh + FIRSTHEADER_LEN);
+    Some((fh as u64, (end - fh) as u64))
 }
 
 /// True if `p` is a PE stub carrying the NSIS firstheader signature: in its
@@ -60,55 +77,107 @@ pub(crate) fn is_nsis(p: &crate::Probe) -> bool {
             .is_some_and(|(_, after)| memchr::memmem::find(&after, &NSIS_SIG).is_some())
 }
 
-pub(crate) fn extract_nsis(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
-    let Some(fh) = find_firstheader(data) else {
+/// The installer of the executable `src`, its data block read from the
+/// firstheader on, from where it lies. The stub before it is only searched for
+/// the signature. A solid stream is decoded as it is read, and handed over as it
+/// is decoded when it is longer than a member may be held; so is a block of a
+/// non-solid installer.
+pub(crate) fn walk(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    extract_nsis(src, budget, visit)
+}
+
+fn extract_nsis(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    let Some(fh) = find_firstheader(src) else {
         return Ok(None);
     };
-    let data_start = fh.saturating_add(FIRSTHEADER_LEN);
-    if data_start > data.len() {
+    let first = src.window(fh, FIRSTHEADER_LEN);
+    if first.len() < FIRSTHEADER_LEN {
         return Ok(None);
     }
+    let data_start = fh + FIRSTHEADER_LEN;
+    let len = src.len();
     // The size counts from the firstheader itself, and takes in the CRC-32
     // that follows the data unless the installer was built without one.
-    let flags = u32le(data, fh);
-    let archive_size = u32le(data, fh + 0x18) as usize;
+    let flags = u32le(&first, 0);
+    let archive_size = u32le(&first, 0x18) as usize;
     let crc_len = if flags & FH_FLAGS_NO_CRC == 0 { 4 } else { 0 };
     let arch_end = fh
         .saturating_add(archive_size)
         .saturating_sub(crc_len)
-        .min(data.len());
+        .min(len);
     if arch_end <= data_start {
         return Ok(None);
     }
     // The file ends before the data does: what is missing is absent.
-    let cut_by_eof = fh.saturating_add(archive_size).saturating_sub(crc_len) > data.len();
-
-    // Solid attempt: the whole region as one compressed stream. Taken when it
-    // decodes whole, or, decoded part way, when it opens as a solid stream
-    // does: with the header block, `header_size` bytes long. A non-solid
-    // region read as one stream decodes, if at all, to bytes that do not.
-    let header_size = u32le(data, fh + 0x14);
+    let cut_by_eof = fh.saturating_add(archive_size).saturating_sub(crc_len) > len;
+    // Solid attempt: the whole data block as one compressed stream, read from
+    // `src` as the decoder asks. Taken when it decodes whole, or, decoded part
+    // way, when it opens as a solid stream does: with the header block,
+    // `header_size` bytes long. A non-solid block read as one stream decodes,
+    // if at all, to bytes that do not.
+    let header_size = u32le(&first, 0x14);
     let cap = budget.reserve()?;
-    if let Some(s) = decode_stream(&data[data_start..arch_end], cap) {
-        let whole = !s.undecoded && !s.cut_short && s.data.len() >= SOLID_MIN_OUTPUT;
-        let opens_solid =
-            header_size != 0 && s.data.len() >= 4 && u32le(&s.data, 0) & 0x7fff_ffff == header_size;
-        if whole || opens_solid {
+    let opens_solid = |data: &[u8]| {
+        header_size != 0 && data.len() >= 4 && u32le(data, 0) & 0x7fff_ffff == header_size
+    };
+    match decode_stream(src, data_start..arch_end, cap, true, budget)? {
+        // A stream longer than a member may be: what was decoded so far is
+        // clean, and the rest is read as the visitor asks for it.
+        Some(Decoded::Longer { head, rest })
+            if head.len() >= SOLID_MIN_OUTPUT || opens_solid(&head) =>
+        {
             budget.count_entry()?;
-            budget.commit(s.data.len() as u64);
-            let entry = decoded_entry("nsis-solid".to_string(), s, cut_by_eof);
-            return Ok(visit(entry, budget));
+            return emit_longer(
+                "nsis-solid",
+                arch_end - data_start,
+                head,
+                rest,
+                budget,
+                visit,
+            );
         }
+        Some(d) => {
+            let (s, by_window) = d.held(cap);
+            let whole = !s.undecoded && !s.cut_short && s.data.len() >= SOLID_MIN_OUTPUT;
+            if whole || opens_solid(&s.data) {
+                budget.count_entry()?;
+                budget.commit(s.data.len() as u64);
+                let over = over_reason(by_window, cap < budget.limits().max_buffer_bytes);
+                let entry = decoded_entry("nsis-solid".to_string(), s, over, cut_by_eof);
+                return crate::stream::emit_entry(entry, budget, visit);
+            }
+            // Not a solid stream: what it decoded was decoded for nothing, and
+            // is charged to the scan as such.
+            budget.charge_scan(s.data.len() as u64)?;
+        }
+        None => {}
     }
 
-    // Non-solid: a `[u32 size][data]` block sequence.
+    // Non-solid: a `[u32 size][data]` block sequence, each block read from
+    // `src` where it lies. `pos` is an offset in `src`.
     let mut pos = data_start;
     let mut n = 0usize;
     // Each block is counted against the archive's member limit, an empty one
     // too, and that is the bound on the walk: it ends in a limit that is said,
     // where a count of its own ended it quietly with blocks left.
     while pos + 4 <= arch_end {
-        let word = u32le(data, pos);
+        let head = src.window(pos, 4);
+        if head.len() < 4 {
+            return Err(LimitHit::corrupt(format!(
+                "NSIS: {}",
+                src.read_error()
+                    .unwrap_or_else(|| "the source ended early".to_string())
+            )));
+        }
+        let word = u32le(&head, 0);
         pos += 4;
         let compressed = word & 0x8000_0000 != 0;
         let size = (word & 0x7fff_ffff) as usize;
@@ -118,41 +187,61 @@ pub(crate) fn extract_nsis(data: &[u8], budget: &mut Budget, visit: Sink) -> cra
             continue;
         }
         let clamped = size.min(arch_end - pos);
-        let block = &data[pos..pos + clamped];
-        let rest_absent = pos.saturating_add(size) > data.len();
+        let block = pos..pos + clamped;
+        let rest_absent = pos.saturating_add(size) > len;
         pos += clamped;
         n += 1;
 
         budget.count_entry()?;
         let cap = budget.reserve()?;
-        let decoded = if compressed {
-            decode_stream(block, cap)
+        let name = format!("nsis-{n}");
+        // A block past what a member may be held at is handed over as a
+        // stream: a stored one as the bytes where they lie, a compressed one as
+        // it decodes.
+        let stop = if !compressed && clamped as u64 > cap {
+            let meta = crate::stream::MemberMeta {
+                name,
+                comp_size: clamped as u64,
+                size: Some(clamped as u64),
+                range: Some((block.start as u64, clamped as u64)),
+                ..Default::default()
+            };
+            let mut stream = Reader::range(src, block.start, block.end);
+            crate::stream::emit_stream(&meta, &mut stream, budget, visit)?
         } else {
-            Some(Salvaged {
-                data: block[..clamped.min(cap as usize)].to_vec(),
-                over_cap: clamped as u64 > cap,
-                undecoded: false,
-                cut_short: false,
-            })
-        };
-        let stop = match decoded {
-            Some(s) => {
-                budget.commit(s.data.len() as u64);
-                visit(decoded_entry(format!("nsis-{n}"), s, rest_absent), budget)
+            let decoded = if compressed {
+                decode_stream(src, block.clone(), cap, true, budget)?
+            } else {
+                let data = src.window(block.start, clamped).into_owned();
+                let s = Salvaged {
+                    // A short read is a source that failed, not a stream that ended.
+                    undecoded: data.len() < clamped,
+                    data,
+                    over_cap: false,
+                    cut_short: false,
+                };
+                Some(Decoded::Held(s, false))
+            };
+            match decoded {
+                Some(Decoded::Longer { head, rest }) => {
+                    emit_longer(&name, clamped, head, rest, budget, visit)?
+                }
+                Some(d) => {
+                    let (s, by_window) = d.held(cap);
+                    budget.commit(s.data.len() as u64);
+                    let over = over_reason(by_window, cap < budget.limits().max_buffer_bytes);
+                    let entry = decoded_entry(name, s, over, rest_absent);
+                    crate::stream::emit_entry(entry, budget, visit)?
+                }
+                None => {
+                    let entry = Entry::unsupported(name, clamped as u64, false, "NSIS block codec")
+                        .of_kind(crate::tree::ReasonKind::Unsupported);
+                    crate::stream::emit_entry(entry, budget, visit)?
+                }
             }
-            None => visit(
-                Entry::unsupported(
-                    format!("nsis-{n}"),
-                    clamped as u64,
-                    false,
-                    "NSIS block codec",
-                )
-                .of_kind(crate::tree::ReasonKind::Unsupported),
-                budget,
-            ),
         };
-        if let Some(r) = stop {
-            return Ok(Some(r));
+        if stop.is_some() {
+            return Ok(stop);
         }
         if clamped < size {
             break;
@@ -161,55 +250,208 @@ pub(crate) fn extract_nsis(data: &[u8], budget: &mut Budget, visit: Sink) -> cra
     Ok(None)
 }
 
+/// Hand the visitor the stream [`decode_stream`] found to go on past what a
+/// member may be held at: the head it held, then the rest as it decodes.
+/// `comp_size` is the stream's length in the installer.
+fn emit_longer(
+    name: &str,
+    comp_size: usize,
+    head: Vec<u8>,
+    rest: Box<dyn Read + '_>,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    let meta = crate::stream::MemberMeta {
+        name: name.to_string(),
+        comp_size: comp_size as u64,
+        ..Default::default()
+    };
+    let mut stream = Cursor::new(head).chain(rest);
+    crate::stream::emit_stream(&meta, &mut stream, budget, visit)
+}
+
 /// A member of what `s` decoded, reported when it is not the whole stream.
+/// `over` says why it is cut when `s` is cut at the room, a limit.
 /// `rest_absent`: the stream was cut by the end of the file.
-fn decoded_entry(name: String, s: Salvaged, rest_absent: bool) -> Entry {
-    let unsupported = if s.over_cap {
-        Some("NSIS stream exceeds the per-member decompression budget")
+fn decoded_entry(name: String, s: Salvaged, over: &'static str, rest_absent: bool) -> Entry {
+    let (unsupported, reason_kind) = if s.over_cap {
+        (Some(over), Some(crate::tree::ReasonKind::OVER_SIZE))
     } else {
-        s.part_way(rest_absent).then_some(
+        let part_way = s.part_way(rest_absent).then_some(
             "NSIS stream failed to decode part way; the bytes before the failure were scanned",
-        )
+        );
+        (part_way, None)
     };
     Entry {
         unsupported,
+        reason_kind,
         ..Entry::new(name, s.data)
     }
 }
 
-/// Decode one NSIS compressed stream, selecting the codec from the leading byte:
-/// `'1'` ⇒ NSIS bzip2, `0x5d` ⇒ LZMA props, else raw DEFLATE, each with a fallback.
-/// A codec that decodes the stream whole wins; failing that, the first that
-/// decoded anything, with what it decoded before it stopped.
-fn decode_stream(block: &[u8], cap: u64) -> Option<Salvaged> {
-    type Codec = fn(&[u8], u64) -> Option<Salvaged>;
-    let order: [Codec; 2] = match block.first().copied()? {
-        b'1' => [decode_bzip2, decode_deflate],
-        0x5d => [decode_lzma, decode_deflate],
-        _ => [decode_deflate, decode_lzma],
+/// Why a stream is cut at `cap`, the room a member has: the stream is longer
+/// than it, or (`by_window`) its LZMA dictionary is, and it could not be read
+/// on. `total`: the room is what is left of the scan's total, not the limit of
+/// a member.
+fn over_reason(by_window: bool, total: bool) -> &'static str {
+    match (by_window, total) {
+        (false, false) => {
+            "NSIS stream decodes to more than the buffer limit (--max-object-bytes); \
+             the bytes up to it were scanned"
+        }
+        (false, true) => {
+            "NSIS stream decodes to more than what is left of the total a scan may hold \
+             (--max-extracted-bytes); the bytes up to it were scanned"
+        }
+        (true, _) => {
+            "NSIS LZMA stream's dictionary is over 64 MiB and the buffer limit \
+             (--max-object-bytes); the bytes up to the room a member has were scanned"
+        }
+    }
+}
+
+/// Decode one NSIS compressed stream, `at` in `src`, selecting the codec from the
+/// leading byte: `'1'` ⇒ NSIS bzip2, `0x5d` ⇒ LZMA props, else raw DEFLATE, each
+/// with a fallback. A codec that decodes the stream whole wins; failing that,
+/// the first that decoded anything, with what it decoded before it stopped.
+/// Each codec reads the stream from `src` as it decodes, from its start.
+///
+/// At most `cap` bytes are held of what it decodes. With `longer`, a stream that
+/// goes on past them, and whose decoder holds all it needs to go on, is not cut
+/// there: [`Decoded::Longer`] gives the decoder to read the rest from.
+///
+/// The codecs are tried one after the other, and what an attempt decoded that
+/// is not the answer (a partial decode a later attempt ends better, a second
+/// partial decode) is charged to the scan: it was decoded, and handed to no one.
+fn decode_stream<'s>(
+    src: &'s dyn ByteSource,
+    at: Range<usize>,
+    cap: u64,
+    longer: bool,
+    budget: &mut Budget,
+) -> Result<Option<Decoded<'s>>, LimitHit> {
+    type Codec = for<'a> fn(&'a dyn ByteSource, Range<usize>, u64) -> Option<Opened<'a>>;
+    if at.is_empty() {
+        return Ok(None);
+    }
+    let Some(first) = src.window(at.start, 1).first().copied() else {
+        return Ok(None);
     };
-    let mut part = None;
-    for s in order.iter().filter_map(|codec| codec(block, cap)) {
+    let order: [Codec; 2] = match first {
+        b'1' => [open_bzip2, open_deflate],
+        0x5d => [open_lzma, open_deflate],
+        _ => [open_deflate, open_lzma],
+    };
+    let max_buffer = budget.limits().max_buffer_bytes;
+    first_decoded(
+        order
+            .iter()
+            .filter_map(|open| open(src, at.clone(), max_buffer)),
+        cap,
+        longer,
+        budget,
+    )
+}
+
+/// What the first of `attempts` that decodes, or failing that the first that
+/// decodes in part, comes to: see [`decode_stream`].
+fn first_decoded<'a>(
+    attempts: impl Iterator<Item = Opened<'a>>,
+    cap: u64,
+    longer: bool,
+    budget: &mut Budget,
+) -> Result<Option<Decoded<'a>>, LimitHit> {
+    let mut part: Option<(Salvaged, bool)> = None;
+    for (mut dec, whole_window) in attempts {
+        // One byte past `cap`, to tell a stream that ends there from one that
+        // goes on.
+        let room = cap.saturating_add(1);
+        let mut s = salvage((&mut dec).take(room), room);
         if s.data.is_empty() {
             continue;
         }
-        if !s.undecoded && !s.cut_short {
-            return Some(s);
+        let more = s.data.len() as u64 > cap;
+        let clean = !s.undecoded && !s.cut_short;
+        if more && clean && longer && whole_window {
+            if let Some((dropped, _)) = part {
+                budget.charge_scan(dropped.data.len() as u64)?;
+            }
+            return Ok(Some(Decoded::Longer {
+                head: s.data,
+                rest: dec,
+            }));
         }
-        part.get_or_insert(s);
+        if more {
+            s.data.truncate(cap as usize);
+            s.over_cap = true;
+        }
+        let by_window = more && !whole_window;
+        if clean {
+            if let Some((dropped, _)) = part {
+                budget.charge_scan(dropped.data.len() as u64)?;
+            }
+            return Ok(Some(Decoded::Held(s, by_window)));
+        }
+        match part {
+            None => part = Some((s, by_window)),
+            Some(_) => budget.charge_scan(s.data.len() as u64)?,
+        }
     }
-    part
+    Ok(part.map(|(s, by_window)| Decoded::Held(s, by_window)))
 }
 
+/// What [`decode_stream`] made of a stream.
+enum Decoded<'a> {
+    /// The stream's bytes, or the first of them, and whether it is cut at the
+    /// room for its LZMA dictionary's size.
+    Held(Salvaged, bool),
+    /// The first bytes of a stream that goes on past what a member may be held
+    /// at, and the decoder to read the rest from.
+    Longer {
+        head: Vec<u8>,
+        rest: Box<dyn Read + 'a>,
+    },
+}
+
+impl Decoded<'_> {
+    /// The stream as one member held within `cap` bytes, and whether it is cut
+    /// at them for its LZMA dictionary's size.
+    fn held(self, cap: u64) -> (Salvaged, bool) {
+        match self {
+            Decoded::Held(s, by_window) => (s, by_window),
+            Decoded::Longer { mut head, .. } => {
+                head.truncate(cap as usize);
+                let s = Salvaged {
+                    data: head,
+                    over_cap: true,
+                    undecoded: false,
+                    cut_short: false,
+                };
+                (s, false)
+            }
+        }
+    }
+}
+
+/// A codec's decoder over a stream in `src`, and whether it is built to read
+/// the stream to its end whatever its length (an LZMA dictionary clamped to
+/// what a scan may allocate for one is not).
+type Opened<'a> = (Box<dyn Read + 'a>, bool);
+
 /// Raw DEFLATE (NSIS "zlib", no zlib wrapper).
-fn decode_deflate(block: &[u8], cap: u64) -> Option<Salvaged> {
-    Some(salvage(crate::inflate::Inflate::new(block), cap))
+fn open_deflate(src: &dyn ByteSource, at: Range<usize>, _max_buffer: u64) -> Option<Opened<'_>> {
+    let raw = BufReader::new(Reader::range(src, at.start, at.end));
+    Some((Box::new(crate::inflate::Inflate::new(raw)), true))
 }
 
 /// NSIS LZMA: 1 props byte + u32 dictionary size, then the stream (size unknown,
 /// decoded to the end marker).
-fn decode_lzma(block: &[u8], cap: u64) -> Option<Salvaged> {
-    if block.len() < 5 {
+fn open_lzma(src: &dyn ByteSource, at: Range<usize>, max_buffer: u64) -> Option<Opened<'_>> {
+    if at.len() < 5 {
+        return None;
+    }
+    let head = src.window(at.start, 5);
+    if head.len() < 5 {
         return None;
     }
     // The dictionary size comes straight out of the file and the decoder
@@ -219,21 +461,26 @@ fn decode_lzma(block: &[u8], cap: u64) -> Option<Salvaged> {
     // the daemon's per-job RLIMIT_AS. Under the daemon that abort closes the
     // client connection with no reply at all, which reads as a clean scan.
     //
-    // Clamp it to the caller's budget. A dictionary bigger than the output it is
-    // used to produce cannot help (LZMA only ever looks back into bytes it has
-    // already emitted), so capping at `cap` costs nothing on a real stream while
-    // making the allocation bounded by the same limit as everything else.
-    let dict = crate::bounded_dict(u32le(block, 1), cap);
-    let lzma = lzma_rust2::LzmaStream::new_with_props(u64::MAX, block[0], dict, None).ok()?;
-    Some(salvage(super::lzma::SansIo::new(&block[5..], lzma), cap))
+    // Clamp it to what a scan may allocate for one (`lzma_window`). The stream
+    // has no size, so what it could reach back into is not known; a stream whose
+    // dictionary does not fit is read with the window that does, and what it
+    // decodes past that is reported.
+    let declared = u32le(&head, 1);
+    let (dict, whole_window) = crate::lzma_window(declared, u64::MAX, max_buffer);
+    let raw = Reader::range(src, at.start + 5, at.end);
+    Some((
+        super::lzma::member_reader(raw, u64::MAX, head[0], dict)?,
+        whole_window,
+    ))
 }
 
 /// NSIS's modified bzip2: no stream header, one-byte block markers, no
 /// checksums.
-fn decode_bzip2(block: &[u8], cap: u64) -> Option<Salvaged> {
-    Some(salvage(
-        super::bzip2_rs::DecoderReader::new_nsis(Cursor::new(block)),
-        cap,
+fn open_bzip2(src: &dyn ByteSource, at: Range<usize>, _max_buffer: u64) -> Option<Opened<'_>> {
+    let raw = BufReader::new(Reader::range(src, at.start, at.end));
+    Some((
+        Box::new(super::bzip2_rs::DecoderReader::new_nsis(raw)),
+        true,
     ))
 }
 
@@ -312,6 +559,163 @@ mod tests {
             .collect()
     }
 
+    /// A solid stream in NSIS's bzip2 that decodes to more than a member may
+    /// be held at is handed over whole, as a stream.
+    #[test]
+    fn a_solid_bzip2_stream_longer_than_the_limit_is_read_to_its_end() {
+        use crate::stream::Member;
+        let mut content: Vec<u8> = (0..20_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        content.extend_from_slice(b"MALWARETEST at the end of a long solid stream");
+        let stream = nsis_bzip2(&content);
+        // The firstheader of `synthetic_nsis`, with the stream as the whole data block.
+        let mut blob = synthetic_nsis(&stream);
+        let fh = memchr::memmem::find(&blob, &NSIS_SIG).unwrap() - 4;
+        let start = fh + FIRSTHEADER_LEN;
+        blob.drain(start..start + 4);
+        let limits = Limits {
+            max_buffer_bytes: 4096,
+            ..Limits::default()
+        };
+        let mut got = Vec::new();
+        let mut visit = |_: &crate::MemberMeta, m: Option<Member<'_>>, _: &mut Budget| {
+            if let Some(Member::Stream(r)) = m {
+                r.read_to_end(&mut got).unwrap();
+            }
+            None::<()>
+        };
+        crate::walk(Format::Nsis, &blob, &mut Budget::new(limits), &mut visit).unwrap();
+        assert_eq!(got, content);
+    }
+
+    /// The same for a block of a non-solid installer.
+    #[test]
+    fn a_bzip2_block_longer_than_the_limit_is_read_to_its_end() {
+        use crate::stream::Member;
+        let mut content: Vec<u8> = (0..20_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        content.extend_from_slice(b"MALWARETEST at the end of a long block");
+        let blob = synthetic_nsis(&nsis_bzip2(&content));
+        let limits = Limits {
+            max_buffer_bytes: 4096,
+            ..Limits::default()
+        };
+        let (mut got, mut names) = (Vec::new(), Vec::new());
+        let mut visit = |meta: &crate::MemberMeta, m: Option<Member<'_>>, _: &mut Budget| {
+            names.push(meta.name.clone());
+            if let Some(Member::Stream(r)) = m {
+                r.read_to_end(&mut got).unwrap();
+            }
+            None::<()>
+        };
+        crate::walk(Format::Nsis, &blob, &mut Budget::new(limits), &mut visit).unwrap();
+        assert_eq!(names, ["nsis-1"]);
+        assert_eq!(got, content);
+    }
+
+    /// A decoder that gives `n` zeros and then runs out of input.
+    struct Cut(usize);
+
+    impl Read for Cut {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let n = buf.len().min(self.0);
+            buf[..n].fill(0);
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+
+    /// What a codec attempt decoded and is not the answer is charged to the
+    /// scan: a partial decode that a later attempt does better than, a second
+    /// partial decode; the answer is not, it is charged when it is handed over.
+    #[test]
+    fn what_an_attempt_decoded_that_is_not_the_answer_is_charged() {
+        fn attempts(of: Vec<Option<usize>>) -> impl Iterator<Item = Opened<'static>> {
+            of.into_iter().map(|n| match n {
+                Some(n) => (Box::new(Cut(n)) as Box<dyn Read>, true),
+                None => (Box::new(Cursor::new(vec![0u8; 100])) as Box<dyn Read>, true),
+            })
+        }
+        let run = |of: Vec<Option<usize>>| {
+            let mut budget = Budget::new(Limits::default());
+            let got = first_decoded(attempts(of), 1 << 20, false, &mut budget).unwrap();
+            let kept = match got {
+                Some(Decoded::Held(s, _)) => s.data.len(),
+                _ => panic!("held"),
+            };
+            (kept, budget.scanned.get())
+        };
+        // The first partial decode is the answer when nothing ends better, and
+        // the second is dropped.
+        assert_eq!(run(vec![Some(5000), Some(3000)]), (5000, 3000));
+        // A clean decode after a partial one is the answer, and the partial
+        // one is dropped.
+        assert_eq!(run(vec![Some(5000), None]), (100, 5000));
+        // The first that is clean is the answer and costs nothing here.
+        assert_eq!(run(vec![None]), (100, 0));
+    }
+
+    /// A solid stream that is not one, decoded as one before the blocks are
+    /// read, is charged what it decoded: an installer of a few KB cannot make
+    /// the scan decode megabytes for nothing. An ordinary installer is charged
+    /// what it holds, no more.
+    #[test]
+    fn a_solid_attempt_that_is_not_taken_is_charged_what_it_decoded() {
+        // A deflate stream of 4 MiB of zeros, cut before its end, as the whole
+        // data block of an installer whose header says it is not solid.
+        let mut stream = raw_deflate(&vec![0u8; 4 << 20]);
+        stream.truncate(stream.len() - 8);
+        let mut blob = synthetic_nsis(&stream);
+        let fh = memchr::memmem::find(&blob, &NSIS_SIG).unwrap() - 4;
+        let start = fh + FIRSTHEADER_LEN;
+        blob.drain(start..start + 4);
+        let run = |max: u64| {
+            let mut budget = Budget::new(Limits {
+                max_buffer_bytes: 16 << 20,
+                max_scanned_bytes: max,
+                scanned_bytes_flag: "--flag",
+                ..Limits::default()
+            });
+            let end = crate::walk(Format::Nsis, &blob, &mut budget, &mut |_, _, _| None::<()>);
+            (end, budget.scanned.get())
+        };
+        let (end, charged) = run(u64::MAX);
+        assert!(end.is_ok(), "{end:?}");
+        // What the cut stream decoded of the 4 MiB.
+        assert!(charged >= 4_000_000, "{charged}");
+        let (end, _) = run(1 << 20);
+        let hit = end.expect_err("the attempt decoded past the scan limit");
+        assert_eq!(hit.kind, crate::LimitKind::MaxScanSize);
+        assert!(hit.reason.contains("--flag"), "{}", hit.reason);
+        // A non-solid installer is charged what its block holds, and the few
+        // bytes the attempt to read it as a solid stream decoded from the
+        // size that heads the block: 115 here, of 10000, with the miniz_oxide
+        // backend of flate2 and none with zlib-rs (what `text-pdf` turns on),
+        // so the deflate backend decides how many.
+        let payload = vec![b'x'; 10_000];
+        let blob = synthetic_nsis(&raw_deflate(&payload));
+        let mut budget = Budget::new(Limits::default());
+        let mut seen = 0;
+        crate::walk(Format::Nsis, &blob, &mut budget, &mut |_, content, _| {
+            if let Some(crate::Member::Bytes(data)) = content {
+                seen += data.len();
+            }
+            None::<()>
+        })
+        .unwrap();
+        assert_eq!(seen, 10_000);
+        assert!(
+            (10_000..=10_115).contains(&budget.scanned.get()),
+            "{}",
+            budget.scanned.get()
+        );
+    }
+
     #[test]
     fn a_block_in_nsis_bzip2_decodes() {
         let blob = synthetic_nsis(&nsis_bzip2(b"MALWARETEST inside an NSIS bzip2 block"));
@@ -356,6 +760,23 @@ mod tests {
                 .iter()
                 .any(|e| e.data.windows(11).any(|w| w == b"MALWARETEST"))
         );
+    }
+
+    /// What the reader takes members from ends where the installer does, not
+    /// at the end of the file.
+    #[test]
+    fn the_extent_is_the_installer_and_not_what_follows_it() {
+        let blob = synthetic_nsis(&raw_deflate(b"MALWARETEST inside an NSIS deflate block"));
+        let at = blob.windows(12).position(|w| w == &NSIS_SIG[4..]).unwrap() - 8;
+        let whole = (at as u64, (blob.len() - at) as u64);
+        assert_eq!(extent(&blob), Some(whole));
+        let with_more = [blob.clone(), vec![0x55; 3000]].concat();
+        assert_eq!(extent(&with_more), Some(whole));
+        // A size that runs past the end of the file is the rest of it.
+        let mut cut = blob.clone();
+        cut.truncate(blob.len() - 10);
+        assert_eq!(extent(&cut), Some((at as u64, (cut.len() - at) as u64)));
+        assert_eq!(extent(&&blob[..at]), None);
     }
 
     #[test]

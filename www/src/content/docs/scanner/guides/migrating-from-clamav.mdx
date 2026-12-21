@@ -147,8 +147,9 @@ bounded separately, and these have no `clamscan` counterpart:
 `--max-process-bytes` (the memory a scan may use; what it holds is kept inside
 it), `--max-object-bytes` (the most memory one object may use; a larger one
 is read through a bounded cache or a spill file, and the checks that parse an
-object whole skip it) and `--max-pe-emulation-steps` (PE unpacking emulator
-instructions). See [sizing a server](/scanner/guides/sizing/).
+object whole skip it), `--max-extracted-bytes` (what formats that decode
+members whole hold in total over a scan, 1G) and `--max-pe-emulation-steps`
+(PE unpacking emulator instructions). See [sizing a server](/scanner/guides/sizing/).
 
 There is one spelling per bound, and a `clamscan` spelling gets an error naming
 the exav flag:

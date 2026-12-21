@@ -129,7 +129,11 @@ struct FeedRangeDecoder {
     bottom: u32,
     feed: Rc<RefCell<Feed>>,
     consumed: usize,
-    out_of_data: bool,
+    /// The bits of `code` that are not the stream's: its input ended, and
+    /// zeros stand for the bytes that are not there.
+    unknown: u32,
+    /// A symbol the unknown bits could change was asked for.
+    unsure: bool,
     init_ok: bool,
 }
 
@@ -142,29 +146,29 @@ impl FeedRangeDecoder {
             bottom: 0x8000,
             feed,
             consumed: 0,
-            out_of_data: false,
+            unknown: 0,
+            unsure: false,
             init_ok: false,
         };
-        let mut code = 0u32;
         for _ in 0..4 {
-            code = (code << 8) | dec.read_byte();
+            dec.shift_in();
         }
-        dec.code = code;
-        dec.init_ok = !dec.out_of_data && code != 0xFFFF_FFFF;
+        dec.init_ok = dec.unknown == 0 && dec.code != 0xFFFF_FFFF;
         dec
     }
 
-    fn read_byte(&mut self) -> u32 {
-        match self.feed.borrow_mut().next() {
+    /// Shift the next input byte into `code`: a zero, marked unknown, once the
+    /// input has ended.
+    fn shift_in(&mut self) {
+        let (byte, unknown) = match self.feed.borrow_mut().next() {
             Some(b) => {
                 self.consumed += 1;
-                b as u32
+                (u32::from(b), 0)
             }
-            None => {
-                self.out_of_data = true;
-                0
-            }
-        }
+            None => (0, 0xff),
+        };
+        self.code = (self.code << 8) | byte;
+        self.unknown = (self.unknown << 8) | unknown;
     }
 
     fn normalize(&mut self) {
@@ -175,11 +179,22 @@ impl FeedRangeDecoder {
                 }
                 self.range = (0u32.wrapping_sub(self.low)) & (self.bottom - 1);
             }
-            let b = self.read_byte();
-            self.code = (self.code << 8) | b;
+            self.shift_in();
             self.range <<= 8;
             self.low <<= 8;
         }
+    }
+
+    /// The count `code` falls at in a range split in `total`. With unknown
+    /// bits in `code`, the count is not known if they could change it.
+    fn threshold(&mut self, total: u32) -> u32 {
+        self.range /= total;
+        let count = self.code.wrapping_sub(self.low) / self.range;
+        if self.unknown != 0 {
+            let most = (self.code | self.unknown).wrapping_sub(self.low) / self.range;
+            self.unsure |= most != count;
+        }
+        count
     }
 }
 
@@ -203,10 +218,7 @@ impl RangeDec for Rc3 {
     fn get_threshold(&mut self, total: u32) -> u32 {
         match self {
             Rc3::Mem(r) => r.get_threshold(total),
-            Rc3::Feed(r) => {
-                r.range /= total;
-                (r.code.wrapping_sub(r.low)) / r.range
-            }
+            Rc3::Feed(r) => r.threshold(total),
         }
     }
 
@@ -237,10 +249,12 @@ impl RangeDec for Rc3 {
         }
     }
 
+    /// For a streamed member, once a symbol is asked for that the bytes the
+    /// input lacks could change: it is not known.
     fn out_of_data(&self) -> bool {
         match self {
             Rc3::Mem(r) => r.out_of_data(),
-            Rc3::Feed(r) => r.out_of_data,
+            Rc3::Feed(r) => r.unsure,
         }
     }
 
@@ -319,6 +333,30 @@ impl BitReader {
         Some(((self.v >> self.n) & ((1u64 << n) - 1)) as u32)
     }
 
+    /// The next `n` bits (n <= 32) as [`Self::read_bits`] would give them,
+    /// zeros for those the input does not have, and how many it has. Nothing
+    /// is consumed.
+    fn peek_bits(&mut self, n: u32) -> (u32, u32) {
+        while n > self.n {
+            let c = match &self.feed {
+                None => self.data.get(self.pos).copied(),
+                Some(f) => f.borrow_mut().next(),
+            };
+            let Some(c) = c else { break };
+            self.pos += 1;
+            self.v = (self.v << 8) | c as u64;
+            self.n += 8;
+        }
+        let have = n.min(self.n);
+        let bits = (self.v >> (self.n - have)) & ((1u64 << have) - 1);
+        ((bits << (n - have)) as u32, have)
+    }
+
+    /// Drop the next `n` bits, which [`Self::peek_bits`] found.
+    fn skip_bits(&mut self, n: u32) {
+        self.n -= n;
+    }
+
     /// Whether every byte of the input has been read, so that a read that
     /// fails now fails for want of input.
     fn exhausted(&self) -> bool {
@@ -329,11 +367,6 @@ impl BitReader {
                 f.ended && f.pos >= f.buf.len()
             }
         }
-    }
-
-    /// unreadBits: put back n bits.
-    fn unread_bits(&mut self, n: u32) {
-        self.n += n;
     }
 
     /// alignByte: drop bits down to the next byte boundary.
@@ -493,36 +526,34 @@ impl HuffmanDecoder {
         }
     }
 
-    /// readSym: decode one symbol. Returns None on decode failure / EOF.
+    /// readSym: decode one symbol. Returns None on decode failure / EOF: a
+    /// code the input holds only part of is not read, however few bits of it
+    /// the table needs to tell which it is.
     fn read_sym(&self, br: &mut BitReader) -> Option<i32> {
-        let mut bits = MAX_CODE_LENGTH;
-        let v = {
-            let v = br.read_bits(MAX_CODE_LENGTH)?;
-            v as i32
-        };
+        let (v, have) = br.peek_bits(MAX_CODE_LENGTH);
+        let v = v as i32;
 
-        if v < self.limit[self.quickbits as usize] {
+        let (bits, sym) = if v < self.limit[self.quickbits as usize] {
             let i = (v >> (MAX_CODE_LENGTH - self.quickbits)) as usize;
-            br.unread_bits(MAX_CODE_LENGTH - self.quicklen[i]);
-            return Some(self.quicksym[i]);
-        }
-
-        match ((self.min as usize)..=(MAX_CODE_LENGTH as usize)).find(|&i| v < self.limit[i]) {
-            Some(i) => {
-                bits = i as u32;
-                br.unread_bits(MAX_CODE_LENGTH - bits);
+            (self.quicklen[i], self.quicksym[i])
+        } else {
+            // No limit matched: the code is all 15 bits.
+            let bits = ((self.min as usize)..=(MAX_CODE_LENGTH as usize))
+                .find(|&i| v < self.limit[i])
+                .map_or(MAX_CODE_LENGTH, |i| i as u32);
+            let mut dist = v - self.limit[(bits - 1) as usize];
+            dist >>= MAX_CODE_LENGTH - bits;
+            let pos = self.pos[bits as usize] + dist;
+            if pos < 0 || pos as usize >= self.symbol.len() {
+                return None;
             }
-            // No limit matched; consume all 15 bits (bits stays at max).
-            None => br.unread_bits(0),
-        }
-
-        let mut dist = v - self.limit[(bits - 1) as usize];
-        dist >>= MAX_CODE_LENGTH - bits;
-        let pos = self.pos[bits as usize] + dist;
-        if pos < 0 || pos as usize >= self.symbol.len() {
+            (bits, self.symbol[pos as usize])
+        };
+        if bits > have {
             return None;
         }
-        Some(self.symbol[pos as usize])
+        br.skip_bits(bits);
+        Some(sym)
     }
 }
 
@@ -1001,6 +1032,17 @@ struct Decoder29 {
     filters: Vec<V3Filter>,
 }
 
+/// The next symbol of a PPMd block, or [`SYM_END`] when its input ran out
+/// before the bytes that say which it is.
+fn ppmd_symbol(model: &mut Ppmd7<Rc3>) -> i32 {
+    let sym = model.decode_symbol();
+    if sym >= 0 && model.out_of_data() {
+        SYM_END
+    } else {
+        sym
+    }
+}
+
 impl Decoder29 {
     fn new() -> Self {
         Decoder29 {
@@ -1046,7 +1088,7 @@ impl Decoder29 {
         let st = self.ppmd.as_mut().ok_or_else(|| err("no ppmd state"))?;
         let escape = st.escape;
 
-        let sym = st.model.decode_symbol();
+        let sym = ppmd_symbol(&mut st.model);
         if sym == SYM_END {
             return Ok(DecodeStep::EndOfFile);
         }
@@ -1059,7 +1101,7 @@ impl Decoder29 {
             return Ok(DecodeStep::Continue);
         }
 
-        let code = st.model.decode_symbol();
+        let code = ppmd_symbol(&mut st.model);
         if code < 0 {
             return Err(err("ppmd bad escape symbol"));
         }
@@ -1083,13 +1125,13 @@ impl Decoder29 {
             4 => {
                 let mut offset: usize = 0;
                 for i in (0..3).rev() {
-                    let b = st.model.decode_symbol();
+                    let b = ppmd_symbol(&mut st.model);
                     if b < 0 {
                         return Err(err("ppmd eof in match offset"));
                     }
                     offset |= (b as usize) << (i * 8);
                 }
-                let length = st.model.decode_symbol();
+                let length = ppmd_symbol(&mut st.model);
                 if length < 0 {
                     return Err(err("ppmd eof in match length"));
                 }
@@ -1097,7 +1139,7 @@ impl Decoder29 {
                 Ok(DecodeStep::Continue)
             }
             5 => {
-                let length = st.model.decode_symbol();
+                let length = ppmd_symbol(&mut st.model);
                 if length < 0 {
                     return Err(err("ppmd eof in short length"));
                 }
@@ -1491,14 +1533,12 @@ impl DecodeReader {
         if first_off > 0 {
             return Ok(());
         }
-        let mut f = self.filters.pop_front().unwrap();
-        // The archive ends inside the block: the filters are causal, so the
-        // bytes present filter to the start of what the block would, but for
-        // the unit the end cuts.
+        let f = self.filters.pop_front().unwrap();
+        // The archive ends inside the block: the block is filtered as if
+        // whole (zeros for the bytes the end took) and `known` leading bytes
+        // of the result, those no missing byte reaches, are kept.
         let cut_block = self.win.buffered() < f.length && self.cut_short && self.err.is_none();
-        if cut_block {
-            f.length = self.win.buffered();
-        } else if self.win.buffered() < f.length {
+        if !cut_block && self.win.buffered() < f.length {
             // fill() didn't return enough bytes.
             return match self.err.take() {
                 Some(e) => Err(e),
@@ -1508,6 +1548,10 @@ impl DecodeReader {
         let mut outbuf = vec![0u8; f.length];
         let n = self.win.read(&mut outbuf);
         outbuf.truncate(n);
+        let mut known = n;
+        if cut_block {
+            outbuf.resize(f.length, 0);
+        }
 
         let mut cur = f;
         loop {
@@ -1517,6 +1561,9 @@ impl DecodeReader {
                 return Err(err("filter no longer defined"));
             };
             outbuf = run_filter(filter, &cur.regs, &cur.global, outbuf, self.tot)?;
+            if cut_block {
+                known = known_after(filter, &cur.regs, outbuf.len(), known);
+            }
             match self.filters.front() {
                 None => break,
                 Some(nf) => {
@@ -1534,7 +1581,7 @@ impl DecodeReader {
             cur = self.filters.pop_front().unwrap();
         }
         if cut_block {
-            outbuf.truncate(outbuf.len().saturating_sub(FILTER_UNIT));
+            outbuf.truncate(known);
         }
         self.outbuf = outbuf;
         self.outbuf_pos = 0;
@@ -1893,6 +1940,80 @@ fn run_filter(
     }
 }
 
+/// How many leading bytes of a filter's output of `len` bytes are what the
+/// whole input would give, when only the first `known` bytes of the input are
+/// present (the filter ran on it padded with zeros).
+fn known_after(f: &V3Filter, regs: &[Option<u32>; VM_REGS - 1], len: usize, known: usize) -> usize {
+    let r0 = regs.first().copied().flatten().unwrap_or(0);
+    let r1 = regs.get(1).copied().flatten().unwrap_or(0);
+    match f {
+        V3Filter::E8 | V3Filter::E8E9 | V3Filter::Itanium => known.saturating_sub(FILTER_UNIT),
+        V3Filter::Delta | V3Filter::Audio => interleaved_known(r0 as usize, len, known),
+        V3Filter::Rgb => rgb_known(r0, r1, len, known),
+        V3Filter::Vm(_) => 0,
+    }
+}
+
+/// [`known_after`] for `filter_delta` and `filter_audio`: channel `c` holds
+/// the bytes at `c`, `c + chans`, ..., stored after the channels before it,
+/// and each output byte needs its own and the earlier input bytes of its
+/// channel.
+fn interleaved_known(chans: usize, len: usize, known: usize) -> usize {
+    if chans == 0 {
+        // The output is zeros whatever the input.
+        return len;
+    }
+    let mut first_missing = len;
+    // Where the channel's bytes start in the input.
+    let mut start = 0usize;
+    for c in 0..chans.min(len) {
+        let count = (len - c).div_ceil(chans);
+        let have = known.saturating_sub(start).min(count);
+        if have < count {
+            first_missing = first_missing.min(c.saturating_add(have.saturating_mul(chans)));
+        }
+        start += count;
+    }
+    first_missing
+}
+
+/// [`known_after`] for `filter_rgb`. Follows its two passes: an output byte of
+/// the first needs its own input byte and the bytes it predicts from; one of
+/// the second needs the first pass's bytes at its three positions.
+fn rgb_known(r0: u32, r1: u32, len: usize, known: usize) -> usize {
+    let Some(width) = (r0 as i32).checked_sub(3) else {
+        return known.min(len);
+    };
+    let pos_r = r1 as i32;
+    if pos_r < 0 || width < 0 {
+        return known.min(len);
+    }
+    let width = width as usize;
+    // Whether a byte of the first pass has a missing byte behind it.
+    let mut missing = vec![false; len];
+    let mut src = 0usize;
+    for c in 0..3usize {
+        let mut i = c;
+        while i < len {
+            let mut m = src >= known;
+            if i >= width && i - width >= 3 {
+                m |= missing[i - width] || missing[i - width - 3];
+            }
+            missing[i] = m;
+            src += 1;
+            i += 3;
+        }
+    }
+    let mut i = pos_r as usize;
+    while len >= 2 && i < len - 2 {
+        let m = missing[i + 1];
+        missing[i] |= m;
+        missing[i + 2] |= m;
+        i += 3;
+    }
+    missing.iter().position(|&m| m).unwrap_or(len)
+}
+
 #[inline]
 fn read_u32le(b: &[u8], at: usize) -> u32 {
     let g = |k: usize| *b.get(at + k).unwrap_or(&0) as u32;
@@ -1943,6 +2064,7 @@ fn filter_delta(n: usize, buf: &[u8]) -> Vec<u8> {
     // A channel past the data has no byte, and `n` is the archive's 32-bit
     // register.
     for j in 0..n.min(l) {
+        crate::work::note(crate::work::Work::FilterChannels, 1);
         let mut c = 0u8;
         let mut k = j;
         while k < l {
@@ -2064,6 +2186,7 @@ fn filter_audio(chans: usize, buf: &[u8]) -> Vec<u8> {
     }
     let mut src = 0usize;
     for c in 0..chans.min(l) {
+        crate::work::note(crate::work::Work::FilterChannels, 1);
         let mut prev_byte = 0i32;
         let mut byte_count = 0i32;
         let mut diff = [0i32; 7];
@@ -2322,10 +2445,12 @@ mod tests {
     #[test]
     fn delta_and_audio_filters_with_a_register_of_billions_finish_at_once() {
         let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let start = std::time::Instant::now();
+        crate::work::reset();
         assert_eq!(filter_delta(u32::MAX as usize, &data).len(), data.len());
         assert_eq!(filter_audio(u32::MAX as usize, &data).len(), data.len());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // A pass for each byte of the data at most, not for each channel.
+        let passes = crate::work::count(crate::work::Work::FilterChannels);
+        assert_eq!(passes, 2 * data.len() as u64);
     }
 
     /// A PPMd block header asks for the model's memory (up to 256 MB, the
@@ -2377,6 +2502,95 @@ mod tests {
         for r0 in [0x8000_0000u32, 0x8000_0001, 0x8000_0002] {
             assert_eq!(filter_rgb(r0, 0, &data), data, "r0 {r0:#x}");
         }
+    }
+
+    /// A block cut short is filtered as if whole, zeros for the missing bytes,
+    /// and `known_after` says how much of the result is true: that is a prefix
+    /// of what the whole block gives, for every cut. Delta, Audio and RGB
+    /// store their channels one after another, so run on the bytes present
+    /// alone they would read another channel's bytes.
+    #[test]
+    fn a_filter_on_a_cut_block_gives_a_prefix_of_the_whole_output() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut block = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    // Many 0xE8 and 0xE9 for the x86 filters.
+                    match x >> 61 {
+                        0 => 0xE8,
+                        1 => 0xE9,
+                        _ => (x >> 24) as u8,
+                    }
+                })
+                .collect()
+        };
+        let regs = |r0: u32, r1: u32| {
+            let mut r = [None; VM_REGS - 1];
+            r[0] = Some(r0);
+            r[1] = Some(r1);
+            r
+        };
+        type Kind = (&'static str, fn() -> V3Filter, [u32; 2]);
+        let kinds: [Kind; 14] = [
+            ("e8", || V3Filter::E8, [0, 0]),
+            ("e8e9", || V3Filter::E8E9, [0, 0]),
+            ("itanium", || V3Filter::Itanium, [0, 0]),
+            ("delta 1", || V3Filter::Delta, [1, 0]),
+            ("delta 3", || V3Filter::Delta, [3, 0]),
+            ("delta 4000", || V3Filter::Delta, [4000, 0]),
+            ("audio 1", || V3Filter::Audio, [1, 0]),
+            ("audio 2", || V3Filter::Audio, [2, 0]),
+            ("audio 5", || V3Filter::Audio, [5, 0]),
+            ("rgb 33", || V3Filter::Rgb, [33, 0]),
+            ("rgb 33 at 1", || V3Filter::Rgb, [33, 1]),
+            ("rgb 10 at 2", || V3Filter::Rgb, [10, 2]),
+            ("rgb 3", || V3Filter::Rgb, [3, 0]),
+            ("rgb 9 at 4", || V3Filter::Rgb, [9, 4]),
+        ];
+        for len in [1usize, 2, 3, 100, 301, 1000] {
+            let full = block(len);
+            for (name, make, [r0, r1]) in kinds {
+                let r = regs(r0, r1);
+                let whole = run_filter(&make(), &r, &[], full.clone(), 0).unwrap();
+                // The x86 filters hold their last unit back; the others give
+                // all of a block that is whole.
+                if !matches!(name, "e8" | "e8e9" | "itanium") {
+                    assert_eq!(known_after(&make(), &r, len, len), len, "{name} {len}");
+                }
+                for present in 0..len {
+                    let mut cut = full[..present].to_vec();
+                    cut.resize(len, 0);
+                    let out = run_filter(&make(), &r, &[], cut, 0).unwrap();
+                    let known = known_after(&make(), &r, len, present);
+                    assert!(known <= len, "{name} len {len} cut {present}");
+                    assert_eq!(
+                        out[..known],
+                        whole[..known],
+                        "{name} len {len} cut {present}"
+                    );
+                    // Not an empty answer for every cut.
+                    if len == 1000 && present == 500 {
+                        assert!(known > 0, "{name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A code the input holds whole is read though fewer than 15 bits of it
+    /// are left; one the input ends inside is not.
+    #[test]
+    fn a_code_the_input_ends_inside_is_not_read() {
+        let mut h = HuffmanDecoder::new();
+        // The codes 0, 10 and 11.
+        h.init(&[1, 2, 2]);
+        let mut br = BitReader::new(vec![0x01]);
+        let got: Vec<i32> = std::iter::from_fn(|| h.read_sym(&mut br)).collect();
+        // Seven 0 bits, then the 1 that starts a code of two bits.
+        assert_eq!(got, [0; 7]);
     }
 
     #[test]

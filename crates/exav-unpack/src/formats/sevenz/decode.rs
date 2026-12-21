@@ -23,20 +23,20 @@ pub(super) fn is_known_codec(id: &[u8]) -> bool {
         || id == ID_DELTA
 }
 
-/// Why a folder whose LZMA dictionary is over the buffer limit is not decoded.
+/// Why a folder whose LZMA dictionary is over 64 MiB and the buffer limit is
+/// not decoded.
 const DICT_OVER_LIMIT: &str =
-    "7z member's LZMA dictionary is over the buffer limit (--max-object-bytes)";
+    "7z member's LZMA dictionary is over 64 MiB and the buffer limit (--max-object-bytes)";
 
 /// The LZMA window to allocate for a coder declaring `dict` bytes and
-/// `expected` bytes of output. A dictionary larger than the output is never
-/// consulted, so the output bounds it; past that it is memory the scan may
-/// not claim, and the coder is refused: decoding with a smaller window fails
-/// on the first match that reaches further back, on a valid stream.
+/// `expected` bytes of output (see [`crate::lzma_window`]). One that does not
+/// fit is refused: decoding with a smaller window fails on the first match
+/// that reaches further back, on a valid stream.
 fn window(dict: u32, expected: usize, max_buffer: u64) -> Result<u32, LimitHit> {
-    if u64::from(dict).min(expected as u64) > max_buffer {
-        return Err(LimitHit::new(DICT_OVER_LIMIT.into()));
+    match crate::lzma_window(dict, expected as u64, max_buffer) {
+        (size, true) => Ok(size),
+        (_, false) => Err(LimitHit::new(DICT_OVER_LIMIT.into())),
     }
-    Ok(crate::bounded_dict(dict, expected as u64))
 }
 
 /// Wrap a coder around an existing reader, returning a new boxed reader.
@@ -116,8 +116,9 @@ pub(super) fn wrap_coder<'a>(
                 coder.properties[4],
             ]);
 
-            let ppmd_reader =
+            let mut ppmd_reader =
                 Ppmd7ZReader::new(inner, order, mem_size, expected_size as u64, max_buffer)?;
+            ppmd_reader.prepare()?;
             Ok(Box::new(ppmd_reader))
         }
 
@@ -154,10 +155,13 @@ pub(super) fn wrap_coder<'a>(
 
 // ─── Our own PPMd7 reader for 7z ───────────────────────────────────────────
 
+/// Why a PPMd folder whose packed input is over the buffer limit is not decoded.
+const PPMD_OVER_LIMIT: &str = "7z PPMd input is over the buffer limit (--max-object-bytes)";
+
 /// A 7z PPMd coder's output, `size` bytes, decoded as it is read.
 ///
-/// The packed input is read whole on the first `read`, bounded by
-/// `max_buffer`. A stream that runs out, that goes inconsistent, or that meets
+/// The packed input is read whole by [`Self::prepare`] or, if that was not
+/// called, on the first `read`, bounded by `max_buffer`. A stream that runs out, that goes inconsistent, or that meets
 /// an end marker before `size` bytes is an `InvalidData` error after the bytes
 /// decoded before it.
 pub(crate) struct Ppmd7ZReader<R: Read> {
@@ -170,6 +174,8 @@ pub(crate) struct Ppmd7ZReader<R: Read> {
     /// An error met after some bytes of a `read` were already decoded,
     /// returned by the next `read`.
     pending: Option<&'static str>,
+    /// Damage met while the input was read, returned by the next `read`.
+    failed: Option<LimitHit>,
     done: bool,
 }
 
@@ -211,8 +217,30 @@ impl<R: Read> Ppmd7ZReader<R> {
             remaining: size,
             max_buffer,
             pending: None,
+            failed: None,
             done: false,
         })
+    }
+
+    /// Reads the input and builds the model, which a `read` would do first.
+    /// The input is held whole, so a limit it is over is met here, where the
+    /// folder is left out, and not as an error of the first `read`. Damage
+    /// waits for that `read`.
+    pub(crate) fn prepare(&mut self) -> Result<(), LimitHit> {
+        let Some(inner) = self.inner.take() else {
+            return Ok(());
+        };
+        match self.init(inner) {
+            Ok(model) => self.model = Some(model),
+            Err(hit) => {
+                self.done = true;
+                if !hit.is_corrupt() {
+                    return Err(hit);
+                }
+                self.failed = Some(hit);
+            }
+        }
+        Ok(())
     }
 
     fn init(
@@ -224,7 +252,7 @@ impl<R: Read> Ppmd7ZReader<R> {
         let (buf, truncated) = crate::bounded_read(inner, self.max_buffer)
             .map_err(|e| LimitHit::corrupt(format!("7z: PPMD read: {e}")))?;
         if truncated {
-            return Err(LimitHit::new("7z PPMD input exceeds max-buffer".into()));
+            return Err(LimitHit::new(PPMD_OVER_LIMIT.into()));
         }
         let rc = SevenZRangeDecoder::new(buf);
         if !rc.init_ok() {
@@ -243,16 +271,19 @@ impl<R: Read> Read for Ppmd7ZReader<R> {
         if let Some(reason) = self.pending.take() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
         }
+        if let Some(hit) = self.failed.take() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, hit));
+        }
         if buf.is_empty() || self.remaining == 0 || self.done {
             return Ok(0);
         }
-        if let Some(inner) = self.inner.take() {
-            match self.init(inner) {
-                Ok(model) => self.model = Some(model),
-                Err(e) => {
-                    self.done = true;
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
-                }
+        if self.inner.is_some() {
+            // Only a limit comes back; damage is in `failed`.
+            if self.prepare().is_err() {
+                return Err(crate::stream::limit_stop_because(PPMD_OVER_LIMIT));
+            }
+            if let Some(hit) = self.failed.take() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, hit));
             }
         }
         let Some(model) = self.model.as_mut() else {

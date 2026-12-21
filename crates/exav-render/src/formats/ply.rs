@@ -9,25 +9,27 @@
 //! property is skipped by its declared type. A byte colour is used as is; a
 //! 16-bit one is scaled down; a float one is taken as 0..1.
 //!
-//! A file without faces is a point cloud, which the scene cannot hold: it is
-//! an [`Error::Unsupported`]. A face with an index past the vertices is
-//! dropped and counted in `warnings.invalid`. Counts the data does not hold
-//! are cut to what it holds, with `warnings.damaged`.
+//! A file without faces is a point cloud: its vertices are the scene's
+//! `points` (with their colours), counted against [`Limits::max_points`] and
+//! not against the triangles; a point that is not a usable number is dropped and counted in
+//! `warnings.invalid`. A face with an index past the vertices is dropped and
+//! counted in `warnings.invalid`. Counts the data does not hold are cut to
+//! what it holds, with `warnings.damaged`.
 //!
 //! The file has no up axis: coordinates are returned as written.
 
 use std::fmt;
 
-use super::mesh::Scene;
-use super::soup::{Corner, Soup, number};
+use super::mesh::{Scene, grow};
+use super::soup::{Corner, NO_UV, Soup, number, usable};
 
 /// Why a file was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// No PLY header.
     NotPly,
-    /// A PLY file this reader does not draw: a point cloud, or a format
-    /// other than ascii and binary.
+    /// A PLY file this reader does not draw: a format other than ascii and
+    /// binary.
     Unsupported(&'static str),
     /// A header or a mesh that cannot be read.
     Invalid(&'static str),
@@ -373,23 +375,46 @@ fn records(cur: &Cursor, el: &Element) -> (usize, bool) {
     (declared.min(room), declared > room)
 }
 
-/// Reads at most `max_triangles`; past them the rest is left out and
-/// `warnings.truncated` is 1.
+/// Most points of a point cloud read by default.
+pub const DEFAULT_MAX_POINTS: usize = 20_000_000;
+
+/// What a file may come to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Triangles of a mesh.
+    pub max_triangles: usize,
+    /// Points of a point cloud, which count against nothing else.
+    pub max_points: usize,
+}
+
+/// Reads at most `max_triangles` triangles, and [`DEFAULT_MAX_POINTS`] points;
+/// past them the rest is left out and `warnings.truncated` is 1.
+pub fn read(bytes: &[u8], max_triangles: usize) -> Result<Scene, Error> {
+    read_with(
+        bytes,
+        &Limits {
+            max_triangles,
+            max_points: DEFAULT_MAX_POINTS,
+        },
+    )
+}
+
+/// [`read`], with a limit of its own for the points of a cloud.
 ///
 /// An ASCII file is a stream of values, and a record can run over lines. A
 /// file that reads as damaged or with faces past the vertices may instead have
 /// lines with more values than its header declares (a writer's extra
 /// columns); it is read again a line to a record, and that is kept if it is
 /// the better reading.
-pub fn read(bytes: &[u8], max_triangles: usize) -> Result<Scene, Error> {
-    let first = read_records(bytes, max_triangles, false);
+pub fn read_with(bytes: &[u8], limits: &Limits) -> Result<Scene, Error> {
+    let first = read_records(bytes, limits, false);
     let dirty = match &first {
         Ok(scene) => scene.warnings.damaged || scene.warnings.invalid > 0,
         Err(error) => matches!(error, Error::Invalid(_)),
     };
     if dirty
         && header(bytes).is_ok_and(|h| h.format == Format::Ascii)
-        && let Ok(lines) = read_records(bytes, max_triangles, true)
+        && let Ok(lines) = read_records(bytes, limits, true)
     {
         let clean = !lines.warnings.damaged && lines.warnings.invalid == 0;
         let better = match &first {
@@ -403,7 +428,7 @@ pub fn read(bytes: &[u8], max_triangles: usize) -> Result<Scene, Error> {
     first
 }
 
-fn read_records(bytes: &[u8], max_triangles: usize, by_line: bool) -> Result<Scene, Error> {
+fn read_records(bytes: &[u8], limits: &Limits, by_line: bool) -> Result<Scene, Error> {
     let head = header(bytes)?;
     let mut cur = Cursor {
         data: bytes,
@@ -413,7 +438,7 @@ fn read_records(bytes: &[u8], max_triangles: usize, by_line: bool) -> Result<Sce
     };
     let mut damaged = false;
     let mut vertices: Option<Vertices> = None;
-    let mut soup = Soup::new(max_triangles);
+    let mut soup = Soup::new(limits.max_triangles);
     let mut had_faces = false;
     let mut unsupported = std::collections::BTreeMap::<String, u32>::new();
 
@@ -454,15 +479,17 @@ fn read_records(bytes: &[u8], max_triangles: usize, by_line: bool) -> Result<Sce
             }
         }
     }
-    if vertices.is_none() {
+    let Some(vertices) = vertices else {
         return Err(Error::Invalid("no vertex element"));
-    }
+    };
     if soup.triangles() == 0 && !soup.truncated {
-        return Err(if had_faces || soup.invalid > 0 {
-            Error::Invalid("no face can be drawn")
-        } else {
-            Error::Unsupported("a point cloud has no faces to draw")
-        });
+        if had_faces || soup.invalid > 0 {
+            return Err(Error::Invalid("no face can be drawn"));
+        }
+        let mut scene = cloud(vertices, limits.max_points)?;
+        scene.warnings.damaged = damaged;
+        scene.warnings.unsupported = unsupported;
+        return Ok(scene);
     }
     let mut scene = soup.finish();
     scene.warnings.damaged = damaged;
@@ -475,6 +502,37 @@ struct Vertices {
     normals: Option<Vec<[f32; 3]>>,
     colors: Option<Vec<[u8; 3]>>,
     short: bool,
+}
+
+/// The vertices of a file without faces as a scene of points, the first
+/// `max` of the usable ones; the rest is left out and `warnings.truncated` is 1.
+fn cloud(v: Vertices, max: usize) -> Result<Scene, Error> {
+    let mut scene = Scene::default();
+    let mut colors = Vec::new();
+    let mut invalid = 0u32;
+    for (i, p) in v.positions.iter().enumerate() {
+        if !usable(*p) {
+            invalid = invalid.saturating_add(1);
+            continue;
+        }
+        if scene.points.len() / 3 == max {
+            scene.warnings.truncated = 1;
+            break;
+        }
+        scene.points.extend_from_slice(p);
+        if let Some(c) = &v.colors {
+            colors.extend_from_slice(&c[i]);
+        }
+    }
+    if scene.points.is_empty() && scene.warnings.truncated == 0 {
+        return Err(Error::Invalid("no point can be drawn"));
+    }
+    if v.colors.is_some() {
+        scene.point_colors = Some(colors);
+    }
+    grow(&mut scene.bounds, &scene.points);
+    scene.warnings.invalid = invalid;
+    Ok(scene)
 }
 
 fn vertex_data(cur: &mut Cursor, el: &Element, count: usize) -> Result<Vertices, Error> {
@@ -558,6 +616,7 @@ fn faces(cur: &mut Cursor, el: &Element, count: usize, v: &Vertices, soup: &mut 
                 p: v.positions[at],
                 n: v.normals.as_ref().map(|n| n[at]),
                 c: v.colors.as_ref().map(|c| c[at]),
+                uv: NO_UV,
             });
         }
         if !valid {

@@ -14,6 +14,7 @@
 //! member must surface as `unsupported(encrypted=true)` (→ `PasswordProtected`),
 //! never silently clean.
 
+use exav_unpack::tree::ReasonKind;
 use exav_unpack::{Budget, Format, Limits, extract};
 
 const EICAR_PREFIX: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR";
@@ -75,6 +76,34 @@ fn decrypts_with_pool_second_password() {
     );
     let entries = extract(Format::Zip, &blob, &mut budget).unwrap();
     assert!(has_eicar(&entries[0].data));
+}
+
+/// AES key derivations are charged to `--max-kdf-rounds`: with the bound spent,
+/// the right password is not tried and the member stays encrypted, with a
+/// reason that names the flag. A member no password opens does not.
+#[test]
+fn aes_derivation_is_charged_to_the_kdf_bound() {
+    let blob = fixture("zip_aes256_deflate.zip");
+    let mut limits = Limits::default();
+    limits.max_kdf_rounds = 1;
+    let mut budget = Budget::with_passwords(limits, vec!["secret".to_string()]);
+    let entries = extract(Format::Zip, &blob, &mut budget).unwrap();
+    assert!(entries[0].encrypted && entries[0].data.is_empty());
+    assert!(
+        entries[0]
+            .unsupported
+            .is_some_and(|w| w.contains("--max-kdf-rounds")),
+        "{:?}",
+        entries[0].unsupported
+    );
+    assert_eq!(entries[0].reason_kind, Some(ReasonKind::KDF_BOUND));
+    let mut budget = Budget::with_passwords(Limits::default(), vec!["nope".to_string()]);
+    let entries = extract(Format::Zip, &blob, &mut budget).unwrap();
+    assert!(
+        entries[0]
+            .unsupported
+            .is_some_and(|w| !w.contains("--max-kdf-rounds"))
+    );
 }
 
 /// Without a password (empty pool), every scheme yields a metadata-only,

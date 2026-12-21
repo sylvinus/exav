@@ -469,7 +469,6 @@ mod tests {
     fn a_scan_derives_a_key_once_and_within_its_share() {
         let kdf = crate::kdf::Kdf::default();
         let props = build_props(16, b"s", &[9u8; 16]);
-        let start = std::time::Instant::now();
         for _ in 0..2000 {
             let pass = Pass {
                 word: "same",
@@ -477,9 +476,8 @@ mod tests {
             };
             assert!(Aes7zReader::new(Box::new(Cursor::new(vec![])), &props, Some(pass)).is_ok());
         }
-        // 2000 derivations of 2^16 would be 1.3 s here; one is a few ms.
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
-        assert_eq!(kdf.sevenz_spent(), 1 << 16);
+        // 2000 derivations of 2^16 rounds would be 2000 times the one.
+        assert_eq!(kdf.spent(), (1 << 16) / 16);
         // Many passwords at 2^24: 4 are derived, then the scan has no share left.
         let hot = build_props(24, b"s", &[9u8; 16]);
         let mut derived = 0;
@@ -495,7 +493,7 @@ mod tests {
         }
         assert_eq!(
             derived, 3,
-            "2^26 less the 2^16 already spent is three of 2^24"
+            "2^22 units less the 2^12 already spent is three of 2^20"
         );
     }
 

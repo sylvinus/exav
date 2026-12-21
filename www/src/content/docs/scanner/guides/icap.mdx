@@ -54,27 +54,60 @@ Each address is a listener, so the protocols combine:
 |---|---|
 | `exav --listen clamd://0.0.0.0:3310` | clamd only |
 | `exav --listen icap://0.0.0.0:1344` | ICAP only |
-| `exav --listen clamd://0.0.0.0:3310 --listen icap://0.0.0.0:1344` | both, in one process, over one loaded database |
+| `exav --listen clamd://0.0.0.0:3310 --listen icap://0.0.0.0:1344` | both, over one loaded database and one pool of workers |
+| `exav --listen 'icap://0.0.0.0:1344/avscan' --listen 'icap://0.0.0.0:1345/srv_clamav?max-connections=20'` | two ICAP ports, each with its own services and options |
 
-One process for both replaces a `c-icap` + `clamav` pair, and loads the signature
-set once instead of twice.
+One database for both replaces a `c-icap` + `clamav` pair, and loads the signature
+set once instead of twice. Several ICAP addresses are served side by side; under
+the worker pool each gets a child process of its own.
 
-Under the worker pool the ICAP listener runs in a dedicated child of the
-supervisor, sharing the loaded database copy-on-write. It gets its own process
-rather than a pool slot because ICAP connections are keep-alive and long-lived,
-and idle proxy connections would otherwise occupy every worker. On a signature
-reload the child is replaced along with the workers: the old one finishes the
-requests in progress and closes its idle connections, and proxies reconnect to
-the new one. The ICAP child's own scans run in threads, one per connection, and
-the kernel's per-job limits do not apply to them (see
-[Limits](/scanner/reference/limits/)); what each scan holds is still kept inside the
-per-job memory, as in a worker.
+## How a scan runs
 
-ICAP served alone runs without the pool: one process, scans in threads,
-`--max-scan-secs` refused. Signatures reload on `SIGUSR2` or when the source
-changes on disk, and the new database is swapped in for the next request. With
-no clamd listener there is no `STATS` command; the scan totals are written to
-stderr every `--metrics-secs` (300 by default).
+ICAP is served by the worker pool, the default on Unix, whether or not there is a
+clamd listener: `icap://` alone starts it, with the default workers (one per CPU
+core), `--max-scan-secs` (120) and `--max-process-bytes` (2G, lowered to what
+the host's RAM can back). See [Limits](/scanner/reference/limits/).
+
+The ICAP listener is a dedicated child of the supervisor, sharing the loaded
+database copy-on-write. It gets its own process rather than a pool slot because
+ICAP connections are keep-alive and long-lived, and idle proxy connections would
+otherwise occupy every worker. The child parses the requests, receives each
+body (in memory up to `--spill-threshold-bytes`, in a temporary file past it),
+and answers. It hands only the scan to a worker, which takes it as a job and
+scans it under the limits of any other job. ICAP and clamd share the workers: a
+burst of clamd scans delays ICAP's, and the other way round.
+
+The time the client takes to send an object is not part of the scan: the child
+receives the object first, bounded by `?request-secs=` (600 s by default), and
+`--max-scan-secs` starts when a worker takes the job. A preview's head is scanned
+early, as a small job of its own.
+
+What the proxy gets when a scan does not simply finish:
+
+| What happened | Answer | The connection |
+|---|---|---|
+| A worker was killed, ran out of memory or crashed during the scan | The `200` block page with `X-Exav-Status: ERROR`: the object is never delivered, whatever the proxy's bypass setting | Stays open for the next request |
+| The scan ran past `--max-scan-secs` (or its CPU limit) | `LIMITS-EXCEEDED`, following [`--partial-as`](#delivering-what-exav-could-not-examine) | Stays open |
+| Every worker is busy | The request waits for one, up to `?queue-secs=` (30 s by default, `off` to wait as long as it takes), then gets `503 Service Unavailable`, logged and counted | Stays open |
+| `?max-connections=` connections are open (100 by default) | `503` with `Connection: close`, logged and counted | Closed |
+
+A `503` says the scan did not happen: it carries no verdict and no object. The
+waiting scans and the refused requests are
+`waiting` and `refused` in the `SCANSTATS` line of `STATS`, and
+`exav_scans_waiting` and `exav_icap_refused_total` on `/metrics`.
+
+On a signature reload the ICAP child is replaced along with the workers: the old
+one closes its idle connections, finishes the requests in progress (their scans
+finish in the old workers), and the proxies reconnect to the new one.
+
+`--workers threads` keeps ICAP in one process, with its scans in threads:
+`--max-scan-secs` is refused, and there is no per-scan limit but the engine's own
+budgets. A signature reload then swaps the database in for the next request.
+`?queue-secs=` has no effect there.
+
+ICAP alone has no clamd `STATS` command. The scan totals are written to stderr
+every `--metrics-secs` (300 by default), as `exav: daemon: SCANSTATS: ...`, and a
+`--listen-health http://…` address serves them on `/metrics`.
 
 For the container, see [Docker](/scanner/guides/docker/#replacing-a-c-icap-container).
 
@@ -246,8 +279,9 @@ rest reported as a limit.
 |---|---|---|
 | `Port 1344` | `--listen icap://0.0.0.0:1344` | *(nothing listens without it)* |
 | `Service` / `ServiceAlias` | the path of the `--listen` address, or a repeated `?service=` | `avscan`, `srv_clamav`, `virus_scan` |
-| `MaxServers` x `ThreadsPerChild` | `?max-connections=` on the address | `100` |
+| `MaxServers` x `ThreadsPerChild` | `?max-connections=` on the address, then `503` | `100` |
 | `MaxKeepAliveRequests` | `?max-requests=` on the address | `100` |
+| *(none)* | `?queue-secs=` on the address: how long a request waits for a free worker before `503` | `30` |
 | `KeepAliveTimeout` | `?idle-secs=` on the address | `600` |
 | `virus_scan.MaxObjectSize`'s *size* | `--max-input-bytes` (all surfaces) | *(unset)* |
 | `virus_scan.MaxObjectSize`'s *pass* | `--partial-as` (all surfaces) | `partial` (block) |
@@ -272,11 +306,13 @@ exav --listen 'icap://0.0.0.0:1344/avscan?max-connections=200&max-requests=1000'
 
 <Aside type="note" title="What a connection costs">
 Buffering a body costs a connection at most `--spill-threshold-bytes` in RAM
-(16 MiB by default), and past that disk, bounded per object by
-`--max-spill-bytes` and across the ICAP process by `--max-total-spill-bytes`.
-The scan itself holds more: up to 1 GiB per connection by default, or what a
-worker's scan may hold under the worker pool, where no kernel limit applies to
-ICAP scans. See
+(16 MiB by default), in the ICAP child, so the child holds up to
+`?max-connections=` times that (1.6 GiB at the defaults) while objects arrive.
+Past the threshold a body goes to disk, bounded per object by `--max-spill-bytes`
+and across the ICAP process by `--max-total-spill-bytes`. The scan is a worker's,
+and a worker holds at most `--max-process-bytes` for it, one scan at a time.
+Under `--workers threads` the scan runs in the ICAP process and holds up to 1 GiB
+per connection by default. See
 [Sizing a server](/scanner/guides/sizing/#adding-icap) before raising
 `?max-connections=`.
 </Aside>
@@ -291,7 +327,8 @@ verdict. Draining keeps the verdict and leaves the connection at the next reques
 
 A client that never stops sending would hold a thread forever, so draining stops
 at 64 MiB; past that exav answers and closes, and that client may lose the
-response. The clamd listener drains `INSTREAM` the same way (see
+response. The size in a `LIMITS-EXCEEDED` reason is then a floor (`file size
+at least N`). The clamd listener drains `INSTREAM` the same way (see
 [size over the wire](/scanner/guides/daemon/#size-over-the-wire)).
 
 ## Caching and the `ISTag`
@@ -305,10 +342,10 @@ hot-reload as in [daemon mode](/scanner/guides/daemon/#hot-reloading-signatures)
 
 ```http
 ICAP/1.0 200 OK
-Server: exav/0.0.3
+Server: exav/0.0.4
 ISTag: "exav-ae0b21d4572e711f"
 Methods: REQMOD, RESPMOD
-Service: exav/0.0.3 ICAP service
+Service: exav/0.0.4 ICAP service
 Allow: 204
 Max-Connections: 100
 Preview: 4096

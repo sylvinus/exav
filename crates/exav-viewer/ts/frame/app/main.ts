@@ -14,7 +14,7 @@ import { createViewer } from "../../core/viewer.js";
 import { ifc } from "../../ifc/index.js";
 import { image } from "../../image/index.js";
 import { audio, video } from "../../media/index.js";
-import { gltf, obj, ply, stl } from "../../model/index.js";
+import { gltf, obj, ply, stl, threemf } from "../../model/index.js";
 import {
   coreldraw,
   csv,
@@ -27,6 +27,7 @@ import {
   odp,
   ods,
   odt,
+  pages,
   pagemaker,
   ppt,
   pptx,
@@ -46,26 +47,37 @@ import { FRAME_FORMATS_META, pluginFormats } from "../engines.js";
 import { readPolicy } from "../policy.js";
 import type { FrameTheme } from "../../core/theme.js";
 import { asRasterError, RasterError } from "../../core/pictures.js";
+import { MAX_FIND_QUERY } from "../../core/highlights.js";
 import {
   checkBytes,
   checkCommand,
   checkHighlights,
   checkOpen,
+  checkPing,
   checkRaster,
   checkReplace,
   checkSniff,
   checkThemeMessage,
   checkUnraster,
+  capsOf,
+  checkFieldLimits,
   checkWatch,
   CONTROLLER_KEYS,
+  fitSnapshot,
   HELLO,
+  hostMessageType,
+  isRefusedOpen,
   NAV_KEYS,
   PROTOCOL,
   refusedRasterId,
+  useCaps,
+  refusedReplaceCall,
   WATCHED_KEYS,
   type ArchiveSnapshot,
   type CommandMessage,
+  type CommandName,
   type ControllerKey,
+  type HostMessageType,
   type WatchedKey,
   type WatchMessage,
   type RasterMessage,
@@ -139,6 +151,7 @@ function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source: Ope
     obj: () => obj(o.model),
     ply: () => ply(o.model),
     gltf: () => gltf(o.model),
+    "3mf": () => threemf(o.model),
     docx: () => docx(office),
     xlsx: () => xlsx(office),
     pptx: () => pptx(office),
@@ -146,6 +159,7 @@ function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source: Ope
     rtf: () => rtf(o.conversion),
     doc: () => doc(o.conversion),
     odt: () => odt(o.conversion),
+    pages: () => pages(o.conversion),
     ppt: () => ppt(o.conversion),
     odp: () => odp(o.conversion),
     keynote: () => keynote(o.conversion),
@@ -161,7 +175,7 @@ function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source: Ope
     quarkxpress: () => quarkxpress(o.conversion),
     zonerdraw: () => zonerdraw(o.conversion),
     wpg: () => wpg(o.conversion),
-    text,
+    text: () => text(o.text),
     archive: () => archive(o.archive),
   };
   // A converted file is shown as a PDF, an XLSX, a PPTX or a DOCX: their plugins too.
@@ -219,9 +233,9 @@ function snapshot<K extends ControllerKey>(key: K, value: unknown, from: number)
     // The host has the labels, colours and quotes: they are its own.
     const h = value as ReturnType<NonNullable<Controllers["highlights"]>["get"]>;
     const out: Snapshots["highlights"] = { items: h.items.map(({ id, state, page, rects }) => ({ id, state, page, rects })), current: h.current };
-    return out as Snapshots[K];
+    return fitSnapshot("highlights", out) as Snapshots[K];
   }
-  if (key !== "archive") return value as Snapshots[K];
+  if (key !== "archive") return fitSnapshot(key, value as Snapshots[K]);
   const a = value as ReturnType<NonNullable<Controllers["archive"]>["get"]>;
   let relay = members.get(from);
   if (relay && relay.session !== a.opened?.session) {
@@ -330,86 +344,87 @@ function start(relay: Relay) {
 const isInt = (v: unknown): v is number => Number.isSafeInteger(v);
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
+/** What the frame does for each command (`COMMANDS`): a command added there and not here fails the type check. Arguments are the host's, so each is checked. */
+const COMMAND_HANDLERS: { [N in CommandName]: (c: Controllers, a: unknown, b: unknown) => void | Promise<void> } = {
+  "pages.goTo": (c, a) => {
+    if (isInt(a)) c.pages?.goTo?.(a);
+  },
+  "pages.next": (c) => c.pages?.next?.(),
+  "pages.prev": (c) => c.pages?.prev?.(),
+  "zoom.setScale": (c, a, b) => {
+    const anchor = b as { x?: unknown; y?: unknown } | undefined;
+    if (!isNum(a) || a <= 0) return;
+    if (anchor === undefined) c.zoom?.setScale(a);
+    else if (isNum(anchor?.x) && isNum(anchor?.y)) c.zoom?.setScale(a, { x: anchor.x, y: anchor.y });
+  },
+  "zoom.fit": (c) => c.zoom?.fit(),
+  "drag.choose": (c, a) => {
+    if (a === "pan" || a === "select") c.drag?.choose(a);
+  },
+  "outline.goTo": (c, a) => {
+    const entry = isInt(a) ? c.outline?.get()[a] : undefined;
+    if (entry) c.outline?.goTo(entry);
+  },
+  "layers.setVisible": (c, a, b) => {
+    if (typeof a === "string" && typeof b === "boolean") c.layers?.setVisible(a, b);
+  },
+  "layers.setAll": (c, a) => {
+    if (typeof a === "boolean") c.layers?.setAll(a);
+  },
+  "storeys.setVisible": (c, a, b) => {
+    if (typeof a === "string" && typeof b === "boolean") c.storeys?.setVisible(a, b);
+  },
+  "storeys.setAll": (c, a) => {
+    if (typeof a === "boolean") c.storeys?.setAll(a);
+  },
+  "layouts.select": async (c, a) => {
+    if (typeof a === "string") await c.layouts?.select(a);
+  },
+  "ground.set": (c, a) => {
+    if (a === "light" || a === "dark") c.ground?.set(a);
+  },
+  "find.setQuery": (c, a) => {
+    if (typeof a === "string") c.find?.setQuery(a.slice(0, MAX_FIND_QUERY));
+  },
+  "find.next": (c) => c.find?.next(),
+  "find.prev": (c) => c.find?.prev(),
+  "archive.open": async (c, a) => {
+    if (isInt(a)) await c.archive?.open(a);
+  },
+  "archive.back": (c) => c.archive?.back(),
+  "media.play": (c) => c.media?.play(),
+  "media.pause": (c) => c.media?.pause(),
+  "media.seek": (c, a) => {
+    if (isNum(a)) c.media?.seek(a);
+  },
+  "media.setVolume": (c, a) => {
+    if (isNum(a)) c.media?.setVolume(a);
+  },
+  "media.setMuted": (c, a) => {
+    if (typeof a === "boolean") c.media?.setMuted(a);
+  },
+  "media.setRate": (c, a) => {
+    if (isNum(a)) c.media?.setRate(a);
+  },
+  "sheets.select": async (c, a) => {
+    if (isInt(a)) await c.sheets?.select(a);
+  },
+  "highlights.goTo": (c, a) => {
+    if (typeof a === "string") c.highlights?.goTo(a);
+  },
+  "highlights.set": (c, a) => {
+    const list = checkHighlights(a);
+    if (list) c.highlights?.set(list);
+  },
+};
+
 async function run(m: CommandMessage): Promise<void> {
   const c = sessions.get(m.session)?.controllers.get();
   if (!c) return;
-  const [a, b] = m.args;
-  switch (`${m.target}.${m.action}`) {
-    case "pages.goTo":
-      if (isInt(a)) c.pages?.goTo?.(a);
-      return;
-    case "pages.next":
-      return c.pages?.next?.();
-    case "pages.prev":
-      return c.pages?.prev?.();
-    case "zoom.setScale": {
-      const anchor = b as { x?: unknown; y?: unknown } | undefined;
-      if (!isNum(a) || a <= 0) return;
-      if (anchor === undefined) c.zoom?.setScale(a);
-      else if (isNum(anchor?.x) && isNum(anchor?.y)) c.zoom?.setScale(a, { x: anchor.x, y: anchor.y });
-      return;
-    }
-    case "zoom.fit":
-      return c.zoom?.fit();
-    case "drag.choose":
-      if (a === "pan" || a === "select") c.drag?.choose(a);
-      return;
-    case "outline.goTo": {
-      const entry = isInt(a) ? c.outline?.get()[a] : undefined;
-      if (entry) c.outline?.goTo(entry);
-      return;
-    }
-    case "layers.setVisible":
-      if (typeof a === "string" && typeof b === "boolean") c.layers?.setVisible(a, b);
-      return;
-    case "layers.setAll":
-      if (typeof a === "boolean") c.layers?.setAll(a);
-      return;
-    case "storeys.setVisible":
-      if (typeof a === "string" && typeof b === "boolean") c.storeys?.setVisible(a, b);
-      return;
-    case "storeys.setAll":
-      if (typeof a === "boolean") c.storeys?.setAll(a);
-      return;
-    case "layouts.select":
-      if (typeof a === "string") await c.layouts?.select(a);
-      return;
-    case "ground.set":
-      if (a === "light" || a === "dark") c.ground?.set(a);
-      return;
-    case "archive.open":
-      if (isInt(a)) await c.archive?.open(a);
-      return;
-    case "archive.back":
-      return c.archive?.back();
-    case "media.play":
-      return c.media?.play();
-    case "media.pause":
-      return c.media?.pause();
-    case "media.seek":
-      if (isNum(a)) c.media?.seek(a);
-      return;
-    case "media.setVolume":
-      if (isNum(a)) c.media?.setVolume(a);
-      return;
-    case "media.setMuted":
-      if (typeof a === "boolean") c.media?.setMuted(a);
-      return;
-    case "media.setRate":
-      if (isNum(a)) c.media?.setRate(a);
-      return;
-    case "sheets.select":
-      if (isInt(a)) await c.sheets?.select(a);
-      return;
-    case "highlights.goTo":
-      if (typeof a === "string") c.highlights?.goTo(a);
-      return;
-    case "highlights.set": {
-      const list = checkHighlights(a);
-      if (list) c.highlights?.set(list);
-      return;
-    }
-  }
+  const name = `${m.target}.${m.action}`;
+  // An action the frame does not have is ignored.
+  if (!Object.hasOwn(COMMAND_HANDLERS, name)) return;
+  await COMMAND_HANDLERS[name as CommandName](c, m.args[0], m.args[1]);
 }
 
 /** The pictures being drawn, by the host's number for each: a request to stop aborts its signal. */
@@ -523,83 +538,120 @@ const ranges = new Set<PortRanges>();
 /** The files around the one shown, when the host listed them. */
 let around: PortTree | null = null;
 
-function receive(data: unknown) {
+/**
+ * What the frame does with each message the host sends (`HostMessage`): a type
+ * added there and not here fails the type check. Each handler checks its
+ * message and drops one that does not match; a request that is none is still
+ * answered where the host waits for the answer.
+ */
+const HOST_HANDLERS: { [T in HostMessageType]: (data: unknown) => void } = {
+  ping(data) {
+    if (checkPing(data)) post({ type: "pong" });
+  },
   // What a file is, asked before the first is opened and before each next one.
-  const sniffing = checkSniff(data, BUILTIN_ORDER);
-  if (sniffing) {
+  sniff(data) {
+    const sniffing = checkSniff(data, BUILTIN_ORDER);
+    if (!sniffing) return;
     void sniffed(sniffing, createSniffer(sniffing.sniff.timeoutMs), shipped, createOfficer(sniffing.sniff.timeoutMs)).then((format) => post({ type: "sniffed", call: sniffing.call, format }));
-    return;
-  }
-  if (!opened) {
-    const open = checkOpen(data, BUILTIN_ORDER);
-    if (!open) return;
-    opened = true;
-    applyTheme(open.theme);
-    const formats = shipped ? open.formats.filter((f) => shipped.has(f)) : open.formats;
-    const viewer = createViewer({
-      plugins: plugins(formats, open.options, open.source),
-      assetBase: new URL("./exav-viewer/", base).href,
-      sniffTimeoutMs: open.options.sniff?.timeoutMs,
-      sniffBytes: open.options.sniff?.bytes,
-      ...open.options.limits,
-    });
-    const host = document.getElementById("root")!;
-    const { name, type, path, format } = open.file;
-    const s = open.source;
-    let source: FileSource;
-    if (s.kind === "ranges") {
-      const first = portRanges(post, s.size, new Uint8Array(s.head));
-      ranges.add(first);
-      source = { ranges: first };
-    } else source = s.kind === "url" ? { url: s.url } : { blob: s.blob };
-    if (open.tree) around = portTree(post, open.tree);
-    const session = viewer.mount(host, {
-      id: "file",
-      name,
-      type,
-      path,
-      ...(format && { format }),
-      source,
-      ...(around && { tree: around.tree }),
-      ...(open.highlights && { highlights: open.highlights }),
-      ...(open.focusHighlight !== undefined && { focusHighlight: open.focusHighlight }),
-    });
-    root = session;
-    start({ id: 0, session, stop: () => {} });
-    addEventListener("resize", () => session.resize());
-    return;
-  }
-  const bytes = checkBytes(data);
-  // Each file ignores the ids it did not ask for.
-  if (bytes) {
+  },
+  open(data) {
+    if (!opened) openFile(data);
+  },
+  bytes(data) {
+    const bytes = checkBytes(data);
+    // Each file ignores the ids it did not ask for.
+    if (!bytes) return;
     for (const r of ranges) r.receive(bytes);
     around?.receive(bytes);
-    return;
-  }
-  const theme = checkThemeMessage(data);
-  if (theme) return applyTheme(theme.theme);
-  const drawing = checkRaster(data);
-  if (drawing) return void raster(drawing);
-  // A request that is none is still answered: the host waits for it.
-  const refused = refusedRasterId(data);
-  if (refused !== null) return post({ type: "rastered", id: refused, result: { ok: false, code: "invalid" } });
-  const undrawing = checkUnraster(data);
-  if (undrawing) return void rasters.get(undrawing.id)?.abort();
-  const watching = checkWatch(data);
-  if (watching) return watchers.get(watching.session)?.(watching.type, watching.key);
-  const replacing = checkReplace(data, BUILTIN_ORDER);
-  if (replacing) {
-    void replace(replacing).then((ok) => post({ type: "replaced", call: replacing.call, ok }));
-    return;
-  }
-  const command = checkCommand(data);
-  if (!command) return;
-  void run(command)
-    .then(
-      () => true,
-      (error) => (console.warn("frame: a command failed", error), false),
-    )
-    .then((ok) => post({ type: "done", call: command.call, ok }));
+  },
+  theme(data) {
+    const theme = checkThemeMessage(data);
+    if (theme) applyTheme(theme.theme);
+  },
+  raster(data) {
+    const drawing = checkRaster(data);
+    if (drawing) return void raster(drawing);
+    // A request that is none is still answered: the host waits for it.
+    const refused = refusedRasterId(data);
+    if (refused !== null) post({ type: "rastered", id: refused, result: { ok: false, code: "invalid" } });
+  },
+  unraster(data) {
+    const undrawing = checkUnraster(data);
+    if (undrawing) rasters.get(undrawing.id)?.abort();
+  },
+  watch: watching,
+  unwatch: watching,
+  replace(data) {
+    const replacing = checkReplace(data, BUILTIN_ORDER);
+    if (replacing) {
+      void replace(replacing).then((ok) => post({ type: "replaced", call: replacing.call, ok }));
+      return;
+    }
+    // Likewise a replacement: the host takes no other until this one is answered.
+    const unreplaced = refusedReplaceCall(data, BUILTIN_ORDER);
+    if (unreplaced !== null) post({ type: "replaced", call: unreplaced, ok: false });
+  },
+  command(data) {
+    const command = checkCommand(data);
+    if (!command) return;
+    void run(command)
+      .then(
+        () => true,
+        (error) => (console.warn("frame: a command failed", error), false),
+      )
+      .then((ok) => post({ type: "done", call: command.call, ok }));
+  },
+};
+
+function watching(data: unknown) {
+  const watch = checkWatch(data);
+  if (watch) watchers.get(watch.session)?.(watch.type, watch.key);
+}
+
+function receive(data: unknown) {
+  const type = hostMessageType(data);
+  if (type) HOST_HANDLERS[type](data);
+}
+
+/** The first `open`: the file is mounted, its session shown. */
+function openFile(data: unknown) {
+  const message = checkOpen(data, BUILTIN_ORDER);
+  // An open this frame cannot take is still answered: the host shows the file as loading until then.
+  if (!message) return void (isRefusedOpen(data, BUILTIN_ORDER) && post({ type: "status", session: 0, status: { phase: "error", code: "file" } }));
+  opened = true;
+  applyTheme(message.theme);
+  const formats = shipped ? message.formats.filter((f) => shipped.has(f)) : message.formats;
+  const viewer = createViewer({
+    plugins: plugins(formats, message.options, message.source),
+    assetBase: new URL("./exav-viewer/", base).href,
+    sniffTimeoutMs: message.options.sniff?.timeoutMs,
+    sniffBytes: message.options.sniff?.bytes,
+    ...message.options.limits,
+  });
+  const host = document.getElementById("root")!;
+  const { name, type, path, format } = message.file;
+  const s = message.source;
+  let source: FileSource;
+  if (s.kind === "ranges") {
+    const first = portRanges(post, s.size, new Uint8Array(s.head));
+    ranges.add(first);
+    source = { ranges: first };
+  } else source = s.kind === "url" ? { url: s.url } : { blob: s.blob };
+  if (message.tree) around = portTree(post, message.tree);
+  const session = viewer.mount(host, {
+    id: "file",
+    name,
+    type,
+    path,
+    ...(format && { format }),
+    source,
+    ...(around && { tree: around.tree }),
+    ...(message.highlights && { highlights: message.highlights }),
+    ...(message.focusHighlight !== undefined && { focusHighlight: message.focusHighlight }),
+  });
+  root = session;
+  start({ id: 0, session, stop: () => {} });
+  addEventListener("resize", () => session.resize());
 }
 
 // The port arrives once, from the page that embeds this frame. Any later
@@ -608,6 +660,8 @@ addEventListener("message", function hello(e: MessageEvent) {
   const p = e.ports[0];
   if (e.source !== parent || parent === window || (e.data as { type?: unknown } | null)?.type !== HELLO || !p) return;
   removeEventListener("message", hello);
+  // The host's limits on what is sent either way, before any message is checked or sent.
+  useCaps(capsOf(checkFieldLimits((e.data as { fields?: unknown }).fields)));
   port = p;
   port.onmessage = (m) => receive(m.data);
   // The policy in this page, for the host to check against its own origins.

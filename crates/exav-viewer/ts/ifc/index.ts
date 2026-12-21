@@ -4,7 +4,10 @@
  * worker, drawn with three.js (a peer dependency). Categories can be
  * hidden, and so can building storeys (`controllers.storeys`, when the model
  * has two or more with something in them), and a tapped element says what it
- * is and where.
+ * is and where, then what the file says of it: its GlobalId, type, materials,
+ * property sets and quantities (`Selection.details`). The engine keeps the
+ * file, indexed, while the model is open to answer for each element, and lets
+ * it go when the model is closed.
  *
  * Pictures (`controllers.pictures`, one page: the model) are drawn again from
  * the geometry at any size, by a renderer off screen, and the viewport is the
@@ -14,9 +17,31 @@
  * categories stay hidden) and not its floor grid or selection.
  */
 import { MATCHERS } from "../core/formats.js";
+import type { ArrowKeys } from "../core/keys.js";
+import type { CanvasWheel } from "../core/wheel.js";
 import type { FormatPlugin } from "../core/types.js";
 
 export interface IfcOptions {
+  /**
+   * The arrows a focused model takes to turn its view: "all" (default), or
+   * "vertical", Up and Down only, so that Left and Right go to the page (a
+   * `ViewerDialog`'s previous and next). Shift and an arrow, `+`, `-` and `0`
+   * stay with the model.
+   */
+  arrowKeys?: ArrowKeys;
+  /**
+   * Whether a focused model takes keys at all (arrows, `+`, `-`, `0`).
+   * Default true. False: it takes none, so a host keeps its own, and it is not
+   * a tab stop (it would take the focus and do nothing with it); the pointer
+   * and the wheel work as before.
+   */
+  keyboard?: boolean;
+  /**
+   * What a plain wheel or two-finger scroll does: "zoom" about the pointer
+   * (default), "pan" the view, or "page": nothing, so that the page scrolls.
+   * Ctrl or ⌘ with the wheel (a trackpad pinch) zooms with every value.
+   */
+  wheel?: CanvasWheel;
   /** Default "light". */
   ground?: "light" | "dark";
   /** Default { light: "#ffffff", dark: "#212830" }. */
@@ -35,6 +60,13 @@ export interface IfcOptions {
    * memory-constrained devices.
    */
   maxTriangles?: number;
+  /**
+   * The most bytes of names and values the file may say of a tapped element
+   * (`Selection.details`): its property sets and quantities, type and
+   * materials. Past it the lists are cut and `truncated` is set. Default
+   * 262_144 (256 KiB); 0: no limit.
+   */
+  maxPropertyBytes?: number;
   /**
    * Testing and tuning: the biggest tile (px a side) a picture
    * (`controllers.pictures`) is drawn in. Never more than the GPU allows

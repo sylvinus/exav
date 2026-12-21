@@ -40,12 +40,16 @@ use crate::source::ByteSource;
 use crate::stream::Visit;
 use crate::{Budget, Entry, LimitHit, LimitKind};
 
-/// Decoded units kept.
-pub(crate) const CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Decoded units kept, until a walk sets the cache from the budget
+/// ([`Budget::object_cache_bytes`]).
+pub(crate) const CACHE_BYTES: usize = crate::source::CACHE_BYTES;
 
-/// The largest compressed unit a layout may declare: a unit is decoded whole
-/// into the cache, which has to hold a few of them.
-pub(crate) const MAX_PACKED_UNIT: u64 = (CACHE_BYTES / 2) as u64;
+/// The largest compressed unit a layout may declare, given a cache of `cache`
+/// bytes: a unit is decoded whole into the cache, which has to hold a few of
+/// them.
+pub(crate) fn max_packed_unit(cache: u64) -> u64 {
+    cache / 2
+}
 
 /// Carried by the error a read fails with when the disk has decoded its
 /// allowance.
@@ -118,20 +122,38 @@ pub(crate) struct Health {
     decoded: Cell<u64>,
     allowance: u64,
     over: Cell<bool>,
+    /// A read was refused for a unit over the buffer limit.
+    over_unit: Cell<bool>,
     /// The most the cache held at once.
     cache_peak: Cell<usize>,
 }
 
 impl Health {
-    fn new(allowance: u64) -> Rc<Self> {
+    pub(crate) fn new(allowance: u64) -> Rc<Self> {
         Rc::new(Health {
             undecodable: Cell::new(0),
             produced: Cell::new(0),
             decoded: Cell::new(0),
             allowance,
             over: Cell::new(false),
+            over_unit: Cell::new(false),
             cache_peak: Cell::new(0),
         })
+    }
+
+    /// A read was refused for a unit over the buffer limit
+    /// ([`Health::refuse_unit`]).
+    #[cfg_attr(not(feature = "dmg"), allow(dead_code))]
+    pub(crate) fn over_unit(&self) -> bool {
+        self.over_unit.get()
+    }
+
+    /// The error a read of a unit over the buffer limit fails with, noted
+    /// for the walker.
+    #[cfg_attr(not(feature = "dmg"), allow(dead_code))]
+    pub(crate) fn refuse_unit(&self) -> io::Error {
+        self.over_unit.set(true);
+        io::Error::other("unit over the buffer limit")
     }
 
     /// Units reached whose compressed bytes would not decode.
@@ -161,7 +183,9 @@ impl Health {
         self.over.get()
     }
 
-    fn charge(&self, n: u64) -> io::Result<()> {
+    /// Count `n` bytes about to be decoded; an error once that passes the
+    /// allowance.
+    pub(crate) fn charge(&self, n: u64) -> io::Result<()> {
         let total = self.decoded.get().saturating_add(n);
         if total > self.allowance {
             self.over.set(true);
@@ -398,7 +422,7 @@ impl Seek for VDisk<'_> {
 }
 
 /// The stop for a disk that decoded more than its allowance.
-fn over_allowance(name: &str) -> LimitHit {
+pub(crate) fn over_allowance(name: &str) -> LimitHit {
     LimitHit::of_kind(
         LimitKind::MaxScanSize,
         format!("{name}: the bytes decoded to read the disk exceed the scan budget"),
@@ -412,6 +436,7 @@ pub(crate) fn walk(
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     budget.count_entry()?;
+    disk.cache = Cache::new(usize::try_from(budget.object_cache_bytes()).unwrap_or(usize::MAX));
     let cap = budget.reserve()?;
     let size = disk.size();
     let name = disk.layout.name();
@@ -640,6 +665,38 @@ pub(crate) mod tests {
         assert_eq!(read(&mut d, 0), a);
         assert_eq!(decodes.get(), before + 1, "A was decoded again");
         assert!(d.health().cache_peak() <= CACHE_BYTES + 8192);
+    }
+
+    /// A walk keeps decoded units in a cache of the size the budget gives
+    /// (`--object-cache-bytes`), a unit more at most.
+    #[test]
+    fn a_walk_caches_units_as_far_as_the_budget_says() {
+        let unit = 1usize << 20;
+        let file: Vec<u8> = (0..8u32 * 1024).map(|i| (i % 251) as u8).collect();
+        let peak = |cache: u64| {
+            let maps: Vec<Map> = (0..8)
+                .map(|i| Map::Packed {
+                    at: i * 1024,
+                    stored: 1024,
+                    cut: false,
+                })
+                .collect();
+            let layout = Table {
+                src: &file,
+                unit: unit as u64,
+                size: 8 * unit as u64,
+                maps,
+                decodes: Rc::new(Cell::new(0)),
+            };
+            let d = VDisk::new(&file, Box::new(layout), u64::MAX);
+            let health = d.health();
+            let mut budget = Budget::new(crate::Limits::default());
+            budget.set_object_cache_bytes(cache);
+            super::walk(d, &mut budget, &mut |_, _, _| None).unwrap();
+            health.cache_peak()
+        };
+        assert!(peak(2 << 20) <= 3 << 20);
+        assert!(peak(64 << 20) >= 8 << 20);
     }
 
     #[test]

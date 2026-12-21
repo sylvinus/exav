@@ -1,4 +1,4 @@
-//! The `pe` module, backed by the pure-Rust `goblin` PE parser.
+//! The `pe` module, backed by exav's own PE reader (`exav_pe_emu::pe`).
 //!
 //! Portions derived from yara-x (BSD-3-Clause), see LICENSE-YARA-X. Field
 //! semantics (e.g. `entry_point` being a *file offset*, `number_of_imports`
@@ -11,8 +11,10 @@
 
 use std::rc::Rc;
 
-use super::{Copies, FieldName, FuncId};
-use crate::pe::yarax_offset as rva_to_offset;
+use exav_pe_emu::pe::{self as reader, Pe, Reading, RvaMap};
+
+use super::{Copies, FieldName, FuncId, ModuleKind};
+use crate::pe::ImportsExt as _;
 use crate::yara::error::{Error, Result};
 use crate::yara::ir::{Fields, Value};
 
@@ -28,6 +30,9 @@ pub(crate) struct PeExtra {
     /// those of a PE without one, or for an import table with a descriptor
     /// that could not be read, those of the others: its name and why.
     unread: Option<(&'static str, crate::pe::Unread)>,
+    /// `unread`, leaving out a table (`Malformed` only) that the Windows loader
+    /// could not read either, from the bytes this was built from.
+    unread_past_loader: Option<(&'static str, crate::pe::Unread)>,
     /// Whether `unread` is only because the import directory starts at or past
     /// the end of the bytes: the table is not in them.
     absent: bool,
@@ -36,6 +41,10 @@ pub(crate) struct PeExtra {
 impl PeExtra {
     pub(crate) fn unread(&self) -> Option<(&'static str, crate::pe::Unread)> {
         self.unread
+    }
+
+    pub(crate) fn unread_past_loader(&self) -> Option<(&'static str, crate::pe::Unread)> {
+        self.unread_past_loader
     }
 
     pub(crate) fn absent(&self) -> bool {
@@ -68,8 +77,8 @@ struct ExpFunc {
 /// without one, and [`PeExtra::unread`] says so.
 pub(crate) fn build(data: &[u8], copies: &Copies) -> (Value, PeExtra) {
     let room = copies.room();
-    match crate::pe::tables(data, room) {
-        Some(pe) => build_pe(&pe, &pe.exports(data, room), copies),
+    match crate::pe::yara_tables(data, room) {
+        Some(pe) => build_pe(data, &pe, &pe.exports(data, room), copies),
         None => {
             let mut f = Fields::new();
             f.insert("is_pe".into(), Value::Bool(false));
@@ -81,6 +90,7 @@ pub(crate) fn build(data: &[u8], copies: &Copies) -> (Value, PeExtra) {
                     exports: Vec::new(),
                     section_names: Vec::new(),
                     unread: None,
+                    unread_past_loader: None,
                     absent: false,
                 },
             )
@@ -89,130 +99,111 @@ pub(crate) fn build(data: &[u8], copies: &Copies) -> (Value, PeExtra) {
 }
 
 fn build_pe(
+    data: &[u8],
     pe: &crate::pe::Tables,
     exported: &std::result::Result<Vec<crate::pe::Export>, crate::pe::Unread>,
     copies: &Copies,
 ) -> (Value, PeExtra) {
-    let coff = &pe.header.coff_header;
     let mut f = Fields::new();
     let ins = |f: &mut Fields, k: &str, v: i64| {
         f.insert(k.into(), Value::Int(v));
     };
 
     f.insert("is_pe".into(), Value::Bool(true));
-    ins(&mut f, "machine", coff.machine as i64);
-    ins(&mut f, "characteristics", coff.characteristics as i64);
-    ins(&mut f, "timestamp", coff.time_date_stamp as i64);
-    ins(
-        &mut f,
-        "pointer_to_symbol_table",
-        coff.pointer_to_symbol_table as i64,
-    );
-    ins(
-        &mut f,
-        "number_of_symbols",
-        coff.number_of_symbol_table as i64,
-    );
+    ins(&mut f, "machine", pe.pe.machine as i64);
+    ins(&mut f, "characteristics", pe.pe.characteristics as i64);
+    ins(&mut f, "timestamp", pe.pe.timestamp as i64);
+    ins(&mut f, "pointer_to_symbol_table", pe.pe.symbol_table as i64);
+    ins(&mut f, "number_of_symbols", pe.pe.symbol_count as i64);
     ins(
         &mut f,
         "size_of_optional_header",
-        coff.size_of_optional_header as i64,
+        pe.pe.optional_size as i64,
     );
-    // yara-x reports the *actual* number of parsed sections.
-    ins(&mut f, "number_of_sections", pe.sections.len() as i64);
+    // yara-x reads the first 96 section headers, and reports the *actual*
+    // number it parsed.
+    let parsed = &pe.pe.sections[..pe.pe.sections.len().min(reader::LOADER_MAX_SECTIONS)];
+    ins(&mut f, "number_of_sections", parsed.len() as i64);
 
     // Section array + collect raw names for section_index().
-    let mut sections = Vec::with_capacity(pe.sections.len());
-    let mut section_names = Vec::with_capacity(pe.sections.len());
-    for s in &pe.sections {
+    let mut sections = Vec::with_capacity(parsed.len());
+    let mut section_names = Vec::with_capacity(parsed.len());
+    // Whether a `full_name` depends on bytes the object may have past `data`.
+    let mut names_cut = false;
+    for s in parsed {
         let name = trim_name(&s.name);
-        section_names.push(name.clone());
+        section_names.push(name.to_vec());
         let mut sf = Fields::new();
-        sf.insert("name".into(), Value::Str(name.clone()));
-        sf.insert("full_name".into(), Value::Str(name));
+        sf.insert("name".into(), Value::Str(name.to_vec()));
+        let (full, cut, _) = copied_full_name(
+            &s.name,
+            (pe.pe.symbol_table, pe.pe.symbol_count),
+            data,
+            copies,
+        );
+        names_cut |= cut;
+        if let Some(full) = full {
+            sf.insert("full_name".into(), Value::Str(full.to_vec()));
+        }
         ins(&mut sf, "virtual_address", s.virtual_address as i64);
         ins(&mut sf, "virtual_size", s.virtual_size as i64);
-        ins(&mut sf, "raw_data_size", s.size_of_raw_data as i64);
-        ins(&mut sf, "raw_data_offset", s.pointer_to_raw_data as i64);
+        ins(&mut sf, "raw_data_size", s.raw_size as i64);
+        ins(&mut sf, "raw_data_offset", s.raw_pointer as i64);
         ins(&mut sf, "characteristics", s.characteristics as i64);
         ins(
             &mut sf,
             "pointer_to_relocations",
-            s.pointer_to_relocations as i64,
+            s.relocations_pointer as i64,
         );
         ins(
             &mut sf,
             "pointer_to_line_numbers",
-            s.pointer_to_linenumbers as i64,
+            s.line_numbers_pointer as i64,
         );
-        ins(
-            &mut sf,
-            "number_of_relocations",
-            s.number_of_relocations as i64,
-        );
-        ins(
-            &mut sf,
-            "number_of_line_numbers",
-            s.number_of_linenumbers as i64,
-        );
+        ins(&mut sf, "number_of_relocations", s.relocations as i64);
+        ins(&mut sf, "number_of_line_numbers", s.line_numbers as i64);
         sections.push(Value::Struct(Rc::new(sf)));
     }
     f.insert("sections".into(), Value::Array(Rc::new(sections)));
 
-    if let Some(opt) = &pe.header.optional_header {
-        let std = &opt.standard_fields;
-        let win = &opt.windows_fields;
-        ins(&mut f, "opthdr_magic", std.magic as i64);
-        ins(&mut f, "entry_point_raw", std.address_of_entry_point as i64);
-        if let Some(off) = rva_to_offset(
-            std.address_of_entry_point,
-            &pe.sections,
-            win.file_alignment,
-            win.section_alignment,
-        ) {
+    if let Some(opt) = &pe.pe.optional {
+        ins(&mut f, "opthdr_magic", opt.magic as i64);
+        ins(&mut f, "entry_point_raw", opt.entry_point as i64);
+        if let Some(off) = pe.yarax.offset(opt.entry_point) {
             ins(&mut f, "entry_point", off as i64);
         }
-        ins(&mut f, "base_of_code", std.base_of_code as i64);
-        ins(&mut f, "size_of_code", std.size_of_code as i64);
-        ins(&mut f, "image_base", win.image_base as i64);
-        ins(&mut f, "subsystem", win.subsystem as i64);
+        ins(&mut f, "base_of_code", opt.base_of_code as i64);
+        ins(&mut f, "size_of_code", opt.size_of_code as i64);
+        ins(&mut f, "image_base", opt.image_base as i64);
+        ins(&mut f, "subsystem", opt.subsystem as i64);
         ins(
             &mut f,
             "dll_characteristics",
-            win.dll_characteristics as i64,
+            opt.dll_characteristics as i64,
         );
-        ins(&mut f, "checksum", win.check_sum as i64);
-        ins(&mut f, "size_of_image", win.size_of_image as i64);
-        ins(&mut f, "size_of_headers", win.size_of_headers as i64);
-        ins(&mut f, "section_alignment", win.section_alignment as i64);
-        ins(&mut f, "file_alignment", win.file_alignment as i64);
+        ins(&mut f, "checksum", opt.checksum as i64);
+        ins(&mut f, "size_of_image", opt.size_of_image as i64);
+        ins(&mut f, "size_of_headers", opt.size_of_headers as i64);
+        ins(&mut f, "section_alignment", opt.section_alignment as i64);
+        ins(&mut f, "file_alignment", opt.file_alignment as i64);
 
         f.insert(
             "linker_version".into(),
-            version(
-                std.major_linker_version as i64,
-                std.minor_linker_version as i64,
-            ),
+            version(opt.linker.0 as i64, opt.linker.1 as i64),
         );
         f.insert(
             "os_version".into(),
-            version(
-                win.major_operating_system_version as i64,
-                win.minor_operating_system_version as i64,
-            ),
+            version(opt.os_version.0 as i64, opt.os_version.1 as i64),
         );
         f.insert(
             "image_version".into(),
-            version(
-                win.major_image_version as i64,
-                win.minor_image_version as i64,
-            ),
+            version(opt.image_version.0 as i64, opt.image_version.1 as i64),
         );
         f.insert(
             "subsystem_version".into(),
             version(
-                win.major_subsystem_version as i64,
-                win.minor_subsystem_version as i64,
+                opt.subsystem_version.0 as i64,
+                opt.subsystem_version.1 as i64,
             ),
         );
     }
@@ -240,6 +231,14 @@ fn build_pe(
             _ => imports.push((import.library_name.to_owned(), vec![function])),
         }
     }
+    // Found here, once, whichever function a rule calls.
+    if pe
+        .listed()
+        .as_ref()
+        .is_ok_and(|table| table.listed_past_bounds())
+    {
+        copies.parity_cut(ModuleKind::Pe, crate::pe::IMPORTS_BOUND);
+    }
     let num_imported_functions: usize = imports.iter().map(|(_, fns)| fns.len()).sum();
     ins(&mut f, "number_of_imports", imports.len() as i64);
     ins(
@@ -261,24 +260,46 @@ fn build_pe(
     }
     ins(&mut f, "number_of_exports", listed.len() as i64);
 
+    let imports_unread = pe
+        .listed()
+        .as_ref()
+        .err()
+        .copied()
+        .or_else(|| {
+            pe.listed()
+                .as_ref()
+                .is_ok_and(|imports| imports.fault)
+                .then_some(crate::pe::Unread::Malformed)
+        })
+        .map(|why| ("import", why));
+    let exports_unread = exported.as_ref().err().map(|&why| ("export", why));
+    // The same, but not a table the Windows loader could not read either (read
+    // from the whole object only): what yara-x lists is then what the program
+    // sees.
+    let room = copies.room();
+    let past_loader = |unread: Option<(&'static str, crate::pe::Unread)>, agrees: bool| {
+        unread.filter(|&(_, why)| why != crate::pe::Unread::Malformed || !agrees)
+    };
     let extra = PeExtra {
         is_pe: true,
         imports,
         exports,
         section_names,
-        unread: pe
-            .listed()
-            .as_ref()
-            .err()
-            .copied()
-            .or_else(|| {
-                pe.listed()
-                    .as_ref()
-                    .is_ok_and(|imports| imports.fault)
-                    .then_some(crate::pe::Unread::Malformed)
-            })
-            .map(|why| ("import", why))
-            .or_else(|| exported.as_ref().err().map(|&why| ("export", why))),
+        unread: imports_unread.or(exports_unread).or_else(|| {
+            // The string table is not read by the Windows loader, so it
+            // is no `unread_past_loader`: only an image of the object lacks it.
+            names_cut.then_some(("COFF string table", crate::pe::Unread::Malformed))
+        }),
+        unread_past_loader: past_loader(
+            imports_unread,
+            imports_unread.is_some() && pe.loader_reads_no_more_imports(data, room),
+        )
+        .or_else(|| {
+            past_loader(
+                exports_unread,
+                exports_unread.is_some() && pe.loader_reads_no_more_exports(data, room),
+            )
+        }),
         absent: pe
             .listed()
             .as_ref()
@@ -295,40 +316,132 @@ fn version(major: i64, minor: i64) -> Value {
     Value::Struct(Rc::new(v))
 }
 
-/// Trims trailing NUL padding from an 8-byte section name (yara-x semantics).
-fn trim_name(raw: &[u8; 8]) -> Vec<u8> {
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    raw[..end].to_vec()
+/// An 8-byte section name without its trailing NULs, as yara-x gives it: a NUL
+/// inside the name stays.
+fn trim_name(raw: &[u8; 8]) -> &[u8] {
+    &raw[..raw.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)]
+}
+
+/// The size of a COFF symbol table entry; the string table follows the last.
+const SYMBOL_SIZE: u64 = 18;
+
+/// The longest `full_name` of a section that yara-x 1.25 gives, in bytes. A
+/// name that goes on past it marks the scan incomplete
+/// ([`Copies::parity_cut`]).
+const MAX_FULL_NAME_LEN: usize = 1024;
+const FULL_NAME_BOUND: &str = "a section's full name past 1,024 bytes";
+
+/// The `full_name` of a section, as yara-x gives it: the name without its
+/// trailing NULs, unless it is `/` and a decimal number (`+` allowed, as
+/// `u32::from_str` takes it) of at least 4. The number is then an offset into
+/// the string table, which starts at `symbol_table + symbols * 18` and begins
+/// with its own size. The name is the string there up to a NUL, the end of the
+/// table (when its size is 4 or more), or the end of `data`, and the offset
+/// can be at most the end of the table. A `symbol_table` of 0, an offset that
+/// is past the table, or a table that `data` does not hold keep the name.
+/// A name is cut at [`MAX_FULL_NAME_LEN`] bytes, as yara-x reads no more.
+///
+/// `max` bounds how much of a long name is looked at: one longer is returned
+/// as `max + 1` bytes, if the cut above does not come first. The first flag
+/// says the result depends on where `data` ends, which is not where the
+/// object does when `data` is an image of it. The second says the name goes
+/// on past [`MAX_FULL_NAME_LEN`] bytes and was cut there.
+fn full_name<'a>(
+    raw: &'a [u8; 8],
+    (symbol_table, symbols): (u32, u32),
+    data: &'a [u8],
+    max: usize,
+) -> (&'a [u8], bool, bool) {
+    let name = trim_name(raw);
+    let Some(offset) = name
+        .strip_prefix(b"/")
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .and_then(|digits| digits.parse::<u32>().ok())
+    else {
+        return (name, false, false);
+    };
+    if symbol_table == 0 || offset < 4 {
+        return (name, false, false);
+    }
+    let start = u64::from(symbol_table) + u64::from(symbols) * SYMBOL_SIZE;
+    let held = data.len() as u64;
+    if start.saturating_add(4) > held {
+        return (name, true, false);
+    }
+    let start = start as usize;
+    let size = u32::from_le_bytes([
+        data[start],
+        data[start + 1],
+        data[start + 2],
+        data[start + 3],
+    ]);
+    let after = data.len() - start;
+    // A size under 4 cannot be the table's own: yara-x then reads to the end.
+    let ends_at_size = size >= 4 && size as usize <= after;
+    let end = if size >= 4 {
+        (size as usize).min(after)
+    } else {
+        after
+    };
+    if offset as usize > end {
+        return (name, !ends_at_size, false);
+    }
+    let table = &data[start + offset as usize..start + end];
+    let look = max.min(MAX_FULL_NAME_LEN).saturating_add(1);
+    let seen = &table[..table.len().min(look)];
+    match seen.iter().position(|&b| b == 0) {
+        Some(nul) => (&seen[..nul], false, false),
+        None if seen.len() > MAX_FULL_NAME_LEN => (&seen[..MAX_FULL_NAME_LEN], false, true),
+        None => (seen, !ends_at_size, false),
+    }
+}
+
+/// [`full_name`] of a section, copied. A name of the string table is copied for
+/// each section that points at it, and a name longer than the raw one needs
+/// room in `copies`; when it does not fit the value is `None`. Of a name, no
+/// more is looked at than the copies can still give, and a name as long as the
+/// raw one needs no copy and is always looked at. The last number is how many
+/// bytes of the name were looked at, at most.
+fn copied_full_name<'a>(
+    raw: &'a [u8; 8],
+    symbols: (u32, u32),
+    data: &'a [u8],
+    copies: &Copies,
+) -> (Option<&'a [u8]>, bool, usize) {
+    // Once a copy is refused none is given, whatever `room` says.
+    let max = if copies.cut() {
+        raw.len()
+    } else {
+        copies.room().max(raw.len())
+    };
+    let (full, cut, past_bound) = full_name(raw, symbols, data, max);
+    if past_bound {
+        copies.parity_cut(ModuleKind::Pe, FULL_NAME_BOUND);
+    }
+    let copied = (full.len() <= raw.len() || copies.take(full.len())).then_some(full);
+    (copied, cut, full.len())
 }
 
 /// Computes the PE entry-point *file offset* (used by the `entrypoint` keyword
 /// and the `pe.entry_point` field). Undefined for non-PE inputs.
 ///
-/// NOTE (Phase 2.3, kept-local decision): this deliberately does NOT delegate to
-/// `crate::pe::layout(...).entry`. That function uses a simpler RVA→offset map
-/// that is NOT byte-for-byte compatible with yara-x's `pe/rva2off.rs` (which
-/// `rva_to_offset` below ports faithfully). The differences are exactly the
-/// packed/malformed-PE cases the yara-x A/B differential must stay identical on.
+/// This does not delegate to `crate::pe::layout(...).entry`, which maps as
+/// clamscan does: the two differ on packed and malformed PEs, where the yara-x
+/// differential must stay identical to yara-x.
 ///
 /// - A header-resident EP (`rva < lowest section RVA`) is defined here as `rva`
-///   itself, but `layout()` returns `None`.
+///   itself; `layout()` has it below the end of the headers as clamscan maps
+///   them.
 /// - yara-x rounds the section raw pointer down to `min(file_alignment, 0x200)`
-///   and (when `section_alignment >= 0x1000`) to `0x200`; `layout()` uses the raw
-///   `PointerToRawData` verbatim.
+///   and (when `section_alignment >= 0x1000`) to `0x200`; `layout()` rounds
+///   as clamscan does.
 /// - The undefined boundary here is `size_of_raw_data`, vs `layout()`'s
-///   `max(virtual_size, size_of_raw_data)`.
-///
-/// Delegating to `layout()` would keep the single-fixture difftest green while
-/// silently regressing yara-x parity on real inputs, so we keep this version.
+///   `max(virtual_size, size_of_raw_data)`, and the section that starts last
+///   of those that hold the address wins here, the last that has raw data there.
 pub(crate) fn entry_point_offset(data: &[u8]) -> Option<i64> {
-    let pe = crate::pe::headers(data)?;
-    let opt = pe.header.optional_header.as_ref()?;
-    let off = rva_to_offset(
-        opt.standard_fields.address_of_entry_point,
-        &pe.sections,
-        opt.windows_fields.file_alignment,
-        opt.windows_fields.section_alignment,
-    )?;
+    let pe = Pe::parse(data)?;
+    let opt = pe.optional.as_ref()?;
+    let off = RvaMap::new(&pe, Reading::YaraX).offset(opt.entry_point)?;
     Some(off as i64)
 }
 
@@ -566,26 +679,43 @@ pub(crate) fn constant(name: &str) -> Option<i64> {
     Some(match name {
         // Machine
         "MACHINE_UNKNOWN" => 0x0000,
+        "MACHINE_TARGET_HOST" => 0x0001,
+        "MACHINE_ALPHA" => 0x0184,
+        "MACHINE_ALPHA64" | "MACHINE_AXP64" => 0x0284,
         "MACHINE_AM33" => 0x01d3,
         "MACHINE_AMD64" => 0x8664,
         "MACHINE_ARM" => 0x01c0,
         "MACHINE_ARM64" => 0xaa64,
+        "MACHINE_ARM64EC" => 0xa641,
+        "MACHINE_ARM64X" => 0xa64e,
         "MACHINE_ARMNT" => 0x01c4,
+        "MACHINE_CEE" => 0xc0ee,
+        "MACHINE_CEF" => 0x0cef,
         "MACHINE_EBC" => 0x0ebc,
         "MACHINE_I386" => 0x014c,
         "MACHINE_IA64" => 0x0200,
+        "MACHINE_LOONGARCH32" => 0x6232,
+        "MACHINE_LOONGARCH64" => 0x6264,
         "MACHINE_M32R" => 0x9041,
         "MACHINE_MIPS16" => 0x0266,
         "MACHINE_MIPSFPU" => 0x0366,
         "MACHINE_MIPSFPU16" => 0x0466,
         "MACHINE_POWERPC" => 0x01f0,
         "MACHINE_POWERPCFP" => 0x01f1,
+        "MACHINE_R10000" => 0x0168,
+        "MACHINE_R3000" => 0x0162,
+        "MACHINE_R3000BE" => 0x0160,
         "MACHINE_R4000" => 0x0166,
+        "MACHINE_RISCV128" => 0x5128,
+        "MACHINE_RISCV32" => 0x5032,
+        "MACHINE_RISCV64" => 0x5064,
         "MACHINE_SH3" => 0x01a2,
         "MACHINE_SH3DSP" => 0x01a3,
+        "MACHINE_SH3E" => 0x01a4,
         "MACHINE_SH4" => 0x01a6,
         "MACHINE_SH5" => 0x01a8,
         "MACHINE_THUMB" => 0x01c2,
+        "MACHINE_TRICORE" => 0x0520,
         "MACHINE_WCEMIPSV2" => 0x0169,
         // Subsystem
         "SUBSYSTEM_UNKNOWN" => 0,
@@ -638,20 +768,87 @@ pub(crate) fn constant(name: &str) -> Option<i64> {
         "IMPORT_STANDARD" => 0x01,
         "IMPORT_DELAYED" => 0x02,
         "IMPORT_ANY" => 0x03,
-        // A handful of common SectionCharacteristics flags.
+        // SectionCharacteristics
+        "SECTION_SCALE_INDEX" => 0x00000001,
+        "SECTION_NO_PAD" => 0x00000008,
         "SECTION_CNT_CODE" => 0x00000020,
         "SECTION_CNT_INITIALIZED_DATA" => 0x00000040,
         "SECTION_CNT_UNINITIALIZED_DATA" => 0x00000080,
+        "SECTION_LNK_OTHER" => 0x00000100,
+        "SECTION_LNK_INFO" => 0x00000200,
+        "SECTION_LNK_REMOVE" => 0x00000800,
+        "SECTION_LNK_COMDAT" => 0x00001000,
+        "SECTION_NO_DEFER_SPEC_EXC" => 0x00004000,
+        "SECTION_GPREL" => 0x00008000,
+        "SECTION_ALIGN_1BYTES" => 0x00100000,
+        "SECTION_ALIGN_2BYTES" => 0x00200000,
+        "SECTION_ALIGN_4BYTES" => 0x00300000,
+        "SECTION_ALIGN_8BYTES" => 0x00400000,
+        "SECTION_ALIGN_16BYTES" => 0x00500000,
+        "SECTION_ALIGN_32BYTES" => 0x00600000,
+        "SECTION_ALIGN_64BYTES" => 0x00700000,
+        "SECTION_ALIGN_128BYTES" => 0x00800000,
+        "SECTION_ALIGN_256BYTES" => 0x00900000,
+        "SECTION_ALIGN_512BYTES" => 0x00a00000,
+        "SECTION_ALIGN_1024BYTES" => 0x00b00000,
+        "SECTION_ALIGN_2048BYTES" => 0x00c00000,
+        "SECTION_ALIGN_4096BYTES" => 0x00d00000,
+        "SECTION_ALIGN_8192BYTES" => 0x00e00000,
+        "SECTION_ALIGN_MASK" => 0x00f00000,
+        "SECTION_LNK_NRELOC_OVFL" => 0x01000000,
         "SECTION_MEM_DISCARDABLE" => 0x02000000,
+        "SECTION_MEM_NOT_CACHED" => 0x04000000,
+        "SECTION_MEM_NOT_PAGED" => 0x08000000,
+        "SECTION_MEM_SHARED" => 0x10000000,
         "SECTION_MEM_EXECUTE" => 0x20000000,
         "SECTION_MEM_READ" => 0x40000000,
         "SECTION_MEM_WRITE" => 0x80000000u32 as i64,
+        // Data directory indexes
+        "IMAGE_DIRECTORY_ENTRY_EXPORT" => 0,
+        "IMAGE_DIRECTORY_ENTRY_IMPORT" => 1,
+        "IMAGE_DIRECTORY_ENTRY_RESOURCE" => 2,
+        "IMAGE_DIRECTORY_ENTRY_EXCEPTION" => 3,
+        "IMAGE_DIRECTORY_ENTRY_SECURITY" => 4,
+        "IMAGE_DIRECTORY_ENTRY_BASERELOC" => 5,
+        "IMAGE_DIRECTORY_ENTRY_DEBUG" => 6,
+        "IMAGE_DIRECTORY_ENTRY_ARCHITECTURE" | "IMAGE_DIRECTORY_ENTRY_COPYRIGHT" => 7,
+        "IMAGE_DIRECTORY_ENTRY_GLOBALPTR" => 8,
+        "IMAGE_DIRECTORY_ENTRY_TLS" => 9,
+        "IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG" => 10,
+        "IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT" => 11,
+        "IMAGE_DIRECTORY_ENTRY_IAT" => 12,
+        "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT" => 13,
+        "IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR" => 14,
+        // Resource types
+        "RESOURCE_TYPE_CURSOR" => 1,
+        "RESOURCE_TYPE_BITMAP" => 2,
+        "RESOURCE_TYPE_ICON" => 3,
+        "RESOURCE_TYPE_MENU" => 4,
+        "RESOURCE_TYPE_DIALOG" => 5,
+        "RESOURCE_TYPE_STRING" => 6,
+        "RESOURCE_TYPE_FONTDIR" => 7,
+        "RESOURCE_TYPE_FONT" => 8,
+        "RESOURCE_TYPE_ACCELERATOR" => 9,
+        "RESOURCE_TYPE_RCDATA" => 10,
+        "RESOURCE_TYPE_MESSAGETABLE" => 11,
+        "RESOURCE_TYPE_GROUP_CURSOR" => 12,
+        "RESOURCE_TYPE_GROUP_ICON" => 14,
+        "RESOURCE_TYPE_VERSION" => 16,
+        "RESOURCE_TYPE_DLGINCLUDE" => 17,
+        "RESOURCE_TYPE_PLUGPLAY" => 19,
+        "RESOURCE_TYPE_VXD" => 20,
+        "RESOURCE_TYPE_ANICURSOR" => 21,
+        "RESOURCE_TYPE_ANIICON" => 22,
+        "RESOURCE_TYPE_HTML" => 23,
+        "RESOURCE_TYPE_MANIFEST" => 24,
         _ => return None,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// A hand-crafted minimal but valid PE32 with one `.text` section importing
     /// `ExitProcess` from `kernel32.dll` (see tests/testdata/gen_pe.py notes in
     /// the difftest). Entry point RVA 0x1000 -> file offset 0x200.
@@ -693,6 +890,224 @@ mod tests {
         ));
         // Out-of-bounds section index is undefined.
         assert!(t("not defined pe.sections[5].name", PE));
+    }
+
+    /// `PE` with its section named `name`, `symbols` zeroed symbol table
+    /// entries at the end of the file, and `table` after them; the header says
+    /// the symbol table is at `symbol_table`.
+    fn pe_named(name: &[u8], symbol_table: u32, symbols: u32, table: &[u8]) -> Vec<u8> {
+        let mut pe = PE.to_vec();
+        pe[0x178..0x180].fill(0);
+        pe[0x178..0x178 + name.len()].copy_from_slice(name);
+        pe[0x8c..0x90].copy_from_slice(&symbol_table.to_le_bytes());
+        pe[0x90..0x94].copy_from_slice(&symbols.to_le_bytes());
+        pe.resize(pe.len() + symbols as usize * 18, 0);
+        pe.extend(table);
+        pe
+    }
+
+    /// A string table of `size` bytes as its first field says, then `strings`.
+    fn string_table(size: u32, strings: &[u8]) -> Vec<u8> {
+        [&size.to_le_bytes()[..], strings].concat()
+    }
+
+    const AFTER_PE: u32 = PE.len() as u32;
+
+    /// A name that is `/` and a number is the offset of the section's name in
+    /// the string table, which follows the symbol table.
+    #[test]
+    fn a_section_name_of_the_string_table_is_read_after_the_symbols() {
+        let table = string_table(4 + 13, b"first\0second\0");
+        let pe = pe_named(b"/4", AFTER_PE, 0, &table);
+        assert!(t(r#"pe.sections[0].full_name == "first""#, &pe));
+        assert!(t(r#"pe.sections[0].name == "/4""#, &pe));
+        let pe = pe_named(b"/+10", AFTER_PE, 2, &table);
+        assert!(t(r#"pe.sections[0].full_name == "second""#, &pe));
+    }
+
+    /// With no symbol table (a pointer of 0) there is no string table, and the
+    /// name stays as it is, not read from the start of the file.
+    #[test]
+    fn a_section_name_is_kept_when_the_symbol_table_pointer_is_0() {
+        let pe = pe_named(b"/4", 0, 0, &string_table(4 + 6, b"first\0"));
+        assert!(t(r#"pe.sections[0].full_name == "/4""#, &pe));
+    }
+
+    /// An offset under 4 is in the size field of the table: the name stays.
+    #[test]
+    fn a_section_name_that_points_into_the_table_size_is_kept() {
+        let table = string_table(4 + 6, b"first\0");
+        for offset in ["/0", "/2", "/3"] {
+            let pe = pe_named(offset.as_bytes(), AFTER_PE, 0, &table);
+            let rule = format!(r#"pe.sections[0].full_name == "{offset}""#);
+            assert!(t(&rule, &pe), "{offset}");
+        }
+    }
+
+    /// A name stops at the end of the table that its size field gives, an
+    /// offset at that end is an empty name and one past it keeps the name; a
+    /// size under 4 gives no end.
+    #[test]
+    fn a_section_name_of_the_string_table_stops_at_its_size() {
+        let strings = b"abcdefghij\0";
+        for (size, name, full) in [
+            (4 + 5, "/4", "abcde"),
+            (4 + 5, "/9", ""),
+            (4 + 5, "/10", "/10"),
+            (3, "/4", "abcdefghij"),
+        ] {
+            let pe = pe_named(name.as_bytes(), AFTER_PE, 0, &string_table(size, strings));
+            let rule = format!(r#"pe.sections[0].full_name == "{full}""#);
+            assert!(t(&rule, &pe), "size {size}, {name}");
+        }
+    }
+
+    /// A name is cut at 1,024 bytes, as yara-x reads no more: of a string of
+    /// the table that a NUL ends past that, that the end of the table ends, or
+    /// that its size ends.
+    #[test]
+    fn a_section_name_of_the_string_table_is_cut_at_1024_bytes() {
+        let long = [b'n'; 3000];
+        let rule = |len: usize| format!(r#"pe.sections[0].full_name == "{}""#, "n".repeat(len));
+        for (what, strings, size) in [
+            ("NUL past the cut", [&long[..], b"\0"].concat(), 4 + 3001),
+            ("end of the file", long.to_vec(), 3),
+            ("size of the table", long.to_vec(), 4 + 3000),
+            ("cut by the size", long.to_vec(), 4 + 1500),
+        ] {
+            let pe = pe_named(b"/4", AFTER_PE, 0, &string_table(size, &strings));
+            assert!(t(&rule(1024), &pe), "{what}");
+        }
+        // Up to 1,024 bytes the name is whole.
+        for len in [1023, 1024] {
+            let strings = [&long[..len], b"\0"].concat();
+            let table = string_table(4 + strings.len() as u32, &strings);
+            let pe = pe_named(b"/4", AFTER_PE, 0, &table);
+            assert!(t(&rule(len), &pe), "{len} bytes");
+        }
+    }
+
+    /// The reason the scan of `data` is marked incomplete when the rules
+    /// import `pe`, and when they import another module only.
+    fn marked(data: &[u8]) -> (Option<String>, Option<String>) {
+        let scan = |rules: &str| crate::yara::modules::scan_cut(data, rules);
+        (
+            scan("import \"pe\"\nrule R { condition: pe.number_of_sections == 9999 }"),
+            scan("import \"elf\"\nrule R { condition: elf.number_of_sections == 9999 }"),
+        )
+    }
+
+    fn reason(bound: &str) -> Option<String> {
+        Some(format!(
+            "YARA module pe: {bound}, the bound yara-x keeps; what is past it is not seen by rules"
+        ))
+    }
+
+    /// A name that goes on past 1,024 bytes marks the scan incomplete when a
+    /// rule imports `pe`; one of exactly 1,024 bytes does not, whichever way
+    /// it ends.
+    #[test]
+    fn a_section_name_past_1024_bytes_marks_the_scan_incomplete() {
+        assert!(FULL_NAME_BOUND.contains("1,024") && MAX_FULL_NAME_LEN == 1024);
+        let long = [b'n'; 1100];
+        for (what, strings, size, marks) in [
+            (
+                "NUL after 1024",
+                [&long[..1024], b"\0"].concat(),
+                4 + 1025,
+                false,
+            ),
+            ("table ends at 1024", long[..1024].to_vec(), 4 + 1024, false),
+            ("file ends at 1024", long[..1024].to_vec(), 3, false),
+            (
+                "NUL after 1025",
+                [&long[..1025], b"\0"].concat(),
+                4 + 1026,
+                true,
+            ),
+            ("table ends at 1025", long[..1025].to_vec(), 4 + 1025, true),
+            ("file ends at 1100", long.to_vec(), 3, true),
+        ] {
+            let pe = pe_named(b"/4", AFTER_PE, 0, &string_table(size, &strings));
+            let want = marks.then(|| reason(FULL_NAME_BOUND)).flatten();
+            assert_eq!(marked(&pe), (want, None), "{what}");
+        }
+    }
+
+    /// A name that the copies cannot give is the `Copies` cause, not this
+    /// bound: nothing is recorded when less than 1,024 bytes are looked at.
+    #[test]
+    fn a_name_cut_by_the_copies_is_not_the_bound() {
+        let mut data = vec![0u8; 8];
+        data.extend(vec![b'x'; 3000]);
+        for room in [100, 1023] {
+            let copies = Copies::new(room);
+            let _ = copied_full_name(b"/4\0\0\0\0\0\0", (4, 0), &data, &copies);
+            assert_eq!(copies.parity(), None, "room {room}");
+        }
+        let copies = Copies::new(5000);
+        let _ = copied_full_name(b"/4\0\0\0\0\0\0", (4, 0), &data, &copies);
+        assert_eq!(copies.parity(), Some((ModuleKind::Pe, FULL_NAME_BOUND)));
+    }
+
+    /// 96 sections that all name one string of the table, with no NUL, 3/5 of
+    /// what the copies can give: the first is copied, the second is the last
+    /// that is charged for a look at the string, and from then on no name that
+    /// is longer than a raw one can be copied and none is looked at past that
+    /// length. The bytes looked at stay within the room, not 94 times it.
+    #[test]
+    fn a_long_name_is_looked_at_only_while_the_copies_can_give_it() {
+        const ROOM: usize = 1000;
+        let mut data = vec![0u8; 8];
+        data.extend(vec![b'x'; ROOM / 5 * 3]);
+        let copies = Copies::new(ROOM);
+        let (mut looked, mut copied) = (0, 0);
+        for _ in 0..96 {
+            let (name, _, seen) = copied_full_name(b"/4\0\0\0\0\0\0", (4, 0), &data, &copies);
+            looked += seen;
+            copied += usize::from(name.is_some());
+        }
+        assert_eq!(copied, 1);
+        assert!(looked <= ROOM + 1 + 94 * 9, "{looked} bytes looked at");
+    }
+
+    /// Once the copies are cut a name of a raw name's length is still given.
+    #[test]
+    fn a_short_name_is_given_when_the_copies_are_cut() {
+        let mut data = vec![0u8; 8];
+        data.extend(b"ab\0");
+        let copies = Copies::new(0);
+        assert!(!copies.take(1));
+        let (name, _, _) = copied_full_name(b"/4\0\0\0\0\0\0", (4, 0), &data, &copies);
+        assert_eq!(name, Some(&b"ab"[..]));
+    }
+
+    /// Only the trailing NULs of an eight-byte name are padding.
+    #[test]
+    fn a_section_name_keeps_a_nul_inside_it() {
+        let pe = pe_named(b".te\0xt", AFTER_PE, 0, &[]);
+        assert!(t(r#"pe.sections[0].name == ".te\x00xt""#, &pe));
+        assert!(t(r#"pe.sections[0].full_name == ".te\x00xt""#, &pe));
+        assert!(t(r#"pe.section_index(".te\x00xt") == 0"#, &pe));
+    }
+
+    /// A string of the table is copied for each section that names it: when
+    /// the copies run out the value is undefined.
+    #[test]
+    fn a_section_name_that_does_not_fit_the_copy_limit_is_undefined() {
+        let pe = pe_named(b"/4", AFTER_PE, 0, &string_table(4 + 21, &[b'x'; 20]));
+        for (limit, defined) in [(20, true), (19, false)] {
+            let copies = Copies::new(limit);
+            let (root, _) = build(&pe, &copies);
+            let Value::Struct(f) = root else { panic!() };
+            let Some(Value::Array(sections)) = f.get("sections") else {
+                panic!()
+            };
+            let Value::Struct(section) = &sections[0] else {
+                panic!()
+            };
+            assert_eq!(section.contains_key("full_name"), defined, "limit {limit}");
+        }
     }
 
     #[test]

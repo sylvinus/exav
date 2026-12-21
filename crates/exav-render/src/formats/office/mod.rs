@@ -8,6 +8,8 @@
 
 #[cfg(feature = "_office")]
 pub(crate) mod common;
+#[cfg(feature = "_office")]
+pub(crate) mod detect;
 #[cfg(feature = "office-docs")]
 pub mod docs;
 #[cfg(any(feature = "office-sheets", feature = "office-csv"))]

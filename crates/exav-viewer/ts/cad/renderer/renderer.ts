@@ -16,6 +16,7 @@ import {
   type Tile,
 } from './tiles.js'
 import { FILL_BYTES, STROKE_BYTES, type ParsedDrawing } from '../types.js'
+import { isWebKitOnLinux } from './webkit.js'
 
 /** Device pixels per 1/100 mm at 100% zoom, before `lineweightScale`. */
 const PX_PER_HUNDREDTH_MM = 0.0378
@@ -219,7 +220,9 @@ export class Renderer {
       stencil: true,
       desynchronized: !picture,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: false,
+      // In WebKit on Linux a context without antialiasing and without this is
+      // presented, and read back for a picture, blank. Safari draws without it.
+      preserveDrawingBuffer: typeof navigator !== 'undefined' && isWebKitOnLinux(navigator.userAgent, navigator.platform),
     })
     if (!gl) throw new Error('WebGL2 is required and is not available in this browser')
     this.gl = gl

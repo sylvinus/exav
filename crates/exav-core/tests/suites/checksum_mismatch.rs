@@ -78,7 +78,7 @@ fn lzip_first(rel: &str) -> Vec<u8> {
 /// uncompressed resource whose header is at 48: 7-byte size, flags, offset).
 fn wim(rel: &str) -> Vec<u8> {
     let mut d = fixture(rel);
-    let size = u64_le(&d, 48) & 0x00FF_FFFF_FFFF_FFFF;
+    let size = u64_le(&d, 48) & (0x00FF_FFFF_FFFF_FFFF_u64 as usize);
     let at = u64_le(&d, 56);
     let mut patched = 0;
     for e in (at..at + size).step_by(50) {

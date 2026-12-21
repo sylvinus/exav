@@ -5,7 +5,8 @@
 //! unpacked from it, goes through the same pipeline whatever its size: an
 //! object within `limits.max_buffer_bytes` ([`ScanOptions::limits`]) is held in memory, a larger
 //! one is read through a block cache of bounded size (or, for a decoded member,
-//! a spill file), and a container's members are decoded as they are read. The
+//! a spill file, or the member decoded again where a read needs it when there
+//! is none), and a container's members are decoded as they are read. The
 //! checks that parse an object whole (a container format read whole) do not
 //! run on one over that limit, nor do a PE's structure checks when its image,
 //! the part up to the end of its last section, is over it, and a scan that
@@ -155,6 +156,23 @@ pub const DEFAULT_MAX_QR_FINDERS: u64 = exav_render::qr::DEFAULT_MAX_FINDERS as 
 /// Default of [`ScanOptions::max_qr_grids`].
 #[cfg(feature = "qr")]
 pub const DEFAULT_MAX_QR_GRIDS: u64 = exav_render::qr::DEFAULT_MAX_GRIDS as u64;
+/// Default of [`ScanOptions::max_qr_frames`].
+#[cfg(feature = "qr")]
+pub const DEFAULT_MAX_QR_FRAMES: u64 = exav_render::qr::DEFAULT_MAX_FRAMES as u64;
+/// Default of [`ScanOptions::max_qr_draw_ops`].
+#[cfg(feature = "qr")]
+pub const DEFAULT_MAX_QR_DRAW_OPS: u64 = exav_render::qr::DEFAULT_MAX_SHAPES;
+/// Default of [`ScanOptions::max_qr_pages`].
+#[cfg(feature = "qr")]
+pub const DEFAULT_MAX_QR_PAGES: u64 = exav_render::qr::DEFAULT_MAX_PAGES;
+/// Default of [`ScanOptions::max_qr_grid_cells`].
+#[cfg(feature = "qr")]
+pub const DEFAULT_MAX_QR_GRID_CELLS: u64 = exav_render::qr::DEFAULT_MAX_CELLS;
+
+/// Default of `ScanOptions::limits.max_buffer_bytes` (`--max-object-bytes`),
+/// 256 MiB. An image hash may use twice it, 512 MiB, the most pixels ClamAV
+/// decodes.
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = unpack::DEFAULT_MAX_BUFFER_BYTES;
 
 /// A QR option's default: `Some` of the constant with the `qr` feature, else no
 /// limit.
@@ -207,8 +225,8 @@ fn hash_matchable(size: u64) -> bool {
 /// ask makes one read for all of them.
 pub(crate) struct Facts<'a> {
     data: &'a dyn ByteSource,
-    /// What [`unpack::detect`] makes of it: for an object with no magic at its
-    /// start, detection searches all of it.
+    /// What [`unpack::detect`] makes of it: it reads the start of the object,
+    /// its end, and the places its structure names.
     fmt: std::cell::OnceCell<Option<unpack::Format>>,
     /// Its whole-object digests, for the allowlist and the hash signatures.
     digests: std::cell::OnceCell<hashes::Digests>,
@@ -230,11 +248,43 @@ pub(crate) struct Facts<'a> {
     /// What that read found of YARA's patterns: those slated to run, and
     /// their matches.
     yara_pass: std::cell::RefCell<Option<yara::YaraPass>>,
-    /// Whether the object holds a UPX pack header, once asked.
+    /// Whether the object holds a UPX pack header in its start: known once
+    /// detection has read the start of an object it reads through a source,
+    /// else once asked.
     upx: std::cell::OnceCell<bool>,
     /// How often each byte occurs in it, when that read counted them.
     counts: std::cell::OnceCell<Box<[u64; 256]>>,
+    /// The normalised views that read wrote, or why one was not made, until
+    /// the core takes each.
+    views: std::cell::RefCell<Vec<(ViewKind, Result<View, String>)>>,
+    /// A PE's bytes for the checks that parse its structure, once asked: see
+    /// [`Facts::image`].
+    image: std::cell::OnceCell<Option<std::borrow::Cow<'a, [u8]>>>,
+    /// Whether any stretch of it is text: see [`text_anywhere`].
+    #[cfg(feature = "base64scan")]
+    text: std::cell::OnceCell<bool>,
+    /// What that read found of the payloads its text carries, until the scan
+    /// asks.
+    #[cfg(feature = "base64scan")]
+    carried: std::cell::RefCell<Carried>,
 }
+
+/// The payloads a search of the text of an object found, as the object was
+/// read, with the limits it searched under.
+#[cfg(feature = "base64scan")]
+#[derive(Default)]
+struct Carried {
+    /// Base64 runs: payload size, number of payloads and of trials.
+    runs: Option<((u64, u64, u64), Found)>,
+    /// A page's assets: payload size and number of payloads.
+    assets: Option<((u64, u64), Found)>,
+    /// Encoded scripts: size of a script and number of scripts.
+    scripts: Option<((u64, u64), Found)>,
+}
+
+/// What a search for payloads found, and whether it stopped at its limit.
+#[cfg(feature = "base64scan")]
+type Found = (Vec<Vec<u8>>, bool);
 
 /// What the one read of an object not held in memory computes: the digests
 /// `want` names, carving's search when `carve`, and the search for a message
@@ -269,11 +319,106 @@ impl<'a> Facts<'a> {
             yara_pass: std::cell::RefCell::new(None),
             upx: std::cell::OnceCell::new(),
             counts: std::cell::OnceCell::new(),
+            views: std::cell::RefCell::new(Vec::new()),
+            image: std::cell::OnceCell::new(),
+            #[cfg(feature = "base64scan")]
+            text: std::cell::OnceCell::new(),
+            #[cfg(feature = "base64scan")]
+            carried: std::cell::RefCell::new(Carried::default()),
         }
     }
 
+    /// Whether any stretch of the object is text, worked out once.
+    #[cfg(feature = "base64scan")]
+    fn text_anywhere(&self) -> bool {
+        *self.text.get_or_init(|| text_anywhere(self.data))
+    }
+
+    /// What [`tree::derive`] makes of the payloads a text carries
+    /// (`Base64Runs`, `MarkupAssets`, `ScriptBlobs`): taken from the one read of the object
+    /// when it searched for them under the same limits and saw all it needed
+    /// of the text, else found by a read of its own.
+    #[cfg(feature = "base64scan")]
+    fn derive(&self, kind: tree::DeriveKind, limits: &unpack::Limits) -> tree::Derived<'a> {
+        let mut carried = self.carried.borrow_mut();
+        let found = match kind {
+            tree::DeriveKind::Base64Runs => carried
+                .runs
+                .take()
+                .filter(|(under, _)| *under == runs_limits(limits))
+                .map(|(_, found)| found),
+            tree::DeriveKind::MarkupAssets => carried
+                .assets
+                .take()
+                .filter(|(under, _)| *under == assets_limits(limits))
+                .map(|(_, found)| found),
+            tree::DeriveKind::ScriptBlobs => carried
+                .scripts
+                .take()
+                .filter(|(under, _)| *under == scripts_limits(limits))
+                .map(|(_, found)| found),
+            _ => None,
+        };
+        match found {
+            Some(found) => tree::from_found(kind, found),
+            None => tree::derive(self.data, kind, limits),
+        }
+    }
+
+    /// `kind`'s normalised view of the object: the one the read wrote, taken,
+    /// or one made by a read of its own. `None` when it cannot be made, and
+    /// the scan is then marked incomplete.
+    fn view(&self, kind: ViewKind, opts: &ScanOptions) -> Option<View> {
+        let made = {
+            let mut views = self.views.borrow_mut();
+            let at = views.iter().position(|(k, _)| *k == kind);
+            at.map(|i| views.swap_remove(i).1)
+        };
+        match made {
+            Some(Ok(view)) => Some(view),
+            Some(Err(why)) => {
+                view_not_made(self.data, opts, &why);
+                None
+            }
+            None if kind == ViewKind::PageScripts => {
+                page_scripts(self.view(ViewKind::HtmlScripts, opts)?, opts)
+            }
+            None => make_view(kind, self.data, opts),
+        }
+    }
+
+    /// A PE held in memory for the checks that parse its structure, read once
+    /// for all of them: all of it when it is held, or at most
+    /// `limits.max_buffer_bytes` bytes of an object that is not (see
+    /// [`pe_part`], which says when the scan is over its size limit).
+    fn image(&self, opts: &ScanOptions) -> Option<&[u8]> {
+        self.image
+            .get_or_init(|| {
+                let limit = opts.hold_limit();
+                self.data
+                    .materialize(limit)
+                    .or_else(|| pe::image_in(self.data, limit))
+            })
+            .as_deref()
+    }
+
+    /// The PE's bytes [`Facts::image`] holds, when a step has asked for them.
+    fn held_image(&self) -> Option<&[u8]> {
+        self.image.get()?.as_deref()
+    }
+
+    /// Lets go of the PE's bytes, so that they are not held through the walk
+    /// of the object's members. A later step that asks reads them again.
+    fn release_image(&mut self) {
+        self.image.take();
+    }
+
     /// The facts of `data` scanned by `db`, carved when `carve`: when `data`
-    /// is not held in memory, all worked out in one read of it.
+    /// is not held in memory, all worked out in one read of it. Out of line, so
+    /// that the value is built where the caller keeps it, not in a copy of it
+    /// in the frame of [`scan_object`], on the stack once for each level of
+    /// nesting.
+    #[inline(never)]
     fn for_scan(data: &'a dyn ByteSource, db: &Scanner, carve: bool, opts: &ScanOptions) -> Self {
         let mut facts = Facts::new(data);
         facts.caps = pe::CarveCaps::of(&opts.limits);
@@ -293,7 +438,13 @@ impl<'a> Facts<'a> {
     }
 
     pub(crate) fn format(&self) -> Option<unpack::Format> {
-        *self.fmt.get_or_init(|| unpack::detect(self.data))
+        *self.fmt.get_or_init(|| {
+            let (format, upx) = unpack::detect_with_upx(self.data);
+            if let Some(upx) = upx {
+                let _ = self.upx.set(upx);
+            }
+            format
+        })
     }
 
     /// The digests the allowlist and the hash signatures of `db` can match at
@@ -395,13 +546,10 @@ fn markup_cltype(ft: FileType, data: &[u8]) -> Option<engine::ClType> {
     if !matches!(ft, FileType::Html | FileType::Text | FileType::Script) {
         return None;
     }
-    let head = &data[..data.len().min(4096)];
-    let has = |needle: &[u8]| head.windows(needle.len()).any(|w| w == needle);
-    if has(b"progid=\"Word.Document\"") || has(b"<w:wordDocument") {
-        return Some(ClType::XmlWord);
-    }
-    if has(b"progid=\"Excel.Sheet\"") || has(b"<x:ExcelWorkbook") {
-        return Some(ClType::XmlXl);
+    match unpack::flat_office(data) {
+        Some(unpack::FlatOffice::Word) => return Some(ClType::XmlWord),
+        Some(unpack::FlatOffice::Excel) => return Some(ClType::XmlXl),
+        None => {}
     }
     if ft == FileType::Html {
         return Some(ClType::Html);
@@ -705,7 +853,9 @@ fn one_line(reason: String) -> String {
 #[non_exhaustive]
 pub struct ScanOptions {
     /// Max bytes for a single top-level file. `None` = unlimited (default).
-    /// Exceeding yields `LimitsExceeded`.
+    /// Exceeding yields `LimitsExceeded`. Applied by [`scan_seekable`] and the
+    /// scans over a reader; [`analyze`] and the other functions over a slice
+    /// scan the slice whole.
     pub max_scan_size: Option<u64>,
     /// Memory of the block cache of an object read in place, in bytes
     /// (`--object-cache-bytes`): an object past `limits.max_buffer_bytes`, a spilled
@@ -743,18 +893,28 @@ pub struct ScanOptions {
     /// and the scan is incomplete (not under `clamav_compat`, as in ClamAV).
     /// `None` = no limit (default); 100 MiB under `--clamav-compat`.
     pub max_pcre_bytes: Option<u64>,
-    /// Most steps one search may make in a regex engine that a crafted
-    /// pattern or object can make take long (`--max-regex-steps`): a PCRE
-    /// subsignature that uses lookaround or a back reference, and a YARA
-    /// regexp. A search is the work of one subsignature or pattern on one
-    /// object. Each engine counts its own unit: a backtrack of a PCRE is a
-    /// step, and so is each 32 bytes that a part of it handed to the linear
-    /// engine, or a back reference, reads; a YARA regexp makes a step for
-    /// each 32 bytes its searches read. A search that reaches the limit stops,
-    /// the matches found before it still count, and the scan is incomplete
+    /// Most steps per MiB of the object that one search may make in a regex
+    /// engine that a crafted pattern or object can make take long
+    /// (`--max-regex-steps`): a PCRE subsignature that uses lookaround or a
+    /// back reference, and a YARA regexp. A search is the work of one
+    /// subsignature or pattern on one object; the object's whole size counts,
+    /// not the part the search reads, and an object under 50 MiB counts as 50
+    /// MiB. Each engine counts its own unit: a backtrack of a PCRE is a step,
+    /// and so is each 32 bytes that a part of it handed to the linear engine,
+    /// or a back reference, reads; a YARA regexp makes a step for each 32
+    /// bytes its searches read. A search that reaches the limit stops, the
+    /// matches found before it still count, and the scan is incomplete
     /// (`LIMITS-EXCEEDED`) unless something is found. `None` = no limit.
-    /// Default 100,000,000.
+    /// Default 2,000,000 (100,000,000 for an object up to 50 MiB), also under
+    /// `--clamav-compat`.
     pub max_regex_steps: Option<u64>,
+    /// Steps the conditions of the YARA rules may take in one scan, all the
+    /// rules together (`--max-yara-steps`). A rule's range loop takes its
+    /// bounds from the rule, not from the object. A condition that runs out
+    /// does not match, nor do those after it, and the scan is incomplete
+    /// (`LIMITS-EXCEEDED`) unless something is found. `None` = no limit.
+    /// Default 20,000,000, also under `--clamav-compat`.
+    pub max_yara_steps: Option<u64>,
     /// Steps the verifier of the body signatures with wildcards and gaps may
     /// take per MiB of an object (`--max-matcher-steps`), counted for an
     /// object of at least 256 MiB: one that size or smaller has 256 times this
@@ -806,8 +966,11 @@ pub struct ScanOptions {
     /// object the scan holds in memory. A larger one gets the same scan, read
     /// through a block cache or, for a decoded member, a spill file; the checks
     /// that parse an object whole do not run on it, and if nothing is found it
-    /// is reported `LimitsExceeded`. A decoded member over it with no spill to
-    /// go to has its first bytes up to the limit scanned, and is reported.
+    /// is reported `LimitsExceeded`. A decoded member over it that the spill
+    /// does not take (there is none, or it has no room) is decoded again from
+    /// its start for each read that goes back; what is decoded again counts
+    /// toward `limits.max_scanned_bytes`, and the scan is `LimitsExceeded`
+    /// past it.
     pub limits: unpack::Limits,
     /// Restrict exav's unpacking reach to stock ClamAV's, so a differential run
     /// against `clamscan` doesn't count exav's extra reach as a disagreement.
@@ -860,12 +1023,13 @@ pub struct ScanOptions {
     pub verify_checksums: bool,
     /// DLP structured-data heuristic (ClamAV `--structured-cc-count`): alert with
     /// `Heuristics.Structured.CreditCardNumber` when a textual buffer contains at
-    /// least this many valid credit-card numbers. `None` (default) = off. Requires
-    /// the `dlp` feature.
+    /// least this many valid credit-card numbers (`Some(0)` is 1). `None`
+    /// (default) = off. Requires the `dlp` feature.
     pub structured_cc_count: Option<u32>,
     /// DLP structured-data heuristic (ClamAV `--structured-ssn-count`): alert with
     /// `Heuristics.Structured.SSN` when a textual buffer contains at least this
-    /// many valid US SSNs. `None` (default) = off. Requires the `dlp` feature.
+    /// many valid US SSNs (`Some(0)` is 1). `None` (default) = off. Requires the
+    /// `dlp` feature.
     pub structured_ssn_count: Option<u32>,
     /// Opt-in ClamAV heuristic (`--alert-encrypted`): report an encrypted /
     /// password-protected member as `Heuristics.Encrypted.*` (a detection)
@@ -924,8 +1088,10 @@ pub struct ScanOptions {
     /// Pixels an image may have for its QR codes to be read; `None`: no
     /// limit. A larger image marks the scan incomplete.
     pub max_qr_pixels: Option<u64>,
-    /// Milliseconds the reading of one image's QR codes may take; `None`: no
-    /// limit. A reading cut short marks the scan incomplete.
+    /// Milliseconds the reading of the QR codes of one frame of an image may
+    /// take (a picture has one, each frame of an animation or an icon file
+    /// has its own time); `None`: no limit. A reading cut short marks the scan
+    /// incomplete.
     pub max_qr_millis: Option<u64>,
     /// QR codes read in one image; `None`: all. An image with more marks the
     /// scan incomplete.
@@ -936,11 +1102,26 @@ pub struct ScanOptions {
     /// Groups of three finder patterns tried as a QR code in one image;
     /// `None`: all. An image with more marks the scan incomplete.
     pub max_qr_grids: Option<u64>,
+    /// Frames or entries read from one image file that holds several (a GIF,
+    /// an animated PNG or WebP, an ICO), each under the limits above; `None`:
+    /// all. A file with more marks the scan incomplete.
+    pub max_qr_frames: Option<u64>,
+    /// Shapes (the polygons they are made of) kept of one page of a PDF whose
+    /// pages are read for the codes they draw; `None`: all. A page with more
+    /// marks the scan incomplete.
+    pub max_qr_draw_ops: Option<u64>,
+    /// Pages of one PDF whose drawing is read for codes; `None`: all. A file
+    /// with more marks the scan incomplete.
+    pub max_qr_pages: Option<u64>,
+    /// Cells (squares of a module's size) of the grid a drawn code is read in;
+    /// `None`: any. A larger grid marks the scan incomplete.
+    pub max_qr_grid_cells: Option<u64>,
     /// Opt-in Authenticode heuristic: report `Heuristics.Authenticode.HashMismatch`
     /// when a code-signed PE's embedded digest does NOT cover the current file
     /// bytes (i.e. the file was modified or had data appended after signing, a
     /// classic trojanized-signed-binary trick). Triage only: exav does not verify
-    /// the RSA signature (see `authenticode`). Off by default.
+    /// the signature and never trusts a file because it is signed (see
+    /// `authenticode`). Off by default.
     pub alert_broken_authenticode: bool,
     /// Identity of the top-level object being scanned (a file path). Additive
     /// and defaults to `None`, so the byte-only [`analyze`] API is unchanged.
@@ -952,8 +1133,9 @@ pub struct ScanOptions {
     pub filename: Option<String>,
     /// Where a scan may write what it makes of an object too large to hold in
     /// memory (its normalised text, a member too large to buffer), to read it
-    /// back at any offset. `None`: nowhere, and what needed it is reported as
-    /// not fully scanned. See [`spill`].
+    /// back at any offset. `None`: nowhere. A member is then decoded again
+    /// where a read needs it, and a text view is not made: the scan is
+    /// reported as not fully scanned. See [`spill`].
     pub spill: Option<std::sync::Arc<dyn spill::Spill>>,
 }
 
@@ -972,6 +1154,12 @@ impl ScanOptions {
     /// (4 GiB on a 32-bit target) is no limit; a cast would wrap it to a small one.
     pub(crate) fn hold_limit(&self) -> usize {
         usize::try_from(self.limits.max_buffer_bytes).unwrap_or(usize::MAX)
+    }
+
+    /// The most bytes the normalised script view of an object takes: a quarter
+    /// of the buffer limit (its working buffer is twice that).
+    pub(crate) fn script_view_cap(&self) -> usize {
+        usize::try_from(self.limits.max_buffer_bytes / 4).unwrap_or(usize::MAX)
     }
 
     /// How a walk of containers is set up: what it holds of a member in
@@ -1024,14 +1212,15 @@ impl Default for ScanOptions {
         Self {
             max_scan_size: None,
             object_cache_bytes: unpack::source::CACHE_BYTES as u64,
-            object_cache_block_bytes: 1024 * 1024,
-            http_request_bytes: 8 * 1024 * 1024,
+            object_cache_block_bytes: unpack::source::BLOCK_SIZE as u64,
+            http_request_bytes: source::HTTP_REQUEST_BYTES,
             http_timeout_secs: Some(120),
             http_max_redirects: Some(10),
             http_redirect_private: false,
             http_spill: false,
             max_pcre_bytes: None,
-            max_regex_steps: Some(engine::DEFAULT_REGEX_STEPS as u64),
+            max_regex_steps: Some(engine::DEFAULT_REGEX_STEPS),
+            max_yara_steps: Some(engine::DEFAULT_YARA_STEPS),
             max_matcher_steps: Some(engine::DEFAULT_MATCHER_STEPS),
             min_scan_bytes: MIN_SCAN_BYTES,
             heuristics: false,
@@ -1062,6 +1251,10 @@ impl Default for ScanOptions {
             max_qr_codes: qr_default!(DEFAULT_MAX_QR_CODES),
             max_qr_finders: qr_default!(DEFAULT_MAX_QR_FINDERS),
             max_qr_grids: qr_default!(DEFAULT_MAX_QR_GRIDS),
+            max_qr_frames: qr_default!(DEFAULT_MAX_QR_FRAMES),
+            max_qr_draw_ops: qr_default!(DEFAULT_MAX_QR_DRAW_OPS),
+            max_qr_pages: qr_default!(DEFAULT_MAX_QR_PAGES),
+            max_qr_grid_cells: qr_default!(DEFAULT_MAX_QR_GRID_CELLS),
             alert_broken_authenticode: false,
             filename: None,
             spill: None,
@@ -1085,15 +1278,16 @@ impl ScanOptions {
         Self {
             max_scan_size: Some(100 * 1024 * 1024),
             object_cache_bytes: unpack::source::CACHE_BYTES as u64,
-            object_cache_block_bytes: 1024 * 1024,
-            http_request_bytes: 8 * 1024 * 1024,
+            object_cache_block_bytes: unpack::source::BLOCK_SIZE as u64,
+            http_request_bytes: source::HTTP_REQUEST_BYTES,
             http_timeout_secs: Some(120),
             http_max_redirects: Some(10),
             http_redirect_private: false,
             http_spill: false,
             // ClamAV's PCREMaxFileSize default.
             max_pcre_bytes: Some(100 * 1024 * 1024),
-            max_regex_steps: Some(engine::DEFAULT_REGEX_STEPS as u64),
+            max_regex_steps: Some(engine::DEFAULT_REGEX_STEPS),
+            max_yara_steps: Some(engine::DEFAULT_YARA_STEPS),
             max_matcher_steps: Some(engine::DEFAULT_MATCHER_STEPS),
             min_scan_bytes: MIN_SCAN_BYTES,
             // exav-exclusive TLSH/ML stay off (they'd be diff-run false positives);
@@ -1125,6 +1319,10 @@ impl ScanOptions {
             max_qr_codes: qr_default!(DEFAULT_MAX_QR_CODES),
             max_qr_finders: qr_default!(DEFAULT_MAX_QR_FINDERS),
             max_qr_grids: qr_default!(DEFAULT_MAX_QR_GRIDS),
+            max_qr_frames: qr_default!(DEFAULT_MAX_QR_FRAMES),
+            max_qr_draw_ops: qr_default!(DEFAULT_MAX_QR_DRAW_OPS),
+            max_qr_pages: qr_default!(DEFAULT_MAX_QR_PAGES),
+            max_qr_grid_cells: qr_default!(DEFAULT_MAX_QR_GRID_CELLS),
             alert_broken_authenticode: false,
             filename: None,
             spill: None,
@@ -1356,7 +1554,8 @@ impl Scanner {
 /// Scan a local file: [`scan_seekable`] over the opened file, with its path
 /// as the YARA `filepath`/`filename`/`extension` unless `opts.filename` is
 /// set. The file must be able to seek; a FIFO or other stream is buffered by
-/// the caller first.
+/// the caller first. A FIFO named here is an [`io::ErrorKind::Unsupported`]
+/// error, and the open does not wait for a writer.
 ///
 /// # Errors
 ///
@@ -1377,9 +1576,87 @@ impl Scanner {
 /// arbitrary input needs an out-of-process bound; see `SECURITY.md`.
 pub fn scan_path(db: &Scanner, path: &Path, opts: &ScanOptions) -> io::Result<ScanReport> {
     let opts = named(opts, path);
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
+    let (file, size) = open_file(path)?;
     scan_seekable(db, file, size, &opts)
+}
+
+/// The platform's `O_NONBLOCK`, whose value differs between systems and, on
+/// Linux, between architectures. Written here rather than taken from the
+/// `libc` crate; a test compares it with `libc`'s.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6"
+    )
+))]
+const O_NONBLOCK: i32 = 0o200;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const O_NONBLOCK: i32 = 0x4000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: i32 = 0x4;
+#[cfg(any(target_os = "solaris", target_os = "illumos"))]
+const O_NONBLOCK: i32 = 0x80;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos"
+    ))
+))]
+compile_error!("O_NONBLOCK is not written for this system: add its value next to the others");
+
+/// Open `path` to be read, with its size. A FIFO is refused, as a file that
+/// cannot be scanned in place: the type is read from the open descriptor, and
+/// the open does not wait for a writer, so a path that became a FIFO after the
+/// caller looked at it does not hold the scan.
+///
+/// On Unix the descriptor stays `O_NONBLOCK`, which a regular file ignores.
+fn open_file(path: &Path) -> io::Result<(File, u64)> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, O_NONBLOCK);
+    let file = open.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    if std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Not supported file type",
+        ));
+    }
+    Ok((file, meta.len()))
 }
 
 /// As [`analyze_all_seekable`], for the file at `path`, named for YARA as
@@ -1390,8 +1667,7 @@ pub fn analyze_all_path(
     opts: &ScanOptions,
 ) -> io::Result<(Vec<(String, Method)>, AllMatchOutcome)> {
     let opts = named(opts, path);
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
+    let (file, size) = open_file(path)?;
     analyze_all_seekable(db, file, size, &opts)
 }
 
@@ -1463,6 +1739,21 @@ pub fn scan_seekable<R: Read + Seek>(
     opts: &ScanOptions,
 ) -> io::Result<ScanReport> {
     scan_seekable_addressing(db, reader, size, opts, byte_source::ADDRESSABLE, &mut None)
+}
+
+/// [`scan_seekable`] for an input already in memory, scanned where it lies:
+/// the bytes are not copied. `size` is the input's full size, larger than
+/// `data` when only its first bytes were kept.
+#[cfg(feature = "http")]
+pub(crate) fn scan_held(db: &Scanner, data: &[u8], size: u64, opts: &ScanOptions) -> ScanReport {
+    engine::reset_scan_truncated();
+    let max = size_ceiling(opts, byte_source::ADDRESSABLE);
+    let head = &data[..data.len().min(usize::try_from(max).unwrap_or(usize::MAX))];
+    let report = analyze_source_at(db, &head, opts, &mut None);
+    if size > max && report.verdict.category() != VerdictCategory::Infected {
+        return max_file_size_report(size, max, opts);
+    }
+    report
 }
 
 /// The most bytes of an input that are scanned: `--max-input-bytes` or what
@@ -1614,9 +1905,21 @@ fn scan_budget(db: &Scanner, opts: &ScanOptions) -> Budget {
     }
     let mut b = Budget::with_passwords(opts.limits.clone(), pool);
     b.set_verify_checksums(opts.verify_checksums);
-    // Only the QR search reads the pixels of a PDF image.
-    b.set_rasters(cfg!(feature = "qr") && opts.qr_codes && !opts.clamav_compat);
+    b.set_object_cache_bytes(opts.object_cache_bytes);
+    // Only the QR search reads the pixels of a PDF image, and, in a build that
+    // reads what the pages of a PDF draw, the pictures inline in their content.
+    let qr = cfg!(feature = "qr") && opts.qr_codes && !opts.clamav_compat;
+    b.set_rasters(qr);
+    b.set_inline_images_read(qr && reads_drawn_pages());
     b
+}
+
+/// Whether this build reads the codes the pages of a PDF draw.
+fn reads_drawn_pages() -> bool {
+    #[cfg(feature = "qr")]
+    return exav_render::qr::READS_DRAWN_PAGES;
+    #[cfg(not(feature = "qr"))]
+    false
 }
 
 /// ClamAV's alert name for a budget stop. The kind is carried on the
@@ -1811,7 +2114,8 @@ fn visit_member(
             sink,
         )
     };
-    // The first bytes of a member too large to hold, and nowhere to write it.
+    // The first bytes of a member too large to hold, which could be neither
+    // written nor decoded again.
     let Some(why) = node.capped else {
         return o;
     };
@@ -1849,6 +2153,9 @@ struct Members<'a, 'b> {
     /// The first limit a member's own scan ended in while scan budget was
     /// left: held until the walk ends, so the members after it are scanned.
     limit: Option<String>,
+    /// The `(offset, length)` of each member that is a range of the container
+    /// itself, as the walk visits it.
+    ranges: &'a mut Vec<(u64, u64)>,
 }
 
 impl tree::Visitor<DeepOutcome> for Members<'_, '_> {
@@ -1858,6 +2165,7 @@ impl tree::Visitor<DeepOutcome> for Members<'_, '_> {
         cx: &mut tree::Cx<'_>,
         reasons: &mut tree::Reasons,
     ) -> tree::Flow<DeepOutcome> {
+        self.ranges.extend(node.meta.and_then(|meta| meta.range));
         // A detection in the member, or deeper, is located at its path.
         let mut sink = self.sink.under(node.path);
         let budget = cx.budget();
@@ -1917,11 +2225,45 @@ fn walk_members(
     findings: &mut Vec<Finding>,
     sink: &mut Sink,
 ) -> DeepOutcome {
+    let mut ranges = Vec::new();
+    walk_members_in_ranges(
+        db,
+        data,
+        obj,
+        ft,
+        fmt,
+        opts,
+        budget,
+        findings,
+        sink,
+        &mut ranges,
+    )
+}
+
+/// [`walk_members`], also giving the `(offset, length)` of each member that is
+/// a range of `data` itself (an archive after an executable's image), which
+/// the walk has scanned.
+#[allow(clippy::too_many_arguments)]
+fn walk_members_in_ranges(
+    db: &Scanner,
+    data: &dyn ByteSource,
+    obj: Obj<'_>,
+    ft: FileType,
+    fmt: unpack::Format,
+    opts: &ScanOptions,
+    budget: &mut Budget,
+    findings: &mut Vec<Finding>,
+    sink: &mut Sink,
+    ranges: &mut Vec<(u64, u64)>,
+) -> DeepOutcome {
     let walk = opts.walk();
     let mut cx = tree::Cx::new(&walk, budget);
-    // A container at the depth limit is not opened: nothing of it is read.
-    if let Some(hit) = cx.depth_hit(obj.depth) {
-        return outcome_for_hit(hit, opts, sink);
+    // A container at the depth limit is not opened: nothing of it is read. A
+    // picture that holds no picture has nothing left unread.
+    if cx.depth_hit(obj.depth).is_some() {
+        return cx
+            .depth_hit_of(obj.depth, fmt, data)
+            .map_or(DeepOutcome::Clean, |hit| outcome_for_hit(hit, opts, sink));
     }
     // The type the members belong to, so signatures scoped with
     // `Container:CL_TYPE_*` fire only inside their intended container. A ZIP
@@ -1948,6 +2290,7 @@ fn walk_members(
         sink: &mut *sink,
         encrypted: None,
         limit: None,
+        ranges,
     };
     // Inclusive wall time: this drives the member scans, so `unpack_us`
     // contains the member matchers' time too, and `emu_us` splits the
@@ -1957,6 +2300,23 @@ fn walk_members(
     });
     let encrypted = members.encrypted.take();
     let limit = members.limit.take();
+    members_outcome(opts, sink, obj.core, below, encrypted, limit)
+}
+
+/// The outcome of the walk of a container's members, from how it ended
+/// (`below`), what was held for its end (`encrypted`, `limit`) and `core`,
+/// whether the container's own bytes are matched too. Out of line, so that its
+/// locals are not in the frame of [`walk_members_in_ranges`], which is on the
+/// stack once for each level of nesting.
+#[inline(never)]
+fn members_outcome(
+    opts: &ScanOptions,
+    sink: &mut Sink,
+    core: bool,
+    below: tree::Descent<DeepOutcome>,
+    encrypted: Option<&'static str>,
+    limit: Option<String>,
+) -> DeepOutcome {
     let tree::Descent { ended, reasons, .. } = below;
     let terminal = match ended {
         tree::Ended::Complete => None,
@@ -1969,7 +2329,33 @@ fn walk_members(
     {
         return o;
     }
-    // Password protection over a limit over the rest, as the reasons fold.
+    // A bound a reader noted on a member is reported as the walk's own stops
+    // are, as its alert under `--alert-exceeds-max`, and that is a detection:
+    // it beats password protection and a stop at damage.
+    if opts.alert_exceeds_max
+        && !matches!(terminal, Some(DeepOutcome::Infected { .. }))
+        && let Some(tree::Reason {
+            kind: tree::ReasonKind::Limit(kind),
+            text,
+            ..
+        }) = &reasons.limits
+        && limits_alert_name(*kind).is_some()
+    {
+        return limits_outcome_at(opts, sink, *kind, text.clone());
+    }
+    // Password protection over a limit over the rest, as the reasons fold,
+    // and a detection over all: a walk that stopped at a limit or at damage
+    // still reports a member it found encrypted before. An archive carved out
+    // of its host (`core` off) also reports a bound a reader noted on a member
+    // over a stop at damage: the host drops the damage of a candidate, so the
+    // bound would be said nowhere.
+    let terminal = terminal.filter(|t| match t {
+        DeepOutcome::Infected { .. } => true,
+        DeepOutcome::Unscannable(_) if !core => {
+            reasons.password.is_none() && reasons.limits.is_none()
+        }
+        _ => reasons.password.is_none(),
+    });
     terminal.unwrap_or_else(|| match reasons.into_first() {
         // A bound a reader noted on a member is reported as the walk's own
         // stops are, as its alert under `--alert-exceeds-max`.
@@ -1994,6 +2380,22 @@ pub struct VolumeSetVerdict {
     /// The name of the archive the part belongs to (`big.7z` for `big.7z.001`).
     pub set: String,
     pub report: ScanReport,
+}
+
+/// Every detection in a multi-volume archive, reported against one of its
+/// parts: [`VolumeSetVerdict`] for the `_all` entry points.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct VolumeSetMatches {
+    /// The part this result is attributed to: one of the names given.
+    pub name: String,
+    /// The name of the archive the part belongs to.
+    pub set: String,
+    /// The detections, as [`analyze_all_with_outcome`] lists them.
+    pub found: Vec<(String, Method)>,
+    /// Whether the search finished. A set that cannot be joined has no
+    /// detections and an [`AllMatchOutcome::Unscannable`] outcome.
+    pub outcome: AllMatchOutcome,
 }
 
 /// Scan the **multi-volume archives** spread across a group of files that
@@ -2035,38 +2437,125 @@ pub fn analyze_volume_sets<F>(
 where
     F: FnMut(&str) -> io::Result<Vec<u8>>,
 {
-    analyze_volume_sets_with(db, names, opts, &mut fetch)
+    first_verdicts(byte_split_sets(db, names, opts, false, &mut fetch))
 }
 
-/// [`analyze_volume_sets`], the one compiled copy.
-fn analyze_volume_sets_with(
+/// As [`analyze_volume_sets`], listing every detection of each set as
+/// [`analyze_all_with_outcome`] does, in place of the first.
+#[inline]
+pub fn analyze_volume_sets_all<F>(
     db: &Scanner,
     names: &[String],
     opts: &ScanOptions,
-    fetch: &mut dyn FnMut(&str) -> io::Result<Vec<u8>>,
-) -> Vec<VolumeSetVerdict> {
+    mut fetch: F,
+) -> Vec<VolumeSetMatches>
+where
+    F: FnMut(&str) -> io::Result<Vec<u8>>,
+{
+    all_matches(byte_split_sets(db, names, opts, true, &mut fetch))
+}
+
+/// A set scanned: its parts, its name and what the scan found.
+struct ScannedSet {
+    parts: Vec<String>,
+    set: String,
+    scan: SetScan,
+}
+
+/// What the scan of a set found: the first match or every match.
+enum SetScan {
+    First(ScanReport),
+    All(Vec<(String, Method)>, AllMatchOutcome),
+}
+
+/// Scan a joined set, or report why it could not be joined. `all` lists every
+/// detection instead of the first.
+fn scan_set(
+    db: &Scanner,
+    opts: &ScanOptions,
+    all: bool,
+    joined: Result<&dyn ByteSource, String>,
+) -> SetScan {
+    match (joined, all) {
+        (Ok(src), false) => SetScan::First(analyze_joined(db, src, opts)),
+        (Ok(src), true) => {
+            let (found, outcome) = analyze_all_joined(db, src, opts);
+            SetScan::All(found, outcome)
+        }
+        (Err(why), false) => SetScan::First(ScanReport::unscannable(why, Vec::new())),
+        (Err(why), true) => SetScan::All(Vec::new(), AllMatchOutcome::Unscannable(one_line(why))),
+    }
+}
+
+/// The scan of each set under every one of its parts, as [`VolumeSetVerdict`]s.
+fn first_verdicts(sets: Vec<ScannedSet>) -> Vec<VolumeSetVerdict> {
     let mut out = Vec::new();
+    for ScannedSet { parts, set, scan } in sets {
+        // Built by `scan_set` with `all` false.
+        if let SetScan::First(report) = scan {
+            for part in parts {
+                out.push(VolumeSetVerdict {
+                    name: part,
+                    set: set.clone(),
+                    report: report.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The scan of each set under every one of its parts, as [`VolumeSetMatches`].
+fn all_matches(sets: Vec<ScannedSet>) -> Vec<VolumeSetMatches> {
+    let mut out = Vec::new();
+    for ScannedSet { parts, set, scan } in sets {
+        // Built by `scan_set` with `all` true.
+        if let SetScan::All(found, outcome) = scan {
+            for part in parts {
+                out.push(VolumeSetMatches {
+                    name: part,
+                    set: set.clone(),
+                    found: found.clone(),
+                    outcome: outcome.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Rejoin each byte-split set among `names` and scan it with [`scan_set`].
+fn byte_split_sets(
+    db: &Scanner,
+    names: &[String],
+    opts: &ScanOptions,
+    all: bool,
+    fetch: &mut dyn FnMut(&str) -> io::Result<Vec<u8>>,
+) -> Vec<ScannedSet> {
     // Each set gets its own budget, as every file in a scan does. A set needs at
     // least two parts, and the caller scans each of those parts on its own
     // anyway, so rejoining adds at most one budgeted scan per two files the
     // caller had already committed to. Held bytes across all sets are capped by
     // the rejoin, so no aggregate budget is threaded through here.
-    for set in unpack::volume::rejoin_byte_split(names, opts.limits.max_buffer_bytes, fetch) {
-        let report = match set.state {
-            unpack::volume::State::Joined(data) => analyze(db, &data, opts),
-            unpack::volume::State::Unjoinable(reason) => {
-                ScanReport::unscannable(reason.to_string(), Vec::new())
+    unpack::volume::rejoin_byte_split(names, opts.limits.max_buffer_bytes, fetch)
+        .into_iter()
+        .map(|set| {
+            let scan = match &set.state {
+                unpack::volume::State::Joined(data) => {
+                    let bytes: &[u8] = data;
+                    scan_set(db, opts, all, Ok(&bytes))
+                }
+                unpack::volume::State::Unjoinable(reason) => {
+                    scan_set(db, opts, all, Err(reason.to_string()))
+                }
+            };
+            ScannedSet {
+                parts: set.parts,
+                set: set.set,
+                scan,
             }
-        };
-        for part in set.parts {
-            out.push(VolumeSetVerdict {
-                name: part,
-                set: set.set.clone(),
-                report: report.clone(),
-            });
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// The sets of **format-aware volumes** among a group of files that arrived
@@ -2099,12 +2588,13 @@ pub fn analyze_split_sets<F>(
 where
     F: FnMut(&str, Option<usize>) -> io::Result<Vec<u8>>,
 {
-    split_sets(
+    first_verdicts(split_sets(
         db,
         names,
         opts,
+        false,
         &mut unpack::volume::Parts::Memory(&mut fetch),
-    )
+    ))
 }
 
 /// As [`analyze_split_sets`], reading each part where it lies: `open(name)`
@@ -2126,7 +2616,51 @@ where
     R: Read + Seek + 'static,
     F: FnMut(&str) -> io::Result<R>,
 {
-    let mut part = |name: &str, of: usize| -> io::Result<Box<dyn ByteSource>> {
+    let mut part = cached_part(opts, &mut open);
+    first_verdicts(split_sets(
+        db,
+        names,
+        opts,
+        false,
+        &mut unpack::volume::Parts::Files(&mut part),
+    ))
+}
+
+/// As [`analyze_split_sets_seekable`], listing every detection of each set as
+/// [`analyze_all_with_outcome`] does, in place of the first.
+#[cfg(feature = "all-formats")]
+pub fn analyze_split_sets_seekable_all<R, F>(
+    db: &Scanner,
+    names: &[String],
+    opts: &ScanOptions,
+    mut open: F,
+) -> Vec<VolumeSetMatches>
+where
+    R: Read + Seek + 'static,
+    F: FnMut(&str) -> io::Result<R>,
+{
+    let mut part = cached_part(opts, &mut open);
+    all_matches(split_sets(
+        db,
+        names,
+        opts,
+        true,
+        &mut unpack::volume::Parts::Files(&mut part),
+    ))
+}
+
+/// Each part of a set opened through a block cache, the caches of a set sharing
+/// `object_cache_bytes`.
+#[cfg(feature = "all-formats")]
+fn cached_part<'a, R, F>(
+    opts: &'a ScanOptions,
+    open: &'a mut F,
+) -> impl FnMut(&str, usize) -> io::Result<Box<dyn ByteSource>> + 'a
+where
+    R: Read + Seek + 'static,
+    F: FnMut(&str) -> io::Result<R>,
+{
+    move |name: &str, of: usize| {
         let (block, bytes) = opts.cache_sizes();
         // Room for two blocks at least in each cache: smaller blocks when
         // there are many parts.
@@ -2137,44 +2671,55 @@ where
             block,
             share,
         )?))
-    };
-    split_sets(
-        db,
-        names,
-        opts,
-        &mut unpack::volume::Parts::Files(&mut part),
-    )
+    }
 }
 
+/// Plan and join each set of format-aware volumes among `names` and scan it
+/// with [`scan_set`].
 #[cfg(feature = "all-formats")]
 fn split_sets(
     db: &Scanner,
     names: &[String],
     opts: &ScanOptions,
+    all: bool,
     files: &mut unpack::volume::Parts<'_>,
-) -> Vec<VolumeSetVerdict> {
-    let mut out = Vec::new();
+) -> Vec<ScannedSet> {
     let mut held_total = 0usize;
+    let mut out = Vec::new();
     for set in unpack::volume::plan(names, files) {
-        let report = match unpack::volume::join(&set, files, opts.hold_limit(), &mut held_total) {
-            Ok(joined) => analyze_joined(db, &*joined, opts),
-            Err(why) => ScanReport::unscannable(why, Vec::new()),
-        };
-        for part in &set.parts {
-            out.push(VolumeSetVerdict {
-                name: part.clone(),
-                set: set.name.clone(),
-                report: report.clone(),
-            });
-        }
+        let joined = unpack::volume::join(&set, files, opts.hold_limit(), &mut held_total);
+        out.push(ScannedSet {
+            scan: scan_set(db, opts, all, joined.as_deref().map_err(String::clone)),
+            parts: set.parts,
+            set: set.name,
+        });
     }
     out
+}
+
+/// [`analyze_joined`] listing every detection. A part that could not be read
+/// leaves bytes the scan never saw, so the search is not complete, whatever it
+/// found.
+fn analyze_all_joined(
+    db: &Scanner,
+    joined: &dyn ByteSource,
+    opts: &ScanOptions,
+) -> (Vec<(String, Method)>, AllMatchOutcome) {
+    let (found, outcome) = analyze_all_source(db, joined, opts);
+    match (&outcome, joined.read_error()) {
+        (AllMatchOutcome::Complete, Some(_)) => (
+            found,
+            AllMatchOutcome::Unscannable(
+                "part of a multi-volume set one of whose volumes could not be read".to_string(),
+            ),
+        ),
+        _ => (found, outcome),
+    }
 }
 
 /// [`analyze_source`] over the parts of a set read as one archive. A part that
 /// could not be read leaves bytes the scan never saw, so a scan that found
 /// nothing is not clean.
-#[cfg(feature = "all-formats")]
 fn analyze_joined(db: &Scanner, joined: &dyn ByteSource, opts: &ScanOptions) -> ScanReport {
     let report = analyze_source(db, joined, opts);
     match (&report.verdict, joined.read_error()) {
@@ -2216,7 +2761,25 @@ where
     Vec::new()
 }
 
-/// Scan an object held in memory: [`scan_seekable`] without the reader.
+/// As [`analyze_split_sets_seekable_all`] without `all-formats`: nothing is
+/// joined.
+#[cfg(not(feature = "all-formats"))]
+pub fn analyze_split_sets_seekable_all<R, F>(
+    _db: &Scanner,
+    _names: &[String],
+    _opts: &ScanOptions,
+    _open: F,
+) -> Vec<VolumeSetMatches>
+where
+    R: Read + Seek + 'static,
+    F: FnMut(&str) -> io::Result<R>,
+{
+    Vec::new()
+}
+
+/// Scan an object held in memory: [`scan_seekable`] without the reader, and
+/// without its [`ScanOptions::max_scan_size`] check: the slice is scanned
+/// whole.
 pub fn analyze(db: &Scanner, data: &[u8], opts: &ScanOptions) -> ScanReport {
     analyze_source(db, &data, opts)
 }
@@ -2301,7 +2864,9 @@ fn unfinished(opts: &ScanOptions) -> Option<DeepOutcome> {
             at: String::new(),
         }));
     }
-    engine::scan_was_truncated().then(|| DeepOutcome::Limits(SEARCH_INCOMPLETE.into()))
+    engine::scan_was_truncated().then(|| {
+        DeepOutcome::Limits(engine::scan_search_cut().unwrap_or_else(|| SEARCH_INCOMPLETE.into()))
+    })
 }
 
 /// Every detection on `data` or its (recursively unpacked) members,
@@ -2848,7 +3413,9 @@ fn reason_outcome(reason: tree::Reason) -> DeepOutcome {
 /// Run as each member arrives, before any decision about its bytes, so
 /// positions stay in container order even for members whose content is held
 /// back to be rejoined. `size_real` is its decoded size, or its size in the
-/// container when it was not decoded. `sink` is under the member's path.
+/// container when it was not decoded. `sink` is under the member's path. Out of
+/// line, so that its locals are not on the stack while the member is scanned.
+#[inline(never)]
 fn member_metadata_scan(
     cx: &MemberCtx<'_>,
     encrypted: &mut Option<&'static str>,
@@ -2995,7 +3562,9 @@ const CLEAN_MEMO_MAX: usize = 512 * 1024 * 1024;
 /// the type of its container, the type its container forces on it, the types
 /// above it, the extension of its name (its whole name when the text view
 /// reads it), how its bytes are read as pixels and whether it is a PDF object
-/// stream. `None` for a member outside the sizes worth remembering.
+/// stream. `None` for a member outside the sizes worth remembering. Out of line,
+/// so that the digest is not on the stack while the member is scanned.
+#[inline(never)]
 fn clean_memo_key(
     cx: &MemberCtx<'_>,
     name: &str,
@@ -3281,7 +3850,7 @@ fn scan_object(
     // anything inside it is a detection. Keyed on the object's bytes, so an
     // entry means the same thing wherever the object is found.
     let carve = obj.carve && obj.depth < budget.limits().max_recursion;
-    let facts = Facts::for_scan(data, db, carve, opts);
+    let mut facts = Facts::for_scan(data, db, carve, opts);
     if obj.core {
         facts.will_match(pass::Matching {
             db,
@@ -3298,16 +3867,16 @@ fn scan_object(
     let ft = db.identify_facts(&facts);
     let fmt = container_of(&facts, &obj, opts, None);
     match fmt {
-        Some(fmt) if !ft.is_executable() => {
+        Some(fmt) if !ft.is_executable() && !fmt.is_picture() => {
             scan_archive(db, &facts, obj, ft, fmt, opts, budget, findings, sink)
         }
-        fmt => scan_file(db, &facts, obj, ft, fmt, opts, budget, findings, sink),
+        fmt => scan_file(db, &mut facts, obj, ft, fmt, opts, budget, findings, sink),
     }
 }
 
 /// What the scan of an object has read of it, for the typer to ask: what
-/// detection made of it, the executable held for the checks of the packers (or
-/// the image of a PE too large to hold, and the scan says when neither can be
+/// detection made of it, the PE held for the checks of the packers (or its
+/// image when it is too large to hold, and the scan says when neither can be
 /// held) and whether it holds a UPX header.
 struct Seen<'a, 'b> {
     facts: &'a Facts<'b>,
@@ -3319,12 +3888,8 @@ impl tree::Observed for Seen<'_, '_> {
         self.facts.format()
     }
 
-    fn executable(&self, kind: unpack::Executable) -> Option<std::borrow::Cow<'_, [u8]>> {
-        let what = "the UPX and packer checks";
-        match kind {
-            unpack::Executable::Pe => pe_part(self.facts.data, self.opts, what),
-            _ => whole(self.facts.data, self.opts, what),
-        }
+    fn pe_image(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        pe_part(self.facts, self.opts, "the UPX and packer checks").map(std::borrow::Cow::Borrowed)
     }
 
     fn upx_header(&self) -> bool {
@@ -3358,7 +3923,8 @@ fn container_of(
     declared: Option<FileType>,
 ) -> Option<unpack::Format> {
     let typing = tree::Typing {
-        scanner: true,
+        messages: true,
+        flash: true,
         clamav: opts.restrict_extractors,
         // An image carved out of a compound file runs to the file's end, and
         // the archive found in it is bytes of the file, whose sectors are not
@@ -3399,9 +3965,10 @@ fn scan_archive(
     let mut carried = DeepOutcome::Clean;
     if let Some(o) = scan_carried(
         db,
-        data,
+        facts,
         obj,
         ft,
+        Some(fmt),
         opts,
         budget,
         findings,
@@ -3418,6 +3985,30 @@ fn scan_archive(
     if matches!(members, DeepOutcome::Infected { .. }) || !obj.core {
         return members;
     }
+    scan_archive_rest(
+        db, facts, obj, ft, fmt, opts, budget, findings, sink, members,
+    )
+}
+
+/// [`scan_archive`] after its members, when none is a detection and the
+/// archive's own bytes are matched too: those, and what else the archive holds.
+/// Out of line, so that its locals are not in the frame of the scan of an
+/// archive, which is on the stack once for each level of nesting.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn scan_archive_rest(
+    db: &Scanner,
+    facts: &Facts,
+    obj: Obj<'_>,
+    ft: FileType,
+    fmt: unpack::Format,
+    opts: &ScanOptions,
+    budget: &mut Budget,
+    findings: &mut Vec<Finding>,
+    sink: &mut Sink,
+    members: DeepOutcome,
+) -> DeepOutcome {
+    let data = facts.data;
     let mut outcome = members;
     let writes = write_limits(budget);
     let rest = match core(
@@ -3523,15 +4114,17 @@ fn scan_archive(
 #[cfg_attr(not(feature = "base64scan"), allow(unused_variables, clippy::ptr_arg))]
 fn scan_carried(
     db: &Scanner,
-    data: &dyn ByteSource,
+    facts: &Facts<'_>,
     obj: Obj<'_>,
     ft: FileType,
+    fmt: Option<unpack::Format>,
     opts: &ScanOptions,
     budget: &mut Budget,
     findings: &mut Vec<Finding>,
     sink: &mut Sink,
     deferred: &mut DeepOutcome,
 ) -> Option<DeepOutcome> {
+    let data = facts.data;
     // Embedded base64-encoded executables. Scripts/RTF/HTML carriers stash a
     // PE/ELF as a long base64 string (PowerShell reflective loaders, JS/VBS
     // droppers) that is invisible to a signature matching the decoded bytes.
@@ -3539,8 +4132,8 @@ fn scan_carried(
     // real executable. Bounded by recursion depth and the scan budget;
     // exav-exclusive, so off under `--clamav-compat` and `--no-base64`.
     #[cfg(feature = "base64scan")]
-    if opts.decode_base64 && text_anywhere(data) {
-        let runs = tree::derive(data, tree::DeriveKind::Base64Runs, budget.limits());
+    if opts.decode_base64 && facts.text_anywhere() {
+        let runs = facts.derive(tree::DeriveKind::Base64Runs, budget.limits());
         if let Some(o) = limit_at_payloads(opts, obj, runs.children.first(), budget, sink, deferred)
         {
             return Some(o);
@@ -3599,7 +4192,7 @@ fn scan_carried(
         && let Some(mc) = markup_cltype(ft, &data.window(0, 4096))
     {
         let link = engine::Link::new(obj.ancestry, Some(mc));
-        let assets = tree::derive(data, tree::DeriveKind::MarkupAssets, budget.limits());
+        let assets = facts.derive(tree::DeriveKind::MarkupAssets, budget.limits());
         if let Some(o) =
             limit_at_payloads(opts, obj, assets.children.first(), budget, sink, deferred)
         {
@@ -3607,7 +4200,7 @@ fn scan_carried(
         }
         let below = obj.depth < budget.limits().max_recursion;
         if assets.capped && below {
-            engine::mark_capped(base64_capped);
+            engine::mark_capped(assets_capped);
         }
         for child in assets.children.iter().filter(|_| below) {
             let Some(payload) = child.source() else {
@@ -3617,6 +4210,48 @@ fn scan_carried(
                 carve: false,
                 ancestry: engine::Ancestors::of(&link),
                 ..obj.inner(Some(mc))
+            };
+            let o = scan_child(
+                db,
+                payload,
+                child.name(),
+                inner,
+                opts,
+                budget,
+                findings,
+                sink,
+            );
+            if let Some(stop) = part_outcome(budget, deferred, o) {
+                return Some(stop);
+            }
+        }
+    }
+
+    // Script Encoder scripts in a text, wherever they lie: the typing of an
+    // object reads their start in its first bytes only. As they are typed,
+    // and not under `--decode`.
+    #[cfg(feature = "base64scan")]
+    if scripts_wanted(budget.limits(), fmt, data.len()) && facts.text_anywhere() {
+        let scripts = facts.derive(tree::DeriveKind::ScriptBlobs, budget.limits());
+        if let Some(o) =
+            limit_at_payloads(opts, obj, scripts.children.first(), budget, sink, deferred)
+        {
+            return Some(o);
+        }
+        let below = obj.depth < budget.limits().max_recursion;
+        if scripts.capped && below {
+            engine::mark_capped(scripts_capped);
+        }
+        let container = carrier_cltype(ft).or(obj.container);
+        let link = engine::Link::new(obj.ancestry, container);
+        for child in scripts.children.iter().filter(|_| below) {
+            let Some(payload) = child.source() else {
+                continue;
+            };
+            let inner = Obj {
+                carve: false,
+                ancestry: engine::Ancestors::of(&link),
+                ..obj.inner(container)
             };
             let o = scan_child(
                 db,
@@ -3723,14 +4358,12 @@ fn scan_unpacked(
         let name = tree::Name::new(&name, tree::NameKind::Derived);
         // An unpacker that fires again on its own output would never stop.
         let walk = opts.walk();
+        // Kept as a payload's limit is, so the checks after it still run; the
+        // buffers after it are as deep.
         if let Some(hit) = tree::Cx::new(&walk, budget).depth_hit(obj.depth) {
             let at = obj.path.child(name);
-            return Some(limits_outcome_at(
-                opts,
-                &mut sink.under(at),
-                hit.kind,
-                hit.reason,
-            ));
+            let o = limits_outcome_at(opts, &mut sink.under(at), hit.kind, hit.reason);
+            return part_outcome(budget, deferred, o);
         }
         let o = scan_child(
             db,
@@ -3785,13 +4418,106 @@ fn part_outcome(
     }
 }
 
-/// [`scan_object`] for anything but an archive: its own bytes, then what is
-/// inside it (a packed or installer executable's payload, carved images) and
-/// the structural heuristics.
+/// The second reading of a self-extractor: its stub, when UPX packed, read as
+/// UPX is and scanned as the executable it unpacks to. A detection ends the
+/// scan. A stub that does not unpack (damage, a limit, a method UPX does not
+/// support) is a reason of the scan that names the stub, kept in `deferred`
+/// with the archive still scanned. The alerts about the reading itself are
+/// off, so that it cannot end the scan in a detection that is not of the
+/// unpacked stub.
 #[allow(clippy::too_many_arguments)]
-fn scan_file(
+fn scan_sfx_stub(
     db: &Scanner,
     facts: &Facts,
+    obj: Obj<'_>,
+    ft: FileType,
+    opts: &ScanOptions,
+    budget: &mut Budget,
+    findings: &mut Vec<Finding>,
+    sink: &mut Sink,
+    deferred: &mut DeepOutcome,
+) -> Option<DeepOutcome> {
+    let data = facts.data;
+    // ClamAV unpacks UPX out of a PE only.
+    if !facts.upx_header() || (opts.clamav_compat && !data.window(0, 2).starts_with(b"MZ")) {
+        return None;
+    }
+    let stub = byte_source::Sub::new(data, 0, unpack::sfx_stub_len(data)?);
+    if !unpack::is_upx_source(&stub) {
+        return None;
+    }
+    let mut quiet = opts.clone();
+    quiet.alert_exceeds_max = false;
+    quiet.alert_encrypted = false;
+    quiet.alert_packed = false;
+    let verdict = walk_members(
+        db,
+        &stub,
+        obj,
+        ft,
+        unpack::Format::Upx,
+        &quiet,
+        budget,
+        findings,
+        sink,
+    );
+    let named = |text: String| format!("self-extractor stub: {text}");
+    let verdict = match verdict {
+        DeepOutcome::Unscannable(r) => DeepOutcome::Unscannable(tree::Reason {
+            text: named(r.text),
+            ..r
+        }),
+        DeepOutcome::Limits(why) => DeepOutcome::Limits(named(why)),
+        DeepOutcome::PasswordProtected(r) => DeepOutcome::PasswordProtected(tree::Reason {
+            text: named(r.text),
+            ..r
+        }),
+        other => other,
+    };
+    part_outcome(budget, deferred, verdict)
+}
+
+/// Whether the reader of `fmt` leaves bytes it does not read as members, that
+/// the carving then searches: a self-extractor, an installer.
+fn carries(fmt: Option<unpack::Format>) -> bool {
+    matches!(
+        fmt,
+        Some(
+            unpack::Format::Sfx
+                | unpack::Format::Nsis
+                | unpack::Format::Autoit
+                | unpack::Format::Inno
+                | unpack::Format::IshieldMsi
+        )
+    )
+}
+
+/// `ranges` of `data`, each cut where the archive it starts with ends, when
+/// its format says where that is.
+fn archive_ranges(data: &dyn ByteSource, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    ranges
+        .iter()
+        .map(|&(start, len)| {
+            let at = usize::try_from(start).unwrap_or(usize::MAX);
+            let sub = byte_source::Sub::new(data, at, usize::try_from(len).unwrap_or(usize::MAX));
+            (
+                start,
+                unpack::archive_len(&sub).map_or(len, |end| end.min(len)),
+            )
+        })
+        .collect()
+}
+
+/// [`scan_object`] for anything but an archive: its own bytes, then what is
+/// inside it (a packed or installer executable's payload, carved images) and
+/// the structural heuristics. Out of line, so that its locals are not in the
+/// frame of [`scan_object`], which is on the stack once for each level of
+/// nesting.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn scan_file(
+    db: &Scanner,
+    facts: &mut Facts,
     obj: Obj<'_>,
     ft: FileType,
     fmt: Option<unpack::Format>,
@@ -3862,9 +4588,10 @@ fn scan_file(
     }
     if let Some(o) = scan_carried(
         db,
-        data,
+        facts,
         obj,
         ft,
+        fmt,
         opts,
         budget,
         findings,
@@ -3874,10 +4601,12 @@ fn scan_file(
         return o;
     }
 
+    // The ranges of the object that its container walk scanned as members: the
+    // archive after a packed executable's image.
+    let mut walked = Vec::new();
     // A packed or installer executable, or an object a `HandlerType:`
     // signature retyped as a container.
     if let Some(fmt) = fmt {
-        let verdict = walk_members(db, data, obj, ft, fmt, opts, budget, findings, sink);
         // A packed executable is not only a container, it is also a *carrier*.
         // Unpacking accounts for the image the stub rebuilds; it accounts for
         // nothing appended to the file, and stapling an archive or a second PE
@@ -3886,21 +4615,63 @@ fn scan_file(
         // result with no detection falls through to the carving below, carrying
         // its reason with it so that it is still reported if nothing is carved.
         let packed_executable = matches!(fmt, unpack::Format::Upx | unpack::Format::PePacked);
+        // The image is let go of, so that a PE inside an archive inside a PE
+        // does not hold one per level. What the checks after the members of an
+        // installer need of it, its imports, is read first. A packed
+        // executable reads its image again if the checks after its members
+        // need it.
+        let imports = (!packed_executable && ft == FileType::Pe)
+            .then(|| ImageImports::held(db, facts, opts))
+            .flatten();
+        facts.release_image();
+        let verdict = walk_members_in_ranges(
+            db,
+            data,
+            obj,
+            ft,
+            fmt,
+            opts,
+            budget,
+            findings,
+            sink,
+            &mut walked,
+        );
         if let Some(stop) = part_outcome(budget, &mut deferred, verdict) {
             return stop;
         }
         if !packed_executable {
+            if fmt == unpack::Format::Sfx
+                && let Some(o) = scan_sfx_stub(
+                    db,
+                    facts,
+                    obj,
+                    ft,
+                    opts,
+                    budget,
+                    findings,
+                    sink,
+                    &mut deferred,
+                )
+            {
+                return o;
+            }
             // The members come first. The executable of an installer or
             // self-extractor then gets the lookups of any other PE: its
             // `tlsh:` lines, then the signatures on its imports, as clamscan
             // matches them.
             if ft == FileType::Pe
                 && let Some(o) = tlsh_hit(db, data, opts, sink)
-                    .or_else(|| installer_imports(db, data, opts, sink))
+                    .or_else(|| installer_imports(db, facts, imports, opts, sink))
             {
                 return o;
             }
-            return deferred;
+            // A self-extractor and an installer are carriers too: what lies
+            // outside the bytes their members come from is carved below, and
+            // they then end as any installer does. A picture is a file like
+            // any other, whose pictures were its members.
+            if !carries(Some(fmt)) && !fmt.is_picture() {
+                return deferred;
+            }
         }
     }
 
@@ -3909,7 +4680,7 @@ fn scan_file(
     // start of their header block with the reader every message goes through.
     // Compat does not turn it off: ClamAV does it.
     #[cfg(feature = "email")]
-    if fmt.is_none()
+    if fmt.is_none_or(unpack::Format::is_picture)
         && let Some(whole) = mail_inside_reach(ft, data)
         && let Some(at) = facts.mail_start(
             whole,
@@ -3947,7 +4718,9 @@ fn scan_file(
     // VHD full of PEs) trips `LimitsExceeded` instead of running for hours.
     // Structural, not heuristic, so it runs regardless of the flag, bounded by
     // recursion depth and the embedded-image cap. The carved image inherits the
-    // container its host sits in.
+    // container its host sits in. What lies inside a range the walk above
+    // scanned as a member is not carved: it is scanned once, there. Such a
+    // range ends where the archive in it does, not where the file does.
     if obj.carve && depth < budget.limits().max_recursion {
         let carved = Obj {
             carve: false,
@@ -3955,19 +4728,51 @@ fn scan_file(
             ..obj.inner(container)
         };
         // Every candidate of every kind, found in one read of the object.
-        let embedded = facts.embedded();
-        let capped = embedded.pe_capped || embedded.others_capped;
+        let mut embedded = facts.embedded();
         // ClamAV scans a PE appended to a PE and no other embedded image: not a
         // PE out of a text file, a PNG, binary data or an ELF, nor an ELF or a
         // Mach-O (thin or fat) out of any file (clamscan 1.4.3).
         let restrict = opts.restrict_extractors;
-        let images = embedded
-            .pe
+        let images_of = |e: &pe::Embedded| -> Vec<usize> {
+            e.pe.iter()
+                .copied()
+                .filter(|_| !restrict || ft == FileType::Pe)
+                .chain(e.elf.iter().copied().filter(|_| !restrict))
+                .chain(e.macho.iter().copied().filter(|_| !restrict))
+                .collect()
+        };
+        let candidates_in = |e: &pe::Embedded, ranges: &[(u64, u64)]| {
+            images_of(e)
+                .iter()
+                .chain(&e.archives)
+                .any(|&off| pe::in_ranges(ranges, off))
+        };
+        // The members of an installer are mostly decoded, and name no range:
+        // the bytes they come from are told by its reader. What it does not
+        // read is carved.
+        if let Some(fmt) = fmt.filter(|&f| f != unpack::Format::Sfx)
+            && carries(Some(fmt))
+            && (!images_of(&embedded).is_empty() || !embedded.archives.is_empty())
+        {
+            walked.extend(unpack::installer_extent(data, fmt, budget.limits()));
+        }
+        let mut walked = pe::merged(walked);
+        // A range that holds an archive covers it and no more: what follows
+        // its end is no member of it, and is carved like the rest.
+        if candidates_in(&embedded, &walked) {
+            walked = pe::merged(archive_ranges(data, &walked));
+            // The candidates inside what is scanned as a member do not count
+            // toward the caps: the carving that capped on them runs again
+            // without them.
+            if (embedded.pe_capped || embedded.others_capped) && candidates_in(&embedded, &walked) {
+                embedded = pe::embedded_outside(data, facts.caps, &walked);
+            }
+        }
+        let capped = embedded.pe_capped || embedded.others_capped;
+        for off in images_of(&embedded)
             .into_iter()
-            .filter(|_| !restrict || ft == FileType::Pe)
-            .chain(embedded.elf.into_iter().filter(|_| !restrict))
-            .chain(embedded.macho.into_iter().filter(|_| !restrict));
-        for off in images {
+            .filter(|&off| !pe::in_ranges(&walked, off))
+        {
             let sub = &byte_source::Sub::new(data, off, data.len() - off);
             // An image that could not be read whole is reported if nothing
             // else is found, and does not stop the scan of the rest of the
@@ -3986,11 +4791,29 @@ fn scan_file(
         // costs no search through the rest of the object. The carrier's own
         // match already covered the archive's bytes, so only what is inside it
         // is new.
-        for off in embedded.archives {
-            let sub = &byte_source::Sub::new(data, off, data.len() - off);
-            let Some(fmt) = unpack::detect_archive_start(sub) else {
+        let archives: Vec<usize> = embedded
+            .archives
+            .into_iter()
+            .filter(|&off| !pe::in_ranges(&walked, off))
+            .collect();
+        // The end records of the object are looked for once, whatever the
+        // number of candidates, and as far as the candidates taken need.
+        let starts: Vec<u64> = archives.iter().map(|&off| off as u64).collect();
+        let mut ends = unpack::ArchiveLens::new(data, &starts);
+        for off in archives {
+            let rest = byte_source::Sub::new(data, off, data.len() - off);
+            let Some(fmt) = unpack::detect_archive_start(&rest) else {
                 continue;
             };
+            // An archive that says where it ends is taken to there. What
+            // follows is no member of it, and its end record and directory
+            // are its own: the archives stapled after it have theirs, and are
+            // carved on their own.
+            let len = ends
+                .len_of(off as u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or(rest.len(), |n| n.min(rest.len()));
+            let sub = &byte_source::Sub::new(data, off, len);
             // ClamAV carves a ZIP, 7z or CAB out of the middle of a file, but
             // not a gzip, bzip2 or xz stream (clamscan 1.4.3, each appended to a
             // PE, an ELF, a PNG, a text file and binary data).
@@ -4046,6 +4869,9 @@ fn scan_file(
         if capped {
             engine::mark_capped(|| carving_capped(facts.caps));
         }
+    }
+    if carries(fmt) {
+        return deferred;
     }
 
     // DLP structured-data heuristic (opt-in, ClamAV `--structured-*-count`): count
@@ -4133,23 +4959,22 @@ fn scan_file(
     let views = import_views(db, opts);
     let what = "the PE import and static-model checks";
     let image = if ft == FileType::Pe && (views.clamscan || views.listed) {
-        pe_part(data, opts, what)
+        pe_part(facts, opts, what)
     } else {
         None
     };
     if let Some(image) = image {
-        let info =
-            match pe::analyze_within(&image, data.len(), opts.hold_limit(), views, &mut |n| {
-                budget.charge_scan(n)
-            }) {
-                Ok(info) => info,
-                Err(cut) => {
-                    return match mark_imports_cut(cut, image.len(), data.len(), opts, sink, what) {
-                        Some(outcome) => outcome,
-                        None => deferred,
-                    };
-                }
-            };
+        let info = match pe::analyze_within(image, data.len(), opts.hold_limit(), views, &mut |n| {
+            budget.charge_scan(n)
+        }) {
+            Ok(info) => info,
+            Err(cut) => {
+                return match mark_imports_cut(cut, image.len(), data.len(), opts, sink, what) {
+                    Some(outcome) => outcome,
+                    None => deferred,
+                };
+            }
+        };
         if let Some(info) = info {
             if info.import_fault && !(obj.embedded && info.import_absent) {
                 mark_import_fault(image.len(), data.len(), opts, what);
@@ -4363,6 +5188,42 @@ fn tlsh_hit(
     sink.hit(hit, 0, Method::Fuzzy)
 }
 
+/// What [`installer_imports`] takes from a PE's image: the reading of its
+/// import table, and the length of the image it was read from.
+struct ImageImports {
+    read: Result<Option<pe::Imported>, pe::Cut>,
+    image_len: usize,
+}
+
+impl ImageImports {
+    fn of(image: &[u8], data_len: usize, opts: &ScanOptions, views: pe::Views) -> Self {
+        ImageImports {
+            read: pe::imports_within(image, data_len, opts.hold_limit(), views),
+            image_len: image.len(),
+        }
+    }
+
+    /// Read from the image `facts` holds, if a step has asked for it already
+    /// and it fits: where it does not, [`installer_imports`] asks for it and
+    /// says that it did not.
+    fn held(db: &Scanner, facts: &Facts, opts: &ScanOptions) -> Option<Self> {
+        let views = installer_import_views(db, opts)?;
+        let image = facts.held_image()?;
+        Some(Self::of(image, facts.data.len(), opts, views))
+    }
+}
+
+/// The readings of the import table that [`installer_imports`] needs, or
+/// `None` when it has nothing to check.
+fn installer_import_views(db: &Scanner, opts: &ScanOptions) -> Option<pe::Views> {
+    let views = pe::Views {
+        clamscan: db.fuzzy.has_imp(),
+        listed: db.fuzzy.has_pe_imphash(),
+    };
+    ((opts.clamav_heuristics || opts.heuristics) && (views.clamscan || views.listed))
+        .then_some(views)
+}
+
 /// The signature checks on the imports of the executable of an installer or
 /// self-extractor (NSIS, Inno Setup, AutoIt, SFX), whose scan ends with its
 /// members and so never reaches the checks of [`scan_file`]: `.imp`
@@ -4370,31 +5231,31 @@ fn tlsh_hit(
 /// against the executable. Not the static checks (the scoring of a PE by its
 /// entropy and imports), which have never run on the executable of an
 /// installer: the early return in [`scan_file`] keeps them from it.
+///
+/// `held` is what [`ImageImports::held`] read before the members were walked.
 fn installer_imports(
     db: &Scanner,
-    data: &dyn ByteSource,
+    facts: &Facts,
+    held: Option<ImageImports>,
     opts: &ScanOptions,
     sink: &mut Sink,
 ) -> Option<DeepOutcome> {
-    if !(opts.clamav_heuristics || opts.heuristics) {
-        return None;
-    }
-    let views = pe::Views {
-        clamscan: db.fuzzy.has_imp(),
-        listed: db.fuzzy.has_pe_imphash(),
-    };
-    if !(views.clamscan || views.listed) {
-        return None;
-    }
+    let data = facts.data;
+    let views = installer_import_views(db, opts)?;
     let what = "the PE import hash check";
-    let image = pe_part(data, opts, what)?;
-    let names = opts.hold_limit();
-    let imported = match pe::imports_within(&image, data.len(), names, views) {
+    let ImageImports { read, image_len } = match held {
+        Some(held) => held,
+        None => {
+            let image = pe_part(facts, opts, what)?;
+            ImageImports::of(image, data.len(), opts, views)
+        }
+    };
+    let imported = match read {
         Ok(imported) => imported?,
-        Err(cut) => return mark_imports_cut(cut, image.len(), data.len(), opts, sink, what),
+        Err(cut) => return mark_imports_cut(cut, image_len, data.len(), opts, sink, what),
     };
     if imported.import_fault {
-        mark_import_fault(image.len(), data.len(), opts, what);
+        mark_import_fault(image_len, data.len(), opts, what);
     }
     let hit = imphash_hit(
         db,
@@ -4472,8 +5333,9 @@ fn structured_data_scan(
         Some(d) => dlp::count_ssns(d, dlp::SsnMode::Both),
         None => dlp::count_ssns_in(&mut byte_source::Stepper::new(data), dlp::SsnMode::Both),
     };
+    // A threshold of 0 is 1, as in ClamAV: no number found is never a detection.
     if let Some(threshold) = opts.structured_cc_count
-        && count_cards() >= threshold as usize
+        && count_cards() >= threshold.max(1) as usize
         && let Some(o) = sink.hit(
             "Heuristics.Structured.CreditCardNumber".to_string(),
             0,
@@ -4483,7 +5345,7 @@ fn structured_data_scan(
         return Some(o);
     }
     if let Some(threshold) = opts.structured_ssn_count
-        && count_ssns() >= threshold as usize
+        && count_ssns() >= threshold.max(1) as usize
         && let Some(o) = sink.hit(
             "Heuristics.Structured.SSN".to_string(),
             0,
@@ -4512,21 +5374,18 @@ fn phishing_scan(
     if !normalize::is_textual(&data.window(0, normalize::SAMPLE)) {
         return None;
     }
-    let (found, complete) = phishing::scan_complete_source(data, &db.phishing);
+    let max = opts.limits.max_page_links;
+    let (found, complete) = phishing::scan_complete_source(data, &db.phishing, max);
     if !complete {
-        engine::mark_scan_truncated();
+        engine::mark_search_cut(|| phishing::allow_list_cut(max));
     }
     sink.hit(found?.signature().to_string(), 0, Method::Heuristic)
 }
 
 /// A PE, for the checks that parse its structure (see [`pe_part`]).
-fn pe_image<'a>(
-    ft: FileType,
-    data: &'a dyn ByteSource,
-    opts: &ScanOptions,
-) -> Option<std::borrow::Cow<'a, [u8]>> {
+fn pe_image<'f>(ft: FileType, facts: &'f Facts, opts: &ScanOptions) -> Option<&'f [u8]> {
     if ft == FileType::Pe {
-        pe_part(data, opts, "the PE layout, icon and section checks")
+        pe_part(facts, opts, "the PE layout, icon and section checks")
     } else {
         None
     }
@@ -4542,15 +5401,13 @@ fn pe_image<'a>(
 ///
 /// A check that also needs what follows the image, or the length of the
 /// object, takes them from the object itself.
-fn pe_part<'a>(
-    data: &'a dyn ByteSource,
-    opts: &ScanOptions,
-    what: &str,
-) -> Option<std::borrow::Cow<'a, [u8]>> {
-    let limit = opts.hold_limit();
-    let part = data
-        .materialize(limit)
-        .or_else(|| pe::image_in(data, limit));
+///
+/// Read once for the object: [`Facts::image`] keeps it until the object's
+/// members are walked, and each check that asks says for itself that it did
+/// not run.
+fn pe_part<'f>(facts: &'f Facts, opts: &ScanOptions, what: &str) -> Option<&'f [u8]> {
+    let (data, limit) = (facts.data, opts.hold_limit());
+    let part = facts.image(opts);
     if part.is_none() {
         engine::mark_over_size(|| {
             let why = match pe::extent(data, limit) {
@@ -4676,12 +5533,65 @@ fn text_anywhere(data: &dyn ByteSource) -> bool {
     [0, last, last / 3, last / 3 * 2].into_iter().any(texty)
 }
 
-/// Why an object that has more base64-encoded files than are decoded in one
-/// object is not fully scanned.
+/// The limits the search for base64 runs is made under.
+#[cfg(feature = "base64scan")]
+fn runs_limits(limits: &unpack::Limits) -> (u64, u64, u64) {
+    (
+        limits.max_buffer_bytes,
+        limits.max_base64_payloads,
+        limits.max_base64_runs,
+    )
+}
+
+/// The limits the search for a page's assets is made under.
+#[cfg(feature = "base64scan")]
+fn assets_limits(limits: &unpack::Limits) -> (u64, u64) {
+    (limits.max_buffer_bytes, limits.max_page_assets)
+}
+
+/// The limits the search for encoded scripts is made under.
+#[cfg(feature = "base64scan")]
+fn scripts_limits(limits: &unpack::Limits) -> (u64, u64) {
+    (limits.max_buffer_bytes, limits.max_page_assets)
+}
+
+/// Whether the encoded scripts of a text are looked for apart from its reader:
+/// when the format is allowed, unless the object is read as one (`fmt`) and is
+/// short enough for that reader, which gives all of its scripts.
+#[cfg(feature = "base64scan")]
+fn scripts_wanted(limits: &unpack::Limits, fmt: Option<unpack::Format>, len: usize) -> bool {
+    limits.allows(unpack::Format::Screnc)
+        && !(fmt == Some(unpack::Format::Screnc) && len as u64 <= limits.max_buffer_bytes)
+}
+
+/// Why an object whose encoded scripts are not all decoded is not fully
+/// scanned: more than are decoded in one object, or one larger than an object
+/// may be.
+#[cfg(feature = "base64scan")]
+fn scripts_capped() -> String {
+    "more Script Encoder scripts than are decoded in one object, or one larger than \
+     --max-object-bytes: the rest were not scanned (--max-page-assets, --max-object-bytes)"
+        .to_string()
+}
+
+/// Why an object whose base64 runs are not all decoded is not fully scanned:
+/// more than are decoded in one object, or one larger than an object may be.
 #[cfg(feature = "base64scan")]
 fn base64_capped() -> String {
-    "more base64-encoded executables, archives or images than are decoded in one object: \
-     the rest were not scanned (--max-base64-payloads, --max-base64-runs, --max-page-assets)"
+    "more base64-encoded executables or archives than are decoded in one object, or one larger \
+     than --max-object-bytes: the rest were not scanned (--max-base64-payloads, \
+     --max-base64-runs, --max-object-bytes)"
+        .to_string()
+}
+
+/// Why an object whose base64-encoded files are not all decoded is not fully
+/// scanned: more than are decoded in one object, or one larger than an object
+/// may be.
+#[cfg(feature = "base64scan")]
+fn assets_capped() -> String {
+    "more base64-encoded executables, archives or images than are decoded in one object, or one \
+     larger than --max-object-bytes: the rest were not scanned (--max-base64-payloads, \
+     --max-base64-runs, --max-page-assets, --max-object-bytes)"
         .to_string()
 }
 
@@ -4702,7 +5612,11 @@ fn base64_capped() -> String {
 ///
 /// A message whose head has markup gets an HTML object's views, so that typing
 /// it as a message does not take them away.
-fn normalizations(ft: FileType, data: &dyn ByteSource) -> Vec<(ViewKind, FileType)> {
+///
+/// Under `compat` an HTML object has no view of the whole page through the
+/// script normaliser: clamscan normalises its script elements only, which the
+/// scripts view holds.
+fn normalizations(ft: FileType, data: &dyn ByteSource, compat: bool) -> Vec<(ViewKind, FileType)> {
     let head = data.window(0, 8192);
     let (kind, as_type) = match ft {
         FileType::Rtf => {
@@ -4718,13 +5632,38 @@ fn normalizations(ft: FileType, data: &dyn ByteSource) -> Vec<(ViewKind, FileTyp
     let mut v = vec![(kind, as_type)];
     if kind == ViewKind::Html || looks_like_script(ft, &head) {
         v.push((ViewKind::Javascript, as_type));
-        v.push((ViewKind::Deobfuscated, as_type));
+        if !(compat && kind == ViewKind::Html) {
+            v.push((ViewKind::Deobfuscated, as_type));
+        }
     }
     // The scripts of a page, which clamscan matches as text as well.
     if kind == ViewKind::Html {
         v.push((ViewKind::PageScripts, FileType::ScriptView));
     }
     v
+}
+
+/// The normalised views the matching core makes of an object of type `ft`:
+/// [`normalizations`] for a textual one when `db` has signatures to match them.
+///
+/// Only worth making for a textual object: a Target:0 pattern has already run
+/// against the raw bytes, so for a positively-typed binary they are pure cost.
+/// `is_textual` alone does not say so: it counts 0x80..=0xff as text, and
+/// most packed binaries carry few NULs.
+fn views_of(
+    db: &Scanner,
+    ft: FileType,
+    data: &dyn ByteSource,
+    opts: &ScanOptions,
+) -> Vec<(ViewKind, FileType)> {
+    if !db.engine.is_empty()
+        && is_textual_type(ft)
+        && normalize::is_textual(&data.window(0, normalize::SAMPLE))
+    {
+        normalizations(ft, data, opts.clamav_compat)
+    } else {
+        Vec::new()
+    }
 }
 
 /// The text a reader sees in the object `data` called `name` (Markdown, HTML,
@@ -4738,29 +5677,44 @@ fn normalizations(ft: FileType, data: &dyn ByteSource) -> Vec<(ViewKind, FileTyp
 /// then marked incomplete: the object is past `limits.max_buffer_bytes`, so it is
 /// neither held in memory nor read whole. A text cut at four times the object and a little,
 /// which no real document comes to, and a PDF past the extraction limits, mark
-/// the scan incomplete too; what was made is still scanned. So does an
+/// the scan incomplete too; what was made is still scanned. So do links past
+/// `max_page_links`, with a reason that names the flag. So does an
 /// office document (with `visible-text-office`) whose text cannot be taken
 /// out: encrypted, past a limit, damaged.
 #[cfg(feature = "visible-text")]
-fn visible_text_view(name: &str, data: &dyn ByteSource, opts: &ScanOptions) -> Option<VisibleView> {
+fn visible_text_view(
+    name: &str,
+    data: &dyn ByteSource,
+    opts: &ScanOptions,
+    pdf: &mut PdfRead,
+) -> Option<VisibleView> {
     if !exav_render::text::wants(name, data) {
         return None;
     }
     let bytes = whole(data, opts, "the reading of its visible text")?;
-    let cap = bytes
-        .len()
-        .saturating_mul(4)
-        .saturating_add(64 << 10)
-        .min(opts.hold_limit());
-    let visible = exav_render::text::visible_text(name, &bytes, cap, &opts.limits)?;
-    if visible.truncated {
-        engine::mark_scan_truncated();
+    let cap = text_cap(&bytes, opts);
+    let visible = match pdf.take_visible() {
+        Some(visible) => visible,
+        None => exav_render::text::visible_text(name, &bytes, cap, &opts.limits)?,
+    };
+    // A reader that stopped for its own cause says why. `truncated` also says
+    // that links were left out, where the text is whole and `links_cut` has
+    // the reason.
+    if let Some(why) = &visible.cut {
+        engine::mark_search_cut(|| why.clone());
+    } else if visible.truncated && (!visible.links_cut || reached_cap(&visible, cap)) {
+        engine::mark_search_cut(|| text_cut(&visible, cap, opts));
+    }
+    if visible.links_cut {
+        engine::mark_capped(|| links_capped(opts));
     }
     // A document of a kind that has text, whose text could not be taken out
     // (encrypted, past a limit, damaged): its bytes are still scanned, and the
     // scan is not complete.
-    if visible.unreadable.is_some() {
-        engine::mark_scan_truncated();
+    if let Some(why) = &visible.unreadable {
+        engine::mark_search_cut(|| {
+            format!("the text of a document could not be taken out ({why})")
+        });
         return None;
     }
     // As any text view is, so that `Target:7` signatures, written against the
@@ -4769,6 +5723,112 @@ fn visible_text_view(name: &str, data: &dyn ByteSource, opts: &ScanOptions) -> O
         text: normalize::text(visible.text.as_bytes()),
         links: visible.links,
     })
+}
+
+/// Whether the text made of a document reached `cap` bytes: a character that
+/// does not fit ends it, within three bytes of it.
+#[cfg(feature = "visible-text")]
+fn reached_cap(visible: &exav_render::text::Visible, cap: usize) -> bool {
+    visible.text.len() + 4 > cap
+}
+
+/// Why the text of a document is cut short when its reader gave no reason of
+/// its own: it reached the cap. A text cut short and not at the cap, with no
+/// reason, is one whose reader does not say why; none known does.
+#[cfg(feature = "visible-text")]
+fn text_cut(visible: &exav_render::text::Visible, cap: usize, opts: &ScanOptions) -> String {
+    if !reached_cap(visible, cap) {
+        return "the text of a document was cut short, and its reader did not say why".into();
+    }
+    if cap == opts.hold_limit() {
+        "the text of a document reached --max-object-bytes and was cut".into()
+    } else {
+        format!(
+            "the text of a document reached four times its size and a share of \
+             --max-object-bytes ({} bytes), and was cut",
+            engine::grouped(cap)
+        )
+    }
+}
+
+/// Why a document with more links than are kept is not fully scanned.
+#[cfg(feature = "visible-text")]
+fn links_capped(opts: &ScanOptions) -> String {
+    format!(
+        "more than {} links in a document's text: the rest were not checked \
+         (--max-page-links)",
+        opts.limits.max_page_links
+    )
+}
+
+/// How far the text of an object of `bytes` is made: four times the object
+/// and a share of the object limit (64 KiB at the default), within what a
+/// buffer holds.
+#[cfg(any(feature = "visible-text", feature = "qr"))]
+fn text_cap(bytes: &[u8], opts: &ScanOptions) -> usize {
+    unpack::text_cap(bytes.len(), &opts.limits)
+}
+
+/// What the options say of reading QR codes.
+#[cfg(feature = "qr")]
+fn qr_settings(opts: &ScanOptions) -> exav_render::qr::Settings {
+    exav_render::qr::Settings {
+        max_pixels: opts.max_qr_pixels,
+        max_millis: opts.max_qr_millis,
+        max_codes: opts.max_qr_codes,
+        max_finders: opts.max_qr_finders,
+        max_grids: opts.max_qr_grids,
+        max_frames: opts.max_qr_frames,
+        max_draw_ops: opts.max_qr_draw_ops,
+        max_pages: opts.max_qr_pages,
+        max_grid_cells: opts.max_qr_grid_cells,
+        max_buffer_bytes: opts.limits.max_buffer_bytes,
+    }
+}
+
+/// A PDF read once for its words and for the codes its pages draw: whichever
+/// of the two views is made first reads it (with `--qr`, the codes' view), the
+/// other takes its part.
+#[cfg(any(feature = "visible-text", feature = "qr"))]
+#[derive(Default)]
+struct PdfRead {
+    #[cfg(all(feature = "qr", feature = "visible-text"))]
+    document: Option<exav_render::text::Document>,
+}
+
+#[cfg(any(feature = "visible-text", feature = "qr"))]
+impl PdfRead {
+    /// The codes the pages of the PDF `bytes` draw, when it is one and this
+    /// build reads them; `raster` is for a picture, never a PDF.
+    #[cfg(feature = "qr")]
+    fn read(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        raster: Option<&unpack::Raster>,
+        opts: &ScanOptions,
+    ) -> Option<exav_render::qr::Found> {
+        #[cfg(feature = "visible-text")]
+        if raster.is_none() {
+            if self.document.is_none() {
+                let cap = text_cap(bytes, opts);
+                self.document =
+                    exav_render::text::document(name, bytes, cap, &opts.limits, &qr_settings(opts));
+            }
+            return self.document.as_ref().map(|d| d.codes.clone());
+        }
+        let _ = (name, bytes, raster, opts);
+        None
+    }
+
+    /// The text of the PDF the codes' view read, once.
+    #[cfg(feature = "visible-text")]
+    fn take_visible(&mut self) -> Option<exav_render::text::Visible> {
+        #[cfg(feature = "qr")]
+        return self.document.take().map(|d| d.visible);
+        #[cfg(not(feature = "qr"))]
+        None
+    }
 }
 
 /// A document's visible text as a text view, and its links.
@@ -4782,7 +5842,9 @@ struct VisibleView {
 /// The payloads of the QR codes in the image `data` (`exav_render::qr`), one
 /// to a line, as a text view, and each that is a web address as a link with
 /// no label, for the phishing check. `raster` says how to read `data` as pixels
-/// when it is raw samples (a PDF image) rather than an image file.
+/// when it is raw samples (a PDF image) rather than an image file. In a build
+/// that reads the pages of a PDF, a PDF is read for the codes its pages draw
+/// too, from the interpretation that makes its text (`pdf`).
 ///
 /// `None` when it is not an image, or has no code. An image too large to
 /// decode within the buffer limit or past `max_qr_pixels`, and a reading cut
@@ -4790,28 +5852,28 @@ struct VisibleView {
 /// buffer limit (the memory of the search), mark the scan incomplete. So does
 /// an image that is recognised and does not decode, or a PDF image (raw
 /// samples, CCITT, JBIG2) that is not read: the scan is then unscannable.
+/// A PDF page that is not examined (an encrypted PDF that does not open with
+/// the empty password, a PDF that cannot be opened, paint that is not drawn
+/// over what may be a code, a form or picture hidden by default, an inline
+/// picture that is not read) does too, and one
+/// past `max_qr_draw_ops`, `max_qr_pages` or `max_qr_grid_cells` marks the scan
+/// incomplete.
 #[cfg(feature = "qr")]
 fn qr_view(
+    name: &str,
     data: &dyn ByteSource,
     raster: Option<&unpack::Raster>,
     opts: &ScanOptions,
+    pdf: &mut PdfRead,
 ) -> Option<VisibleView> {
-    if !exav_render::qr::wants(&data.window(0, 64), raster) {
+    if !exav_render::qr::wants(name, data, raster) {
         return None;
     }
     let bytes = whole(data, opts, "the reading of its QR codes")?;
-    let found = exav_render::qr::search(
-        &bytes,
-        raster,
-        &exav_render::qr::Settings {
-            max_pixels: opts.max_qr_pixels,
-            max_millis: opts.max_qr_millis,
-            max_codes: opts.max_qr_codes,
-            max_finders: opts.max_qr_finders,
-            max_grids: opts.max_qr_grids,
-            max_buffer_bytes: opts.limits.max_buffer_bytes,
-        },
-    )?;
+    let found = match pdf.read(name, &bytes, raster, opts) {
+        Some(codes) => codes,
+        None => exav_render::qr::search(name, &bytes, raster, &qr_settings(opts), &opts.limits)?,
+    };
     if let Some(why) = found.cut {
         engine::mark_capped(|| why);
     }
@@ -4843,8 +5905,11 @@ enum ViewKind {
     Html,
     Text,
     Javascript,
+    /// The whole object through the script normaliser in its decoding mode.
+    /// exav's own: clamscan has no such view.
     Deobfuscated,
-    /// The `<script>` elements of a page, normalised as script.
+    /// The `<script>` elements of a page, normalised as script in clamscan's
+    /// mode, which the signatures written against its output match.
     PageScripts,
     /// Their contents before that, which [`ViewKind::PageScripts`] spills
     /// for an object not held in memory.
@@ -4866,30 +5931,38 @@ impl View {
     }
 }
 
-/// `kind`'s view of `data`: made in memory when `data` is held there, else
-/// written to the host's spill. `None` when it cannot be made, and the scan is
-/// then marked incomplete.
+/// The scan was not given a normalised view of `data` because of `why`.
+fn view_not_made(data: &dyn ByteSource, opts: &ScanOptions, why: &str) {
+    engine::mark_over_size(|| {
+        over_size(
+            data.len(),
+            opts,
+            &format!("its normalised text views were not scanned: {why}"),
+        )
+    })
+}
+
+/// `kind`'s view of `data` made by a read of its own: in memory when `data`
+/// is held there, else written to the host's spill. `None` when it cannot be
+/// made, and the scan is then marked incomplete.
+///
+/// For an object read through the block cache, [`Facts::view`] gives the views
+/// the one read of it wrote. This makes the others: [`ViewKind::Deobfuscated`],
+/// whose lexer reads the object itself as it unrolls `eval`, and any view that
+/// read did not write.
 fn make_view(kind: ViewKind, data: &dyn ByteSource, opts: &ScanOptions) -> Option<View> {
     if kind == ViewKind::Deobfuscated {
         // Bounded by its own cap, so held in memory either way.
-        let (view, cut) = jsnorm::normalize_source(data);
+        let (view, cut) =
+            jsnorm::normalize_source(data, jsnorm::Mode::Decoding, opts.script_view_cap());
         // The raw bytes are still scanned in full; only this view is short.
         if cut {
-            engine::mark_scan_truncated();
+            script_view_cut(opts);
         }
         return Some(View::Mem(view));
     }
     if kind == ViewKind::PageScripts {
-        // The scripts the HTML view holds, normalised as script.
-        let scripts = make_view(ViewKind::HtmlScripts, data, opts)?;
-        let (view, cut) = jsnorm::normalize_source(scripts.source());
-        if cut {
-            engine::mark_scan_truncated();
-        }
-        if let Some(e) = scripts.source().read_error() {
-            engine::mark_unreadable(|| e);
-        }
-        return Some(View::Mem(view));
+        return page_scripts(make_view(ViewKind::HtmlScripts, data, opts)?, opts);
     }
     if let Some(d) = data.as_slice() {
         return Some(View::Mem(match kind {
@@ -4899,15 +5972,6 @@ fn make_view(kind: ViewKind, data: &dyn ByteSource, opts: &ScanOptions) -> Optio
             _ => normalize::javascript(d),
         }));
     }
-    let not_made = |why: &str| {
-        engine::mark_over_size(|| {
-            over_size(
-                data.len(),
-                opts,
-                &format!("its normalised text views were not scanned: {why}"),
-            )
-        })
-    };
     let file = match &opts.spill {
         Some(spill) => spill.create(),
         None => Err("spilling to disk is off".to_string()),
@@ -4915,29 +5979,64 @@ fn make_view(kind: ViewKind, data: &dyn ByteSource, opts: &ScanOptions) -> Optio
     let file = match file {
         Ok(file) => file,
         Err(e) => {
-            not_made(&e);
+            view_not_made(data, opts, &e);
             return None;
         }
     };
-    let mut out = spill::SpillOut::new(file);
-    let mut src = byte_source::Stepper::new(data);
-    match kind {
-        ViewKind::Html => normalize::html_into(&mut src, &mut out),
-        ViewKind::Text => normalize::text_into(&mut src, &mut out),
-        ViewKind::HtmlScripts => {
-            let mut s = normalize::Scripts::new(out);
-            normalize::html_into(&mut src, &mut s);
-            out = s.into_inner();
-        }
-        _ => normalize::javascript_into(&mut src, &mut out),
-    }
-    match out.finish(opts.cache_sizes()) {
+    let mut maker = view_maker(kind, spill::SpillOut::new(file))?;
+    data.chunks(0, data.len(), &mut |_, w| {
+        maker.feed(w);
+        true
+    });
+    match maker.finish().finish(opts.cache_sizes()) {
         Ok(spilled) => Some(View::Spilled(spilled)),
         Err(e) => {
-            not_made(&e);
+            view_not_made(data, opts, &e);
             None
         }
     }
+}
+
+/// The normalised script view was cut at its cap: the scan is incomplete, and
+/// says which setting bounds it.
+fn script_view_cut(opts: &ScanOptions) {
+    engine::mark_over_size(|| {
+        format!(
+            "the normalised script view was cut at {} bytes, a quarter of the object limit \
+             (--max-object-bytes)",
+            opts.script_view_cap()
+        )
+    });
+}
+
+/// The scripts of a page, normalised as script, each on its own.
+fn page_scripts(scripts: View, opts: &ScanOptions) -> Option<View> {
+    let (view, cut) = jsnorm::normalize_scripts(scripts.source(), opts.script_view_cap());
+    if cut {
+        script_view_cut(opts);
+    }
+    if let Some(e) = scripts.source().read_error() {
+        engine::mark_unreadable(|| e);
+    }
+    Some(View::Mem(view))
+}
+
+/// What writes `kind`'s view as the bytes of the object go by. None for
+/// [`ViewKind::Deobfuscated`], whose lexer reads the object as it unrolls
+/// `eval`, and for [`ViewKind::PageScripts`], which is made from the view of
+/// [`ViewKind::HtmlScripts`].
+fn view_maker(
+    kind: ViewKind,
+    out: spill::SpillOut,
+) -> Option<normalize::Normaliser<spill::SpillOut>> {
+    use normalize::Normaliser;
+    Some(match kind {
+        ViewKind::Html => Normaliser::Html(normalize::HtmlView::new(out)),
+        ViewKind::Text => Normaliser::Text(normalize::TextView::new(out)),
+        ViewKind::Javascript => Normaliser::Javascript(normalize::JavascriptView::new(out)),
+        ViewKind::HtmlScripts => Normaliser::Scripts(normalize::Scripts::new(out)),
+        ViewKind::Deobfuscated | ViewKind::PageScripts => return None,
+    })
 }
 
 /// True if `data` looks like JavaScript / generic script and is worth running
@@ -4989,7 +6088,13 @@ fn write_limits(budget: &Budget) -> bytecode::exec::WriteLimits {
     bytecode::exec::WriteLimits {
         file: budget.limits().max_buffer_bytes,
         total: budget.remaining_scan(),
+        total_flag: budget.limits().scanned_bytes_flag,
         memory: budget.limits().max_bytecode_memory_bytes,
+        steps: budget.limits().max_bytecode_steps,
+        frame: unpack::object_share(
+            budget.limits().max_buffer_bytes,
+            bytecode::exec::DEFAULT_FRAME,
+        ),
     }
 }
 
@@ -5004,6 +6109,25 @@ fn layout_of(ft: FileType, image: Option<&[u8]>, data: &dyn ByteSource) -> Optio
     })
 }
 
+/// The metrics of the icons of the PE `facts` holds, as a PE's `IconGroup`
+/// signatures match them: none for another type, when no `.idb` is loaded, or
+/// when the PE's image is not held (the scan says so where it asks for it).
+fn icon_metrics(
+    db: &Scanner,
+    facts: &Facts,
+    ft: FileType,
+    opts: &ScanOptions,
+) -> Vec<icon::IconMetric> {
+    if ft != FileType::Pe || db.icons.is_empty() {
+        return Vec::new();
+    }
+    facts.image(opts).map_or_else(Vec::new, |image| {
+        profile::timed("icon", facts.data.len() as u64, || {
+            icon::pe_icon_metrics(image)
+        })
+    })
+}
+
 /// The bounds the engine reads an object whole within, and the formats it
 /// hashes images as.
 fn whole_limits(opts: &ScanOptions) -> engine::WholeLimits {
@@ -5013,9 +6137,16 @@ fn whole_limits(opts: &ScanOptions) -> engine::WholeLimits {
             .max_pcre_bytes
             .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX)),
         pcre_said: !opts.clamav_compat,
-        regex_steps: opts
-            .max_regex_steps
-            .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+        regex_steps: opts.max_regex_steps,
+        regex_floor: engine::REGEX_FLOOR_BYTES,
+        // Shares of the object limit: their values at its default, in
+        // proportion to it.
+        pcre_stack: unpack::object_share_len(
+            opts.limits.max_buffer_bytes,
+            engine::DEFAULT_PCRE_STACK,
+        ),
+        reach: unpack::object_share_len(opts.limits.max_buffer_bytes, engine::DEFAULT_REACH),
+        yara_steps: opts.max_yara_steps,
         matcher_steps: opts.max_matcher_steps,
         all_image_formats: !opts.clamav_compat,
         // What lies within a quarter of a block of a hit is held while the
@@ -5083,18 +6214,14 @@ fn core_matches(
     };
     // A PE's structure (layout, icons, section table) is parsed from all of it,
     // or from its image when it is too large to hold.
-    let image = pe_image(ft, data, opts);
-    let layout = layout_of(ft, image.as_deref(), data);
+    let image = pe_image(ft, facts, opts);
+    let layout = layout_of(ft, image, data);
     // PE-icon perceptual metrics for `IconGroup1/2`-constrained logical
-    // signatures: computed only for a PE when `.idb` entries are loaded. They
-    // gate such sigs (the structural condition must also hold); see [`icon`].
-    let icon_metrics = match &image {
-        Some(image) if !db.icons.is_empty() => {
-            profile::timed("icon", data.len() as u64, || icon::pe_icon_metrics(image))
-        }
-        _ => Vec::new(),
-    };
-    let icon_ctx = engine::IconCtx::new(&db.icons, &icon_metrics);
+    // signatures: made when a signature whose structural condition holds
+    // asks, and only for a PE when `.idb` entries are loaded. They gate such
+    // sigs (the structural condition must also hold); see [`icon`].
+    let measure = || icon_metrics(db, facts, ft, opts);
+    let icon_ctx = engine::IconCtx::new(&db.icons, &measure);
     // The bytecode triggers that fire on the raw bytes, found in the same
     // sweep as every other signature.
     let mut fired = Vec::new();
@@ -5145,22 +6272,17 @@ fn core_matches(
         facts.engine_answer(ft),
     )?;
     // Normalised-content passes: HTML/text (`Target:3/7`) signatures are
-    // written against canonicalised content, not raw bytes. Only worth making
-    // for a textual object: a Target:0 pattern has already run against the
-    // raw bytes, so for a positively-typed binary they are pure cost.
-    // `is_textual` alone does not say so: it counts 0x80..=0xff as text, and
-    // most packed binaries carry few NULs.
-    if !db.engine.is_empty()
-        && is_textual_type(ft)
-        && normalize::is_textual(&data.window(0, normalize::SAMPLE))
+    // written against canonicalised content, not raw bytes.
     {
-        // One at a time: each is a full-size copy of `data`, and nesting
-        // stacks them (a container, its member and that member's member are
-        // each mid-scan while the walk is inside them).
-        for (kind, as_type) in normalizations(ft, data) {
-            let Some(view) = profile::timed("normalize", data.len() as u64, || {
-                make_view(kind, data, opts)
-            }) else {
+        // One at a time when held in memory: each is a full-size copy of
+        // `data`, and nesting stacks them (a container, its member and that
+        // member's member are each mid-scan while the walk is inside them).
+        // The views of an object read through the cache are written to the
+        // spill by that read, but for the deobfuscated one.
+        for (kind, as_type) in views_of(db, ft, data, opts) {
+            let Some(view) =
+                profile::timed("normalize", data.len() as u64, || facts.view(kind, opts))
+            else {
                 continue;
             };
             engine_pass(view.source(), as_type, None, None, None, None)?;
@@ -5173,20 +6295,24 @@ fn core_matches(
     }
     // The payloads of the QR codes in an image, a link among them judged as a
     // link of a document is (reported below, once the views are matched).
+    #[cfg(any(feature = "visible-text", feature = "qr"))]
+    let mut pdf = PdfRead::default();
     #[cfg(feature = "qr")]
     let mut qr_phish = None;
     #[cfg(feature = "qr")]
     if opts.qr_codes
         && !opts.clamav_compat
         && !db.engine.is_empty()
-        && let Some(view) =
-            profile::timed("qr", data.len() as u64, || qr_view(data, obj.raster, opts))
+        && let Some(view) = profile::timed("qr", data.len() as u64, || {
+            qr_view(obj.name.unwrap_or(""), data, obj.raster, opts, &mut pdf)
+        })
     {
         engine_pass(&view.text, FileType::TextView, None, None, None, None)?;
         if opts.alert_phishing {
-            let (found, complete) = phishing::scan_links(&view.links, &db.phishing);
+            let max = opts.limits.max_page_links;
+            let (found, complete) = phishing::scan_links(&view.links, &db.phishing, max);
             if !complete {
-                engine::mark_scan_truncated();
+                engine::mark_search_cut(|| phishing::allow_list_cut(max));
             }
             qr_phish = found;
         }
@@ -5199,7 +6325,7 @@ fn core_matches(
     if !opts.clamav_compat
         && !db.engine.is_empty()
         && let Some(view) = profile::timed("visible-text", data.len() as u64, || {
-            visible_text_view(obj.name.unwrap_or(""), data, opts)
+            visible_text_view(obj.name.unwrap_or(""), data, opts, &mut pdf)
         })
     {
         // Reported where the document is, as the other views are.
@@ -5207,9 +6333,10 @@ fn core_matches(
         // A link that says one site and goes to another, in a document
         // that is not HTML: judged as an anchor of an HTML one is.
         if opts.alert_phishing {
-            let (found, complete) = phishing::scan_links(&view.links, &db.phishing);
+            let max = opts.limits.max_page_links;
+            let (found, complete) = phishing::scan_links(&view.links, &db.phishing, max);
             if !complete {
-                engine::mark_scan_truncated();
+                engine::mark_search_cut(|| phishing::allow_list_cut(max));
             }
             if let Some(p) = found {
                 hit(p.signature(), false, 0, Method::Heuristic)?;
@@ -5234,7 +6361,7 @@ fn core_matches(
         unpacked = extracted;
     }
     if !db.sections.is_empty()
-        && let Some(image) = &image
+        && let Some(image) = image
     {
         // Sections may overlap, each as long as the object: the bytes hashed
         // are charged to the scan, as bytes matched are, and not left to the
@@ -5271,9 +6398,17 @@ fn core_matches(
     }
     if !db.yara.is_empty() {
         let unofficial = db.yara.unofficial();
+        // The PE modules parse what the checks above read of it already.
+        let pe_bytes = || facts.image(opts).map(std::borrow::Cow::Borrowed);
         for name in profile::timed("yara", data.len() as u64, || {
-            db.yara
-                .scan_source(data, obj.filename, obj.embedded, &whole, facts.yara_pass())
+            db.yara.scan_source(
+                data,
+                obj.filename,
+                obj.embedded,
+                &whole,
+                facts.yara_pass(),
+                Some(&pe_bytes),
+            )
         }) {
             hit(&name, unofficial, 0, Method::Yara)?;
         }
@@ -5292,6 +6427,21 @@ mod tests {
         let mut opts = ScanOptions::default();
         opts.limits.max_buffer_bytes = max;
         opts
+    }
+
+    /// The cache blocks of a scan are the one default of exav-unpack, 1 MiB.
+    #[test]
+    fn the_cache_blocks_default_to_the_shared_size() {
+        assert_eq!(unpack::source::BLOCK_SIZE, 1 << 20);
+        for o in [ScanOptions::default(), ScanOptions::clamav_compat()] {
+            assert_eq!(o.object_cache_block_bytes, 1 << 20);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_nonblock_is_the_platforms() {
+        assert_eq!(O_NONBLOCK, libc::O_NONBLOCK);
     }
 
     /// A reader that counts the bytes read through it.
@@ -5371,6 +6521,8 @@ mod tests {
         let opts = ScanOptions {
             object_cache_bytes: 8 << 20,
             object_cache_block_bytes: 64 << 10,
+            // Where the normalised views of a text file go.
+            spill: Some(Arc::new(unpack::spill::MemSpill::new())),
             ..holding(1 << 20)
         };
         scan_seekable(db, reader, data.len() as u64, &opts).unwrap();
@@ -5447,6 +6599,9 @@ mod tests {
         let at = (size - (4 << 10)) / line.len() * line.len();
         let message = b"MIME-Version: 1.0\nContent-Type: text/plain\n\nhi\n";
         text[at..at + message.len()].copy_from_slice(message);
+        let high: Vec<u8> = noise.iter().map(|b| b | 0x80).collect();
+        let mut page = b"<!DOCTYPE html><html><body>".to_vec();
+        page.extend(plain.iter().take(size - page.len()));
         #[cfg_attr(not(feature = "yara"), allow(unused_mut))]
         let mut cases: Vec<(&str, &Scanner, &[u8], f64)> = vec![
             ("unknown", &other_size, &noise, 1.0),
@@ -5454,9 +6609,14 @@ mod tests {
             ("unknown, hashed", &this_size, &noise, 1.0),
             ("PE, hashed", &this_size, &pe, 1.0),
             ("unknown, a gap to the end", &other_size, &gap, 1.4),
-            // A text file is searched once more for the base64 it holds.
-            ("text", &other_size, &plain, 1.4),
-            ("text, a message in it", &other_size, &text, 1.4),
+            // The base64 it holds is searched for, and its normalised view
+            // written, by the one read.
+            ("text", &other_size, &plain, 1.0),
+            ("text, a message in it", &other_size, &text, 1.0),
+            ("text of high bytes", &other_size, &high, 1.0),
+            // The assets of a page are too. Its deobfuscated script view reads
+            // the object itself once more.
+            ("HTML", &other_size, &page, 1.5),
         ];
         // YARA patterns of every kind, found all through the object: a literal,
         // a wide one, a regexp with a few bytes before its atom, an open one,
@@ -5499,12 +6659,182 @@ mod tests {
         };
         #[cfg(feature = "yara")]
         cases.push(("unknown, YARA patterns found", &yara, &planted, 1.0));
+        // YARA's `hash` and `math` over all of the object, or from near its
+        // start to its end, are answered by the read; over another range,
+        // by one read of it for all the rules that ask.
+        #[cfg(feature = "yara")]
+        let (whole, ranged) = {
+            let digests = digests_of(&noise);
+            let mut text = format!(
+                r#"import "hash"
+                import "math"
+                rule Md5 {{ condition: hash.md5(0, filesize) == "{}" }}
+                rule Sha256 {{ condition: hash.sha256(0, filesize) == "{}" }}
+                rule Math {{ condition: math.entropy(0, filesize) > 7 and math.mean(500, filesize - 500) > 100
+                    and math.deviation(1000, filesize - 1000, 100.0) > 10 and math.count(0x41) > 0 }}
+                "#,
+                digests.md5_hex(),
+                digests.sha256_hex(),
+            );
+            // Longer than the cache, so that each read of it goes to the source.
+            let range = digests_of(&noise[1000..12_001_000]).sha1_hex();
+            for i in 0..10 {
+                text += &format!(
+                    "rule Range{i} {{ condition: hash.sha1(1000, 12000000) == \"{range}\" and math.entropy(1000, 12000000) > 7 }}\n"
+                );
+            }
+            let build = |text: &str| {
+                let mut l = loader::Builder::new();
+                l.add_named_bytes("h.yar", text.as_bytes(), true);
+                l.build().unwrap()
+            };
+            // The same rules, so that the second only has the ranges.
+            let first = text.split("rule Range0").next().unwrap().to_string();
+            let rest = text.replacen(&first, "import \"hash\"\nimport \"math\"\n", 1);
+            (build(&first), build(&rest))
+        };
+        #[cfg(feature = "yara")]
+        cases.push((
+            "unknown, YARA hash and math of the whole",
+            &whole,
+            &noise,
+            1.0,
+        ));
+        #[cfg(feature = "yara")]
+        cases.push((
+            "unknown, YARA hash of one range, ten rules",
+            &ranged,
+            &noise,
+            1.7,
+        ));
         for (what, db, data, bound) in cases {
             let passes = passes_over(db, data);
             assert!(
                 passes <= bound + 0.1,
                 "{what}: read {passes:.2} times over, the bound is {bound}"
             );
+        }
+    }
+
+    /// The icon fixture's PE with a third section of `data` bytes of noise
+    /// after its resources, and `tail` bytes of noise past the image: the
+    /// file, and the section's bytes. The image is a little over `data`.
+    fn pe_with_image_and_tail(data: usize, tail: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise: Vec<u8> = (0..data + tail)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        // No magic a carver or a format check would stop at by chance.
+        for w in 0..noise.len() - 1 {
+            if matches!(
+                &noise[w..w + 2],
+                b"MZ" | b"PK" | b"7z" | b"BZ" | b"\x1f\x8b" | b"Ra" | b"MS"
+            ) {
+                noise[w] ^= 0x80;
+            }
+        }
+        let mut f = include_bytes!("../tests/fixtures/pe/icon32.exe").to_vec();
+        let (pe, optional) = (0x40, 0x58);
+        let (at, header) = (f.len(), optional + 0xe0 + 80);
+        let size_of_image = (0x4000 + data as u32 + 0xfff) & !0xfff;
+        for (place, bytes) in [
+            (pe + 6, &3u16.to_le_bytes()[..]),
+            (optional + 56, &size_of_image.to_le_bytes()),
+            (header, b".data\0\0\0"),
+            (header + 8, &(data as u32).to_le_bytes()),
+            (header + 12, &0x4000u32.to_le_bytes()),
+            (header + 16, &(data as u32).to_le_bytes()),
+            (header + 20, &(at as u32).to_le_bytes()),
+            (header + 36, &0xc000_0040u32.to_le_bytes()),
+        ] {
+            f[place..place + bytes.len()].copy_from_slice(bytes);
+        }
+        f.extend_from_slice(&noise);
+        noise.truncate(data);
+        (f, noise)
+    }
+
+    /// The image of a PE read through a cache smaller than it is read once for
+    /// the packer checks, the layout the signatures anchor on, the icons, the
+    /// section hashes and the `pe` module of YARA. An icon database does not
+    /// add a pass over the object: the sweep is its one read, and the verdict
+    /// is what the object held in memory gets.
+    #[test]
+    fn the_image_of_a_streamed_pe_is_read_once() {
+        use md5::{Digest, Md5};
+        let (data_len, tail) = (3 << 20, 9 << 20);
+        let (file, data) = pe_with_image_and_tail(data_len, tail);
+        let metrics = icon::pe_icon_metrics(&file);
+        assert_eq!(metrics.len(), 1, "the icon of the fixture");
+        let idb = format!("Icon.Name:GRP:GRP2:{}\n", icon::metric_to_hex(&metrics[0]));
+        let md5 =
+            |b: &[u8]| -> String { Md5::digest(b).iter().map(|x| format!("{x:02x}")).collect() };
+        let db = |icons: bool, group: &str, hash: &str| {
+            let mut l = loader::Builder::new();
+            if icons {
+                l.add_named_bytes("a.idb", idb.as_bytes(), true);
+            }
+            let ldb = format!("Sig.Icon;Engine:81-255,Target:1,IconGroup1:{group};0;4d5a\n");
+            l.add_named_bytes("b.ldb", ldb.as_bytes(), true);
+            let mdb = format!("{data_len}:{hash}:Sig.Data\n");
+            l.add_named_bytes("c.mdb", mdb.as_bytes(), true);
+            l.build().unwrap()
+        };
+        let (right, wrong) = (md5(&data), md5(b"not the section"));
+        #[allow(unused_mut)]
+        let mut cases = vec![
+            ("no icon database", db(false, "GRP", &wrong), None),
+            ("an icon database, no match", db(true, "NOPE", &wrong), None),
+            (
+                "an icon database, a match",
+                db(true, "GRP", &wrong),
+                Some("Sig.Icon"),
+            ),
+            ("a section hash", db(false, "GRP", &right), Some("Sig.Data")),
+        ];
+        // The `pe` module of a YARA rule parses the image the checks above
+        // read, and reads no more of the object for it.
+        #[cfg(feature = "yara")]
+        for (what, condition, found) in [
+            ("a YARA rule, no match", "> 100", None),
+            ("a YARA rule, a match", "== 3", Some("YARA.R")),
+        ] {
+            let mut l = loader::Builder::new();
+            let rule = format!(
+                "import \"pe\"\nrule R {{ condition: pe.number_of_sections {condition} }}\n"
+            );
+            l.add_named_bytes("d.yar", rule.as_bytes(), true);
+            cases.push((what, l.build().unwrap(), found));
+        }
+        let opts = ScanOptions {
+            object_cache_bytes: 1 << 20,
+            object_cache_block_bytes: 64 << 10,
+            ..holding(4 << 20)
+        };
+        for (what, db, found) in cases {
+            let held = analyze(&db, &file, &ScanOptions::default()).verdict;
+            match found {
+                None => assert_eq!(held, Verdict::Clean, "{what}, held"),
+                Some(name) => assert!(
+                    matches!(&held, Verdict::Infected { signature, .. } if signature == name),
+                    "{what}, held: {held:?}"
+                ),
+            }
+            let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let reader = Counting(Cursor::new(file.clone()), read.clone());
+            let report = scan_seekable(&db, reader, file.len() as u64, &opts).unwrap();
+            assert_eq!(report.verdict, held, "{what}, streamed");
+            // Detection reads the start (4 MiB, a third of the object), the
+            // image is read once (a quarter), and the sweep reads all of it.
+            // The cache is smaller than the image, so a second read of the
+            // image is another quarter from the source.
+            let passes = read.load(std::sync::atomic::Ordering::Relaxed) as f64 / file.len() as f64;
+            assert!(passes <= 1.85, "{what}: read {passes:.2} times over");
         }
     }
 
@@ -5586,10 +6916,11 @@ mod tests {
         }
         // Noise with no magic, a hash signature of its size: detection, the
         // digests and the sweep are served by one read of it. A signature
-        // whose first literal sits near the start and whose second never
-        // occurs sends a search through the rest of the object once the sweep
-        // is over: the read that a cache smaller than the object cannot serve
-        // from memory.
+        // whose anchor, the longer literal, sits near the end and whose first
+        // literal never occurs sends a search through what lies before the
+        // anchor once the sweep is over: the read that a cache smaller than
+        // the object cannot serve from memory. (A literal that follows the
+        // anchor is searched as the sweep goes by, and costs no read.)
         let size = 12 << 20;
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut noise: Vec<u8> = (0..size)
@@ -5608,11 +6939,13 @@ mod tests {
                 noise[w] ^= 0x80;
             }
         }
-        noise[1 << 20..(1 << 20) + 10].copy_from_slice(b"\x0b\xad\xc0\xde\x0b\xad\xf0\x0d\x0b\xad");
+        let anchor_at = size - (1 << 20);
+        noise[anchor_at..anchor_at + 10]
+            .copy_from_slice(b"\x0b\xad\xc0\xde\x0b\xad\xf0\x0d\x0b\xad");
         let mut l = loader::Builder::new();
         l.add_named_bytes(
             "a.ndb",
-            b"Sig.Pat:0:*:0badc0de0badf00d0bad*5eadbeef5eadbeefcafe\n",
+            b"Sig.Pat:0:*:5eadbeef5ead*0badc0de0badf00d0bad\n",
             true,
         );
         let hdb = format!("0123456789abcdef0123456789abcdef:{size}:Sig.Hash\n");
@@ -5686,12 +7019,18 @@ mod tests {
         l.add_named_bytes("a.ldb", sig.as_bytes(), true);
         let db = l.build().unwrap();
         let opts = holding(1 << 20);
-        let streamed = |data: &[u8]| {
-            scan_seekable(&db, Cursor::new(data.to_vec()), data.len() as u64, &opts)
-                .unwrap()
-                .verdict
+        let streamed_report = |data: &[u8]| {
+            scan_seekable(&db, Cursor::new(data.to_vec()), data.len() as u64, &opts).unwrap()
         };
+        let streamed = |data: &[u8]| streamed_report(data).verdict;
         let held = |data: &[u8]| analyze(&db, data, &opts).verdict;
+        let typed = |report: &ScanReport| {
+            report
+                .findings
+                .iter()
+                .find(|f| f.label == "type")
+                .map(|f| f.detail.clone())
+        };
         let name = |v: &Verdict| match v {
             Verdict::Infected { signature, .. } => Some(signature.clone()),
             _ => None,
@@ -5702,13 +7041,17 @@ mod tests {
             assert_eq!(name(&held(data)).as_deref(), Some("Sig.Mail"));
             assert_eq!(name(&streamed(data)).as_deref(), Some("Sig.Mail"));
         }
+        assert_ne!(typed(&streamed_report(&far)).as_deref(), Some("AutoIt"));
         // With the marker in the start it is a compiled script, which no mail
-        // signature applies to. Streamed, its format is not read (it is over
-        // the limit), and the scan says so.
+        // signature applies to, held or streamed. The scan of its bytes may
+        // end differently with the views a build has (a text view of an object
+        // over the limit is not made), so only the type and the match are
+        // checked.
         let want = held(&near);
         assert_eq!(name(&want), None, "{want:?}");
-        let got = streamed(&near);
-        assert!(matches!(got, Verdict::LimitsExceeded { .. }), "{got:?}");
+        let got = streamed_report(&near);
+        assert_eq!(name(&got.verdict), None, "{got:?}");
+        assert_eq!(typed(&got).as_deref(), Some("AutoIt"), "{got:?}");
     }
 
     /// What the engine's run in the read of a streamed object leaves in the
@@ -6016,12 +7359,65 @@ mod tests {
         assert_eq!(whole.deferred_bytes, 7 << 20);
         assert_eq!(whole.search_bytes, 7 << 20);
         assert_eq!(whole.near_reach, 1 << 18);
-        assert_eq!(whole.regex_steps, 5);
+        assert_eq!(whole.regex_steps, Some(5));
         opts.max_regex_steps = None;
-        assert_eq!(whole_limits(&opts).regex_steps, usize::MAX);
+        assert_eq!(whole_limits(&opts).regex_steps, None);
         assert_eq!(whole.matcher_steps, Some(3));
         opts.max_matcher_steps = None;
         assert_eq!(whole_limits(&opts).matcher_steps, None);
+    }
+
+    /// The PCRE backtracking stack and the verifier's reachable sets are
+    /// their values at the default object limit, in proportion to it, and
+    /// not bounded when it is lifted.
+    #[test]
+    fn the_engines_memory_bounds_follow_the_object_limit() {
+        let mut opts = ScanOptions::default();
+        let bounds = |opts: &ScanOptions| {
+            let w = whole_limits(opts);
+            (w.pcre_stack, w.reach)
+        };
+        assert_eq!(opts.limits.max_buffer_bytes, 256 << 20);
+        assert_eq!(bounds(&opts), (1_000_000, 1 << 20));
+        opts.limits.max_buffer_bytes = 64 << 20;
+        assert_eq!(bounds(&opts), (250_000, 1 << 18));
+        opts.limits.max_buffer_bytes = 1 << 30;
+        assert_eq!(bounds(&opts), (4_000_000, 1 << 22));
+        // Rounded down.
+        opts.limits.max_buffer_bytes = 1 << 20;
+        assert_eq!(bounds(&opts), (3906, 1 << 12));
+        opts.limits.max_buffer_bytes = u64::MAX;
+        assert_eq!(bounds(&opts), (usize::MAX, usize::MAX));
+    }
+
+    /// The frame a bytecode function may take is 16 MiB at the default object
+    /// limit, in proportion to it, and not bounded when it is lifted.
+    #[test]
+    fn a_bytecode_frame_follows_the_object_limit() {
+        let frame = |max_buffer_bytes: u64| {
+            let mut limits = unpack::Limits::default();
+            limits.max_buffer_bytes = max_buffer_bytes;
+            write_limits(&Budget::new(limits)).frame
+        };
+        assert_eq!(frame(256 << 20), 16 << 20);
+        assert_eq!(frame(64 << 20), 4 << 20);
+        assert_eq!(frame(1 << 30), 64 << 20);
+        assert_eq!(frame(1 << 20), 64 << 10);
+        assert_eq!(frame(u64::MAX), u64::MAX);
+    }
+
+    /// An image is hashed within twice the object limit, so twice the default
+    /// is at least what the hash decodes, as ClamAV does.
+    #[cfg(feature = "image-hash")]
+    #[test]
+    fn the_default_object_limit_covers_what_an_image_hash_decodes() {
+        assert_eq!(
+            DEFAULT_MAX_OBJECT_BYTES,
+            unpack::Limits::default().max_buffer_bytes
+        );
+        for opts in [ScanOptions::default(), ScanOptions::clamav_compat()] {
+            assert!(opts.limits.max_buffer_bytes.saturating_mul(2) >= exav_imagehash::DECODE_MAX);
+        }
     }
 
     #[test]
@@ -6156,10 +7552,10 @@ mod tests {
     }
 
     fn build_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
-        use zip::write::SimpleFileOptions;
-        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        use exav_unpack::zip_write::{FileOptions, ZipWriter};
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, body) in members {
-            w.start_file(*name, SimpleFileOptions::default()).unwrap();
+            w.start_file(name, FileOptions::default()).unwrap();
             std::io::Write::write_all(&mut w, body).unwrap();
         }
         w.finish().unwrap().into_inner()
@@ -6168,12 +7564,11 @@ mod tests {
     /// As [`build_zip`], with every member deflated.
     #[cfg(any(feature = "zip", feature = "all-formats"))]
     fn build_zip_deflated(members: &[(&str, &[u8])]) -> Vec<u8> {
-        use zip::write::SimpleFileOptions;
-        let opts =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
+        let opts = FileOptions::default().method(Method::Deflated);
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, body) in members {
-            w.start_file(*name, opts).unwrap();
+            w.start_file(name, opts).unwrap();
             std::io::Write::write_all(&mut w, body).unwrap();
         }
         w.finish().unwrap().into_inner()
@@ -6540,34 +7935,90 @@ mod tests {
         );
     }
 
-    /// No object is held in memory past `--max-object-bytes`, a container its
-    /// format reads whole included: a 40 KB compound file is scanned under the
-    /// default limit, and is a limit under a 4 KiB one, through a reader and
-    /// in memory alike.
+    /// `data` uuencoded, one `begin` line, 45 bytes to a line: a format the
+    /// unpacker reads whole.
+    #[cfg(any(feature = "uuencode", feature = "all-formats"))]
+    fn uuencoded(data: &[u8]) -> Vec<u8> {
+        let char_of = |v: u8| if v == 0 { b'`' } else { v + 32 };
+        let mut out = b"begin 644 f\n".to_vec();
+        for line in data.chunks(45) {
+            out.push(char_of(line.len() as u8));
+            for g in line.chunks(3) {
+                let n = u32::from(g[0]) << 16
+                    | u32::from(*g.get(1).unwrap_or(&0)) << 8
+                    | u32::from(*g.get(2).unwrap_or(&0));
+                out.extend((0..4).rev().map(|k| char_of((n >> (6 * k) & 63) as u8)));
+            }
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"`\nend\n");
+        out
+    }
+
+    /// No object is read into memory past `--max-object-bytes`, a container
+    /// its format reads whole included: a 27 KB uuencoded file is scanned
+    /// under the default limit, and under a 4 KiB one it is a limit that says
+    /// its format is read whole when it comes through a reader. In memory it
+    /// is already held, and what it decodes to is the limit.
     #[test]
-    #[cfg(any(feature = "ole", feature = "all-formats"))]
+    #[cfg(any(feature = "uuencode", feature = "all-formats"))]
     fn the_object_limit_also_bounds_a_container_read_whole() {
-        use std::io::Write;
-        let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        cf.create_stream("/pad")
-            .unwrap()
-            .write_all(&[b'.'; 20000])
-            .unwrap();
-        cf.create_stream("/payload")
-            .unwrap()
-            .write_all(b"harmless")
-            .unwrap();
-        let ole = cf.into_inner().into_inner();
+        let data: Vec<u8> = (0..20000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let uu = uuencoded(&data);
         let db = Scanner::builtin();
         let opts = ScanOptions::default();
-        assert_eq!(seekable(&db, &ole, &opts), Verdict::Clean);
+        assert_eq!(seekable(&db, &uu, &opts), Verdict::Clean);
+        assert_eq!(analyze(&db, &uu, &opts).verdict, Verdict::Clean);
         let opts = holding(4096);
-        assert!(opts.limits.max_buffer_bytes < ole.len() as u64);
-        for v in [
-            seekable(&db, &ole, &opts),
-            analyze(&db, &ole, &opts).verdict,
-        ] {
-            assert!(matches!(v, Verdict::LimitsExceeded { .. }), "{v:?}");
+        assert!(opts.limits.max_buffer_bytes < uu.len() as u64);
+        match seekable(&db, &uu, &opts) {
+            Verdict::LimitsExceeded { reason } => {
+                assert!(reason.contains("its format is read whole"), "{reason}");
+                assert!(reason.contains("--max-object-bytes"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match analyze(&db, &uu, &opts).verdict {
+            Verdict::LimitsExceeded { reason } => {
+                assert!(reason.contains("--max-object-bytes"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A compound file read through a reader is read a stream at a time, and
+    /// a stream past `--max-object-bytes` that no spill takes is decoded again
+    /// where it is read, not cut at the limit and left a limit: the scan of a
+    /// file whose 20 KB streams hold nothing ends clean, and one with a
+    /// signature in a stream past its first 4 KiB finds it. (The signature is
+    /// in the bytes of the file too, so it is the clean scan that the cut
+    /// changed. A file held in memory is read whole, and its streams past the
+    /// limit are one.)
+    #[test]
+    #[cfg(any(feature = "ole", feature = "all-formats"))]
+    fn a_stream_of_a_compound_file_past_the_object_limit_is_decoded_again_not_cut() {
+        use std::io::Write;
+        let compound = |payload: &[u8]| {
+            let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+            for (name, bytes) in [("/pad", &[b'.'; 20000][..]), ("/payload", payload)] {
+                cf.create_stream(name).unwrap().write_all(bytes).unwrap();
+            }
+            cf.into_inner().into_inner()
+        };
+        let db = Scanner::builtin();
+        let opts = holding(4096);
+        assert!(opts.spill.is_none());
+        let harmless = compound(&[b'.'; 20000]);
+        let mut found = vec![b'.'; 20000];
+        found[9000..9000 + eicar().len()].copy_from_slice(eicar());
+        let found = compound(&found);
+        for (ole, want_found) in [(&harmless, false), (&found, true)] {
+            assert!(opts.limits.max_buffer_bytes < ole.len() as u64);
+            let v = seekable(&db, ole, &opts);
+            match want_found {
+                true => assert!(matches!(v, Verdict::Infected { .. }), "{v:?}"),
+                false => assert_eq!(v, Verdict::Clean),
+            }
         }
     }
 
@@ -6700,7 +8151,9 @@ mod tests {
             ("w.ndb", "Test.Wild:0:*:6576696c??7061796c6f6164\n"),
             ("l.ndb", "Test.Literal:0:*:6d61726b65726d61726b6572\n"),
         ]);
-        let opts = holding(64);
+        // The sets of positions the verifier can reach are a share of the
+        // limit (one interval for 256 bytes): this leaves room for a wildcard.
+        let opts = holding(512);
         let mut wild = b"xx evil1payload xx".to_vec();
         wild.resize(1024, b' ');
         let mut literal = b"xx markermarker xx".to_vec();
@@ -6949,6 +8402,54 @@ mod tests {
         );
     }
 
+    /// What a bytecode unpacker made at the depth limit is a limit kept for
+    /// the end of its object's scan, as a payload's is, so the checks after
+    /// it still run; under `--alert-exceeds-max` it is a detection and ends it.
+    #[test]
+    fn an_unpacked_buffer_at_the_depth_limit_is_kept() {
+        let db = Scanner::builtin();
+        let mut opts = ScanOptions::default();
+        opts.limits.max_recursion = 0;
+        let run = |opts: &ScanOptions| {
+            let mut budget = scan_budget(&db, opts);
+            let mut first_at = None;
+            let mut sink = Sink {
+                mode: SinkMode::First(&db.ignored),
+                at: root_path(),
+                first_at: &mut first_at,
+            };
+            let mut deferred = DeepOutcome::Clean;
+            let bufs = vec![b"unpacked".to_vec(), b"twice".to_vec()];
+            let stop = scan_unpacked(
+                &db,
+                bufs,
+                Obj::top(opts),
+                opts,
+                &mut budget,
+                &mut Vec::new(),
+                &mut sink,
+                &mut deferred,
+            );
+            let show = |o: &DeepOutcome| match o {
+                DeepOutcome::Clean => "clean".to_string(),
+                DeepOutcome::Infected { signature, .. } => signature.clone(),
+                DeepOutcome::Limits(r) => format!("limits: {r}"),
+                DeepOutcome::Unscannable(r) | DeepOutcome::PasswordProtected(r) => r.text.clone(),
+            };
+            (stop.as_ref().map(show), show(&deferred))
+        };
+        assert_eq!(
+            run(&opts),
+            (None, "limits: recursion depth exceeds 0".to_string())
+        );
+        opts.alert_exceeds_max = true;
+        let (stop, _) = run(&opts);
+        assert_eq!(
+            stop.as_deref(),
+            Some("Heuristics.Limits.Exceeded.MaxRecursion")
+        );
+    }
+
     /// A member name is file content. Quoted in a reason, a newline in it would
     /// write a line of its own into a line-framed reply.
     #[test]
@@ -7007,12 +8508,12 @@ mod tests {
     /// A stored zip of `n` members of `memo_body`, the same in each when `same`.
     #[cfg(feature = "all-formats")]
     fn memo_zip(n: usize, same: bool) -> Vec<u8> {
+        use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
         use std::io::Write;
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = FileOptions::default().method(Method::Stored);
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for k in 0..n {
-            z.start_file(format!("member{k}.txt"), stored).unwrap();
+            z.start_file(&format!("member{k}.txt"), stored).unwrap();
             z.write_all(&memo_body(if same { 0 } else { k })).unwrap();
         }
         z.finish().unwrap().into_inner()
@@ -7044,12 +8545,12 @@ mod tests {
     #[test]
     #[cfg(feature = "all-formats")]
     fn small_copies_are_each_scanned() {
+        use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
         use std::io::Write;
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = FileOptions::default().method(Method::Stored);
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for k in 0..10 {
-            z.start_file(format!("m{k}.txt"), stored).unwrap();
+            z.start_file(&format!("m{k}.txt"), stored).unwrap();
             z.write_all(&memo_body(0)[..1000]).unwrap();
         }
         let z = z.finish().unwrap().into_inner();
@@ -7061,15 +8562,14 @@ mod tests {
     #[test]
     #[cfg(feature = "all-formats")]
     fn an_infected_member_after_clean_copies_is_found() {
+        use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
         use std::io::Write;
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+        let stored = FileOptions::default().method(Method::Stored);
         // Deflated, so the signature is in the member only, not in the zip's bytes.
-        let deflated = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let deflated = FileOptions::default().method(Method::Deflated);
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for k in 0..3 {
-            z.start_file(format!("clean{k}.bin"), stored).unwrap();
+            z.start_file(&format!("clean{k}.bin"), stored).unwrap();
             z.write_all(&memo_body(0)).unwrap();
         }
         let mut dirty = memo_body(0);
@@ -7121,10 +8621,10 @@ mod tests {
         // A ZIP holding a member named like an executable dropper.
         let mut zbuf = Vec::new();
         {
-            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zbuf));
+            let mut zw = exav_unpack::zip_write::ZipWriter::new(Cursor::new(&mut zbuf));
             zw.start_file(
                 "payload_dropper.exe",
-                zip::write::SimpleFileOptions::default(),
+                exav_unpack::zip_write::FileOptions::default(),
             )
             .unwrap();
             zw.write_all(b"harmless looking bytes").unwrap();
@@ -7174,17 +8674,17 @@ mod tests {
         // `Html` and `Script` are script-like whatever they contain; `Text`
         // earns the two extra views only from what is in the bytes.
         assert_eq!(
-            normalizations(FileType::Text, plain),
+            normalizations(FileType::Text, plain, false),
             [(ViewKind::Text, FileType::TextView)],
             "a non-script textual file is matched against its text view"
         );
         assert_eq!(
-            normalizations(FileType::Text, script).len(),
+            normalizations(FileType::Text, script, false).len(),
             3,
             "script-shaped content adds the javascript and jsnorm views"
         );
         assert_eq!(
-            normalizations(FileType::Html, plain),
+            normalizations(FileType::Html, plain, false),
             [
                 (ViewKind::Html, FileType::HtmlView),
                 (ViewKind::Javascript, FileType::HtmlView),
@@ -7193,10 +8693,10 @@ mod tests {
             ],
             "an HTML file is script-like by type, whatever it holds"
         );
-        assert_eq!(normalizations(FileType::Rtf, script).len(), 2);
+        assert_eq!(normalizations(FileType::Rtf, script, false).len(), 2);
 
         // And each one produces something to scan.
-        for (i, (kind, _)) in normalizations(FileType::Text, script)
+        for (i, (kind, _)) in normalizations(FileType::Text, script, false)
             .into_iter()
             .enumerate()
         {
@@ -7657,7 +9157,7 @@ mod tests {
     // A gzip NESTED inside a tar, whose decompressed content exceeds both
     // `max_buffer_bytes`, with EICAR buried past it: the member is decoded as
     // it is read and spilled, not capped or truncated at the limit. With
-    // nowhere to spill it, it is reported, not cleared.
+    // nowhere to spill it, it is decoded again and found all the same.
     #[test]
     #[cfg_attr(
         target_family = "wasm",
@@ -7694,12 +9194,12 @@ mod tests {
             "nested gzip past the entry cap must be streamed and detected, got {:?}",
             r.verdict
         );
-        match scan_path(&db, f.path(), &opts).unwrap().verdict {
-            Verdict::LimitsExceeded { reason } => {
-                assert!(reason.contains("could not be spilled"), "{reason}")
-            }
-            other => panic!("expected a limit without a spill, got {other:?}"),
-        }
+        let r = scan_path(&db, f.path(), &opts).unwrap();
+        assert!(
+            matches!(r.verdict, Verdict::Infected { .. }),
+            "nested gzip with no spill must be decoded again and detected, got {:?}",
+            r.verdict
+        );
     }
 
     // Flat content larger than the object limit gets the full engine
@@ -7739,18 +9239,18 @@ mod tests {
     }
 
     fn zip_bytes(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
         use std::io::Write;
-        use zip::write::SimpleFileOptions;
         let mut buf = Vec::new();
         {
-            let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let mut w = ZipWriter::new(Cursor::new(&mut buf));
             for (name, data, stored) in members {
                 let opts = if *stored {
-                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+                    FileOptions::default().method(Method::Stored)
                 } else {
-                    SimpleFileOptions::default()
+                    FileOptions::default()
                 };
-                w.start_file(*name, opts).unwrap();
+                w.start_file(name, opts).unwrap();
                 w.write_all(data).unwrap();
             }
             w.finish().unwrap();
@@ -8177,6 +9677,250 @@ mod parity {
             ..ScanOptions::default()
         };
         check(&db, &inputs, &opts);
+    }
+
+    /// YARA's `hash` and `math` functions over all of an object, or most of it,
+    /// are answered by what the one read made of it, and over any other
+    /// range by one read of the range for all the rules that ask: the
+    /// rules match in the object read through the cache as in the one held.
+    #[test]
+    #[cfg(feature = "yara")]
+    fn yara_hash_and_math_functions_answer_as_over_an_object_held() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..3 * byte_source::CHUNK + 4321)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        let d = digests_of(&noise);
+        let from_500 = digests_of(&noise[500..]);
+        let rules = format!(
+            r#"
+            import "hash"
+            import "math"
+            rule Md5 {{ condition: hash.md5(0, filesize) == "{}" }}
+            rule Sha1 {{ condition: hash.sha1(0, filesize) == "{}" }}
+            rule Sha256 {{ condition: hash.sha256(0, filesize) == "{}" }}
+            rule Part {{ condition: hash.md5(500, filesize - 500) == "{}" }}
+            rule PartAgain {{ condition: hash.md5(500, filesize - 500) == "{}" and hash.sha256(500, filesize - 500) == "{}" }}
+            rule Entropy {{ condition: math.entropy(0, filesize) > 7.9 and math.entropy(500, filesize - 500) > 7.9 }}
+            rule Mean {{ condition: math.mean(500, filesize - 500) > 120 and math.mean(500, filesize - 500) < 135 }}
+            rule Deviation {{ condition: math.deviation(500, filesize - 500, math.MEAN_BYTES) > 50 }}
+            rule Count {{ condition: math.count(0x41) > 0 and math.count(0x41, 500, filesize) > 0 and math.percentage(0x41) < 0.1 }}
+            rule Mode {{ condition: math.mode() >= 0 and math.mode(500, filesize - 500) >= 0 }}
+            rule Serial {{ condition: math.serial_correlation(0, filesize) < 1 }}
+            rule Short {{ condition: hash.md5(7, 9) != "" and math.entropy(7, 9) > 0 }}
+            "#,
+            d.md5_hex(),
+            d.sha1_hex(),
+            d.sha256_hex(),
+            from_500.md5_hex(),
+            from_500.md5_hex(),
+            from_500.sha256_hex(),
+        );
+        let mut b = loader::Builder::new();
+        b.add_named_bytes("h.yar", rules.as_bytes(), false);
+        let db = b.build().unwrap();
+        let opts = ScanOptions::default();
+        let (held, _) = analyze_all_with_outcome(&db, &noise, &spilling(&opts));
+        let names: Vec<&str> = held.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.len(), 12, "{names:?}");
+        assert_eq!(differs(&db, &noise, &opts), None);
+    }
+
+    /// A signature that matches only in a normalised view is found in the
+    /// view the one read of the object wrote, as in the view of the object held
+    /// in memory, wherever in the bytes the pieces of what it needs are: a
+    /// character reference, a comment or a run of spaces cut by the end of a
+    /// window. The detection is the same in every mode.
+    #[test]
+    fn the_views_the_one_read_writes_match_as_those_of_an_object_held() {
+        let sig = |text: &[u8]| text.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut b = loader::Builder::new();
+        b.add_named_bytes(
+            "v.ndb",
+            format!(
+                "Test.Html:3:*:{}\nTest.Text:7:*:{}\nTest.Js:3:*:{}\n",
+                sig(b"<script>evil"),
+                sig(b"needle in the haystack"),
+                sig(b"eval(unescape(")
+            )
+            .as_bytes(),
+            false,
+        );
+        let db = b.build().unwrap();
+        let filler = |len: usize, line: &[u8]| -> Vec<u8> {
+            line.iter().copied().cycle().take(len).collect()
+        };
+        let opts = ScanOptions {
+            object_cache_block_bytes: 4093,
+            ..ScanOptions::default()
+        };
+        // Where a window ends: `CHUNK` bytes in the tests.
+        let seam = byte_source::CHUNK;
+        let mut cases = 0;
+        for (name, head, plant, tail) in [
+            (
+                "Test.Text",
+                &b""[..],
+                &b"NEEDLE\n \t IN\r\nTHE   HAYSTACK"[..],
+                &b""[..],
+            ),
+            (
+                "Test.Html",
+                b"<!DOCTYPE html><html><body>",
+                b"<SCRIPT>EV&#x69;L</SCRIPT>",
+                b"</body></html>",
+            ),
+            (
+                "Test.Js",
+                b"<!DOCTYPE html><html><body><script>",
+                b"EVAL(/* a */unescape('x'))",
+                b"</script></body></html>",
+            ),
+        ] {
+            for before_seam in (0..plant.len() + 2).step_by(3) {
+                let mut data = head.to_vec();
+                data.extend(filler(
+                    3 * seam - head.len() - before_seam,
+                    b"lorem ipsum dolor sit amet\n",
+                ));
+                data.extend_from_slice(plant);
+                data.extend(filler(2 * seam, b"consectetur adipiscing elit\n"));
+                data.extend_from_slice(tail);
+                let held = analyze(&db, &data, &spilling(&opts)).verdict;
+                let found = match &held {
+                    Verdict::Infected { signature, .. } => Some(signature.as_str()),
+                    _ => None,
+                };
+                assert_eq!(found, Some(name), "{name}, {before_seam} before the seam");
+                if let Some(d) = differs(&db, &data, &opts) {
+                    panic!("{name}, {before_seam} before the seam: {d}");
+                }
+                cases += 1;
+            }
+        }
+        assert!(cases > 20);
+    }
+
+    /// A payload a text carries in base64, or a page in a `data:` URI or an
+    /// element body, is found in the searches made as the one read of the
+    /// object goes by as in the object held in memory, whatever the places
+    /// the windows end at: inside the run, inside its padding, or between the
+    /// bytes that introduce it. The same limits give the same answers.
+    #[test]
+    #[cfg(feature = "base64scan")]
+    fn the_payloads_a_text_carries_are_found_as_in_an_object_held() {
+        use base64::Engine as _;
+        let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+        let pe = |tag: &[u8]| {
+            let mut v = vec![0u8; 1500];
+            v[..2].copy_from_slice(b"MZ");
+            v[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            v[0x80..0x84].copy_from_slice(b"PE\0\0");
+            v[0x100..0x100 + tag.len()].copy_from_slice(tag);
+            v
+        };
+        let png = |tag: &[u8]| {
+            let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+            v.extend_from_slice(tag);
+            v.extend_from_slice(&[0x5a; 300]);
+            v
+        };
+        let hex = |text: &[u8]| text.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut b = loader::Builder::new();
+        b.add_named_bytes(
+            "p.ndb",
+            format!(
+                "Test.Run:0:*:{}\nTest.Uri:0:*:{}\nTest.Body:0:*:{}\n",
+                hex(b"EXAVRUNMARK"),
+                hex(b"EXAVURIMARK"),
+                hex(b"EXAVBODYMARK")
+            )
+            .as_bytes(),
+            false,
+        );
+        let db = b.build().unwrap();
+        let filler = |len: usize, line: &[u8]| -> Vec<u8> {
+            line.iter().copied().cycle().take(len).collect()
+        };
+        let opts = ScanOptions {
+            object_cache_block_bytes: 4093,
+            ..ScanOptions::default()
+        };
+        let seam = byte_source::CHUNK;
+        let wrapped = |s: String| {
+            s.as_bytes()
+                .chunks(76)
+                .map(|l| std::str::from_utf8(l).unwrap())
+                .collect::<Vec<_>>()
+                .join("\r\n  ")
+        };
+        let cases: [(&str, &[u8], Vec<u8>); 3] = [
+            (
+                "Test.Run",
+                b"",
+                format!("v = \"{}\";\n", wrapped(b64(&pe(b"EXAVRUNMARK")))).into_bytes(),
+            ),
+            (
+                "Test.Uri",
+                b"<!DOCTYPE html><html><body>",
+                format!(
+                    "<img src=\"data:image/png;base64,{}\">",
+                    b64(&png(b"EXAVURIMARK"))
+                )
+                .into_bytes(),
+            ),
+            (
+                "Test.Body",
+                b"<?xml version=\"1.0\"?><?mso-application progid=\"Word.Document\"?>",
+                format!("<w:binData>{}</w:binData>", b64(&png(b"EXAVBODYMARK"))).into_bytes(),
+            ),
+        ];
+        let mut found = 0;
+        for (name, head, plant) in &cases {
+            for before_seam in (0..plant.len() + 2).step_by(5) {
+                let mut data = head.to_vec();
+                data.extend(filler(
+                    3 * seam - head.len() - before_seam,
+                    b"lorem ipsum dolor sit amet\n",
+                ));
+                data.extend_from_slice(plant);
+                data.extend(filler(2 * seam, b"consectetur adipiscing elit\n"));
+                let held = analyze(&db, &data, &spilling(&opts)).verdict;
+                let infected = match &held {
+                    Verdict::Infected { signature, .. } => Some(signature.as_str()),
+                    _ => None,
+                };
+                assert_eq!(
+                    infected,
+                    Some(*name),
+                    "{name}, {before_seam} before the seam"
+                );
+                if let Some(d) = differs(&db, &data, &opts) {
+                    panic!("{name}, {before_seam} before the seam: {d}");
+                }
+                found += 1;
+            }
+        }
+        assert!(found > 40);
+        // Past the limits: the payloads beyond them are not decoded, and the
+        // scan says so, held or not.
+        let mut few = opts.clone();
+        few.limits.max_base64_payloads = 0;
+        let mut data = filler(seam / 2, b"lorem ipsum dolor sit amet\n");
+        for _ in 0..3 {
+            data.extend_from_slice(&cases[0].2);
+            data.extend(filler(seam, b"lorem ipsum dolor sit amet\n"));
+        }
+        assert!(matches!(
+            analyze(&db, &data, &spilling(&few)).verdict,
+            Verdict::LimitsExceeded { .. }
+        ));
+        assert_eq!(differs(&db, &data, &few), None);
     }
 
     /// What the scan answers for every fixture under a spread of settings, one

@@ -8,66 +8,13 @@
 //! kind of unit, as many as the limit admits, and counts what the conversion
 //! allocated at its peak. The peak has to be within a small factor of the
 //! limit: the factor is the estimate's slack (the allocator's rounding, the
-//! output beside the model), not an excuse for ten times.
+//! output beside the model), not an excuse for ten times. The last tests are of
+//! the XML parser the converters share, which must read an event from the bytes
+//! it is given and not copy it.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod memory_common;
 
-struct Counting;
-
-static NOW: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: every call is the system allocator's, with the sizes counted around
-// it in atomics; nothing here panics.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's contract for `alloc` is `System.alloc`'s.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            let now = NOW.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        // SAFETY: the caller passes a block of this allocator, that is of
-        // `System`, with its layout: `System.dealloc`'s contract.
-        unsafe { System.dealloc(p, layout) };
-        NOW.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new: usize) -> *mut u8 {
-        // SAFETY: as in `dealloc`, and the caller's `new` is `System.realloc`'s.
-        let q = unsafe { System.realloc(p, layout, new) };
-        if !q.is_null() {
-            if new >= layout.size() {
-                let now =
-                    NOW.fetch_add(new - layout.size(), Ordering::Relaxed) + new - layout.size();
-                PEAK.fetch_max(now, Ordering::Relaxed);
-            } else {
-                NOW.fetch_sub(layout.size() - new, Ordering::Relaxed);
-            }
-        }
-        q
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// The counters are the process's: one test measures at a time.
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// What `f` allocated at its peak, beyond what was held when it began. What it
-/// returns is kept alive until the measure is taken.
-fn peak_of<T>(f: impl FnOnce() -> T) -> (usize, T) {
-    let before = NOW.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
-    let out = f();
-    (PEAK.load(Ordering::Relaxed).saturating_sub(before), out)
-}
+use memory_common::{alone, peak_of};
 
 /// The most the limit may be exceeded by in practice.
 const SLACK: f64 = 2.0;
@@ -103,7 +50,7 @@ fn within_the_limit(what: &str, probe: &Probe, max: usize) {
 /// As [`within_the_limit`], under `limit` bytes: for a unit so small that the
 /// largest document the test can build is under the usual limit.
 fn within_the_limit_of(what: &str, probe: &Probe, max: usize, limit: u64) {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = alone();
     let (n, peak) = largest(probe, max, limit);
     eprintln!(
         "{what}: {n} units admitted at {} MiB, peak {:.1} MiB ({:.2}x)",
@@ -369,6 +316,7 @@ mod slides {
 mod sheets {
     use super::*;
     use exav_render::sheets::{Error, Format, Limits, convert};
+    use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 
     fn record(id: u16, body: &[u8]) -> Vec<u8> {
         let mut v = id.to_le_bytes().to_vec();
@@ -477,13 +425,12 @@ mod sheets {
              <chart:categories table:cell-range-address=\"{range}\"/></chart:axis>{series}\
              </chart:plot-area></chart:chart></office:chart></office:body></office:document-content>"
         );
-        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = FileOptions::default().method(Method::Stored);
         z.start_file("mimetype", stored).unwrap();
         z.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
             .unwrap();
-        let deflated = zip::write::SimpleFileOptions::default();
+        let deflated = FileOptions::default();
         z.start_file("content.xml", deflated).unwrap();
         z.write_all(content.as_bytes()).unwrap();
         z.start_file("Object 1/content.xml", deflated).unwrap();
@@ -514,7 +461,7 @@ mod sheets {
     /// series is megabytes a series.
     #[test]
     fn chart_series_over_a_large_range() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = alone();
         for (series, limit) in [(256, 256u64 << 20), (1024, 256 << 20), (1024, 1 << 30)] {
             let input = chart_ods_of(series, 100, 1000);
             let limits = Limits::default().with_max_memory(limit);
@@ -551,6 +498,44 @@ mod sheets {
                 }
             },
             1_000_000,
+        );
+    }
+}
+
+mod xml {
+    use super::*;
+    use exav_render::docs::{Format, Limits, convert};
+
+    /// The size of the comment.
+    const BIG: usize = 64 << 20;
+
+    /// More than this, beyond the bytes of the document itself, is a copy of
+    /// an event: what the conversion of a document of one paragraph takes is
+    /// far less.
+    const MARGIN: usize = 4 << 20;
+
+    #[test]
+    fn a_comment_as_large_as_the_document_is_not_copied() {
+        // The document is built with the others held off, as a measure is.
+        let _one = alone();
+        let mut xml = String::with_capacity(BIG + 1024);
+        xml.push_str(
+            "<?xml version=\"1.0\"?><office:document \
+             xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
+             xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" \
+             office:mimetype=\"application/vnd.oasis.opendocument.text\"><!--",
+        );
+        xml.push_str(&"a".repeat(BIG));
+        xml.push_str(
+            "--><office:body><office:text><text:p>a</text:p></office:text></office:body>\
+             </office:document>",
+        );
+        let limits = Limits::default();
+        let (peak, converted) = peak_of(|| convert(xml.as_bytes(), Format::Fodt, &limits));
+        assert!(converted.is_ok(), "the document was not read");
+        assert!(
+            peak < MARGIN,
+            "a comment of {BIG} bytes: the conversion held {peak} bytes at its peak"
         );
     }
 }

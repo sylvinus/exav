@@ -53,7 +53,9 @@ services:
       - exav-spill:/tmp
     # The image's HEALTHCHECK, said here too: podman ignores it on an image
     # that does not carry Docker mediatypes (older tags, or a registry that
-    # re-exports as OCI).
+    # re-exports as OCI). `--ping` probes the image's EXAV_LISTEN_HEALTH
+    # (clamd://127.0.0.1:3311, inside the container only), which answers while
+    # every scan worker is busy.
     healthcheck:
       test: ["CMD", "/exav", "--ping"]
       interval: 30s
@@ -67,10 +69,12 @@ services:
     image: ghcr.io/sylvinus/exav:latest
     # Fetch into the shared volume and nothing else. "Updater" is not a flag:
     # it is --auto-update with no listener, so the two halves cannot disagree.
-    command: ["--auto-update", "--update-interval-secs", "43200"]
+    # It checks the sources every 2 hours, the exav default.
+    command: ["--auto-update"]
     environment:
       # The image's ENV names a clamd listener; empty removes it, which a
-      # container runtime can do and unsetting cannot.
+      # container runtime can do and unsetting cannot. The image's health
+      # address needs a listener to sit beside, so it yields without a word.
       EXAV_LISTEN: ""
       EXAV_SIG_SOURCES: "${EXAV_SIG_SOURCES:?set EXAV_SIG_SOURCES to one or more signature sources you trust; a CVD mirror base ends in /}"
     volumes:

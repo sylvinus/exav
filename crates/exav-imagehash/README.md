@@ -12,7 +12,7 @@ The crate is `#![forbid(unsafe_code)]`, and its image decoders have no
 with `image`'s JPEG and TIFF decoders vendored to make that possible. The DCT
 is rustdct's, vendored with bounds checks where it skips them with `unsafe`.
 Other dependencies do use `unsafe`: the PNG and TIFF checksums and inflate,
-and pixel casts. Decoding is bounded by a byte
+and pixel casts. Decoding and the resize are bounded by a byte
 budget, and a decoder panicking on a crafted file is caught and reported as an
 undecodable image.
 
@@ -34,7 +34,8 @@ let h = Hasher::new(Preset::ClamAv).hash_rgb8(width, height, &pixels)?;
 ```
 
 The steps: the grey conversion (`Grey`: ClamAV's BT.601 in `f32`, or Pillow's
-`convert("L")`), the resize (`Resize`: the `image` crate's filters, or Pillow's
+`convert("L")`), the resize (`Resize`: the `image` crate's filters, Lanczos3 run by a copy
+of its resize for one channel that gives the same bytes, or Pillow's
 resampler, ported), the DCT's size (`hash_size × highfreq_factor`) and
 arithmetic (`Precision`: `f32` or `f64`), the threshold (median or mean), and
 whether the DC term is kept.

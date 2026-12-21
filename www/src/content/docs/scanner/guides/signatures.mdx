@@ -59,7 +59,7 @@ From `.cvd`/`.cld` containers or loose files in the directory:
 | `.imp` | PE import hashes (`HASH:SIZE:NAME`; SIZE is the length of the hashed string, as `clamscan --debug` prints it, or `*`) |
 | `.idb` | PE icon signatures |
 | `.ftm` | file-type magic, used when content typing is inconclusive |
-| `.crb` | Authenticode certificate block list |
+| `.crb` | Authenticode certificate block list: block entries only, trust entries are ignored (a signed file is never trusted for being signed) |
 | `.cbc` | bytecode programs, run in a [sandboxed interpreter](/scanner/concepts/bytecode-sandbox/) |
 | `.fp` / `.sfp` | allowlists by file hash |
 | `.ign` / `.ign2` | ignore lists by signature name |

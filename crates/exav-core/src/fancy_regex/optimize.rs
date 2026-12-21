@@ -28,6 +28,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use bit_set::BitSet;
 use core::mem;
 
 /// Rewrite the expression tree to help the VM compile an efficient program.
@@ -47,24 +48,50 @@ pub fn optimize(tree: &mut ExprTree) -> bool {
         false
     };
 
-    let has_backrefs = !tree.backrefs.is_empty();
-    optimize_nested_repeats(&mut tree.expr, has_backrefs);
+    // An explicit capture group 0 added above is numbered before the pattern's own groups.
+    let mut next_group = if requires_capture_group_fixup { 0 } else { 1 };
+    // A conditional like `(?(1)a|b)` observes group 1 just like a backreference does.
+    let mut referenced_groups = tree.backrefs.clone();
+    collect_condition_groups(&tree.expr, tree.total_groups, &mut referenced_groups);
+    optimize_nested_repeats(&mut tree.expr, &referenced_groups, &mut next_group);
     optimize_ambiguous_concat_repeats(&mut tree.expr);
 
     requires_capture_group_fixup
+}
+
+/// Adds the groups that `(?(group)...)` conditionals in `expr` check to `groups`.
+/// Groups above `total_groups` don't exist (the analyzer reports them), so they are
+/// skipped rather than inserted into the set.
+fn collect_condition_groups(expr: &Expr, total_groups: usize, groups: &mut BitSet) {
+    if let Expr::BackrefExistsCondition { group, .. } = expr
+        && *group <= total_groups
+    {
+        groups.insert(*group);
+    }
+    for child in expr.children_iter() {
+        collect_condition_groups(child, total_groups, groups);
+    }
 }
 
 /// Simplify nested repeat quantifiers (e.g. `(?:x+)+` → `x+`) to help
 /// the VM avoid catastrophic backtracking from deeply nested quantifiers.
 /// Repeats around capture groups get special consideration not to affect
 /// capture semantics. This means that:
-/// - if backreferences are used, the optimization is not valid.
+/// - if a backreference or a conditional refers to the group, the optimization
+///   is not valid (`backrefs` holds the groups referred to by either).
 /// - if the outer group is optional, the capture group can be skipped entirely,
 ///   so we need to preserve that behavior.
-fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool) {
-    for child in expr.children_iter_mut() {
-        optimize_nested_repeats(child, has_backrefs);
+fn optimize_nested_repeats(expr: &mut Expr, backrefs: &BitSet, next_group: &mut usize) {
+    // Capture groups are numbered in the order this walk enters them, so after visiting the
+    // children, `first_group..*next_group` are the groups inside `expr`.
+    let first_group = *next_group;
+    if let Expr::Group(_) = expr {
+        *next_group += 1;
     }
+    for child in expr.children_iter_mut() {
+        optimize_nested_repeats(child, backrefs, next_group);
+    }
+    let has_backrefs = !backrefs.is_empty();
 
     let replacement = if let Expr::Repeat {
         child,
@@ -120,6 +147,12 @@ fn optimize_nested_repeats(expr: &mut Expr, has_backrefs: bool) {
                     {
                         *outer_hi = 1;
                     }
+                    None
+                } else if (first_group..*next_group).any(|group| backrefs.contains(group)) {
+                    // A backreference can observe which iteration the group captured last:
+                    // `(a+)+\1` on "aaaa" captures "a" (from 2..3), but `(a+)\1` captures "aa",
+                    // and `^(?:(\d+)+,)\1$` would no longer match "12,2" at all. A conditional
+                    // sees whether the group matched in an earlier iteration.
                     None
                 } else {
                     // Here we only optimize when outer_lo is > 0 (i.e. not Optional or ZeroOrMore)

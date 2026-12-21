@@ -307,6 +307,32 @@ describe("the zoom buttons and the drag toggle", () => {
       await alone.done();
     });
 
+    it("a model's Part panel is open on a wide screen, as the rails of IFC and drawings are, and folded on a narrow one", async () => {
+      const info = writable({ triangles: 12, sizeX: 1, sizeY: 2, sizeZ: 3 });
+      const model: FormatPlugin = {
+        ...plugin,
+        load: async () => ({
+          mount(host, c) {
+            c.controllers({ info });
+            c.status({ phase: "ready" });
+            return { controllers: { info }, destroy: () => {} };
+          },
+        }),
+      };
+      vi.stubGlobal("innerWidth", 1400);
+      const wide = await show(model);
+      expect(wide.host.querySelector('nav[aria-label="Part"]')).not.toBeNull();
+      expect(wide.button("Hide the panel")!.getAttribute("aria-expanded")).toBe("true");
+      await wide.done();
+      vi.stubGlobal("innerWidth", 800);
+      const narrow = await show(model);
+      expect(narrow.host.querySelector('nav[aria-label="Part"]')).toBeNull();
+      expect(narrow.button("Part")!.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => narrow.button("Part")!.click());
+      expect(narrow.host.querySelector('nav[aria-label="Part"]')).not.toBeNull();
+      await narrow.done();
+    });
+
     it("a rail of the host's own, given its info to usePanel, brings the default toggle and follows the fold", async () => {
       vi.stubGlobal("innerWidth", 1400);
       const Mine = () => {

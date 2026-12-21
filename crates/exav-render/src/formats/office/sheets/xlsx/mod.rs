@@ -8,11 +8,13 @@ mod drawing;
 mod styles;
 pub(crate) mod xml;
 
+use crate::formats::office::common::key::Key;
 use crate::formats::office::common::package::{Lift, Out};
 use crate::formats::office::sheets::error::{Error, Result};
 use crate::formats::office::sheets::model::*;
 use crate::formats::office::sheets::numtext;
-use std::collections::HashMap;
+use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write;
 use xml::{argb, esc, esc_into};
@@ -25,9 +27,8 @@ const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relatio
 const XML_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 
 struct Package {
-    // Dropped first: see `Lift`.
-    _lift: Lift,
-    z: zip::ZipWriter<Out>,
+    lift: Lift,
+    z: ZipWriter<Out>,
     content_types: Vec<(String, &'static str)>,
     defaults: Vec<(&'static str, &'static str)>,
 }
@@ -43,10 +44,9 @@ fn zip_err(e: impl std::fmt::Display) -> Error {
 
 impl Package {
     fn start(&mut self, name: &str) -> Result<()> {
-        let opt = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .compression_level(Some(6))
-            .last_modified_time(zip::DateTime::default());
+        let opt = FileOptions::default()
+            .method(Method::Deflated)
+            .level(Some(6));
         self.z.start_file(name, opt).map_err(zip_err)
     }
 
@@ -597,12 +597,13 @@ fn comments(
     }
     n.comments += 1;
     let k = n.comments;
-    let mut authors: Vec<&str> = vec![];
-    let mut author_ids: HashMap<&str, usize> = HashMap::new();
+    let mut authors: Vec<Key<&str>> = vec![];
+    let mut author_ids: HashMap<Key<&str>, usize> = HashMap::new();
     let mut list = String::new();
     for c in &sh.comments {
-        let ai = *author_ids.entry(c.author.as_str()).or_insert_with(|| {
-            authors.push(&c.author);
+        let author = Key::new(c.author.as_str());
+        let ai = *author_ids.entry(author).or_insert_with(|| {
+            authors.push(author);
             authors.len() - 1
         });
         let _ = write!(
@@ -615,7 +616,7 @@ fn comments(
     }
     let mut cx = format!("{XML_HEAD}<comments xmlns=\"{NS_MAIN}\"><authors>");
     for a in &authors {
-        let _ = write!(cx, "<author>{}</author>", esc(a));
+        let _ = write!(cx, "<author>{}</author>", esc(a.get()));
     }
     let _ = write!(cx, "</authors><commentList>{list}</commentList></comments>");
     pkg.part(
@@ -765,14 +766,18 @@ fn worksheet(
 /// unique are kept, so that readers can name sheets in formulas first.
 pub(crate) fn sheet_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut used: Vec<String> = vec![];
+    // The names so far in lower case. Keys, so that tests count what a lookup
+    // compares.
+    let mut taken: HashSet<Key<String>> = HashSet::new();
     for (i, n) in names.enumerate() {
         let base = sanitize_sheet_name(n, i);
         let mut name = base.clone();
         let mut k = i + 1;
-        while used.iter().any(|u| u.to_lowercase() == name.to_lowercase()) {
+        while taken.contains(&Key::new(name.to_lowercase())) {
             name = format!("{}_{k}", base.chars().take(24).collect::<String>());
             k += 1;
         }
+        taken.insert(Key::new(name.to_lowercase()));
         used.push(name);
     }
     used
@@ -895,8 +900,8 @@ pub(crate) fn write(wb: &Workbook, max_bytes: u64) -> Result<Vec<u8>> {
     }
     let (out, lift) = Out::new(0, max_bytes);
     let mut pkg = Package {
-        _lift: lift,
-        z: zip::ZipWriter::new(out),
+        lift,
+        z: ZipWriter::new(out),
         content_types: vec![],
         defaults: vec![
             (
@@ -1002,7 +1007,7 @@ pub(crate) fn write(wb: &Workbook, max_bytes: u64) -> Result<Vec<u8>> {
     }
     ct.push_str("</Types>");
     pkg.put("[Content_Types].xml", ct.as_bytes())?;
-    pkg._lift.lift();
+    pkg.lift.lift();
     let out = pkg.z.finish().map_err(zip_err)?;
     Ok(out.into_inner())
 }
@@ -1027,6 +1032,39 @@ mod tests {
             many.iter().map(|n| n.to_lowercase()).collect();
         assert_eq!(unique.len(), 300);
         assert!(many.iter().all(|n| n.chars().count() <= 31));
+    }
+
+    /// A name is looked for among the names so far by a hash set: a name taken
+    /// compares one key, and a free one compares none (now and then one that
+    /// meets another name's tag); never one for each name before it.
+    #[test]
+    fn many_sheet_names_are_made_unique_without_a_scan() {
+        use crate::formats::office::common::key::COMPARED;
+        const SHEETS: usize = 20_000;
+        // The second half repeat the first, in capitals.
+        let raw: Vec<String> = (0..SHEETS)
+            .map(|i| {
+                let name = format!("Sheet {}", i % (SHEETS / 2));
+                if i < SHEETS / 2 {
+                    name
+                } else {
+                    name.to_uppercase()
+                }
+            })
+            .collect();
+        COMPARED.with(|c| c.set(0));
+        let names = sheet_names(raw.iter().map(String::as_str));
+        let compared = COMPARED.with(|c| c.get());
+        let unique: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        assert_eq!(unique.len(), SHEETS);
+        assert!(
+            compared >= (SHEETS / 2) as u64,
+            "the count reaches the lookup: {compared}"
+        );
+        assert!(
+            compared <= 4 * SHEETS as u64,
+            "{compared} comparisons for {SHEETS} names"
+        );
     }
 
     #[test]

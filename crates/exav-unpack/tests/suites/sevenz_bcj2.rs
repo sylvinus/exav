@@ -157,33 +157,49 @@ fn a_bcj2_folder_past_the_buffer_limit_is_decoded_as_it_is_read() {
 }
 
 /// The same folder under a buffer limit smaller than its 64 KiB dictionaries:
-/// the windows cannot be held, so the folder is a limit reached and its
-/// members are left out. Decoded with smaller windows, a valid stream fails at
-/// the first match that reaches further back, and reads as damaged.
+/// a dictionary may always reach 64 MiB, so the windows are held and the
+/// members are read as they are under a larger limit.
 #[test]
-fn a_folder_whose_dictionary_is_over_the_buffer_limit_is_a_limit() {
+fn a_folder_whose_dictionary_is_over_the_buffer_limit_and_under_64_mib_is_read() {
+    use exav_unpack::Member;
     let blob = fixture("bcj2_window.7z");
     let mut limits = Limits::default();
     limits.max_buffer_bytes = 32 * 1024;
     let mut b = Budget::new(limits);
-    let mut seen = Vec::new();
-    let walked = exav_unpack::walk(
+    let mut got = Vec::new();
+    exav_unpack::walk(
         Format::SevenZip,
         &blob.as_slice(),
         &mut b,
         &mut |meta, content, _| {
-            seen.push((meta.name.clone(), content.is_some()));
+            assert!(
+                meta.unsupported.is_none(),
+                "{}: {:?}",
+                meta.name,
+                meta.unsupported
+            );
+            let mut data = Vec::new();
+            match content {
+                Some(Member::Stream(r)) => {
+                    r.read_to_end(&mut data).unwrap();
+                }
+                Some(Member::Bytes(d)) => data = d,
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+            got.push((meta.name.clone(), sha256_hex(&data)));
             None::<()>
         },
-    );
-    let hit = walked.expect_err("the folder is refused");
-    assert!(!hit.is_corrupt(), "{}", hit.reason);
-    let said = &hit.reason;
-    assert!(
-        said.contains("LZMA dictionary is over the buffer limit"),
-        "{said}"
-    );
-    assert!(seen.iter().all(|(_, decoded)| !decoded), "{seen:?}");
+    )
+    .unwrap();
+    let digest = |n: &str| {
+        got.iter()
+            .find(|(name, _)| name.ends_with(n))
+            .map(|(_, d)| d.as_str())
+            .unwrap_or_else(|| panic!("no {n}: {got:?}"))
+    };
+    assert_eq!(digest("code.bin"), WINDOW_CODE_SHA256);
+    assert_eq!(digest("eicar.txt"), EICAR_SHA256);
 }
 
 #[test]

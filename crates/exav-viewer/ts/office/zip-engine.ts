@@ -1,8 +1,11 @@
 import { createWorkerHost } from "../core/worker-host.js";
 import { packNames } from "./pack-names.js";
 
-/** What the reader is asked: a file's end for its ZIP directory, or its bytes and the member names (`packNames`) for the Office formats they may be. */
-export type ZipRequest = { tail: ArrayBuffer; size: number } | { bytes: ArrayBuffer; names: ArrayBuffer };
+/** The converters of exav-render the reader says what a file is to. */
+export type Converter = "sheets" | "slides" | "docs";
+
+/** What the reader is asked: a file's end for its ZIP directory, or a converter's name, the file's bytes and the member names (`packNames`) for what the file is to it. */
+export type ZipRequest = { tail: ArrayBuffer; size: number } | { converter: Converter; bytes: ArrayBuffer; names: ArrayBuffer };
 
 /** What the ZIP reader made of a file's end (`ZipTail` of exav_viewer_sniff.wasm). */
 export interface ZipTailRead {
@@ -19,11 +22,13 @@ export interface ZipTailRead {
 export interface TailReader {
   read(tail: Uint8Array, size: number): Promise<ZipTailRead>;
   /**
-   * The Office formats the file may be (`officeKinds` of exav_viewer_sniff.wasm):
-   * `bytes` is the whole file when it is a compound file, else its start, and
-   * `names` the members of its ZIP directory.
+   * What the file is to `converter` (`officeFormat` of exav_viewer_sniff.wasm):
+   * the id of the format it converts the file from, `xlsx`, `pptx` or `docx`
+   * for a package shown as it is, "" for neither. `bytes` is the whole file
+   * when it is a compound file, else its start, and `names` the members of its
+   * ZIP directory.
    */
-  kinds(bytes: Uint8Array, names: readonly string[]): Promise<string[]>;
+  format(converter: Converter, bytes: Uint8Array, names: readonly string[]): Promise<string>;
   close(): void;
 }
 
@@ -36,17 +41,17 @@ const TIMEOUT_MS = 30_000;
  * that trapped is unusable, so no file reuses another's.
  */
 export function openTailReader(): TailReader {
-  const host = createWorkerHost<ZipRequest, ZipTailRead | string[]>(() => new Worker(new URL("./zip.worker.js", import.meta.url), { type: "module" }));
+  const host = createWorkerHost<ZipRequest, ZipTailRead | string>(() => new Worker(new URL("./zip.worker.js", import.meta.url), { type: "module" }));
   return {
     read(tail, size) {
       // A copy: the caller keeps its bytes.
       const copy = tail.slice().buffer as ArrayBuffer;
       return host.call({ tail: copy, size }, [copy], TIMEOUT_MS) as Promise<ZipTailRead>;
     },
-    kinds(bytes, names) {
+    format(converter, bytes, names) {
       const copy = bytes.slice().buffer as ArrayBuffer;
       const packed = packNames(names).buffer;
-      return host.call({ bytes: copy, names: packed }, [copy, packed], TIMEOUT_MS) as Promise<string[]>;
+      return host.call({ converter, bytes: copy, names: packed }, [copy, packed], TIMEOUT_MS) as Promise<string>;
     },
     close: () => host.destroy(),
   };

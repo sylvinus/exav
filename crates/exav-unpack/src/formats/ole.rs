@@ -44,6 +44,11 @@ pub(crate) fn walk(
     })?;
     let streams = named_streams(&comp);
     let msi = is_msi_database(&streams);
+    if let Some((info_s, pkg_s)) = package_streams(&streams)
+        && pkg_s.size > max
+    {
+        return emit_large_package(&comp, info_s, pkg_s, total_len, budget, visit);
+    }
     if let Some(e) = encrypted_package(&comp, &streams, total_len, budget)? {
         return emit_entry(e, budget, visit);
     }
@@ -226,6 +231,58 @@ fn collect_ole_entries(
     Ok(entries)
 }
 
+/// The `EncryptionInfo` and `EncryptedPackage` streams of a compound file that
+/// wraps a password-protected OOXML file.
+fn package_streams<'s, 'c>(
+    streams: &'s [cfb::StreamInfo<'c>],
+) -> Option<(&'s cfb::StreamInfo<'c>, &'s cfb::StreamInfo<'c>)> {
+    let named = |want: &str| streams.iter().find(|s| s.name.eq_ignore_ascii_case(want));
+    Some((named("EncryptionInfo")?, named("EncryptedPackage")?))
+}
+
+/// A package past the buffer limit: decrypted as it is read and handed over
+/// as a streamed member, or the member that says it is one when no password
+/// opens it.
+#[cfg_attr(not(feature = "decrypt"), allow(unused_variables))]
+fn emit_large_package(
+    comp: &Compound<'_>,
+    info_s: &cfb::StreamInfo<'_>,
+    pkg_s: &cfb::StreamInfo<'_>,
+    total_len: u64,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    use crate::stream::{emit_entry, emit_stream};
+    budget.count_entry()?;
+    #[cfg(feature = "decrypt")]
+    {
+        use super::ole_crypto::{PACKAGE_PREFIX, open_ooxml};
+        let info = comp.read(info_s.index, budget.limits.max_buffer_bytes);
+        let mut package = comp.reader(pkg_s.index);
+        let mut prefix = [0u8; PACKAGE_PREFIX];
+        if package.read_exact(&mut prefix).is_ok()
+            && let Some(cipher) = open_ooxml(&info.data, &budget.passwords)
+        {
+            let plain_len = u64::from_le_bytes(prefix);
+            let meta = crate::stream::MemberMeta {
+                name: "EncryptedPackage.zip".to_string(),
+                comp_size: pkg_s.size,
+                size: Some(plain_len),
+                encrypted: true,
+                ..Default::default()
+            };
+            return emit_stream(&meta, &mut cipher.reader(package, plain_len), budget, visit);
+        }
+    }
+    let e = Entry::unsupported(
+        "EncryptedPackage".to_string(),
+        total_len,
+        true,
+        "encrypted Office document",
+    );
+    emit_entry(e, budget, visit)
+}
+
 /// The decrypted package of a password-protected OOXML file, or the member
 /// that says it is one, when the compound file is that wrapper.
 #[cfg_attr(not(feature = "decrypt"), allow(unused_variables))]
@@ -242,16 +299,10 @@ fn encrypted_package(
     // agile AES-CBC) with the default `VelvetSweatshop`/empty password + the caller
     // pool so the real content is scanned; if that fails (wrong password) we still
     // surface an encrypted member, never a silent clean.
-    let stream_named = |want: &str| -> Option<&cfb::StreamInfo<'_>> {
-        streams.iter().find(|s| s.name.eq_ignore_ascii_case(want))
-    };
     // Without `decrypt` there is nothing to hand the streams to, and the
     // member is reported unsupported below without either being read.
     #[cfg_attr(not(feature = "decrypt"), allow(unused_variables))]
-    if let (Some(info_s), Some(pkg_s)) = (
-        stream_named("EncryptionInfo"),
-        stream_named("EncryptedPackage"),
-    ) {
+    if let Some((info_s, pkg_s)) = package_streams(streams) {
         #[cfg(feature = "decrypt")]
         let (decrypted, too_big) = {
             let cap = budget.limits.max_buffer_bytes;
@@ -273,8 +324,12 @@ fn encrypted_package(
         return Ok(Some(match decrypted {
             Some(zip) => {
                 budget.commit(zip.len() as u64);
-                // Emit the recovered OOXML .zip so the ZIP path scans its parts.
-                Entry::new("EncryptedPackage.zip".to_string(), zip)
+                // Emit the recovered OOXML .zip so the ZIP path scans its
+                // parts. Marked encrypted as a decrypted legacy stream is.
+                Entry {
+                    encrypted: true,
+                    ..Entry::new("EncryptedPackage.zip".to_string(), zip)
+                }
             }
             None if too_big => Entry::over_limit(
                 "EncryptedPackage".to_string(),
@@ -390,50 +445,18 @@ fn append_ppt_embedded_storages(
     Ok(())
 }
 
-/// Walk a `PowerPoint Document` record tree and return the payload of every
-/// `RT_ExternalOleObjectStg` record, inflating the compressed form.
-///
-/// A record header is `[verInstance:u16][type:u16][length:u32]`. The low nibble
-/// of `verInstance` is the version, and `0xF` marks a *container* whose body is
-/// more records, so a container is descended into rather than skipped, which is
-/// how a record nested three levels down is reached at all. The instance (the
-/// high twelve bits) selects the storage form: `0` is stored, `1` is
-/// `[uncompressedSize:u32]` followed by a zlib stream.
+/// The payload of every `RT_ExternalOleObjectStg` record of a `PowerPoint
+/// Document` stream ([`crate::ppt::external_storages`]), inflating the
+/// compressed form. A record that runs past the end of the stream is read as
+/// far as the stream goes, and says so.
 fn ppt_embedded_storages(stream: &[u8], budget: &mut Budget) -> Result<Vec<Storage>, LimitHit> {
-    /// `RT_ExternalOleObjectStg`.
-    const EXT_OLE_OBJ_STG: u16 = 0x1011;
     let mut out = Vec::new();
-    let mut off = 0usize;
-    // Every step moves `off` forward by a header at least, so the walk ends
-    // with the stream. It has no count of its own to stop it with records left.
-    while let Some(hdr) = crate::bytes::at(stream, off, 8) {
-        let ver_instance = u16::from_le_bytes([hdr[0], hdr[1]]);
-        let rec_type = u16::from_le_bytes([hdr[2], hdr[3]]);
-        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        // A container's body is more records, so step *into* it.
-        if ver_instance & 0x0f == 0x0f {
-            off += 8;
-            continue;
-        }
-        if rec_type == EXT_OLE_OBJ_STG
-            && let Some(rest) = stream.get(off.saturating_add(8)..)
-        {
-            // A record that runs past the end of the stream is read as far as
-            // the stream goes, and says so.
-            let cut = len > rest.len();
-            let body = &rest[..len.min(rest.len())];
-            if let Some((blob, why)) = ppt_storage_payload(ver_instance >> 4, body, budget)? {
-                let why = why
-                    .or(cut
-                        .then_some("embedded PowerPoint storage runs past the end of its stream"));
-                out.push((blob, why));
-            }
-        }
-        // `len` is attacker-controlled; a wrapping step would walk the stream
-        // again from the top.
-        match off.checked_add(8).and_then(|o| o.checked_add(len)) {
-            Some(next) if next > off => off = next,
-            _ => break,
+    for s in crate::ppt::external_storages(stream) {
+        if let Some((blob, why)) = ppt_storage_payload(s.instance, s.body, budget)? {
+            let why = why.or(s
+                .cut
+                .then_some("embedded PowerPoint storage runs past the end of its stream"));
+            out.push((blob, why));
         }
     }
     Ok(out)
@@ -642,7 +665,7 @@ fn is_excel(path: &str) -> bool {
 fn legacy_encrypted(path: &str, head: &[u8]) -> bool {
     let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path);
     if leaf.eq_ignore_ascii_case("worddocument") {
-        head.len() >= 12 && (u16::from_le_bytes([head[10], head[11]]) & 0x0100) != 0
+        crate::fib::is_encrypted(head)
     } else {
         is_excel(path) && xls_has_filepass(head)
     }
@@ -656,20 +679,7 @@ fn xls_has_filepass(head: &[u8]) -> bool {
     if head.len() < 4 || u16::from_le_bytes([head[0], head[1]]) != 0x0809 {
         return false;
     }
-    let mut pos = 0usize;
-    // Walk a handful of records; FilePass is the first record after BOF when set.
-    for _ in 0..8 {
-        if pos + 4 > head.len() {
-            break;
-        }
-        let rectype = u16::from_le_bytes([head[pos], head[pos + 1]]);
-        let reclen = u16::from_le_bytes([head[pos + 2], head[pos + 3]]) as usize;
-        if rectype == 0x002F {
-            return true;
-        }
-        pos += 4 + reclen;
-    }
-    false
+    super::biff::filepass_at(head).is_some()
 }
 
 /// Check if an OLE2 compound file is an MSI database by testing whether any

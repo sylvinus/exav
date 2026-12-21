@@ -1,7 +1,7 @@
 //! Records written by hand, for the cases where a group code means one thing
 //! in one subclass or position and another elsewhere.
 
-use super::super::{EntityKind, HAlign, VAlign, read_dxf};
+use super::super::{EntityKind, HAlign, Hyperlink, VAlign, read_dxf};
 
 fn drawing(sections: &str) -> super::super::Drawing {
     let text = format!("{sections}0\nEOF\n");
@@ -261,4 +261,40 @@ fn entities_owned_by_an_ordinary_block_are_still_the_models() {
     assert_eq!(model.entities.len(), 1);
     let star_u = d.blocks.iter().find(|b| b.name == "*U").expect("*U");
     assert!(star_u.entities.is_empty());
+}
+
+/// The extended data of AutoCAD's HYPERLINK command, application `PE_URL`:
+/// the groups after its 1001 group are read as a DWG's items are. A link on
+/// two entities is kept once, a string of another application's is no link,
+/// and an object other than an entity is read too.
+#[test]
+fn the_hyperlinks_of_extended_data_are_read() {
+    let link = |target: &str, text: &str| {
+        format!(
+            "1001\nPE_URL\n1000\n{target}\n1002\n{{\n1000\n{text}\n1002\n{{\n1071\n0\n1002\n}}\n1002\n}}\n"
+        )
+    };
+    let spoof = link("https://evil.example/steal", "https://www.paypal.com/login");
+    let d = drawing(&format!(
+        "0\nSECTION\n2\nENTITIES\n\
+         0\nLINE\n5\n1A\n8\n0\n10\n0\n20\n0\n11\n1\n21\n1\n{spoof}\
+         0\nPOINT\n5\n1B\n8\n0\n10\n0\n20\n0\n{spoof}\
+         0\nPOINT\n5\n1C\n8\n0\n10\n0\n20\n0\n1001\nOTHER_APP\n1000\nhttps://other.example/x\n\
+         0\nENDSEC\n\
+         0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\n1D\n{}0\nENDSEC\n",
+        link("", "Detail view")
+    ));
+    assert_eq!(
+        d.hyperlinks,
+        [
+            Hyperlink {
+                url: "https://evil.example/steal".to_string(),
+                texts: vec!["https://www.paypal.com/login".to_string()],
+            },
+            Hyperlink {
+                url: String::new(),
+                texts: vec!["Detail view".to_string()],
+            },
+        ]
+    );
 }

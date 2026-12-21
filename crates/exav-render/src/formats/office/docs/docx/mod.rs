@@ -126,34 +126,31 @@ pub fn write(doc: &Document, limit: u64) -> Result<Vec<u8>> {
         over(&mut ct, "comments.xml", "comments");
     }
     for p in &w.parts {
-        over(&mut ct, &p.name, if p.header { "header" } else { "footer" });
+        over(
+            &mut ct,
+            &p.name,
+            if *p.header.get() { "header" } else { "footer" },
+        );
     }
     ct.push_str("</Types>");
 
-    let pk = |e: crate::formats::office::common::package::Error| -> Error { e.into() };
-    z.put("[Content_Types].xml", ct.as_bytes(), true)
-        .map_err(pk)?;
+    z.put("[Content_Types].xml", ct.as_bytes(), true)?;
     let mut top = String::from(XML_HEAD);
     let _ = write!(
         top,
         "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{REL_BASE}/officeDocument\" Target=\"word/document.xml\"/></Relationships>"
     );
-    z.put("_rels/.rels", top.as_bytes(), true).map_err(pk)?;
-    z.put("word/document.xml", body.as_bytes(), true)
-        .map_err(pk)?;
+    z.put("_rels/.rels", top.as_bytes(), true)?;
+    z.put("word/document.xml", body.as_bytes(), true)?;
     z.put(
         "word/_rels/document.xml.rels",
         rels_xml(&rels).as_bytes(),
         true,
-    )
-    .map_err(pk)?;
-    z.put("word/styles.xml", styles.as_bytes(), true)
-        .map_err(pk)?;
-    z.put("word/settings.xml", settings.as_bytes(), true)
-        .map_err(pk)?;
+    )?;
+    z.put("word/styles.xml", styles.as_bytes(), true)?;
+    z.put("word/settings.xml", settings.as_bytes(), true)?;
     if let Some(n) = &numbering {
-        z.put("word/numbering.xml", n.as_bytes(), true)
-            .map_err(pk)?;
+        z.put("word/numbering.xml", n.as_bytes(), true)?;
     }
     for (name, xml, r) in [
         ("footnotes.xml", &footnotes, &notes_rels),
@@ -161,28 +158,24 @@ pub fn write(doc: &Document, limit: u64) -> Result<Vec<u8>> {
         ("comments.xml", &comments, &comments_rels),
     ] {
         if let Some(x) = xml {
-            z.put(&format!("word/{name}"), x.as_bytes(), true)
-                .map_err(pk)?;
+            z.put(&format!("word/{name}"), x.as_bytes(), true)?;
             if !r.items.is_empty() {
                 z.put(
                     &format!("word/_rels/{name}.rels"),
                     rels_xml(r).as_bytes(),
                     true,
-                )
-                .map_err(pk)?;
+                )?;
             }
         }
     }
     for p in &w.parts {
-        z.put(&format!("word/{}", p.name), p.xml.as_bytes(), true)
-            .map_err(pk)?;
+        z.put(&format!("word/{}", p.name), p.xml.as_bytes(), true)?;
         if !p.rels.items.is_empty() {
             z.put(
                 &format!("word/_rels/{}.rels", p.name),
                 rels_xml(&p.rels).as_bytes(),
                 true,
-            )
-            .map_err(pk)?;
+            )?;
         }
     }
     for (i, m) in doc.media.iter().enumerate() {
@@ -191,8 +184,7 @@ pub fn write(doc: &Document, limit: u64) -> Result<Vec<u8>> {
             &format!("word/media/image{}.{}", i + 1, m.ext),
             &m.data,
             compress,
-        )
-        .map_err(pk)?;
+        )?;
     }
-    z.finish().map_err(pk)
+    z.finish()
 }

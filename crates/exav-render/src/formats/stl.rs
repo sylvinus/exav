@@ -92,16 +92,28 @@ fn looks_ascii(bytes: &[u8]) -> bool {
             .all(|&b| b == b'\t' || b == b'\n' || b == b'\r' || (0x20..0x7f).contains(&b))
 }
 
-/// Appends one flat-shaded triangle; false when it has no area.
-fn push(batch: &mut Batch, c: [[f32; 3]; 3]) -> bool {
+/// What became of a facet.
+#[derive(PartialEq)]
+enum Pushed {
+    Drawn,
+    /// No area: not drawn, and kept for the figures (`Scene::undrawn`).
+    NoArea,
+    /// Not finite.
+    Invalid,
+}
+
+/// Appends one flat-shaded triangle to the batch if it has an area, else
+/// keeps it in `scene.undrawn`.
+fn push(batch: &mut Batch, scene: &mut Scene, c: [[f32; 3]; 3]) -> Pushed {
     let p = c.map(|v| v.map(f64::from));
     if !p.iter().flatten().all(|v| v.is_finite()) {
-        return false;
+        return Pushed::Invalid;
     }
     let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
     let len = dot(n, n).sqrt();
     if !len.is_finite() || len <= 0.0 {
-        return false;
+        scene.undrawn.push(c);
+        return Pushed::NoArea;
     }
     let n = [
         (n[0] / len) as f32,
@@ -114,7 +126,7 @@ fn push(batch: &mut Batch, c: [[f32; 3]; 3]) -> bool {
         batch.normals.extend_from_slice(&n);
     }
     batch.indices.extend_from_slice(&[base, base + 1, base + 2]);
-    true
+    Pushed::Drawn
 }
 
 fn read_binary(bytes: &[u8], declared: u64, max: usize, scene: &mut Scene) -> Batch {
@@ -152,7 +164,7 @@ fn read_binary(bytes: &[u8], declared: u64, max: usize, scene: &mut Scene) -> Ba
             None if attr & 0x8000 != 0 => Some([five(10), five(5), five(0)]),
             None => None,
         };
-        if push(&mut batch, c) {
+        if push(&mut batch, scene, c) == Pushed::Drawn {
             coloured |= rgb.is_some();
             let rgb = rgb.unwrap_or([255, 255, 255]);
             for _ in 0..3 {
@@ -186,7 +198,8 @@ fn read_ascii(bytes: &[u8], max: usize, scene: &mut Scene) -> Batch {
                 scene.warnings.truncated = 1;
                 break;
             }
-            if push(batch, [corners[0], corners[k], corners[k + 1]]) {
+            // The ones of no area count against the budget too.
+            if push(batch, scene, [corners[0], corners[k], corners[k + 1]]) != Pushed::Invalid {
                 triangles += 1;
             }
         }

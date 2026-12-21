@@ -66,10 +66,13 @@ included. The npm packages the viewer works with are all optional.
 
 ## `unsafe`
 
-The `unsafe` keywords (blocks, functions, implementations) in exav's code and
-in the crates it vendors, and in the third-party crates the `exav` and
-`exav-unpack` binaries are each built from (for Linux x86_64, with the features
-the binary needs, their own tests left out). The
+The `unsafe` keywords (blocks, functions, implementations), and the four
+attributes and macros the `unsafe_code` lint flags without one
+(`#[no_mangle]`, `#[export_name]`, `#[link_section]`, `global_asm!`), in exav's
+code and in the crates it vendors, and in the third-party crates the `exav` and
+`exav-unpack` binaries are each built from (for Linux x86_64, their own tests
+left out). Each crate is counted whole: code behind a Cargo feature the binary
+leaves off counts too. The
 [Dependencies](/project/dependencies/#memory-safety-posture) page says where
 exav uses it.
 
@@ -108,9 +111,16 @@ The `.wasm` files of each npm package, as published.
 `scripts/stats.py` writes them into `www/src/data/stats/`. Once a release's
 tag, GitHub release and npm packages are out, `scripts/stats.py release
 <version>` counts its lines, crates, tests, formats and sizes, from its tag and
-what it published; those figures do not change after. `scripts/stats.py bench`
-measures speed, memory and start time, at each release, for every release
-again:
+what it published; those figures do not change after. Before a release,
+`make stats` counts the working tree as it is and prints each figure beside
+the last release's, marking each one that got worse (`make stats-full` also
+builds and times it). A time or a memory figure is worse only when it is more
+than 2% worse than the last release's; sizes and counts are strict, any growth
+is worse. The new version is built with the rustc the previous
+release was built with, read from that release's binary, so that sizes and
+times compare; with another rustc they are marked as not comparable.
+`scripts/stats.py bench` measures speed, memory and start time, at each
+release, for every release again:
 
 <Stat view="setup" />
 
@@ -119,5 +129,7 @@ MalwareBazaar samples up to 1 MiB of the project's corpus, and the example
 files of the viewer, from
 [exav-samples](https://github.com/sylvinus/exav-samples). The machine is a
 virtual machine; a pause of it lengthens one run, which the median leaves out.
-The figures say nothing of other machines or files,
+The start, build and load timings are the median of five rounds, each round
+running every engine once in turn, so that the load of the machine reaches
+each alike. The figures say nothing of other machines or files,
 nor of the daemons, which load the signatures once and scan in parallel.

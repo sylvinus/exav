@@ -6,6 +6,8 @@ use super::formula::{Ctx, read_chars};
 use super::record::Rec;
 use crate::bytes::Cur;
 use crate::formats::charset;
+use crate::work::Key;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// A BOUNDSHEET record.
@@ -69,8 +71,9 @@ pub struct Book {
     pub sheet_names: Vec<String>,
     /// The names of `names`; set by [`Book::finish`].
     pub name_texts: Vec<String>,
-    /// External documents, numbered from 1 in the order first named.
-    ext_docs: HashMap<String, usize>,
+    /// External documents, numbered from 1 in the order first named. A name is
+    /// looked for borrowed, and kept owned.
+    ext_docs: HashMap<Key<Cow<'static, str>>, usize>,
 }
 
 impl Book {
@@ -213,11 +216,12 @@ impl Book {
 
     /// The number of an external document among those the workbook names.
     pub fn ext_doc(&mut self, doc: &str) -> usize {
-        if let Some(&n) = self.ext_docs.get(doc) {
+        if let Some(&n) = self.ext_docs.get(&Key::new(Cow::Borrowed(doc))) {
             return n;
         }
         let n = self.ext_docs.len().saturating_add(1);
-        self.ext_docs.insert(doc.to_string(), n);
+        self.ext_docs
+            .insert(Key::new(Cow::Owned(doc.to_string())), n);
         n
     }
 
@@ -353,24 +357,23 @@ mod tests {
             d.extend(url.as_bytes());
             rec(0x01AE, d)
         };
-        // Numbered in one pass this takes tens of milliseconds; comparing each
-        // name with every earlier one, minutes. The time allowed is far above
-        // the first, and the loop stops at it.
         const DOCS: usize = 1 << 18;
         let mut b = Book::new(8);
-        let t = std::time::Instant::now();
+        crate::work::reset();
         for i in 0..DOCS {
-            if i % 1024 == 0 {
-                assert!(
-                    t.elapsed().as_secs() < 10,
-                    "{i} documents in {:?}",
-                    t.elapsed()
-                );
-            }
             b.record(&supbook(&format!("u{i}")));
         }
         b.record(&supbook("u1"));
         let n: Vec<usize> = b.supbooks.iter().map(|s| s.ext_index).collect();
         assert_eq!((n[0], n[1], n[DOCS]), (1, 2, 2));
+        // The documents are numbered by a hash map: one comparison for a
+        // document named again, and now and then one for a name that meets
+        // another's tag; never one for each document named before it.
+        let compared = crate::work::count(crate::work::Work::KeyComparisons);
+        assert!(compared >= 1, "the count reaches the documents: {compared}");
+        assert!(
+            compared <= DOCS as u64,
+            "{compared} comparisons for {DOCS} documents"
+        );
     }
 }

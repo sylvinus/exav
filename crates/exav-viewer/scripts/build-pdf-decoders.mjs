@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { baseName, MODULES } from "./wasm-modules.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const [from, to] = process.argv.slice(2);
@@ -19,10 +20,7 @@ if (!from || !to) {
 }
 const template = fs.readFileSync(path.join(here, "pdf-decoder.template.js"), "utf8");
 
-const DECODERS = [
-  { module: "exav_viewer_pdf_jpx", file: "openjpeg_nowasm_fallback.js", replaces: "OpenJPEG" },
-  { module: "exav_viewer_pdf_jbig2", file: "jbig2_nowasm_fallback.js", replaces: "PDFium's JBIG2 and CCITT decoders" },
-];
+const DECODERS = MODULES.filter((m) => m.fallback).map((m) => ({ module: baseName(m), file: m.fallback.file, replaces: m.fallback.replaces }));
 
 const hash = createHash("sha256");
 for (const d of DECODERS) {

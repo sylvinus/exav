@@ -128,8 +128,8 @@ that trade-off**, a real reason to switch.
   clamped.
 - **Trigger-only false positives** → a program is the *confirmation* step; if it
   can't run, exav never fires on the trigger alone. When exav stopped it (steps,
-  call depth, an unmodeled op or API, output past 256 MiB, PE header data exav
-  lacks), the scan is `LIMITS-EXCEEDED` unless something else is found; a
+  call depth, a frame past a share of `--max-object-bytes`, an unmodeled op or
+  API, output past 256 MiB, PE header data exav lacks), the scan is `LIMITS-EXCEEDED` unless something else is found; a
   program's own fault (out of bounds, division by zero, an abort) is
   discarded, as in ClamAV.
 - **`__clambc_pedata` without a PE** → as in ClamAV 1.4.3, its 648 bytes read

@@ -79,6 +79,37 @@ export const TEXT_KINDS: Record<"plain" | "markdown" | "json" | "xml" | "html" |
   plain: registered("text", only("text", "source")),
 };
 
+export type TextKind = keyof typeof TEXT_KINDS;
+
+/**
+ * Browsers type source files as plain text, as scripts or, for `.ts`, as MPEG
+ * transport streams, so for text the extension answers over those types.
+ */
+const TEXT_OVERRIDES = ["text/plain", "text/javascript", "application/javascript", "text/css", "application/x-sh", "text/x-python", "video/mp2t"] as const;
+
+/**
+ * What the text plugin claims: the names and types of `kinds` (every kind by
+ * default). With `extensions`, only the files with those names, which must be
+ * among the kinds': the types of the kinds are no longer claimed outright (a
+ * type does not say which extension a file has), the extension answers over
+ * them. Throws on a kind that is not in `TEXT_KINDS`, on an extension that is
+ * not a dot and a name, and on one that is not the kinds'.
+ */
+export function textMatcher(options: { kinds?: readonly TextKind[]; extensions?: readonly string[] } = {}): FormatMatcher {
+  const known = Object.keys(TEXT_KINDS);
+  const kinds = options.kinds ?? (known as TextKind[]);
+  for (const kind of kinds) if (!known.includes(kind)) throw new RangeError(`text: kind "${String(kind)}" is not one of ${known.join(", ")}`);
+  const own = [...new Set(kinds.flatMap((k) => TEXT_KINDS[k].extensions))];
+  const types = [...new Set(kinds.flatMap((k) => TEXT_KINDS[k].types))];
+  if (options.extensions === undefined) return { types, extensions: own, extensionOverrides: TEXT_OVERRIDES };
+  const wanted = options.extensions.map((e) => {
+    if (typeof e !== "string" || !/^\.[^.\s/\\]/.test(e)) throw new RangeError(`text: extension ${JSON.stringify(e)} is not a dot and a name (".txt")`);
+    if (!own.includes(e.toLowerCase())) throw new RangeError(`text: extension ${e} is not one of the kinds' (${kinds.join(", ")})`);
+    return e.toLowerCase();
+  });
+  return { types: [], extensions: [...new Set(wanted)], extensionOverrides: [...TEXT_OVERRIDES, ...types] };
+}
+
 /** The registry entry of what every browser's `<img>` draws. */
 const BROWSER_IMAGES = "image-web";
 
@@ -118,6 +149,7 @@ export const MATCHERS: Record<BuiltinFormat, FormatMatcher> = {
   /** Also what Windows types an .rtf as, with Word installed: the bytes then say RTF. */
   doc: matcher("doc", { extensionOverrides: ["container"] }),
   odt: matcher("odt", { extensionOverrides: ["container"] }),
+  pages: matcher("pages", { extensionOverrides: ["container"] }),
   ppt: matcher("ppt", { extensionOverrides: ["container"] }),
   odp: matcher("odp", { extensionOverrides: ["container"] }),
   keynote: matcher("keynote", { extensionOverrides: ["container"] }),
@@ -139,13 +171,10 @@ export const MATCHERS: Record<BuiltinFormat, FormatMatcher> = {
   zonerdraw: matcher("zonerdraw", { extensionOverrides: ["container"] }),
   wpg: matcher("wpg"),
   /**
-   * Text, by name or type (`TEXT_KINDS`). Browsers type source files as plain
-   * text, as scripts or, for `.ts`, as MPEG transport streams, so the
-   * extension answers over those; the bytes are checked when it is opened.
+   * Text, by name or type (`TEXT_KINDS`, `TEXT_OVERRIDES`); the bytes are
+   * checked when it is opened.
    */
-  text: matcher("text", {
-    extensionOverrides: ["text/plain", "text/javascript", "application/javascript", "text/css", "application/x-sh", "text/x-python", "video/mp2t"],
-  }),
+  text: matcher("text", { extensionOverrides: TEXT_OVERRIDES }),
   /** What browsers play. Listing what they cannot decode buys a black rectangle. */
   video: matcher("video"),
   audio: matcher("audio"),
@@ -161,6 +190,12 @@ export const MATCHERS: Record<BuiltinFormat, FormatMatcher> = {
   ply: matcher("ply", { extensionOverrides: ["text/plain"] }),
   /** A `.gltf` document or a `.glb` container. */
   gltf: matcher("gltf", { extensionOverrides: ["text/plain"] }),
+  /**
+   * A zip: the extension answers over a zip type, as for the Open XML
+   * formats. A zip with a `3D/3dmodel.model` member is one too, by what its
+   * members say (`detect.ts`).
+   */
+  "3mf": matcher("3mf", { extensionOverrides: ["container"] }),
   /**
    * A zip is asked about after the extensions: an Open XML document is a zip
    * too. Documents that happen to be zips (OpenDocument, EPUB) and the
@@ -202,6 +237,7 @@ export const CONVERTED_FORMATS: readonly BuiltinFormat[] = [
   "rtf",
   "doc",
   "odt",
+  "pages",
   "ppt",
   "odp",
   "keynote",
@@ -235,6 +271,7 @@ export const BUILTIN_ORDER: readonly BuiltinFormat[] = [
   "obj",
   "ply",
   "gltf",
+  "3mf",
   "docx",
   "xlsx",
   "pptx",
@@ -242,6 +279,7 @@ export const BUILTIN_ORDER: readonly BuiltinFormat[] = [
   "rtf",
   "doc",
   "odt",
+  "pages",
   "ppt",
   "odp",
   "keynote",

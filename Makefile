@@ -11,7 +11,7 @@ DBDIR   ?= exav-db
 EXAVDB  ?= exav.exavdb
 
 .DEFAULT_GOAL := build
-.PHONY: build release test test-native test-yara-diff test-wasm test-js test-viewer test-www test-formats formats test-helm wasm-sizes lint fmt msrv stack-frames compiled-once deps-review av-audit miri publish-check publish fuzz db exavdb cache daily clean www-dev www-build help
+.PHONY: build release test test-native test-yara-diff test-yara-diff-rules need-yr test-oracles test-inno test-packers test-wasm test-js test-viewer test-www test-formats formats test-helm wasm-sizes lint fmt msrv stack-frames compiled-once deps-review stats stats-full av-audit miri publish-check publish fuzz db exavdb cache daily clean www-dev www-build help
 
 ## build: compile the release binary
 build release:
@@ -65,6 +65,9 @@ test-native:
 	# is indistinguishable, to a pipeline reading `$$?`, from a clean scan.
 	$(CARGO) test -p exav-unpack --features testing-faults panic_containment
 	$(CARGO) test -p exav --features testing-faults --test decoder_crash
+	# ICAP scans in the worker pool: a scan held, a worker killed or aborted,
+	# which a test can only ask for in this build. Without it they skip.
+	$(CARGO) test -p exav --features testing-faults --test icap_pool
 	# DWG and DXF, behind exav-render's `dwg` feature, which no other crate of
 	# the workspace turns on; and alone, as @exav/viewer's DWG module builds it.
 	$(CARGO) test -p exav-render --features dwg
@@ -94,6 +97,7 @@ test-native:
 	$(CARGO) test -p exav-unpack --features text
 	$(CARGO) test -p exav-render --no-default-features --features text
 	$(CARGO) test -p exav-unpack --features text-pdf --test all text::
+	$(CARGO) test -p exav-unpack --features text-pdf --test all pdf_readers_diff
 	$(CARGO) test -p exav-render --no-default-features --features text-pdf
 	$(CARGO) test -p exav-core --features visible-text-pdf --test all visible_text
 	$(CARGO) test -p exav-grep --features text-pdf --test text
@@ -103,18 +107,35 @@ test-native:
 	$(CARGO) test -p exav-core --features visible-text-office --test all visible_text
 	$(CARGO) test -p exav-grep --features text-office --test text --test text_office
 	$(CARGO) test -p exav --features visible-text-office --test office_text
-	# QR codes in images (`qr`): the reader in exav-render, `--qr` in exav, and
-	# the exav-qr command (a second binary of exav-grep, tested with it).
+	# QR codes in images (`qr`, a default of exav and exav-grep): the reader in
+	# exav-render, `--qr` in exav, and the exav-qr command (a second binary of
+	# exav-grep, tested with it).
 	$(CARGO) test -p exav-render --features qr
 	$(CARGO) test -p exav-core --features qr --test all
-	$(CARGO) test -p exav-grep --features qr
-	$(CARGO) test -p exav --features qr
+	$(CARGO) test -p exav-grep
+	$(CARGO) test -p exav
+	# The build without it refuses `--qr`.
+	$(CARGO) test -p exav --no-default-features --features yara,zip --test qr
+	# And the codes the pages of a PDF draw, which a build with the PDF text
+	# reader (`text-pdf`, hayro) reads besides the pictures of the file.
+	$(CARGO) test -p exav-render --features qr,text-pdf --test qr
+	$(CARGO) test -p exav-core --features qr,visible-text-pdf --test all qr::
+	$(CARGO) test -p exav-grep --features text-pdf
+	$(CARGO) test -p exav --features visible-text-pdf --test qr
 	# The compressor and nesting cases of allmatch_parity are behind
 	# exav-core's own format features, which `all-formats` does not name.
 	$(CARGO) test -p exav-core --features gzip,bzip2,xz,zip,tar --test all allmatch_parity
 	# The viewer's wasm crate, natively: its own workspace, so `--workspace`
 	# does not reach it.
 	$(CARGO) test --manifest-path crates/exav-viewer/Cargo.toml --all-features
+	# The check that no released file holds a path of its build machine.
+	scripts/test-build-paths.sh
+	# The Rust reader that stats.py and deps-review.py count `unsafe` with, and the
+	# dependency review's counts and feature switches (on cargo tree output), and
+	# what the release stats count as worse.
+	python3 -I scripts/test-rustlex.py
+	python3 -I scripts/test-deps-review.py
+	python3 -I scripts/test-stats.py
 
 ## test-yara-diff: the yara-x A/B differential harness. Compiles the SAME rules
 ##                 with both engines and asserts equal matching-rule sets. NOT
@@ -132,11 +153,64 @@ test-native:
 ##                 in a way a program on PATH cannot.
 ##
 ##                 Install the oracle with `cargo install yara-x-cli`, or point
-##                 EXAV_DEBUG_YR_BIN at a build. WITHOUT it the tests SKIP and report
-##                 green having checked nothing, so read the output, not just
-##                 the exit code. Run it when you touch the YARA engine.
-test-yara-diff:
+##                 EXAV_DEBUG_YR_BIN at a build. A plain `cargo test` skips these
+##                 tests without `yr` (so a machine without it passes the normal
+##                 suite); this target fails instead when `yr` is missing, and
+##                 when EXAV_DEBUG_YARA_CORPUS (a directory of .yar/.yara files
+##                 for the coverage suite) is unset or not a directory. Run it
+##                 when you touch the YARA engine.
+test-yara-diff: need-yr
+	@if [ ! -d "$$EXAV_DEBUG_YARA_CORPUS" ]; then \
+		echo "test-yara-diff: EXAV_DEBUG_YARA_CORPUS must name a directory of .yar/.yara files (the coverage suite checks nothing without it); 'make test-yara-diff-rules' runs the rest" >&2; \
+		exit 1; \
+	fi
 	$(CARGO) test -p exav-core --test yara_difftest --test yara_coverage_difftest -- --nocapture
+
+## test-yara-diff-rules: test-yara-diff without the corpus suite (no corpus
+##                 variable needed). This is what CI runs: the corpus is not in
+##                 the repository.
+test-yara-diff-rules: need-yr
+	$(CARGO) test -p exav-core --test yara_difftest -- --nocapture
+
+# Fails when yara-x's `yr` is not found (EXAV_DEBUG_YR_BIN, else PATH).
+need-yr:
+	@yr="$${EXAV_DEBUG_YR_BIN:-yr}"; \
+	if ! "$$yr" --version >/dev/null 2>&1; then \
+		echo "yara-diff: yr (yara-x CLI) not found as '$$yr'; install it with 'cargo install yara-x-cli' or set EXAV_DEBUG_YR_BIN" >&2; \
+		exit 1; \
+	fi
+
+## test-oracles: exav-unpack's LZFSE, LZVN and DCL decoders against the
+##               reference ones (Apple's lzfse, zlib's blast), compiled with
+##               sanitizers from their fetched sources into target/oracles by
+##               crates/exav-unpack/tests/oracle/build.sh. Needs the network
+##               and a C compiler with AddressSanitizer. Run by the nightly.
+test-oracles:
+	crates/exav-unpack/tests/oracle/build.sh $(CURDIR)/target/oracles
+	EXAV_LZFSE_ORACLE=$(CURDIR)/target/oracles/lzfse_oracle \
+	EXAV_DCL_ORACLE=$(CURDIR)/target/oracles/dcl_oracle \
+	  $(CARGO) test -p exav-unpack --lib -- --ignored oracle
+
+## test-inno: exav-unpack's Inno Setup reader over Inno Setup's own released
+##            installers (crates/exav-unpack/tests/inno/installers.txt): every
+##            file listed must come out whole with its stored SHA-256. Fetches
+##            them into target/inno, refusing a file whose hash differs from
+##            the list. Needs the network. Run by the nightly.
+test-inno:
+	crates/exav-unpack/tests/inno/fetch.sh $(CURDIR)/target/inno
+	EXAV_DEBUG_INNO_DIR=$(CURDIR)/target/inno \
+	  $(CARGO) test -p exav-unpack --lib -- --ignored --nocapture released_installers
+
+## test-packers: the PE emulator over packed programs from real packers
+##               (crates/exav-unpack/tests/packers/samples.txt): the files
+##               must come back as images, with the code of the original where
+##               the list has one. Fetches them into corpus/ at the dataset
+##               commit the list pins, refusing a file whose hash differs.
+##               Needs the network; takes a few minutes. Not in `make test`;
+##               run by the nightly.
+test-packers:
+	python3 -I scripts/fetch-packed-pe.py $(CURDIR)/corpus
+	$(CARGO) test --release -p exav-unpack --test all -- --ignored --nocapture pe_emulation_corpus
 
 ## test-js: the exav-unpack-wasm JavaScript suites: vitest units plus the
 ##          playwright browser e2e against a freshly built pkg/. This is the
@@ -148,9 +222,11 @@ test-js:
 ##              vitest units (pdf.js's image decoders against the package's
 ##              among them), then the package built and checked as `npm publish`
 ##              would upload it, the sink and wasm-import gates, and the demo
-##              built for production and driven in headless Chromium under its
-##              Content-Security-Policy, its sandboxed frame in Chromium,
-##              Firefox and WebKit. The
+##              built for production and driven in Chromium, Firefox (headed
+##              on a virtual display where xvfb-run exists) and WebKit under
+##              its Content-Security-Policy, every file it lists opened.
+##              EXAV_BROWSER=chromium|firefox|webkit runs the browser passes in
+##              that browser only (scripts/test-viewer.sh documents it). The
 ##              archive plugin's peer, exav-unpack-wasm's pkg/, is rebuilt from
 ##              the current source too. Needs wasm-bindgen-cli at the version
 ##              crates/exav-viewer pins.
@@ -182,7 +258,7 @@ test-formats:
 test-helm:
 	./scripts/test-helm.sh
 
-## test-wasm: run the extractor unit tests on 32-bit wasm32-wasip1 under wasmtime
+## test-wasm: run the extractor, core and PE emulator unit tests on 32-bit wasm32-wasip1 under wasmtime
 ##            (catches integer/capacity-overflow bugs a 64-bit host hides).
 ##            Needs `wasmtime` on PATH (or $$WASMTIME). See scripts/test-wasm.sh.
 test-wasm:
@@ -192,7 +268,9 @@ test-wasm:
 wasm-sizes:
 	./scripts/wasm-format-sizes.sh
 
-## lint: the clippy passes and rustfmt check CI runs (.github/workflows/ci.yml)
+## lint: the clippy passes and rustfmt check CI runs (.github/workflows/ci.yml),
+##       and a `cargo check` of every target of the fuzz crate (its own
+##       workspace, which no test target compiles; the stable toolchain is enough)
 lint:
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --all-targets --features exav-core/http -- -D warnings
@@ -215,8 +293,16 @@ lint:
 	$(CARGO) clippy -p exav-unpack --all-targets --features text-pdf -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --features qr -- -D warnings
 	$(CARGO) clippy -p exav-core --all-targets --features qr -- -D warnings
-	$(CARGO) clippy -p exav-grep --all-targets --features qr -- -D warnings
-	$(CARGO) clippy -p exav --all-targets --features qr -- -D warnings
+	# `qr` is a default of exav and exav-grep: the first two are the shipped
+	# builds, the no-default ones the builds without it.
+	$(CARGO) clippy -p exav-grep --all-targets -- -D warnings
+	$(CARGO) clippy -p exav --all-targets -- -D warnings
+	$(CARGO) clippy -p exav-grep --all-targets --no-default-features -- -D warnings
+	$(CARGO) clippy -p exav-render --all-targets --features qr,text-pdf -- -D warnings
+	$(CARGO) clippy -p exav-core --all-targets --features qr,visible-text-pdf -- -D warnings
+	$(CARGO) clippy -p exav-grep --all-targets --features text-pdf -- -D warnings
+	$(CARGO) clippy -p exav --all-targets --features visible-text-pdf -- -D warnings
+	$(CARGO) check --manifest-path fuzz/Cargo.toml --bins
 
 ## fmt: format the code
 fmt:
@@ -253,7 +339,7 @@ stack-frames:
 compiled-once:
 	$(CARGO) build --release -p exav
 	$(CARGO) build --release -p exav-grep
-	$(CARGO) build --release -p exav-grep --features qr --bin exav-qr
+	$(CARGO) build --release -p exav-grep --bin exav-qr
 	$(CARGO) build --release -p exav-unpack
 	$(CARGO) build --release --manifest-path crates/exav-unpack-wasm/Cargo.toml \
 	  --target wasm32-unknown-unknown --config profile.release.strip=false
@@ -262,13 +348,30 @@ compiled-once:
 	  crates/exav-unpack-wasm/target/wasm32-unknown-unknown/release/exav_unpack_wasm.wasm
 
 ## deps-review: the dependency report of docs/DEPENDENCIES.md ("Lifecycle"):
-##              versions, release age, `unsafe`, vendored copies against their
+##              versions, release age, `unsafe` (and without what the register's
+##              feature switches remove), vendored copies against their
 ##              upstream. Queries crates.io, GitHub and PyPI; `DEPS_ARGS=--offline`
 ##              uses the last answers.
 deps-review:
 	python3 -I scripts/deps-review.py $(DEPS_ARGS)
 
-## av-audit: scan the tracked tree with a real engine and signature set, to catch
+## stats: the Stats page's counts (lines of Rust, `unsafe`, crates, formats,
+##        tests) of the working tree as it is on disk, each beside the last
+##        release's, the worse ones marked; fails if there is one. Quick,
+##        writes only into target/stats-candidate. `STATS_ARGS=--against 0.0.2`
+##        picks the release to compare with.
+stats:
+	python3 -I scripts/stats.py tree $(STATS_ARGS)
+
+## stats-full: `make stats` plus the sizes of what the release publishes
+##             (`--build`) and exav's time and memory against the last release
+##             and clamscan (`--bench`). Builds and times: slow, run it on a
+##             quiet machine; the requirements are those of the RELEASING.md step
+##             "The new version against the earlier ones".
+stats-full:
+	python3 -I scripts/stats.py tree --build --bench $(STATS_ARGS)
+
+## av-audit: scan the tree (tracked files and new ones not ignored) with a real engine and signature set, to catch
 ##           a committed fixture that other people's scanners will detect. Run it
 ##           when fixtures change, not on every release: it needs `clamscan` and
 ##           a signature directory ($(DBDIR), via `make db`), neither of which is
@@ -279,8 +382,8 @@ av-audit:
 	@command -v clamscan >/dev/null 2>&1 || \
 	  { echo "av-audit needs clamscan (apt install clamav / brew install clamav)"; exit 1; }
 	@[ -d $(DBDIR) ] || { echo "av-audit needs $(DBDIR); run 'make db'"; exit 1; }
-	@echo "scanning $$(git ls-files | wc -l | tr -d ' ') tracked files with $(DBDIR)"
-	@hits=$$(git ls-files -z | xargs -0 clamscan -d $(DBDIR) --no-summary 2>/dev/null \
+	@echo "scanning $$(git ls-files --cached --others --exclude-standard | wc -l | tr -d ' ') files with $(DBDIR) (tracked, and new ones not ignored)"
+	@hits=$$(git ls-files -z --cached --others --exclude-standard | xargs -0 clamscan -d $(DBDIR) --no-summary 2>/dev/null \
 	          | grep -v -e ': OK$$' -e ': Empty file$$' || true); \
 	  if [ -n "$$hits" ]; then echo "$$hits"; \
 	    echo "-> mask these (see crates/exav-unpack/tests/fixtures/README.md)"; exit 1; \

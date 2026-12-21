@@ -10,7 +10,22 @@
 //! The listener is **opt-in**: nothing here runs without an `icap://` address on
 //! `--listen`, so starting the scanner or the clamd daemon binds no ICAP port on
 //! its own. It is a listener rather than a mode: named alongside a `clamd://`
-//! address, both protocols are served from one process over one loaded database.
+//! address, both protocols are served over one loaded database and, under the
+//! worker pool, by the same workers.
+//!
+//! ## Who scans
+//!
+//! Under the worker pool (the default on Unix) one process holds the ICAP
+//! connections: it receives each request, keeps the body in memory up to
+//! `--spill-threshold-bytes` and in a temp file past it, answers, and hands the
+//! scan of each object to a worker, as a job. The worker scans under the limits
+//! of every other job (`--max-scan-secs`, `--max-process-bytes`), so a scan that
+//! runs away or is killed costs that request its answer and nothing else. A
+//! request waits for a free worker up to `?queue-secs=`, then gets a `503`. The
+//! time it takes the client to upload an object is the connection's
+//! (`?request-secs=`) and is not part of the scan's time. Under
+//! `--workers threads` the scan runs in the process that holds the connection,
+//! with no per-scan limit but the engine's own budgets.
 //!
 //! Every setting reads a flag, then an `EXAV_ICAP_*` environment variable, then
 //! its default, so a container and a shell invocation configure it the same way
@@ -100,6 +115,7 @@ use crate::Cli;
 mod chunked;
 mod config;
 mod response;
+mod scans;
 mod server;
 mod wire;
 
@@ -108,6 +124,9 @@ pub(crate) use self::server::Server;
 #[cfg(feature = "fuzzing")]
 pub(crate) use self::server::fuzz_exchange;
 
+use self::scans::InProcess;
+#[cfg(unix)]
+use self::scans::{Pooled, Scans};
 #[cfg(unix)]
 use self::server::FixedDb;
 use self::server::Signatures;
@@ -116,10 +135,21 @@ use crate::daemon::SharedDb;
 /// Version string reported in the `Service` and `Server` headers.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Build the server configuration from the parsed arguments.
+/// Build the server configuration from the parsed arguments: from the first
+/// ICAP address, or the defaults when there is none.
+#[cfg(test)]
 pub fn config_from_cli(cli: &Cli) -> Result<IcapConfig, String> {
+    config_for(cli, crate::icap_endpoints(cli).first())
+}
+
+/// Build the server configuration of one ICAP address, every setting of the
+/// address on that address.
+pub fn config_for(
+    cli: &Cli,
+    endpoint: Option<&crate::endpoint::Endpoint>,
+) -> Result<IcapConfig, String> {
     let d = IcapConfig::default();
-    let endpoint = crate::icap_endpoint(cli);
+    let endpoint = endpoint.cloned();
 
     // Naming services replaces the default set rather than adding to it: an
     // operator who names them means that set exactly, and silently adding the
@@ -157,6 +187,13 @@ pub fn config_from_cli(cli: &Cli) -> Result<IcapConfig, String> {
             .as_ref()
             .and_then(|e| e.max_connections)
             .unwrap_or(d.max_connections),
+        // `?queue-secs=`: how long a request waits for a scan worker; `off`
+        // waits as long as it takes.
+        queue: match endpoint.as_ref().and_then(|e| e.queue_secs) {
+            Some(0) => None,
+            Some(n) => Some(Duration::from_secs(n)),
+            None => d.queue,
+        },
         options_ttl: endpoint
             .as_ref()
             .and_then(|e| e.options_ttl_secs)
@@ -211,7 +248,7 @@ pub fn bind(cfg: IcapConfig) -> std::io::Result<Server> {
 /// Announce the bound listener, once, from whichever process ends up serving it.
 fn announce(server: &Server) {
     let cfg = server.config();
-    eprintln!(
+    crate::daemon::announce(&format!(
         "exav: serving ICAP on tcp:{} (services: {}; preview {})",
         server
             .local_addr()
@@ -220,7 +257,7 @@ fn announce(server: &Server) {
         cfg.services.join(", "),
         cfg.preview_size
             .map_or_else(|| "off".to_string(), |n| format!("{n} B")),
-    );
+    ));
     // Said at startup as well as per object, because a deployment that passes
     // what it could not examine should be legible from its logs alone: nobody
     // reconstructs a running container's command line to answer "are we
@@ -235,13 +272,14 @@ fn announce(server: &Server) {
 }
 
 /// Serve ICAP on a listener thread of its own, over the database the thread
-/// model's supervisor ([`crate::daemon::supervise`]) swaps on a reload. A swap
-/// moves the `ISTag` and so invalidates every downstream ICAP cache.
+/// model's supervisor ([`crate::daemon::supervise`]) swaps on a reload, scanning
+/// in this process. A swap moves the `ISTag` and so invalidates every
+/// downstream ICAP cache.
 pub fn spawn(server: Server, db: Arc<SharedDb>, opts: Arc<ScanOptions>) {
     announce(&server);
     let handle: Arc<dyn Signatures> = db;
     std::thread::spawn(move || {
-        if let Err(e) = server.run(handle, opts, &|_| true) {
+        if let Err(e) = server.run(handle, Arc::new(InProcess), opts, &|_| true) {
             eprintln!("exav: icap: listener stopped: {e}");
         }
         // The listener is the whole job. Without it the process is a supervisor
@@ -252,28 +290,36 @@ pub fn spawn(server: Server, db: Arc<SharedDb>, opts: Arc<ScanOptions>) {
 }
 
 /// Hand the bound listener to the prefork supervisor as a child process of its
-/// own.
+/// own, which hands each scan to a worker of the pool.
 ///
-/// The pool serves one job per worker under kernel-enforced limits, which is the
-/// wrong shape for ICAP: its connections are keep-alive and long-lived, so a
-/// handful of idle proxy connections would occupy every worker and starve the
-/// clamd listener as well. A dedicated child keeps ICAP's threaded model while
-/// still sharing the supervisor's warmed database copy-on-write, and the
-/// supervisor re-forks it from the new database on every reload, so the
-/// signature swap needs no in-process machinery at all. The retired child
-/// finishes the requests it is serving before it exits.
+/// A worker serves one job at a time under kernel-enforced limits, which is the
+/// wrong shape for holding ICAP's connections: they are keep-alive and
+/// long-lived, so a handful of idle proxy connections would occupy every worker
+/// and starve the clamd listener as well. A dedicated child holds the
+/// connections, receives the objects and answers, and sends only the scan to a
+/// worker, on the pool's private socket. It shares the supervisor's warmed
+/// database copy-on-write, and the supervisor re-forks it from the new database
+/// on every reload, so the signature swap needs no in-process machinery at all.
+/// The retired child finishes the requests it is serving before it exits.
 #[cfg(unix)]
-pub fn forked_child(server: Server, metrics_interval: Duration) -> crate::daemon::SideListener {
+pub fn forked_child(server: Server) -> crate::daemon::SideListener {
     crate::daemon::SideListener {
-        name: "icap",
-        serve: Box::new(move |db, opts, retire| {
+        name: format!("icap {}", server.config().listen),
+        scans: true,
+        serve: Box::new(move |env| {
+            let crate::daemon::SideEnv {
+                db,
+                opts,
+                retire,
+                pool,
+            } = env;
+            let Some(pool) = pool else {
+                eprintln!("exav: icap: the pool gave this listener no socket to scan through");
+                std::process::exit(2);
+            };
             announce(&server);
-            // A child of its own, so its counters are its own: the clamd
-            // workers' `STATS` cannot see them and this log line is where they
-            // surface. Started here rather than before the fork, because a
-            // thread does not survive one.
-            crate::metrics::spawn_reporter(metrics_interval, "icap");
             let handle: Arc<dyn Signatures> = Arc::new(FixedDb::from_arc(db));
+            let scans: Arc<dyn Scans> = Arc::new(Pooled::new(pool, server.config().queue));
             // Shared with the other generation's child during a reload, so
             // both wait for readiness instead of blocking in accept.
             let wait = |l: &std::net::TcpListener| {
@@ -284,7 +330,7 @@ pub fn forked_child(server: Server, metrics_interval: Duration) -> crate::daemon
                 eprintln!("exav: icap: listener stopped: {e}");
                 std::process::exit(2);
             }
-            match server.run(handle, opts, &wait) {
+            match server.run(handle, scans, opts, &wait) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => eprintln!("exav: icap: listener stopped: {e}"),
             }

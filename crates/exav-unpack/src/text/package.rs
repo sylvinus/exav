@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
-use super::{Out, XmlPart, decode, xml_part};
+use super::{Out, XmlPart, decode, stopped, xml_part};
 use crate::{Budget, ByteSource, Format, Limits, package_kinds_walked};
 
 /// Whether `src`, a file called `name` that starts with `head`, is an Office
@@ -40,7 +40,9 @@ const EXTENSIONS: &[&str] = &[
 
 /// Each member of `data` this asks for, whole: `want` says which from its
 /// lowercased path, `got` takes it. A member that could not be read whole
-/// cuts the text.
+/// cuts the text, and the reason is the first of them: the limit that stopped
+/// the walk or the member (which names its flag), a member the reader cannot
+/// decode, or one that is damaged.
 fn members(
     data: &[u8],
     limits: &Limits,
@@ -49,7 +51,7 @@ fn members(
     got: &mut dyn FnMut(&str, Vec<u8>, &mut Out),
 ) {
     let mut budget = Budget::new(limits.clone());
-    let mut cut = false;
+    let mut cut: Option<String> = None;
     let walked = crate::walk(Format::Zip, &data, &mut budget, &mut |meta, content, b| {
         let lower = meta.name.to_ascii_lowercase();
         let lower = lower.trim_start_matches('/');
@@ -57,19 +59,33 @@ fn members(
             return None;
         }
         let Some(content) = content else {
-            cut |= meta.unsupported.is_some();
+            if let Some(why) = meta.unsupported {
+                cut.get_or_insert_with(|| {
+                    format!("a part of the package could not be read ({why})")
+                });
+            }
             return None;
         };
-        let Ok((bytes, partial)) = content.into_bytes(meta, b) else {
-            cut = true;
-            return Some(());
+        let (bytes, partial) = match content.into_bytes(meta, b) {
+            Ok(held) => held,
+            Err(hit) => {
+                cut.get_or_insert_with(|| stopped("the package", &hit, limits));
+                return Some(());
+            }
         };
-        cut |= partial;
+        if partial {
+            cut.get_or_insert_with(|| {
+                "a part of the package is damaged, and its text stops where its data does".into()
+            });
+        }
         got(lower, bytes, out);
         None
     });
-    if walked.is_err() || cut {
-        out.cut();
+    if let Err(hit) = walked {
+        cut.get_or_insert_with(|| stopped("the package", &hit, limits));
+    }
+    if let Some(why) = cut {
+        out.cut(why);
     }
 }
 
@@ -132,12 +148,7 @@ fn rels_of(path: &str) -> String {
 }
 
 fn reader(src: &str) -> Reader<&[u8]> {
-    let mut reader = Reader::from_str(src);
-    let c = reader.config_mut();
-    c.check_end_names = false;
-    c.allow_unmatched_ends = true;
-    c.allow_dangling_amp = true;
-    reader
+    crate::xml::reader(src.as_bytes())
 }
 
 /// An attribute's value by its local name, entities resolved; with
@@ -353,13 +364,7 @@ const LABEL_BYTES: usize = 16 << 10;
 
 /// Text of an entity or a character reference.
 fn entity(r: &BytesRef<'_>) -> String {
-    if let Ok(Some(c)) = r.resolve_char_ref() {
-        c.to_string()
-    } else {
-        quick_xml::escape::resolve_predefined_entity(r)
-            .unwrap_or_default()
-            .to_string()
-    }
+    crate::xml::reference(r).unwrap_or_default().into_owned()
 }
 
 /// The links of a Word or DrawingML part.
@@ -378,7 +383,7 @@ fn text_links(src: &str, targets: &HashMap<String, String>, out: &mut Out) {
                 s.end(e.local_name().as_ref(), out);
                 s.depth = s.depth.saturating_sub(1);
             }
-            Ok(Event::Text(t)) => s.text(&t.xml10_content()),
+            Ok(Event::Text(t)) => s.text(&crate::xml::text(&t)),
             Ok(Event::CData(t)) => s.text(&t.xml10_content()),
             Ok(Event::GeneralRef(r)) => s.text(&entity(&r)),
             _ => {}
@@ -408,7 +413,7 @@ fn shared_strings(src: &str) -> Vec<String> {
             },
             Ok(Event::Text(t)) if in_t => {
                 if let Some(c) = &mut cur {
-                    c.push_str(&t.xml10_content());
+                    c.push_str(&crate::xml::text(&t));
                 }
             }
             Ok(Event::GeneralRef(r)) if in_t => {
@@ -439,9 +444,11 @@ fn sheet_links(
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "hyperlink" => {
-                if links.len() < super::MAX_LINKS
-                    && let Some(target) = target_of(&e, targets)
-                {
+                if let Some(target) = target_of(&e, targets) {
+                    if links.len() >= out.max_links() {
+                        out.cut_links();
+                        continue;
+                    }
                     let first = attr(&e, "ref")
                         .unwrap_or_default()
                         .split(':')
@@ -487,7 +494,7 @@ fn sheet_links(
             },
             Ok(Event::Text(t)) if in_value => {
                 if let Some((_, _, v)) = &mut cell {
-                    v.push_str(&t.xml10_content());
+                    v.push_str(&crate::xml::text(&t));
                 }
             }
             Ok(Event::GeneralRef(r)) if in_value => {

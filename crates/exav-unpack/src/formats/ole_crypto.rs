@@ -51,14 +51,13 @@ pub(crate) fn try_decrypt_workbook(stream: &[u8], passwords: &[String]) -> Optio
 
 use aes::cipher::{BlockCipherDecrypt, KeyInit};
 
-/// AES-ECB decrypt `data` in place-copy (used by OOXML STANDARD encryption, which
+/// AES-ECB decrypt `data` in place (used by OOXML STANDARD encryption, which
 /// is ECB with no IV). Trailing partial block is left as-is.
-fn aes_ecb_decrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut out = data.to_vec();
+fn aes_ecb_decrypt_in_place(key: &[u8], data: &mut [u8]) {
     macro_rules! run {
         ($ty:ty) => {{
             if let Ok(c) = <$ty>::new_from_slice(key) {
-                for chunk in out.chunks_mut(16) {
+                for chunk in data.chunks_mut(16) {
                     if chunk.len() == 16 {
                         let mut b = aes::Block::try_from(&*chunk).expect("a whole block");
                         c.decrypt_block(&mut b);
@@ -74,6 +73,11 @@ fn aes_ecb_decrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
         32 => run!(aes::Aes256),
         _ => {}
     }
+}
+
+fn aes_ecb_decrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    aes_ecb_decrypt_in_place(key, &mut out);
     out
 }
 
@@ -148,32 +152,165 @@ fn parse_ooxml_standard(info: &[u8]) -> Option<OoxmlStandard> {
     })
 }
 
-/// Try to decrypt an OOXML-encrypted package (`EncryptionInfo` + `EncryptedPackage`
-/// streams). Dispatches on the scheme: the STANDARD (ECB) scheme first, then the
-/// AGILE (AES-CBC, `EncryptionInfo` 4.4) scheme. Returns the inner OOXML `.zip` on
-/// a password that verifies (`VelvetSweatshop`, empty, and the caller pool), or
-/// `None` if neither scheme applies or no password matched.
+/// The bytes of an `EncryptedPackage` that lead its ciphertext: the plaintext
+/// length, little-endian.
+pub(crate) const PACKAGE_PREFIX: usize = 8;
+
+/// Both schemes cut the ciphertext into segments of this many bytes: the agile
+/// one gives each its own IV, the standard one is blockwise and ignores them.
+const SEGMENT: usize = 4096;
+
+/// How the ciphertext of an `EncryptedPackage` is decrypted, once a password
+/// has verified.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct PackageCipher(Scheme);
+
+#[cfg_attr(test, derive(Clone))]
+enum Scheme {
+    /// STANDARD: AES-ECB.
+    Standard { key: Vec<u8> },
+    /// AGILE: AES-CBC, the IV of segment `i` being `Hash(salt ‖ LE32(i))`.
+    Agile {
+        secret: Vec<u8>,
+        salt: Vec<u8>,
+        hash: HashAlg,
+        block_size: usize,
+    },
+}
+
+impl PackageCipher {
+    /// Segment number `index` decrypted in place. A trailing partial block is
+    /// left as it is.
+    fn decrypt_segment(&self, index: u64, seg: &mut [u8]) {
+        match &self.0 {
+            Scheme::Standard { key } => aes_ecb_decrypt_in_place(key, seg),
+            Scheme::Agile {
+                secret,
+                salt,
+                hash,
+                block_size,
+            } => {
+                let mut m = salt.clone();
+                m.extend_from_slice(&(index as u32).to_le_bytes());
+                let mut iv = hash.digest(&m);
+                iv.truncate((*block_size).max(16));
+                aes_cbc_decrypt_in_place(secret, &iv, seg);
+            }
+        }
+    }
+
+    /// The package whole: `ciphertext` is what follows the length prefix, and
+    /// `plain_len` the length the prefix says.
+    pub(crate) fn decrypt_all(&self, ciphertext: &[u8], plain_len: u64) -> Vec<u8> {
+        let want = usize::try_from(plain_len).map_or(ciphertext.len(), |n| n.min(ciphertext.len()));
+        let mut out = ciphertext[..want.next_multiple_of(SEGMENT).min(ciphertext.len())].to_vec();
+        for (i, seg) in out.chunks_mut(SEGMENT).enumerate() {
+            self.decrypt_segment(i as u64, seg);
+        }
+        out.truncate(want);
+        out
+    }
+
+    /// The package as it is read: `ciphertext` is what follows the length
+    /// prefix, and `plain_len` the length the prefix says.
+    pub(crate) fn reader<R: std::io::Read>(
+        self,
+        ciphertext: R,
+        plain_len: u64,
+    ) -> PackageReader<R> {
+        PackageReader {
+            inner: ciphertext,
+            cipher: self,
+            left: plain_len,
+            segment: 0,
+            buf: Vec::new(),
+            at: 0,
+        }
+    }
+}
+
+/// An `EncryptedPackage` decrypted a chunk at a time as it is read, to the
+/// plaintext length it declares or the end of the ciphertext.
+pub(crate) struct PackageReader<R> {
+    inner: R,
+    cipher: PackageCipher,
+    left: u64,
+    segment: u64,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+/// What a [`PackageReader`] takes from its source at once: whole segments.
+const READ_CHUNK: usize = 16 * SEGMENT;
+
+impl<R: std::io::Read> std::io::Read for PackageReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.at >= self.buf.len() {
+            if self.left == 0 {
+                return Ok(0);
+            }
+            self.buf.resize(READ_CHUNK, 0);
+            let mut n = 0;
+            while n < READ_CHUNK {
+                match self.inner.read(&mut self.buf[n..]) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        self.buf.clear();
+                        return Err(e);
+                    }
+                }
+            }
+            if n == 0 {
+                self.left = 0;
+                self.buf.clear();
+                return Ok(0);
+            }
+            self.buf.truncate(n);
+            for seg in self.buf.chunks_mut(SEGMENT) {
+                self.cipher.decrypt_segment(self.segment, seg);
+                self.segment += 1;
+            }
+            // Cut after the decryption: the length need not end on a block.
+            let n = usize::try_from(self.left).map_or(n, |l| n.min(l));
+            self.buf.truncate(n);
+            self.left -= n as u64;
+            self.at = 0;
+        }
+        let n = (self.buf.len() - self.at).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// The cipher of an OOXML-encrypted package (`EncryptionInfo` stream), for the
+/// first password that verifies (the caller pool, then `VelvetSweatshop` and
+/// the empty one). The STANDARD (ECB) scheme is tried first, then the AGILE
+/// (AES-CBC, `EncryptionInfo` 4.4) one. `None` if neither scheme applies or no
+/// password matched.
+pub(crate) fn open_ooxml(info: &[u8], passwords: &[String]) -> Option<PackageCipher> {
+    open_ooxml_standard(info, passwords).or_else(|| open_ooxml_agile(info, passwords))
+}
+
+/// Try to decrypt an OOXML-encrypted package held whole (`EncryptionInfo` and
+/// `EncryptedPackage` streams): an 8-byte LE plaintext-length prefix followed by
+/// the ciphertext. Returns the inner OOXML `.zip`, or `None` as [`open_ooxml`]
+/// does, or when the package has no prefix.
 pub(crate) fn try_decrypt_ooxml(
     info: &[u8],
     package: &[u8],
     passwords: &[String],
 ) -> Option<Vec<u8>> {
-    try_decrypt_ooxml_standard(info, package, passwords)
-        .or_else(|| try_decrypt_ooxml_agile(info, package, passwords))
+    let (prefix, ciphertext) = package.split_first_chunk::<PACKAGE_PREFIX>()?;
+    let cipher = open_ooxml(info, passwords)?;
+    Some(cipher.decrypt_all(ciphertext, u64::from_le_bytes(*prefix)))
 }
 
-/// STANDARD (ECB) OOXML decryption. `info` is the `EncryptionInfo` stream,
-/// `package` the `EncryptedPackage` stream (an 8-byte LE plaintext-length prefix
-/// followed by the AES-ECB ciphertext).
-fn try_decrypt_ooxml_standard(
-    info: &[u8],
-    package: &[u8],
-    passwords: &[String],
-) -> Option<Vec<u8>> {
+/// The STANDARD (ECB) cipher for `info`, the `EncryptionInfo` stream.
+fn open_ooxml_standard(info: &[u8], passwords: &[String]) -> Option<PackageCipher> {
     let s = parse_ooxml_standard(info)?;
-    if package.len() < 8 {
-        return None;
-    }
     let candidates = passwords
         .iter()
         .map(String::as_str)
@@ -189,11 +326,7 @@ fn try_decrypt_ooxml_standard(
         if sha1(&verifier[..16])[..] != vhash[..20] {
             continue;
         }
-        // Decrypt the package; first 8 bytes are the LE64 plaintext length.
-        let plain_len = u64::from_le_bytes(package[..8].try_into().ok()?) as usize;
-        let mut out = aes_ecb_decrypt(&key, &package[8..]);
-        out.truncate(plain_len.min(out.len()));
-        return Some(out);
+        return Some(PackageCipher(Scheme::Standard { key }));
     }
     None
 }
@@ -257,18 +390,17 @@ impl HashAlg {
 
 /// AES-CBC decrypt (NoPadding): decrypt the block-aligned prefix and leave any
 /// trailing partial block untouched. All AES key lengths (128/192/256) supported.
-fn aes_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
+fn aes_cbc_decrypt_in_place(key: &[u8], iv: &[u8], data: &mut [u8]) {
     use aes::cipher::block_padding::NoPadding;
     use aes::cipher::{BlockModeDecrypt, KeyIvInit};
-    let mut out = data.to_vec();
-    let n = out.len() - out.len() % 16;
+    let n = data.len() - data.len() % 16;
     if iv.len() < 16 || n == 0 {
-        return out;
+        return;
     }
     macro_rules! run {
         ($ty:ty) => {{
             if let Ok(c) = <cbc::Decryptor<$ty>>::new_from_slices(key, &iv[..16]) {
-                let _ = c.decrypt_padded::<NoPadding>(&mut out[..n]);
+                let _ = c.decrypt_padded::<NoPadding>(&mut data[..n]);
             }
         }};
     }
@@ -278,6 +410,11 @@ fn aes_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
         32 => run!(aes::Aes256),
         _ => {}
     }
+}
+
+fn aes_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    aes_cbc_decrypt_in_place(key, iv, &mut out);
     out
 }
 
@@ -388,6 +525,7 @@ fn agile_iterated_hash(salt: &[u8], pw: &str, alg: HashAlg, spin: u32) -> Vec<u8
     // Office writes 100,000. The count is the file's, and each password tried
     // costs this many hashes: 4 billion would be an hour of one.
     for i in 0..spin.min(MAX_AGILE_SPIN) {
+        crate::work::note(crate::work::Work::HashRounds, 1);
         let mut m = i.to_le_bytes().to_vec();
         m.extend_from_slice(&h);
         h = alg.digest(&m);
@@ -408,11 +546,11 @@ fn agile_derive_key(h: &[u8], block_key: &[u8], alg: HashAlg, key_bytes: usize) 
     k
 }
 
-/// Try to decrypt an AGILE-encrypted OOXML package. Returns the inner `.zip` on a
-/// verifying password, or `None` if the scheme isn't agile or no password matched.
-fn try_decrypt_ooxml_agile(info: &[u8], package: &[u8], passwords: &[String]) -> Option<Vec<u8>> {
+/// The AGILE cipher for `info`, the `EncryptionInfo` stream: `None` if the
+/// scheme isn't agile or no password matched.
+fn open_ooxml_agile(info: &[u8], passwords: &[String]) -> Option<PackageCipher> {
     let a = parse_ooxml_agile(info)?;
-    if a.ek_key_bytes == 0 || a.ek_key_bytes > 32 || a.ek_salt.len() < 16 || package.len() < 8 {
+    if a.ek_key_bytes == 0 || a.ek_key_bytes > 32 || a.ek_salt.len() < 16 {
         return None;
     }
     let candidates = passwords
@@ -430,40 +568,140 @@ fn try_decrypt_ooxml_agile(info: &[u8], package: &[u8], passwords: &[String]) ->
         if calc.len() > dec_value.len() || calc[..] != dec_value[..calc.len()] {
             continue;
         }
-        // Unwrap the random secret key, then decrypt the package segments.
+        // Unwrap the random secret key the package segments are encrypted with.
         let key3 = agile_derive_key(&h, AGILE_BLK_KEY_VALUE, a.ek_hash, a.ek_key_bytes);
         let secret = aes_cbc_decrypt(&key3, &a.ek_salt, &a.enc_key_value);
         if secret.len() < a.ek_key_bytes {
             continue;
         }
-        return Some(decrypt_agile_package(
-            package,
-            &secret[..a.ek_key_bytes],
-            &a,
-        ));
+        return Some(PackageCipher(Scheme::Agile {
+            secret: secret[..a.ek_key_bytes].to_vec(),
+            salt: a.kd_salt,
+            hash: a.kd_hash,
+            block_size: a.kd_block_size,
+        }));
     }
     None
 }
 
-/// Decrypt an agile `EncryptedPackage`: an 8-byte LE plaintext length, then the
-/// ciphertext in 4096-byte segments, each AES-CBC with `IV = Hash(kdSalt ‖ LE32(i))`.
-fn decrypt_agile_package(package: &[u8], secret: &[u8], a: &OoxmlAgile) -> Vec<u8> {
-    let total = u64::from_le_bytes(package[..8].try_into().unwrap()) as usize;
-    let ct = &package[8..];
-    let want = total.min(ct.len());
-    let mut out = Vec::with_capacity(want);
-    for (i, seg) in ct.chunks(4096).enumerate() {
-        let mut m = a.kd_salt.clone();
-        m.extend_from_slice(&(i as u32).to_le_bytes());
-        let mut iv = a.kd_hash.digest(&m);
-        iv.truncate(a.kd_block_size.max(16));
-        out.extend_from_slice(&aes_cbc_decrypt(secret, &iv, seg));
-        if out.len() >= want {
-            break;
-        }
+#[cfg(any(test, feature = "test-util"))]
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
     }
-    out.truncate(want);
     out
+}
+
+/// The `EncryptionInfo` and `EncryptedPackage` streams of `package`, opened by
+/// `password`: the AGILE scheme (AES-256, SHA-512, a spin count of 1000) or
+/// the STANDARD one (AES-128). For the tests of what reads them.
+#[cfg(any(test, feature = "test-util"))]
+pub fn encrypt_ooxml(package: &[u8], password: &str, agile: bool) -> (Vec<u8>, Vec<u8>) {
+    use aes::cipher::block_padding::NoPadding;
+    use aes::cipher::{BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit};
+    let ecb = |key: &[u8], data: &[u8]| -> Vec<u8> {
+        let cipher = aes::Aes128::new_from_slice(key).expect("a key of 16 bytes");
+        let mut out = data.to_vec();
+        for chunk in out.chunks_mut(16) {
+            let mut b = aes::Block::try_from(&*chunk).expect("a whole block");
+            cipher.encrypt_block(&mut b);
+            chunk.copy_from_slice(&b);
+        }
+        out
+    };
+    let cbc = |key: &[u8], iv: &[u8], data: &[u8]| -> Vec<u8> {
+        let mut out = data.to_vec();
+        let n = out.len();
+        let enc = <cbc::Encryptor<aes::Aes256>>::new_from_slices(key, &iv[..16])
+            .expect("a key of 32 bytes");
+        enc.encrypt_padded::<NoPadding>(&mut out, n)
+            .expect("a whole number of blocks")
+            .to_vec()
+    };
+    let padded = |data: &[u8]| {
+        let mut v = data.to_vec();
+        v.resize(v.len().next_multiple_of(16), 0);
+        v
+    };
+    let mut prefixed = (package.len() as u64).to_le_bytes().to_vec();
+    if !agile {
+        let salt = [0x37u8; 16];
+        let key = ooxml_standard_key(&salt, password, 16);
+        let verifier = [0x19u8; 16];
+        let mut hash = sha1(&verifier).to_vec();
+        hash.resize(32, 0);
+        let mut info = Vec::new();
+        info.extend_from_slice(&3u16.to_le_bytes());
+        info.extend_from_slice(&2u16.to_le_bytes());
+        info.extend_from_slice(&0u32.to_le_bytes());
+        let mut header = vec![0u8; 32];
+        header[16..20].copy_from_slice(&128u32.to_le_bytes());
+        info.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        info.extend_from_slice(&header);
+        info.extend_from_slice(&16u32.to_le_bytes());
+        info.extend_from_slice(&salt);
+        info.extend_from_slice(&ecb(&key, &verifier));
+        info.extend_from_slice(&20u32.to_le_bytes());
+        info.extend_from_slice(&ecb(&key, &hash));
+        prefixed.extend_from_slice(&ecb(&key, &padded(package)));
+        return (info, prefixed);
+    }
+    let (ek_salt, kd_salt, secret) = ([0x11u8; 16], [0x33u8; 16], [0x5au8; 32]);
+    let (spin, alg) = (1000, HashAlg::Sha512);
+    let h = agile_iterated_hash(&ek_salt, password, alg, spin);
+    let key = |block: &[u8]| agile_derive_key(&h, block, alg, 32);
+    let verifier = [0x22u8; 16];
+    let enc_input = cbc(&key(AGILE_BLK_VERIFIER_INPUT), &ek_salt, &verifier);
+    let enc_value = cbc(
+        &key(AGILE_BLK_VERIFIER_VALUE),
+        &ek_salt,
+        &alg.digest(&verifier),
+    );
+    let enc_key = cbc(&key(AGILE_BLK_KEY_VALUE), &ek_salt, &secret);
+    for (i, seg) in package.chunks(SEGMENT).enumerate() {
+        let mut iv = alg.digest(&[&kd_salt[..], &(i as u32).to_le_bytes()].concat());
+        iv.truncate(16);
+        prefixed.extend_from_slice(&cbc(&secret, &iv, &padded(seg)));
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\"?><encryption>\
+<keyData saltSize=\"16\" blockSize=\"16\" keyBits=\"256\" hashSize=\"64\" \
+cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA512\" saltValue=\"{}\"/>\
+<keyEncryptors><keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\">\
+<p:encryptedKey spinCount=\"{spin}\" saltSize=\"16\" blockSize=\"16\" keyBits=\"256\" hashSize=\"64\" \
+cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA512\" saltValue=\"{}\" \
+encryptedVerifierHashInput=\"{}\" encryptedVerifierHashValue=\"{}\" encryptedKeyValue=\"{}\"/>\
+</keyEncryptor></keyEncryptors></encryption>",
+        b64_encode(&kd_salt),
+        b64_encode(&ek_salt),
+        b64_encode(&enc_input),
+        b64_encode(&enc_value),
+        b64_encode(&enc_key),
+    );
+    let mut info = Vec::new();
+    info.extend_from_slice(&4u16.to_le_bytes());
+    info.extend_from_slice(&4u16.to_le_bytes());
+    info.extend_from_slice(&0x40u32.to_le_bytes());
+    info.extend_from_slice(xml.as_bytes());
+    (info, prefixed)
 }
 
 #[cfg(test)]
@@ -474,10 +712,15 @@ mod tests {
     /// length of either may panic the derivation.
     #[test]
     fn a_spin_count_of_billions_is_cut_to_a_million_rounds() {
-        let start = std::time::Instant::now();
+        // A count a little past the cut makes the cut's rounds.
+        crate::work::reset();
+        agile_iterated_hash(&[0u8; 16], "pw", HashAlg::Sha1, MAX_AGILE_SPIN + 1000);
+        assert_eq!(
+            crate::work::count(crate::work::Work::HashRounds),
+            u64::from(MAX_AGILE_SPIN)
+        );
         let h = agile_iterated_hash(&[0u8; 16], "pw", HashAlg::Sha1, u32::MAX);
         assert_eq!(h.len(), 20);
-        assert!(start.elapsed() < std::time::Duration::from_secs(20));
         // The same as asking for the cut itself.
         assert_eq!(
             h,
@@ -714,17 +957,20 @@ mod tests {
     }
 
     /// A package past the buffer limit, read from a source that is not in
-    /// memory, would decrypt to its first part: it is reported as not
-    /// decrypted instead of handed over as a whole ZIP, and one within the
-    /// limit is decrypted by the same walk.
+    /// memory, is decrypted as it is read and handed over as a streamed
+    /// member: the same bytes as a package within the limit gives held, and
+    /// the same report when no password opens it.
     #[test]
-    fn an_encrypted_package_past_the_buffer_limit_is_reported_not_cut() {
+    fn an_encrypted_package_past_the_buffer_limit_is_decrypted_as_it_is_read() {
         use crate::source::BlockCache;
         use crate::{Budget, Format, Limits, Member};
         use std::io::{Cursor, Write};
 
+        // The package is encrypted with this password: the default ones do
+        // not open it.
+        let password = "not-a-default";
         let salt = [0x37u8; 16];
-        let key = ooxml_standard_key(&salt, "", 16);
+        let key = ooxml_standard_key(&salt, password, 16);
         let verifier = [0x19u8; 16];
         let mut vhash_padded = sha1(&verifier).to_vec();
         vhash_padded.resize(32, 0);
@@ -742,7 +988,7 @@ mod tests {
         info.extend_from_slice(&20u32.to_le_bytes());
         info.extend_from_slice(&aes_ecb_encrypt(&key, &vhash_padded));
 
-        let walk = |plain_len: usize| {
+        let walk = |plain_len: usize, passwords: &[&str]| {
             let mut plain: Vec<u8> = (0..plain_len as u32).map(|i| (i >> 3) as u8).collect();
             plain.extend_from_slice(eicar());
             let mut padded = plain.clone();
@@ -766,44 +1012,108 @@ mod tests {
             cf.flush().unwrap();
             let blob = cf.into_inner().into_inner();
             let cache = BlockCache::with_sizes(Cursor::new(blob), 4096, 64 * 1024).unwrap();
-            let mut budget = Budget::new(Limits {
-                max_buffer_bytes: 128 * 1024,
-                ..Limits::default()
-            });
+            let mut budget = Budget::with_passwords(
+                Limits {
+                    max_buffer_bytes: 128 * 1024,
+                    ..Limits::default()
+                },
+                passwords.iter().map(|p| p.to_string()).collect(),
+            );
             let mut got = Vec::new();
             crate::walk(Format::Ole, &cache, &mut budget, &mut |meta, content, _| {
                 let mut data = Vec::new();
+                let mut streamed = false;
                 match content {
                     Some(Member::Bytes(b)) => data = b,
                     Some(Member::Stream(r)) => {
+                        streamed = true;
                         r.read_to_end(&mut data).unwrap();
                     }
                     None => {}
                 }
-                got.push((meta.name.clone(), meta.unsupported, data));
+                got.push((
+                    meta.name.clone(),
+                    meta.unsupported,
+                    data,
+                    streamed,
+                    meta.encrypted,
+                ));
                 None::<()>
             })
             .unwrap();
-            got
+            (plain, got)
         };
-        // 200,000 bytes of package: past the 131,072-byte limit.
-        let big = walk(200_000);
-        assert!(
-            !big.iter().any(|g| g.0 == "EncryptedPackage.zip"),
-            "{big:?}"
-        );
-        let reported = big.iter().find(|g| g.0 == "EncryptedPackage").unwrap();
-        assert!(
-            reported.1.is_some_and(|r| r.contains("buffer limit")),
-            "{reported:?}"
-        );
-        // A package within the limit, in a file past it, is decrypted.
-        let small = walk(50_000);
-        let zip = small
-            .iter()
-            .find(|g| g.0 == "EncryptedPackage.zip")
-            .unwrap_or_else(|| panic!("{small:?}"));
-        assert!(zip.1.is_none() && zip.2.ends_with(eicar()));
+        // Past the 131,072-byte limit: sizes on and off a segment and a read
+        // chunk (65,536). Within it, in a file past it, the package is held.
+        for (len, streamed) in [
+            (50_000, false),
+            (130_900, false),
+            (131_000, true),
+            (200_000, true),
+            (262_144, true),
+            (262_160, true),
+            (300_001, true),
+        ] {
+            let (plain, got) = walk(len, &[password]);
+            let zip = got
+                .iter()
+                .find(|g| g.0 == "EncryptedPackage.zip")
+                .unwrap_or_else(|| panic!("{len}: {got:?}"));
+            assert!(zip.1.is_none(), "{len}");
+            assert_eq!(zip.3, streamed, "{len}");
+            assert!(zip.2 == plain, "{len}: {} bytes", zip.2.len());
+            // Decrypted, and still said to have been encrypted.
+            assert!(zip.4, "{len}");
+        }
+        // No password opens it: reported, held or not.
+        for len in [50_000, 200_000] {
+            let (_, got) = walk(len, &[]);
+            assert!(!got.iter().any(|g| g.0 == "EncryptedPackage.zip"), "{len}");
+            let reported = got.iter().find(|g| g.0 == "EncryptedPackage").unwrap();
+            assert_eq!(reported.1, Some("encrypted Office document"), "{len}");
+        }
+    }
+
+    /// The package read as it goes is the package decrypted whole, whatever
+    /// the sizes the reader is asked for, for both schemes and a ciphertext
+    /// that ends inside a block or inside a segment.
+    #[test]
+    fn a_package_read_in_pieces_is_the_package_decrypted_whole() {
+        use std::io::Read;
+        let schemes = [
+            PackageCipher(Scheme::Standard { key: vec![9; 16] }),
+            PackageCipher(Scheme::Agile {
+                secret: vec![5; 32],
+                salt: vec![3; 16],
+                hash: HashAlg::Sha512,
+                block_size: 16,
+            }),
+        ];
+        for cipher in schemes {
+            for ct_len in [0usize, 7, 16, 4095, 4096, 4097, 65_536, 70_001, 150_000] {
+                let ct: Vec<u8> = (0..ct_len).map(|i| (i * 7) as u8).collect();
+                // The length the prefix says: more, equal and less than there is.
+                for plain_len in [ct_len as u64 + 100, ct_len as u64, ct_len as u64 / 2] {
+                    let whole = cipher.decrypt_all(&ct, plain_len);
+                    assert_eq!(whole.len() as u64, plain_len.min(ct_len as u64));
+                    for piece in [1usize, 15, 4096, 5000, 100_000] {
+                        let mut r = cipher
+                            .clone()
+                            .reader(std::io::Cursor::new(ct.clone()), plain_len);
+                        let mut got = Vec::new();
+                        let mut buf = vec![0u8; piece];
+                        loop {
+                            let n = r.read(&mut buf).unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            got.extend_from_slice(&buf[..n]);
+                        }
+                        assert!(got == whole, "{ct_len} {plain_len} {piece}");
+                    }
+                }
+            }
+        }
     }
 
     fn aes256_cbc_encrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
@@ -814,31 +1124,6 @@ mod tests {
         enc.encrypt_padded::<NoPadding>(&mut out, n)
             .unwrap()
             .to_vec()
-    }
-
-    fn b64_encode(data: &[u8]) -> String {
-        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in data.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            out.push(T[(b[0] >> 2) as usize] as char);
-            out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                T[(b[2] & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
     }
 
     #[test]

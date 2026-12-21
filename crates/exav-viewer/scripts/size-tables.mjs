@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { baseName, MODULES as WASM_MODULES, SHIPPED } from "./wasm-modules.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PAGE = path.join(root, "..", "..", "www", "src", "content", "docs", "viewer", "integration.md");
@@ -24,20 +25,8 @@ const TOLERANCE = 0.05;
 const { BUILTIN_ORDER } = await import(path.join(root, "dist", "core", "formats.js"));
 const { frameSubset } = await import(path.join(root, "dist", "vite", "subset.js"));
 
-/** What each module opens: every `wasm/*_bg.wasm` and the pdf.js fallbacks must be here. */
-const MODULES = [
-  ["exav_viewer_image_bg.wasm", "TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW"],
-  ["exav_viewer_dwg_bg.wasm", "DWG, DXF"],
-  ["exav_viewer_model_bg.wasm", "IFC, STL, OBJ, PLY, glTF"],
-  ["exav_viewer_text_bg.wasm", "Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs"],
-  ["exav_viewer_sheets_bg.wasm", "XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX"],
-  ["exav_viewer_slides_bg.wasm", "PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX"],
-  ["exav_viewer_docs_bg.wasm", "DOC, ODT, FODT, RTF, to DOCX"],
-  ["exav_viewer_table_bg.wasm", "CSV, TSV, to XLSX"],
-  ["exav_viewer_sniff_bg.wasm", "What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is"],
-  ["openjpeg_nowasm_fallback.js", "JPEG 2000 images in PDFs (pdf.js's JPXDecode), the module in base64"],
-  ["jbig2_nowasm_fallback.js", "JBIG2 and CCITT fax images in PDFs, the module in base64"],
-];
+/** What each module opens (scripts/wasm-modules.mjs): every `wasm/*_bg.wasm` and the pdf.js fallbacks are here. */
+const MODULES = [...SHIPPED.map((m) => [`${baseName(m)}_bg.wasm`, m.opens]), ...WASM_MODULES.filter((m) => m.fallback).map((m) => [m.fallback.file, m.fallback.opens])];
 
 /** What a frame published for `formats` alone holds: a row of the frame table. */
 const FRAMES = [
@@ -46,12 +35,13 @@ const FRAMES = [
   ["DWG, DXF", ["dwg"]],
   ["IFC", ["ifc"]],
   ["STL, OBJ, PLY, glTF", ["stl"]],
+  ["3MF", ["3mf"]],
   ["Word", ["docx"]],
   ["Excel, CSV", ["xlsx"]],
   ["PowerPoint", ["pptx"]],
   ["XLS, ODS, Numbers", ["xls"]],
   ["PPT, ODP, Keynote, ODG, Visio", ["ppt"]],
-  ["DOC, ODT, RTF", ["rtf"]],
+  ["DOC, ODT, RTF, Pages", ["rtf"]],
   ["Markdown, text", ["text"]],
   ["Archives", ["archive"]],
   ["Video, audio", ["video"]],
@@ -109,8 +99,8 @@ function frameTable() {
 /** The peer dependencies, and the formats each is needed for. Every key of package.json's `peerDependencies` must be here. */
 const PEERS = [
   [["pdfjs-dist"], "PDF"],
-  [["@silurus/ooxml"], "Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF"],
-  [["three"], "IFC, STL, OBJ, PLY, glTF"],
+  [["@silurus/ooxml"], "Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF, Pages"],
+  [["three"], "IFC, STL, OBJ, PLY, glTF, 3MF"],
   [["@exav/unpack-wasm"], "Archives"],
   [["react", "react-dom"], "The React components (`@exav/viewer/react`); the host's own React, not measured"],
 ];

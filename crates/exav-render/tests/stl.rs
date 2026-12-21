@@ -2,9 +2,13 @@
 //! counted, extents, enclosed volume, the two colour conventions, binary
 //! files whose header says "solid", and damaged counts.
 
+mod mesh_common;
+
+use std::fmt::Write as _;
 use std::path::Path;
 
 use exav_render::stl::read;
+use mesh_common::*;
 use serde_json::Value;
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stl");
@@ -92,6 +96,91 @@ fn every_fixture_reads_as_written() {
             }
             None => assert!(b.colors.is_none(), "{file}: colours"),
         }
+    }
+}
+
+/// The unit cube as an ASCII STL.
+fn ascii_cube() -> String {
+    let mut s = String::from("solid cube\n");
+    for q in CUBE_QUADS {
+        for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+            s.push_str("facet normal 0 0 0\nouter loop\n");
+            for i in t {
+                writeln!(s, "vertex {} {} {}", CUBE[i][0], CUBE[i][1], CUBE[i][2]).unwrap();
+            }
+            s.push_str("endloop\nendfacet\n");
+        }
+    }
+    s.push_str("endsolid cube\n");
+    s
+}
+
+#[test]
+fn a_cube_is_measured_and_a_part_of_it_is_marked_partial() {
+    let s = read(ascii_cube().as_bytes(), usize::MAX).unwrap();
+    let m = s.stats().expect("figures");
+    assert_eq!((m.triangles, m.vertices, m.shells), (12, 8, 1));
+    assert!(m.closed() && !m.partial);
+    assert_near(m.volume.unwrap(), 1.0, "volume");
+    assert_near(m.area, 6.0, "area");
+    // Six facets are what is drawn, and the figures are theirs.
+    let s = read(ascii_cube().as_bytes(), 6).unwrap();
+    let m = s.stats().expect("figures");
+    assert_eq!(m.triangles, 6);
+    assert!(m.partial);
+    assert_eq!(m.volume, None);
+    assert!(m.open_edges > 0);
+}
+
+fn ascii_of(points: &[P], faces: &[[usize; 3]]) -> Vec<u8> {
+    let mut s = String::from("solid q\n");
+    for f in faces {
+        s.push_str("facet normal 0 0 0\nouter loop\n");
+        for &i in f {
+            let p = points[i];
+            writeln!(s, "vertex {} {} {}", p[0], p[1], p[2]).unwrap();
+        }
+        s.push_str("endloop\nendfacet\n");
+    }
+    s.into_bytes()
+}
+
+fn binary_of(points: &[P], faces: &[[usize; 3]]) -> Vec<u8> {
+    let mut b = vec![b' '; 80];
+    b.extend_from_slice(&(faces.len() as u32).to_le_bytes());
+    for f in faces {
+        b.extend_from_slice(&[0; 12]);
+        for &i in f {
+            for v in points[i] {
+                b.extend_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+        b.extend_from_slice(&[0, 0]);
+    }
+    b
+}
+
+#[test]
+fn a_facet_of_no_area_is_not_drawn_but_closes_the_crack_it_lies_on() {
+    for encode in [ascii_of, binary_of] {
+        let read_with =
+            |sliver| read(&encode(&CRACKED, &cracked_faces(sliver)), usize::MAX).unwrap();
+        assert_the_sliver_closes_the_crack(&read_with(false), &read_with(true));
+    }
+}
+
+#[test]
+fn facets_of_no_area_count_against_the_budget() {
+    // One triangle and five of no area (a corner twice).
+    let mut faces = vec![[0, 1, 2]];
+    faces.extend([[0, 0, 1]; 5]);
+    for encode in [ascii_of, binary_of] {
+        let s = read(&encode(&CRACKED, &faces), 3).unwrap();
+        assert_eq!(s.triangles() + s.undrawn.len(), 3);
+        assert_eq!(s.warnings.truncated, 1);
+        let s = read(&encode(&CRACKED, &faces), 6).unwrap();
+        assert_eq!((s.triangles(), s.undrawn.len()), (1, 5));
+        assert_eq!(s.warnings.truncated, 0);
     }
 }
 

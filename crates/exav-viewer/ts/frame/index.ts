@@ -13,7 +13,7 @@
  */
 import { checkPackageLimits, checkSniffBytes, checkSniffTimeout, createDetector, readsHead } from "../core/detect.js";
 import { BUILTIN_ORDER, CONVERTED_FORMATS } from "../core/formats.js";
-import { highlightId, MAX_HIGHLIGHTS } from "../core/highlights.js";
+import { highlightId } from "../core/highlights.js";
 import { asRasterError, isPage, MAX_PICTURE_EDGE, MAX_PICTURE_PIXELS, RasterError } from "../core/pictures.js";
 import { picturesOver } from "../core/raster.js";
 import { createSourceReader } from "../core/source.js";
@@ -38,30 +38,39 @@ import type {
   ViewerFile,
 } from "../core/types.js";
 import { errorCode } from "../core/viewer.js";
+import { createBudget } from "./budget.js";
 import { addressGiven, checkDelivery, prepare, readRefusal, refusesAddress, type Delivery, type Prepared } from "./delivery.js";
 import { policyMismatch, type FrameOrigins } from "./policy.js";
 import {
+  capsOf,
+  checkFrameLimits,
   checkFrameMessage,
   checkOptions,
+  fieldLimits,
   frameMatcher,
   HELLO,
-  linkTarget,
+  followTarget,
   MAX_DRAWS,
   NAV_KEYS,
+  release,
   PROTOCOL,
   READS,
   TREE,
   type ArchiveSnapshot,
   type BytesMessage,
   type CommandMessage,
+  type CommandAction,
   type CommandTarget,
   type ControllerKey,
   type FrameHighlight,
+  type FrameLimits,
   type FrameMessage,
   type FrameOptions,
+  type HelloMessage,
   type NavKey,
   type OpenMessage,
   type OpenSource,
+  type PingMessage,
   type RasterMessage,
   type RasterResult,
   type ReplaceMessage,
@@ -76,7 +85,8 @@ import {
 } from "./protocol.js";
 
 export type { FrameOptions, NavKey } from "./protocol.js";
-export { NAV_KEYS } from "./protocol.js";
+export { DEFAULT_FRAME_LIMITS, NAV_KEYS } from "./protocol.js";
+export type { FrameLimits } from "./protocol.js";
 export type { FrameTheme } from "../core/theme.js";
 export type { Delivery } from "./delivery.js";
 export { FRAME_CSP, FRAME_PERMISSIONS, frameCsp, frameHeaders, type FrameOrigins } from "./policy.js";
@@ -100,7 +110,8 @@ export interface SandboxConfig {
   options?: FrameOptions;
   /**
    * Asked before a link the user followed in a document is opened in a new
-   * tab (`noopener,noreferrer`). Only absolute http(s) links get here.
+   * tab (`noopener,noreferrer`), or a `mailto:` one in the mail program.
+   * Only absolute http(s) links and `mailto:` ones get here.
    * Default: the browser's `confirm`.
    */
   confirmLink?: (url: string, file: ViewerFile) => boolean | Promise<boolean>;
@@ -112,6 +123,14 @@ export interface SandboxConfig {
   linkQuietMs?: number;
   /** How long the frame may take to start. Default 20_000 ms. */
   startTimeoutMs?: number;
+  /**
+   * How long the frame may go without answering this page, in milliseconds,
+   * once it has started: this page pings it, a third of this value apart, and
+   * the session fails when a ping stays unanswered this long (the frame
+   * crashed, navigated away, or its main thread hangs). Default 30,000;
+   * 0: no ping.
+   */
+  frameTimeoutMs?: number;
   /**
    * How long the detection of a file's first bytes may take, in milliseconds,
    * before the file's name and type decide. The detection runs in the frame,
@@ -168,6 +187,49 @@ export interface SandboxConfig {
    * colour scheme changes.
    */
   theme?: "inherit" | FrameTheme | null;
+  /**
+   * What the frame may send this page, which treats the frame as untrusted.
+   * Reaching one of the last four ends the session, with the format's error
+   * code and a cause naming the option. Each a whole number, 0 for no limit.
+   * Larger than the defaults only for a frame and files you trust.
+   *
+   * `maxMessageBytes` (default 32 MiB): the size of one message, counted
+   * without serialising it: 8 for each value, the length of each string and
+   * key, the byte length of each buffer.
+   * `maxMessageItems` (250,000): the objects and arrays of one message,
+   * together; a string or a number is none. The time a message costs is in them.
+   * `maxMessagesPerSecond` (2,000) and `maxItemsPerSecond` (500,000): the
+   * messages, and the objects and arrays in them, received in any second.
+   * A real file sends at most about 300 messages a second (panning), and its
+   * largest message is the member list of an archive: about 13 MB and
+   * 100,000 objects for the most entries `maxMembers` allows.
+   */
+  maxMessageBytes?: number;
+  maxMessageItems?: number;
+  maxMessagesPerSecond?: number;
+  maxItemsPerSecond?: number;
+  /**
+   * The limits on each field of what the frame sends, and of what this page
+   * sends it (the frame is told them, and cuts what it sends to them, so a
+   * larger document is shown cut, not refused). Each a whole number, 0 for
+   * no limit.
+   *
+   * `maxTextChars` (default 1,024): a name or a text, in UTF-16 units: a
+   * layer, an outline title, a sheet, a property value.
+   * `maxPathChars` (4,096): an archive member's name, a file's path.
+   * `maxUrlChars` (2,048): a link, an address given to the frame.
+   * `maxListItems` (100,000): the items of one list: layers, members,
+   * outline entries.
+   * `maxHighlights` (1,000): the highlights of one list. The frame draws the
+   * first 1,000 of them at most.
+   * `maxWarnings` (64): the entries of a list of warnings.
+   */
+  maxTextChars?: number;
+  maxPathChars?: number;
+  maxUrlChars?: number;
+  maxListItems?: number;
+  maxHighlights?: number;
+  maxWarnings?: number;
 }
 
 /** A `Viewer` whose files run in sandboxed frames. */
@@ -181,6 +243,8 @@ export const KEY_RATE = 30;
 
 /** Why a file is not delivered: no format the frame opens is what its bytes or its name say. */
 const NOT_OPENED = Symbol("not opened");
+/** The message of the error a throw out of the port's handler ends the session with. */
+export const HANDLER_FAILED = "a message of the frame could not be handled";
 
 const ALL: readonly BuiltinFormat[] = BUILTIN_ORDER;
 /** The converted formats only when named: they need the converter. */
@@ -190,7 +254,7 @@ function toStatus(s: StatusSnapshot): Status {
   return s.phase === "error" ? { phase: "error", error: { code: s.code } } : s;
 }
 
-const defaultConfirm = (url: string) => window.confirm(`Open this link in a new tab?\n\n${url}`);
+const defaultConfirm = (url: string) => window.confirm(`${url.startsWith("mailto:") ? "Write this email in your mail program?" : "Open this link in a new tab?"}\n\n${url}`);
 
 /** The default of `linkQuietMs`. */
 export const LINK_QUIET_MS = 2000;
@@ -201,12 +265,47 @@ function checkLinkQuietMs(n: number | undefined): number {
   return n;
 }
 
+/** The directives a page's policy refuses a frame's address with: the `effectiveDirective` of the violation. */
+const FRAME_DIRECTIVES = ["frame-src", "child-src", "default-src"];
+
+/** The origin of an address (relative to `base` when given), or null where it is none (`inline`, `eval`, an empty string). */
+function originOf(address: string, base?: string): string | null {
+  try {
+    const { origin } = new URL(address, base);
+    return origin === "null" ? null : origin;
+  } catch {
+    return null;
+  }
+}
+
+/** The default of `frameTimeoutMs`. */
+export const FRAME_TIMEOUT_MS = 30_000;
+
+function checkFrameTimeoutMs(ms: number | undefined): number {
+  if (ms === undefined) return FRAME_TIMEOUT_MS;
+  if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`frameTimeoutMs: a number of milliseconds, 0 for no ping, not ${String(ms)}`);
+  return ms;
+}
+
 /**
  * Whether the user has just clicked or pressed a key in this page, or in a
  * frame of it, which activates the page too. True where the browser cannot say.
  */
 function activated(): boolean {
   return "userActivation" in navigator ? navigator.userActivation.isActive : true;
+}
+
+/**
+ * A controller of its own that `parent` aborts too, where `AbortSignal.any`
+ * would need Safari 17.4. `release` once the work is over: the session's
+ * signal outlives every read.
+ */
+function follows(parent: AbortSignal): { own: AbortController; release: () => void } {
+  const own = new AbortController();
+  const stop = () => own.abort();
+  if (parent.aborted) own.abort();
+  else parent.addEventListener("abort", stop, { once: true });
+  return { own, release: () => parent.removeEventListener("abort", stop) };
 }
 
 /** The size a file of the tree states before it is read, or null (a URL, a source resolved on demand). */
@@ -237,11 +336,13 @@ export function createSandboxedViewer(config: SandboxConfig): SandboxedViewer {
   checkDelivery(config.delivery, config.origins);
   const limits = checkPackageLimits(config);
   const linkQuietMs = checkLinkQuietMs(config.linkQuietMs);
+  const frameTimeoutMs = checkFrameTimeoutMs(config.frameTimeoutMs);
+  const frameLimits = checkFrameLimits(config);
   checkSniffTimeout(config.sniffTimeoutMs);
   const formats = (config.formats ?? DEFAULT).filter((f) => ALL.includes(f));
   // By name and type only: the bytes are told in the frame (`sniff`).
   const detector = createDetector(
-    formats.map((id) => ({ id, match: frameMatcher(id) })),
+    formats.map((id) => ({ id, match: frameMatcher(id, config.options?.text) })),
     undefined,
     undefined,
     checkSniffBytes(config.sniffBytes),
@@ -249,7 +350,7 @@ export function createSandboxedViewer(config: SandboxConfig): SandboxedViewer {
   );
   /** Each frame shown, by what sends it its theme again. */
   const shown = new Set<() => void>();
-  const mount = (host: HTMLElement, file: ViewerFile): Session => mountFrame({ ...config, linkQuietMs }, formats, detector, host, file, shown);
+  const mount = (host: HTMLElement, file: ViewerFile): Session => mountFrame({ ...config, linkQuietMs, frameTimeoutMs }, frameLimits, formats, detector, host, file, shown);
   return {
     ...detector,
     plugins: [],
@@ -281,6 +382,7 @@ interface Proxy {
 
 function mountFrame(
   config: SandboxConfig,
+  frameLimits: FrameLimits,
   formats: readonly BuiltinFormat[],
   detector: Detector,
   host: HTMLElement,
@@ -293,6 +395,9 @@ function mountFrame(
   let format = file.format ?? detect(file);
   let known = formats.find((f) => f === format) ?? null;
   const abort = new AbortController();
+  /** The per-field limits as the checks take them, and the count of what the frame sends. */
+  const caps = capsOf(frameLimits);
+  const budget = createBudget(frameLimits);
   let ended = false;
   /** The file as the frame will get it, read from the start. */
   let prepared: Promise<Prepared> | null = null;
@@ -313,11 +418,19 @@ function mountFrame(
   let port: MessagePort | null = null;
   let iframe: HTMLIFrameElement | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** Pings the frame once it is ready (`frameTimeoutMs`). */
+  let pinger: ReturnType<typeof setInterval> | undefined;
+  /** When the ping the frame has not answered was sent, or null. */
+  let pingSince: number | null = null;
+  /** Stops listening for the page's policy refusing the frame. */
+  let unwatchPolicy: () => void = () => {};
   let confirming = false;
   /** Until when the frame's links are dropped: a moment after each answer, so that a frame cannot ask again at once. */
   let quietUntil = 0;
   /** The formats the frame was published for, null for all of them, once it is ready. */
   let published: readonly BuiltinFormat[] | null = null;
+  /** Whether the frame said `ready`: a second one is ignored. */
+  let greeted = false;
   let isReady: () => void = () => {};
   const ready = new Promise<void>((resolve) => (isReady = resolve));
   /** The `sniff` calls not answered yet: undefined is no answer. */
@@ -380,7 +493,7 @@ function mountFrame(
    */
   const given = new Map<number, Map<string, FrameHighlight>>();
   const giveHighlights = (session: number, list: readonly Highlight[]): FrameHighlight[] => {
-    const withIds = list.slice(0, MAX_HIGHLIGHTS).map((h, i) => ({ ...h, id: highlightId(h, i) }) as FrameHighlight);
+    const withIds = list.slice(0, caps.highlights).map((h, i) => ({ ...h, id: highlightId(h, i) }) as FrameHighlight);
     given.set(session, new Map(withIds.map((h) => [h.id, h])));
     return withIds;
   };
@@ -397,6 +510,8 @@ function mountFrame(
 
   const teardown = () => {
     clearTimeout(timer);
+    clearInterval(pinger);
+    unwatchPolicy();
     // Stops the download, and every read the frame asked for.
     abort.abort();
     reads.clear();
@@ -437,22 +552,23 @@ function mountFrame(
       refusedOnce = true;
       return reply({ type: "bytes", id, error: "refused" });
     }
-    const own = new AbortController();
+    const { own, release } = follows(abort.signal);
     reads.set(id, { length, abort: own });
     outstanding += length;
     ranges!
-      .read(offset, length, AbortSignal.any([abort.signal, own.signal]))
+      .read(offset, length, own.signal)
       .then(
         (bytes): BytesMessage => {
           // A copy to transfer: the buffer may be one the host keeps.
           return { type: "bytes", id, data: bytes.slice().buffer as ArrayBuffer };
         },
         (error): BytesMessage => {
-          if (!abort.signal.aborted && !own.signal.aborted) console.warn(`${format ?? "viewer"}: a read for the sandboxed frame failed`, error);
+          if (!own.signal.aborted) console.warn(`${format ?? "viewer"}: a read for the sandboxed frame failed`, error);
           return { type: "bytes", id, error: "failed" };
         },
       )
       .then((m) => {
+        release();
         if (reads.get(id)?.abort !== own) return;
         reads.delete(id);
         outstanding -= length;
@@ -474,12 +590,15 @@ function mountFrame(
     };
     if (!tree || !tree.paths.slice(0, TREE.maxPaths).includes(path)) return refuse("it is not in the tree");
     if (reads.size >= READS.maxReads) return refuse("too many reads at once");
-    const own = new AbortController();
+    const { own, release } = follows(abort.signal);
     reads.set(id, { length: 0, abort: own });
-    const signal = AbortSignal.any([abort.signal, own.signal]);
+    const signal = own.signal;
     let opened: ReturnType<typeof createSourceReader> | undefined;
     /** What this fetch adds to `fetching`. */
     let counted = 0;
+    /** The fetches together went past the limit while this one was read. */
+    let over = false;
+    let stopCounting = () => {};
     void (async (): Promise<BytesMessage> => {
       const source = await tree.open(path, signal);
       // A source that states its size is judged before it is read.
@@ -489,17 +608,35 @@ function mountFrame(
         counted = size;
         fetching += size;
       }
-      opened = createSourceReader(source, signal);
+      opened = createSourceReader(source, signal, TREE.maxFileBytes);
+      // One that does not is counted as it arrives.
+      if (size === null)
+        stopCounting = opened.progress.subscribe((p) => {
+          const more = (p?.loaded ?? counted) - counted;
+          counted += more;
+          fetching += more;
+          if (fetching > TREE.maxFileBytes) {
+            // This one is refused, and gives its share back at once: the others go on.
+            over = true;
+            fetching -= counted;
+            counted = 0;
+            stopCounting();
+            own.abort();
+          }
+        });
       const bytes = await opened.bytes();
-      if (bytes.byteLength > TREE.maxFileBytes) return { type: "bytes", id, error: "refused" };
+      if (over || bytes.byteLength > TREE.maxFileBytes) return { type: "bytes", id, error: "refused" };
       // Its own buffer, to transfer: the source may keep the one it read.
       return { type: "bytes", id, data: bytes.slice().buffer as ArrayBuffer };
     })()
       .catch((error): BytesMessage => {
-        if (!abort.signal.aborted && !own.signal.aborted) console.warn(`${format ?? "viewer"}: a file for the sandboxed frame could not be read`, error);
+        if (over || error instanceof RangeError) return { type: "bytes", id, error: "refused" };
+        if (!own.signal.aborted) console.warn(`${format ?? "viewer"}: a file for the sandboxed frame could not be read`, error);
         return { type: "bytes", id, error: "failed" };
       })
       .then((m) => {
+        stopCounting();
+        release();
         opened?.dispose();
         fetching -= counted;
         if (reads.get(id)?.abort !== own) return;
@@ -508,7 +645,7 @@ function mountFrame(
       });
   };
 
-  const command = (session: number, target: CommandTarget, action: string, args: unknown[] = []) =>
+  const command = <T extends CommandTarget>(session: number, target: T, action: CommandAction<T>, args: unknown[] = []) =>
     new Promise<void>((resolve) => {
       if (!port) return resolve();
       const call = nextCall++;
@@ -721,6 +858,14 @@ function mountFrame(
     if (selection) c.selection = selection;
     const info = store("info");
     if (info) c.info = info;
+    const find = store("find");
+    if (find)
+      c.find = {
+        ...find,
+        setQuery: (query) => void command(id, "find", "setQuery", [query]),
+        next: () => void command(id, "find", "next"),
+        prev: () => void command(id, "find", "prev"),
+      };
     const warnings = withHostWarnings(id, store("warnings"));
     if (warnings) c.warnings = warnings;
     const media = store("media");
@@ -771,9 +916,35 @@ function mountFrame(
     return c;
   };
 
+  /**
+   * Pings the frame every third of `frameTimeoutMs` while no ping is
+   * unanswered, and fails the session when one stays so for the whole of it.
+   * A tick more than twice its interval after the one before (the tab was
+   * frozen or throttled, so neither this page nor the frame ran) does not
+   * count that gap: the ping is sent again and the wait starts over.
+   */
+  const startPings = () => {
+    const timeout = config.frameTimeoutMs ?? FRAME_TIMEOUT_MS;
+    if (timeout === 0) return;
+    let lastTick = performance.now();
+    pinger = setInterval(() => {
+      if (!port) return;
+      const now = performance.now();
+      const late = now - lastTick > (2 * timeout) / 3;
+      lastTick = now;
+      if (pingSince === null || late) {
+        pingSince = now;
+        port.postMessage({ type: "ping" } satisfies PingMessage);
+      } else if (now - pingSince >= timeout) fail(errorCode(format), new Error(`the frame did not answer in ${timeout} ms`));
+    }, timeout / 3);
+  };
+
   const receive = (message: FrameMessage) => {
     switch (message.type) {
       case "ready": {
+        // Once: another would have the file sent again, and its reads answered again.
+        if (greeted) return;
+        greeted = true;
         clearTimeout(timer);
         if (message.protocol !== PROTOCOL) return fail(errorCode(format), new Error(`the frame speaks protocol ${message.protocol}, not ${PROTOCOL}`));
         // Its policy is fixed where it is deployed: one that does not allow
@@ -783,6 +954,7 @@ function mountFrame(
         if (mismatch) return fail(errorCode(format), new Error(mismatch));
         published = message.formats;
         isReady();
+        startPings();
         // Likewise a frame published without this file's format: said here, with its cause.
         // The format is the bytes' where they are read, so after they are.
         void (decision ?? Promise.resolve(null)).then(
@@ -795,6 +967,9 @@ function mountFrame(
         );
         return;
       }
+      case "pong":
+        pingSince = null;
+        return;
       case "read":
         return read(message.id, message.generation, message.offset, message.length);
       case "fetch":
@@ -851,7 +1026,7 @@ function mountFrame(
         return;
       }
       case "link": {
-        const url = linkTarget(message.url);
+        const url = followTarget(message.url);
         // One question at a time, none right after an answer, and none the
         // user did not just click or press a key for: a frame can neither
         // queue a hundred, nor ask again as soon as one is answered, nor ask
@@ -859,7 +1034,7 @@ function mountFrame(
         if (!url || confirming || performance.now() < quietUntil || !activated()) return;
         confirming = true;
         void Promise.resolve()
-          .then(() => (config.confirmLink ?? defaultConfirm)(url, file))
+          .then(() => (config.confirmLink ?? defaultConfirm)(url, current))
           .then((yes) => {
             if (yes && !ended) window.open(url, "_blank", "noopener,noreferrer");
           })
@@ -870,6 +1045,9 @@ function mountFrame(
           });
         return;
       }
+      default:
+        // A type added to `FrameMessage` must be handled above.
+        message satisfies never;
     }
   };
 
@@ -910,10 +1088,10 @@ function mountFrame(
     const as = formats.find((x) => x === named) ?? null;
     let asked: SniffMessage["source"] | null = null;
     if (address) {
-      if (refusesAddress(address, as, f, config)) return { format: named, source };
+      if (refusesAddress(address, as, f, { ...config, maxUrl: caps.url })) return { format: named, source };
       // The frame is given the address: this page makes no request for it,
       // and the frame reads the start itself where its policy lets it fetch.
-      const given = addressGiven(address, as, f, config);
+      const given = addressGiven(address, as, f, { ...config, maxUrl: caps.url });
       if (given && !given.fetchable) return { format: named, source };
       if (given) asked = { kind: "url", url: given.url };
     }
@@ -956,6 +1134,7 @@ function mountFrame(
       file: { name: f.name, type: f.type ?? "", path: f.path ?? f.name },
       source,
       sniff: { timeoutMs: config.sniffTimeoutMs, bytes: detector.headBytes },
+      ...(config.options?.text && { text: checkOptions({ text: config.options.text }).text }),
     };
     port.postMessage(message, source.kind === "head" ? [source.head] : []);
     const format = await answer;
@@ -1026,9 +1205,10 @@ function mountFrame(
     if (nextFormat !== known) return false;
     const mine = ++latest;
     superseding?.abort();
-    const own = new AbortController();
+    // Not released: the document's source keeps the signal for its later requests (a signed address asked again).
+    const { own } = follows(abort.signal);
     superseding = own;
-    const signal = AbortSignal.any([abort.signal, own.signal]);
+    const signal = own.signal;
     let p: Prepared;
     try {
       p = await prepare(nextSource, known, next, { delivery: config.delivery, origins: config.origins, signal });
@@ -1088,14 +1268,40 @@ function mountFrame(
       const channel = new MessageChannel();
       port = channel.port1;
       port.onmessage = (e: MessageEvent) => {
-        if (ended) return;
-        const message = checkFrameMessage(e.data);
-        if (message) receive(message);
+        // Ports sent along are never used.
+        for (const p of e.ports ?? []) p.close();
+        if (ended) return release(e.data, null);
+        // The one wall: a message this cannot handle fails the session and says so. A store's listeners are not part of it (`writable` reports their throws).
+        try {
+          // Before the checks: a message past a limit costs them nothing.
+          const { scanned, refusal } = budget.admit(e.data);
+          if (refusal) {
+            release(e.data, null, scanned);
+            return fail(errorCode(format), new Error(`the frame sent ${refusal}`));
+          }
+          const message = checkFrameMessage(e.data, caps, scanned);
+          if (message) receive(message);
+        } catch (error) {
+          fail(errorCode(format), new Error(HANDLER_FAILED, { cause: error }));
+        }
       };
       // An opaque origin cannot be named as the target: "*" carries the port
-      // and nothing else. Everything after it goes over the port.
-      frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL }, "*", [channel.port2]);
+      // and the per-field limits (numbers). Everything after it goes over the
+      // port.
+      frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL, fields: fieldLimits(frameLimits) } satisfies HelloMessage, "*", [channel.port2]);
     });
+    // The page's own policy refusing the frame: a `frame-src`, or the
+    // `child-src` or `default-src` it falls back to, that does not name its
+    // origin. Said now, with what to add.
+    const origin = originOf(config.url, document.baseURI);
+    const onViolation = (e: Event) => {
+      const v = e as SecurityPolicyViolationEvent;
+      if (!origin || v.disposition !== "enforce" || !FRAME_DIRECTIVES.includes(v.effectiveDirective) || originOf(v.blockedURI) !== origin) return;
+      // Browsers report `frame-src` whichever of the three the page has set.
+      fail(errorCode(format), new Error(`the page's Content-Security-Policy blocks the frame: add ${origin} to its frame-src (to its child-src or default-src when it has no frame-src)`));
+    };
+    document.addEventListener("securitypolicyviolation", onViolation);
+    unwatchPolicy = () => document.removeEventListener("securitypolicyviolation", onViolation);
     timer = setTimeout(() => fail(errorCode(format), new Error("the frame did not start")), config.startTimeoutMs ?? 20_000);
     frame.src = config.url;
     iframe = frame;
@@ -1122,6 +1328,7 @@ function mountFrame(
         ? prepare(o.source, o.as, file, {
             delivery: config.delivery,
             origins: config.origins,
+            maxUrl: caps.url,
             signal: abort.signal,
             progress: (share) => root.status.get().phase === "loading" && root.status.set({ phase: "loading", step: "file", progress: share }),
           })

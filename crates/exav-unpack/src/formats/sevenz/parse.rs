@@ -153,6 +153,7 @@ impl BitSet {
     }
 
     pub fn get(&self, i: usize) -> bool {
+        crate::work::note(crate::work::Work::HeaderBits, 1);
         if i >= self.len {
             return false;
         }
@@ -162,6 +163,7 @@ impl BitSet {
     }
 
     pub fn set(&mut self, i: usize, val: bool) {
+        crate::work::note(crate::work::Work::HeaderBits, 1);
         if i >= self.len {
             return;
         }

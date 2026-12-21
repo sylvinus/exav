@@ -7,6 +7,14 @@
 //! payload are written as escapes, so a payload never adds a line or a
 //! terminal escape sequence to the output.
 //!
+//! A build with the PDF text reader (`text-pdf`) also reads the codes the
+//! pages of a PDF draw (shapes, glyphs, inline pictures), printed under the
+//! path of the PDF.
+//!
+//! As the scanner does, it also reads a message by its parts, and the images
+//! in the text of a page or of a flat XML Office file (a `data:` URI, a base64
+//! element body).
+//!
 //! Exit codes are `exav-grep`'s:
 //!   0  a code was found
 //!   1  none was found
@@ -19,7 +27,6 @@
 
 mod cli;
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -70,10 +77,10 @@ fn main() -> ExitCode {
             // What was not read is said, never skipped: "no code" would
             // otherwise also mean "not looked at".
             Event::Unreadable { path, reason } => {
-                eprintln!("exav-qr: {path}: could not read ({reason})");
+                cli::unreadable("exav-qr", &path, &reason);
                 true
             }
-            ev => match writeln!(out, "{ev}") {
+            ev => match cli::print(&mut out, &ev) {
                 Ok(()) => true,
                 Err(_) => {
                     write_failed = true;

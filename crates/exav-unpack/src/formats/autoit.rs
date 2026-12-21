@@ -116,44 +116,84 @@ pub(crate) fn starts_with_marker(head: &[u8]) -> bool {
 }
 
 /// A compiled script: the marker at the object's start, or after the script
-/// GUID in its start (a resource of the executable) or in the bytes after an
-/// executable's image (where a script of old is appended). A marker alone
-/// elsewhere is a string.
+/// GUID in its start (a resource of the executable), in the bytes after an
+/// executable's image (where a script of old is appended) or in the
+/// executable's `SCRIPT` resource wherever that is. A marker alone elsewhere
+/// is a string.
 pub(crate) fn is_autoit(p: &crate::Probe) -> bool {
-    let holds = |hay: &[u8]| {
-        memchr::memmem::find(hay, &GUID_EA05).is_some()
-            || memchr::memmem::find(hay, &GUID_EA06).is_some()
-    };
     starts_with_marker(p.head)
-        || holds(p.searched_start())
-        || p.after_image().is_some_and(|(_, after)| holds(&after))
+        || holds_guid(p.searched_start())
+        || p.after_image().is_some_and(|(_, after)| holds_guid(&after))
+        || script_resource(&|off, n| p.window(off, n))
 }
 
-/// Where the first marker of a compiled script is in `data`, and its version.
-fn locate(data: &[u8]) -> Option<(usize, &'static Version)> {
-    let anchored = |needle: &[u8; 24], v: &'static Version| {
-        memchr::memmem::find(data, needle).map(|at| (at + GUID_LEN, v))
-    };
-    let start = [(&MARKER_EA05[..], &EA05), (&MARKER_EA06[..], &EA06)]
+fn holds_guid(hay: &[u8]) -> bool {
+    memchr::memmem::find(hay, &GUID_EA05).is_some()
+        || memchr::memmem::find(hay, &GUID_EA06).is_some()
+}
+
+/// Whether the `SCRIPT` resource (RCDATA) of the executable `window` reads
+/// has the GUID and a marker at its start.
+fn script_resource(window: &exav_pe_emu::pe::Window) -> bool {
+    /// Bytes of the resource looked at: the GUID and the marker, and a little
+    /// before them.
+    const START: usize = 64;
+    crate::pe_resource::named_resource_offsets(window, crate::pe_resource::RT_RCDATA, "SCRIPT")
+        .is_some_and(|at| at.into_iter().any(|at| holds_guid(&window(at, START))))
+}
+
+/// Where the first marker of a compiled script is in `src`, and its version.
+fn locate(src: &dyn ByteSource) -> Option<(usize, &'static Version)> {
+    let head = src.window(0, MARKER_EA05.len());
+    if let Some(v) = [(&MARKER_EA05[..], &EA05), (&MARKER_EA06[..], &EA06)]
         .into_iter()
-        .find(|(m, _)| data.starts_with(m))
-        .map(|(_, v)| (0, v));
-    [
-        start,
-        anchored(&GUID_EA05, &EA05),
-        anchored(&GUID_EA06, &EA06),
-    ]
-    .into_iter()
-    .flatten()
-    .min_by_key(|(at, _)| *at)
+        .find_map(|(m, v)| head.starts_with(m).then_some(v))
+    {
+        return Some((0, v));
+    }
+    // The first GUID that a marker follows, in one pass over the object.
+    let len = src.len();
+    let mut from = 0;
+    while let Some(at) = src.find(&SCRIPT_GUID, from, len) {
+        let marker = src.window(at + GUID_LEN, MARKER_EA05.len());
+        if let Some(v) = [(&MARKER_EA05[..], &EA05), (&MARKER_EA06[..], &EA06)]
+            .into_iter()
+            .find_map(|(m, v)| (*marker == *m).then_some(v))
+        {
+            return Some((at + GUID_LEN, v));
+        }
+        from = at + 1;
+    }
+    None
 }
 
-#[inline]
-fn le32(d: &[u8], p: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        crate::bytes::at(d, p, 4)?.try_into().ok()?,
-    ))
+/// The record stream of a script: the bytes of the object from `base`, just
+/// past the marker, read as the records ask for them.
+struct Body<'a> {
+    src: &'a dyn ByteSource,
+    base: usize,
 }
+
+impl Body<'_> {
+    /// How many bytes there are from `pos` on.
+    fn left(&self, pos: usize) -> usize {
+        self.src.len().saturating_sub(self.base.saturating_add(pos))
+    }
+
+    /// Exactly `n` bytes from `pos`, `None` where the object ends first. Only
+    /// for the few bytes of a field.
+    fn get(&self, pos: usize, n: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let w = self.src.window(self.base.checked_add(pos)?, n);
+        (w.len() == n).then_some(w)
+    }
+
+    fn le32(&self, pos: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(
+            self.get(pos, 4)?.as_ref().try_into().ok()?,
+        ))
+    }
+}
+
 #[inline]
 fn be32(d: &[u8], p: usize) -> Option<u32> {
     Some(u32::from_be_bytes(
@@ -161,67 +201,55 @@ fn be32(d: &[u8], p: usize) -> Option<u32> {
     ))
 }
 
-pub(crate) fn extract_autoit(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
-    match locate(data) {
-        Some((off, version)) => records(&data[off + 8..], version, budget, visit),
+/// The script of `src`, read from its marker on: one record at a time, so
+/// only the record being decoded is held.
+pub(crate) fn walk(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    crate::stream::entries(src, budget, visit, extract_autoit)
+}
+
+fn extract_autoit(src: &dyn ByteSource, budget: &mut Budget, visit: Sink) -> crate::Extracted {
+    match locate(src) {
+        Some((off, version)) => {
+            let body = Body { src, base: off + 8 };
+            records(&body, version, budget, visit)
+        }
         None => Ok(None),
     }
 }
 
-/// Decode the record stream (`body` starts just past the marker).
-fn records(body: &[u8], v: &Version, budget: &mut Budget, visit: Sink) -> crate::Extracted {
-    if body.len() < 16 {
+/// Decode the record stream.
+fn records(body: &Body, v: &Version, budget: &mut Budget, visit: Sink) -> crate::Extracted {
+    let Some(first) = body.get(0, 16) else {
         return Ok(None);
-    }
+    };
     let checksum: u32 = if v.checksum {
-        body[..16]
-            .iter()
-            .fold(0u32, |a, &b| a.wrapping_add(b as u32))
+        first.iter().fold(0u32, |a, &b| a.wrapping_add(b as u32))
     } else {
         0
     };
 
     let mut pos = 16usize;
     let mut emitted = 0u32;
-    while let Some(tag_enc) = crate::bytes::at(body, pos, 4) {
-        let mut tag = tag_enc.to_vec();
-        xor(&mut tag, v.file_tag, v.cipher);
-        if tag != b"FILE" {
-            break;
-        }
-        pos += 4;
-
+    while let Some(rec) = record(body, &mut pos, v) {
         // The subtype says what the member is; the name is only skipped.
-        let Some(subtype) = read_string(body, &mut pos, v, v.subtype) else {
-            break;
-        };
-        if read_string(body, &mut pos, v, v.name).is_none() {
-            break;
-        }
-
-        // Compressed flag (u8), compressed size, uncompressed size and checksum
-        // (each XOR-keyed), then two 8-byte timestamps. The checksum is not
-        // verified: a wrong one must not stop the content being scanned.
-        let Some(&comp) = body.get(pos) else { break };
-        pos += 1;
-        let Some(csize_raw) = le32(body, pos) else {
-            break;
-        };
-        let csize = (csize_raw ^ v.size) as usize;
-        pos += 12 + 16;
-        if (csize as i32) < 0 {
-            break;
-        }
-
-        let Some(enc) = pos.checked_add(csize).and_then(|end| body.get(pos..end)) else {
-            break;
-        };
-        pos += csize;
-        let mut content = enc.to_vec();
+        let subtype = text(body, &rec.subtype, v, v.subtype.1, budget)?;
+        let enc = crate::stream::hold(
+            "an AutoIt record",
+            body.src,
+            body.base + pos,
+            rec.len,
+            budget,
+        )?;
+        pos += rec.len;
+        let mut content = enc.into_owned();
         xor(&mut content, checksum.wrapping_add(v.content), v.cipher);
 
         let cap = budget.reserve()?;
-        let (content, complete) = if comp == 1 {
+        let (content, complete) = if rec.compressed == 1 {
             match decompress(&content, cap as usize) {
                 Some(v) => v,
                 None => continue,
@@ -275,10 +303,18 @@ fn records(body: &[u8], v: &Version, budget: &mut Budget, visit: Sink) -> crate:
     Ok(None)
 }
 
-/// Read an XOR-keyed length, then that many encrypted characters (keyed by the
-/// length plus `keys.1`), advancing `pos`.
-fn read_string(body: &[u8], pos: &mut usize, v: &Version, keys: (u32, u32)) -> Option<String> {
-    let chars = le32(body, *pos)? ^ keys.0;
+/// A string of a record's header: its encrypted characters, where they lie in
+/// the body, and how many of them there are.
+struct Span {
+    at: usize,
+    len: usize,
+    chars: u32,
+}
+
+/// The string whose XOR-keyed length (keyed by `key`) is at `*pos`, advancing
+/// `pos` past it. `None` where the object ends before it does.
+fn span(body: &Body, pos: &mut usize, v: &Version, key: u32) -> Option<Span> {
+    let chars = body.le32(*pos)? ^ key;
     *pos += 4;
     if (chars as i32) < 0 {
         return None;
@@ -288,14 +324,86 @@ fn read_string(body: &[u8], pos: &mut usize, v: &Version, keys: (u32, u32)) -> O
     } else {
         chars as usize
     };
-    let mut bytes = body.get(*pos..pos.checked_add(len)?)?.to_vec();
+    if len > body.left(*pos) {
+        return None;
+    }
+    let at = *pos;
     *pos += len;
-    xor(&mut bytes, chars.wrapping_add(keys.1), v.cipher);
-    Some(if v.unicode {
+    Some(Span { at, len, chars })
+}
+
+/// The text of `s`, its characters keyed by their count plus `key`. `Err`
+/// where they are more than can be held.
+fn text(body: &Body, s: &Span, v: &Version, key: u32, budget: &Budget) -> Result<String, LimitHit> {
+    let held = crate::stream::hold(
+        "an AutoIt string",
+        body.src,
+        body.base + s.at,
+        s.len,
+        budget,
+    )?;
+    let mut bytes = held.into_owned();
+    xor(&mut bytes, s.chars.wrapping_add(key), v.cipher);
+    Ok(if v.unicode {
         utf16le(&bytes)
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     })
+}
+
+/// The header of a `FILE` record: the content that follows it is `len` bytes.
+struct Record {
+    subtype: Span,
+    /// Whether the content is compressed (1).
+    compressed: u8,
+    len: usize,
+}
+
+/// The header of the record at `*pos`, advancing `pos` to its content. `None`
+/// where the records end: a tag that is not `FILE`, a field the object ends
+/// before, a content longer than what is left.
+fn record(body: &Body, pos: &mut usize, v: &Version) -> Option<Record> {
+    let mut tag = body.get(*pos, 4)?.to_vec();
+    xor(&mut tag, v.file_tag, v.cipher);
+    if tag != b"FILE" {
+        return None;
+    }
+    *pos += 4;
+    // The subtype says what the member is; the name is only skipped.
+    let subtype = span(body, pos, v, v.subtype.0)?;
+    span(body, pos, v, v.name.0)?;
+    // Compressed flag (u8), compressed size, uncompressed size and checksum
+    // (each XOR-keyed), then two 8-byte timestamps. The checksum is not
+    // verified: a wrong one must not stop the content being scanned.
+    let compressed = body.get(*pos, 1)?[0];
+    *pos += 1;
+    let len = (body.le32(*pos)? ^ v.size) as usize;
+    *pos += 12 + 16;
+    if (len as i32) < 0 || len > body.left(*pos) {
+        return None;
+    }
+    Some(Record {
+        subtype,
+        compressed,
+        len,
+    })
+}
+
+/// The bytes of `src` that [`walk`] reads records from: the script's marker
+/// and what follows it up to the end of the last record.
+pub(crate) fn extent(src: &dyn ByteSource) -> Option<(u64, u64)> {
+    let (off, version) = locate(src)?;
+    let body = Body { src, base: off + 8 };
+    body.get(0, 16)?;
+    let mut end = 16;
+    loop {
+        let mut pos = end;
+        let Some(rec) = record(&body, &mut pos, version) else {
+            break;
+        };
+        end = pos + rec.len;
+    }
+    Some((off as u64, (body.base + end - off) as u64))
 }
 
 fn utf16le(b: &[u8]) -> String {
@@ -793,6 +901,29 @@ mod tests {
         assert_eq!(entries[0].data, script);
     }
 
+    /// A script is read from its marker on, a record at a time, whatever the
+    /// size of the object: one far over `--max-object-bytes` is read as it is
+    /// held.
+    #[test]
+    fn a_script_past_the_object_limit_is_read_where_it_lies() {
+        use crate::source::BlockCache;
+        use std::io::Cursor;
+        let script = b"; AutoIt\nMsgBox(0, \"x\", \"MALWARETEST\")\n";
+        let mut blob = vec![b'.'; 3000];
+        blob.extend_from_slice(&SCRIPT_GUID);
+        blob.extend_from_slice(&build_ea05_stored(b">>>AUTOIT SCRIPT<<<", script));
+        blob.resize(blob.len() + (1 << 20), 0x90);
+        let limits = Limits {
+            max_buffer_bytes: 64 * 1024,
+            ..Limits::default()
+        };
+        let cache = BlockCache::with_sizes(Cursor::new(blob), 4096, 16 * 4096).unwrap();
+        let entries =
+            extract(Format::Autoit, &cache, &mut Budget::new(limits)).expect("read where it lies");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data, script);
+    }
+
     /// The script is read from the marker after the GUID, not from a string
     /// of the same bytes before it (the strings of the program that runs it).
     #[test]
@@ -1012,6 +1143,56 @@ mod tests {
         assert_eq!(entries[0].data, SOURCE.as_bytes());
         assert_eq!(entries[1].unsupported, None);
         assert!(entries[1].data == payload, "the installed file differs");
+    }
+
+    /// An executable keeps its script in the `SCRIPT` resource, wherever the
+    /// file puts it, past the start that detection searches too. The same bytes
+    /// in a resource of another name, or a `SCRIPT` that does not start with
+    /// them, are not a script there.
+    #[test]
+    fn a_script_resource_is_found_past_the_start() {
+        use crate::pe_resource::tests::pe_with_text_resource;
+        let blob = ea06_blob(&[(">>>AUTOIT SCRIPT<<<", ea06_all_literal(&unhex(TOKENS)))]);
+        let resource = [&SCRIPT_GUID[..], &blob].concat();
+        let raw = crate::DETECT_HEAD + 512;
+        let detects = |name: &str, data: &[u8]| {
+            let pe = pe_with_text_resource(raw, 10, name, data);
+            crate::detect(&pe) == Some(Format::Autoit)
+        };
+        assert!(detects("SCRIPT", &resource));
+        assert!(!detects("SCRIPTS", &resource));
+        assert!(!detects("SCRIPT", &blob));
+    }
+
+    /// What the reader takes records from ends with the last of them, behind
+    /// the script GUID of a resource as at the start of a file, and not at the
+    /// end of the file.
+    #[test]
+    fn the_extent_ends_with_the_last_record() {
+        let blob = ea06_blob(&[
+            (">>>AUTOIT SCRIPT<<<", ea06_all_literal(&unhex(TOKENS))),
+            ("C:\\payload.exe", ea06_all_literal(&[7u8; 300])),
+        ]);
+        let more = |d: &[u8]| [d, &[0x55u8; 3000][..]].concat();
+        assert_eq!(
+            extent(&more(&blob)),
+            Some((0, blob.len() as u64)),
+            "marker at the start"
+        );
+        let stub = vec![0x90u8; 700];
+        let hosted = [stub.as_slice(), &SCRIPT_GUID, &blob].concat();
+        let at = (stub.len() + GUID_LEN) as u64;
+        assert_eq!(
+            extent(&more(&hosted)),
+            Some((at, blob.len() as u64)),
+            "marker after the GUID"
+        );
+        // Cut inside the last record: the records before it.
+        let first = ea06_blob(&[(">>>AUTOIT SCRIPT<<<", ea06_all_literal(&unhex(TOKENS)))]);
+        let cut = &blob[..blob.len() - 5];
+        assert_eq!(extent(&cut), Some((0, first.len() as u64)));
+        // No marker, no script.
+        assert_eq!(extent(&stub), None);
     }
 
     /// A member whose compressed stream stops half way is scanned as far as it

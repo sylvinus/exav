@@ -107,7 +107,13 @@ a caller need not read the words of the reason. `Budget::set_rasters(true)`
 has a PDF's images described as pixels in `MemberMeta::raster` (width, height,
 bits, color space, `/Decode`, predictor, or the CCITT or JBIG2 codec still on
 the bytes): data only, for a consumer that reads them, such as exav-render's
-QR search.
+QR search. With the `text-pdf` feature, `text::extract_drawn` also hands each
+page's drawing to the caller, from the interpretation that makes the text: a
+`Scene` of filled shapes flattened to polygons in device space (the page as
+a person sees it), each with its grey, fill rule and clip, the pictures drawn
+inline in the content, and what is not whole (`Gap`). `Budget::set_inline_images_read(true)`
+says that the consumer reads those pictures, so that the walk does not report
+a content stream that holds one as holding a picture that is not read.
 
 Nested containers are walked by the `tree` module, the walk the scanner,
 exav-grep and `exav-unpack -r` share. `Walker::run` goes down by itself and
@@ -117,6 +123,8 @@ which reader opens an object, and `type_object` types one that is not a member;
 `Hold` and `Large` say what is held of a member in memory and what becomes of
 one too large to hold. `derive` finds the objects inside one that are not its
 members (an appended ZIP, the payloads encoded in its text).
+`Budget::set_unheld_lines` also hands over, for each message of a mail, the
+lines no part holds, as a member named `headers` (`MemberMeta::unheld_lines`).
 `source::open_source` makes a reader the source of a walk, held in memory or
 read through a block cache, and `volume::ByteSpan` reads the parts of a
 byte-split set (`x.7z.001`, `.002`, ...) as one source without copying them.
@@ -144,7 +152,7 @@ Every format is a Cargo feature, so you build only what you use:
 
 ```toml
 # a ZIP-only extractor
-exav-unpack = { version = "0.0.3", default-features = false, features = ["zip"] }
+exav-unpack = { version = "0.0.4", default-features = false, features = ["zip"] }
 ```
 
 The defaults are `all-formats`, `decrypt` and `cli`.
@@ -165,7 +173,7 @@ rar · arj · arc · ace · lha · iso · ole · pdf · email · dmg · vhd · d
 fat · exfat · ext · ntfs · squashfs · cramfs · romfs · erofs · wim · upx · inno · nsis · ar · cpio · xar · uuencode · xdp · szdd
 tnef · swf · binhex · lnk · partition · pyc · autoit · onenote · rtf
 machofat · sfx · stuffit · alz · egg · hwp3 · zoo · ishieldz · ishieldcab · ishieldmsi · applesingle · pepack
-javaclass · aimodel · screnc · base64scan · dxf · dwg · pe-emu
+javaclass · aimodel · screnc · base64scan · dxf · dwg · pictures · pe-emu
 ```
 
 Not formats, and not in `all-formats`: `text` (the `exav_unpack::text` module,

@@ -8,19 +8,13 @@
 //! tabs. Entities are the XML ones and character references; a DTD, and so a
 //! custom entity, is never read.
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use super::{Out, XmlPart};
+use crate::xml;
 
 pub(super) fn read(src: &str, part: XmlPart, out: &mut Out) {
-    let mut reader = Reader::from_str(src);
-    {
-        let c = reader.config_mut();
-        c.check_end_names = false;
-        c.allow_unmatched_ends = true;
-        c.allow_dangling_amp = true;
-    }
+    let mut reader = xml::reader(src.as_bytes());
     // How many open elements hold text, how many hold what is not read, and
     // for each open element what it added to those.
     let mut text = usize::from(part == XmlPart::Odf);
@@ -58,16 +52,14 @@ pub(super) fn read(src: &str, part: XmlPart, out: &mut Out) {
                 ends(part, name, cells > 0, out);
             }
             Event::Text(t) if text > 0 && skip == 0 => {
-                out.text(&t.xml10_content());
+                out.text(&xml::text(&t));
             }
             Event::CData(t) if text > 0 && skip == 0 => {
                 out.text(&t);
             }
             Event::GeneralRef(r) if text > 0 && skip == 0 => {
-                if let Ok(Some(c)) = r.resolve_char_ref() {
-                    out.text(c.encode_utf8(&mut [0; 4]));
-                } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(&r) {
-                    out.text(s);
+                if let Some(s) = xml::reference(&r) {
+                    out.text(&s);
                 }
             }
             _ => {}

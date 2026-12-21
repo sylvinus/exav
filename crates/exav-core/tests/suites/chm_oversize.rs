@@ -67,6 +67,29 @@ fn a_file_of_an_oversize_chm_is_scanned() {
     }
 }
 
+/// A help file after an executable's image is opened: its topic is found, in
+/// the file held in memory and through the cache. A help file's marker in an
+/// executable's code, with nothing of a help file after it, is nothing.
+#[test]
+fn a_chm_appended_to_an_executable_is_scanned() {
+    let db = scanner(MARKER);
+    let mut exe = b"MZ".to_vec();
+    exe.resize(4096, 0x90);
+    exe.extend_from_slice(&chm());
+    let held = exav_core::analyze(&db, &exe, &ScanOptions::default()).verdict;
+    for verdict in scan_both(&db, &exe, "appended").into_iter().chain([held]) {
+        match verdict {
+            Verdict::Infected { signature, .. } => assert_eq!(signature, "Zzz.InChm"),
+            other => panic!("the topic of the appended help file was not found: {other:?}"),
+        }
+    }
+    let mut code = b"MZ".to_vec();
+    code.resize(4096, 0x90);
+    code.extend_from_slice(b"ITSF\x03\0\0\0\x60\0\0\0 and the rest of some code");
+    let verdict = exav_core::analyze(&db, &code, &ScanOptions::default()).verdict;
+    assert_eq!(verdict, Verdict::Clean);
+}
+
 /// With nothing to find, every file was read: the scan is complete, not
 /// reported as over the size limit.
 #[test]

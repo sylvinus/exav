@@ -7,7 +7,7 @@
 //! PE, ELF and Mach-O files extracted from archives, where exav and clamscan
 //! now agree on all of them.
 //!
-//! Before, any file goblin could not parse in full was "broken": a DLL with a
+//! Before, any file that a full parse could not read was "broken": a DLL with a
 //! non-UTF-8 export name, a resource directory pointing nowhere, an Android
 //! `.so` with junk section headers. Meanwhile PEs whose alignment or section
 //! layout no loader accepts parsed fine and passed.

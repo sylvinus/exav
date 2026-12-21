@@ -6,6 +6,7 @@
 use exav_core::bytecode::runtime::BytecodeRuntime;
 use exav_core::filetype::FileType;
 use exav_core::{ScanOptions, Verdict, analyze, analyze_all};
+use exav_unpack::zip_write::{FileOptions, ZipWriter};
 
 const HEADER_MAGIC: u64 = 0x53e5_493e_9f3d_1c30;
 
@@ -170,9 +171,8 @@ fn a_trigger_with_a_container_condition_fires_in_that_container() {
     loader.add_named_bytes("t.cbc", cbc.as_bytes(), true);
     let db = loader.build().unwrap();
     let member = b"..prefix..MALWARE..suffix..";
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    zip.start_file("m.txt", zip::write::SimpleFileOptions::default())
-        .unwrap();
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("m.txt", FileOptions::default()).unwrap();
     zip.write_all(member).unwrap();
     let zip = zip.finish().unwrap().into_inner();
     let found = |data: &[u8]| match analyze(&db, data, &ScanOptions::default()).verdict {
@@ -183,20 +183,24 @@ fn a_trigger_with_a_container_condition_fires_in_that_container() {
     assert_eq!(found(member), None);
 }
 
-/// A program gated on `EXAVTESTMARKER` that `malloc`s 32 bytes and `write`s
-/// them, then names what `write` returned: `BC.Test.Write.AllOk` for 32,
+/// A program gated on `EXAVTESTMARKER` that `malloc`s 1,024 bytes and `write`s
+/// them, then names what `write` returned: `BC.Test.Write.AllOk` for 1,024,
 /// `BC.Test.Write.Fail1` for anything else (`BC.Test.Write.MallocNull` if
-/// `malloc` fails). Assembled with the format's encoders.
-const WRITE_32: &str = "\
+/// `malloc` fails). Assembled with the format's encoders (the size is the
+/// operand ``C``dd``: a count of 3 nibbles, 0x400 low nibble first, and the
+/// width). Its frame is a few tens of bytes, and a frame may take a sixteenth
+/// of the object limit, so the limit cannot be as small as the write was
+/// (32 bytes) before.
+const WRITE_1024: &str = "\
 ClamBCaghfdeiodke|aa```c``abhc``|ancflfafmfbfcfmb`cnbicicnbbc``ajaap`clamcoincidencejb:4096
 BC.Test.Write;Engine:56-255,Target:0;0;45584156544553544d41524b4552
 Tedaacb`bbadb`baabbadb`bdbiaahdbdaahdbdaah
 Ebbaacaebed|amcgefdgfgifbgegcgnfafmfef``bbabfd|agmfaflflfofcf``acbed|afggbgifdgef``
 Gagag`@`bgdBbdBcdBnbBdeBefBcgBdgBnbBgeBbgBifBdgBefBnbBmdBafBlfBlfBofBcfBndBegBlfBlf@`bad@Aa`bhdBbdBcdBnbBdeBefBcgBdgBnbBgeBbgBifBdgBefBnbBadBlfBlfBodBkf@`bad@Ac`bidBbdBcdBnbBdeBefBcgBdgBnbBgeBbgBifBdgBefBnbBfdBafBifBlfBac@`bad@Ae`
 A`b`bLagbad`aa`b`b`b`b`aa`b`b`b`b`Falae
-Bbad`ababbaB`bdaaaaeabad`@`Taaaaaaab
+Bbad`ababbaC``ddaaaaeabad`@`Taaaaaaab
 Bb`bababbaeAb`BhadTcab`b@d
-Bb`bacabbac`B`bdaaadfab`bacB`bdTaaadadac
+Bb`bacabbac`C``ddaaadfab`bacC``ddTaaadadac
 Bb`baeabbaeAd`BcadTcab`b@d
 Bb`bafabbaeAf`BcadTcab`b@dE
 ";
@@ -207,7 +211,7 @@ Bb`bafabbaeAf`BcadTcab`b@dE
 #[test]
 fn a_write_past_the_scan_limits_fails() {
     let mut loader = exav_core::loader::Builder::new();
-    loader.add_named_bytes("w.cbc", WRITE_32.as_bytes(), true);
+    loader.add_named_bytes("w.cbc", WRITE_1024.as_bytes(), true);
     let db = loader.build().unwrap();
     let input = b"..EXAVTESTMARKER..";
     let found = |opts: &ScanOptions| match analyze(&db, input, opts).verdict {
@@ -218,13 +222,26 @@ fn a_write_past_the_scan_limits_fails() {
     let failed = Some("BC.Test.Write.Fail1".to_string());
     assert_eq!(found(&ScanOptions::default()), ok);
     let mut opts = ScanOptions::default();
-    opts.limits.max_buffer_bytes = 31;
+    opts.limits.max_buffer_bytes = 1023;
     assert_eq!(found(&opts), failed);
+    opts.limits.max_buffer_bytes = 1024;
+    assert_eq!(found(&opts), ok);
+    // Where the limit leaves the program's frame no room (a sixteenth of it)
+    // the program does not run, and the scan says so.
+    opts.limits.max_buffer_bytes = 31;
+    match analyze(&db, input, &opts).verdict {
+        Verdict::LimitsExceeded { reason } => assert_eq!(
+            reason,
+            "a bytecode function needs a frame of more than 1 bytes, a share of \
+             --max-object-bytes"
+        ),
+        v => panic!("{v:?}"),
+    }
     // What is extracted counts against it, not the input.
     let mut opts = ScanOptions::default();
-    opts.limits.max_scanned_bytes = 31;
+    opts.limits.max_scanned_bytes = 1023;
     assert_eq!(found(&opts), failed);
-    opts.limits.max_scanned_bytes = 32;
+    opts.limits.max_scanned_bytes = 1024;
     assert_eq!(found(&opts), ok);
 }
 

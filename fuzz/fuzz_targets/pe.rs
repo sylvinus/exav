@@ -1,5 +1,5 @@
 #![no_main]
-//! PE structural analysis (goblin parse + section entropy + imphash) on
+//! PE structural analysis (header parse + section entropy + imphash) on
 //! hostile bytes.
 use exav_core::pe;
 use libfuzzer_sys::fuzz_target;

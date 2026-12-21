@@ -577,7 +577,7 @@ impl Html<'_> {
                 {
                     f.para.jc = f.para.jc.or(Some(Jc::Center));
                 }
-                self.b.cell()?;
+                self.b.table_cell()?;
                 let n = |k: &str| get(attrs, k).and_then(|v| v.trim().parse::<u32>().ok());
                 self.conts.push(Cont::Cell(CellB {
                     blocks: vec![],
@@ -961,7 +961,7 @@ impl Html<'_> {
 
     /// The cell a row span continues into, counted like any other.
     fn continued(&mut self, span: u32) -> Result<Cell> {
-        self.b.cell()?;
+        self.b.table_cell()?;
         self.b.paragraph(0)?;
         Ok(Cell {
             props: CellProps {

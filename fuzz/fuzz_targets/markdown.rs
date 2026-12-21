@@ -5,6 +5,7 @@
 use exav_render::markdown::{
     Block, Inline, MAX_BLOCK_DEPTH, MAX_INLINE_DEPTH, MAX_TARGET, parse, visible_text,
 };
+use exav_unpack::DEFAULT_MAX_PAGE_LINKS;
 use libfuzzer_sys::fuzz_target;
 
 fn inline_depth(c: &[Inline]) -> usize {
@@ -93,10 +94,12 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     assert!(depth == 0 && !in_string);
-    // The text a reader sees, for the scanner and for search: within its cap,
-    // and cut exactly when it says so.
+    // The text a reader sees, for the scanner and for search: within its cap
+    // and its bound on links, and cut exactly when it says so (links left out
+    // set `truncated` with the text whole).
     let cap = text.len().saturating_mul(4) + (64 << 10);
-    let visible = visible_text(text, cap);
+    let visible = visible_text(text, cap, DEFAULT_MAX_PAGE_LINKS);
     assert!(visible.text.len() <= cap);
-    assert!(!visible.truncated || visible.text.len() > cap - 4);
+    assert!(visible.links.len() as u64 <= DEFAULT_MAX_PAGE_LINKS);
+    assert!(!visible.truncated || visible.links_cut || visible.text.len() > cap - 4);
 });

@@ -1,6 +1,6 @@
 // Parsing and tessellation run here, so the page never sees an entity: only
 // finished vertex buffers come back, transferred rather than copied.
-import init, { drawingPreview, parseDrawing, unsupportedDrawingVersion, type Document } from "../../wasm/exav_viewer_dwg.js";
+import init, { drawingPreview, faceAdvances, parseDrawing, unsupportedDrawingVersion, type Document } from "../../wasm/exav_viewer_dwg.js";
 
 import { serve } from "../core/worker-host.js";
 import type { DrawingPreview, LayerInfo, LayoutInfo, ParsedDrawing, Sheet, Warnings } from "./types.js";
@@ -36,9 +36,15 @@ export type CadRequest =
    * drawing wrote it), into the references to it. Answers how many blocks it
    * filled and the files still named.
    */
-  | { kind: "attach"; path: string; bytes: ArrayBuffer; maxDecompressedBytes: number; maxEntities: number };
+  | { kind: "attach"; path: string; bytes: ArrayBuffer; maxDecompressedBytes: number; maxEntities: number }
+  /**
+   * How far each character of each `text` advances in its face (a record's
+   * face byte, 255 for the stroke font), in cap heights: one list for each
+   * (for the search's boxes). Needs no drawing.
+   */
+  | { kind: "advances"; faces: { face: number; text: string }[] };
 
-export type CadAnswer = ParsedDrawing | { preview: DrawingPreview | null; unsupported: string | null } | { xrefs: string[]; attached: number };
+export type CadAnswer = ParsedDrawing | { preview: DrawingPreview | null; unsupported: string | null } | { xrefs: string[]; attached: number } | { advances: number[][] };
 
 let ready: Promise<unknown> | null = null;
 // The parsed document outlives a request, so a layout switch costs only a
@@ -95,6 +101,7 @@ serve<CadRequest, CadAnswer>(async (r) => {
   const started = performance.now();
   ready ??= init();
   await ready;
+  if (r.kind === "advances") return { value: { advances: r.faces.map((f) => Array.from(faceAdvances(f.face, f.text))) } };
   if (r.kind === "load") {
     doc?.free();
     doc = null;

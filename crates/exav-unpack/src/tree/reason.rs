@@ -45,6 +45,14 @@ impl ReasonKind {
     /// A member not read, or not read whole, for its size.
     pub const OVER_SIZE: ReasonKind = ReasonKind::Limit(LimitKind::MaxFileSize);
 
+    /// An encrypted member whose passwords were not all tried: the scan spent
+    /// its bound on key derivations ([`Limits::max_kdf_rounds`]). The member is
+    /// still encrypted ([`MemberMeta::encrypted`]); the bound is what its
+    /// reason is.
+    ///
+    /// [`Limits::max_kdf_rounds`]: crate::Limits::max_kdf_rounds
+    pub const KDF_BOUND: ReasonKind = ReasonKind::Limit(LimitKind::MaxScanTime);
+
     /// The kind for a bound that stopped an extraction. A stop for malformed
     /// content is damage, not a bound.
     pub fn from_limit(kind: LimitKind) -> ReasonKind {
@@ -76,17 +84,19 @@ pub struct Reason {
 
 impl Reason {
     /// Why a member's content could not be decoded, from what its reader says
-    /// of it: `Password` for an encrypted member, the kind the reader gave
-    /// (`MemberMeta::reason_kind`) for any other, `Damaged` if it gave none.
-    /// `None` for a member with nothing to report. `at` is empty.
+    /// of it: `Password` for an encrypted member unless its reader says the
+    /// passwords were not all tried ([`ReasonKind::KDF_BOUND`]), the kind the
+    /// reader gave (`MemberMeta::reason_kind`) for any other, `Damaged` if it
+    /// gave none. `None` for a member with nothing to report. `at` is empty.
     pub fn of_member(meta: &MemberMeta) -> Option<Reason> {
         let text = meta.unsupported?;
+        let kind = match meta.reason_kind {
+            Some(ReasonKind::KDF_BOUND) => ReasonKind::KDF_BOUND,
+            _ if meta.encrypted => ReasonKind::Password,
+            kind => kind.unwrap_or(ReasonKind::Damaged),
+        };
         Some(Reason {
-            kind: if meta.encrypted {
-                ReasonKind::Password
-            } else {
-                meta.reason_kind.unwrap_or(ReasonKind::Damaged)
-            },
+            kind,
             text: text.to_string(),
             at: String::new(),
         })
@@ -340,6 +350,14 @@ mod tests {
             .map(|r| r.0),
             Some(ReasonKind::Password)
         );
+        // Unless the reader says the passwords were not all tried: that is a
+        // bound, and the member is still encrypted.
+        let stopped = MemberMeta {
+            reason_kind: Some(ReasonKind::KDF_BOUND),
+            ..meta(true, Some("not all tried"))
+        };
+        assert_eq!(got(&stopped).map(|r| r.0), Some(ReasonKind::KDF_BOUND));
+        assert_eq!(ReasonKind::KDF_BOUND.class(), ReasonClass::Limits);
         // Decrypted, or nothing wrong: nothing to report.
         assert_eq!(got(&meta(true, None)), None);
         assert_eq!(got(&meta(false, None)), None);

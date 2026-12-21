@@ -5,6 +5,7 @@
 //! rich text, R1C1 formulas, styles and their parents, merges, sizes,
 //! names, links, comments, filters and the Excel worksheet options.
 
+use crate::formats::office::common::covering::Covering;
 use crate::formats::office::common::xml::{self as dom, Node};
 use crate::formats::office::sheets::css;
 use crate::formats::office::sheets::error::{Error, Result};
@@ -677,6 +678,11 @@ fn read_table(
             break;
         }
     }
+    let col_style_at = Covering::new(
+        col_styles
+            .iter()
+            .map(|s| (u64::from(s.0), u64::from(s.1) + 1)),
+    );
     // Rows and cells.
     let mut r_next = 0u32;
     for row in children(t, "Row") {
@@ -725,12 +731,7 @@ fn read_table(
             }
             let style = style_id(wb, attr(cell, "StyleID"))
                 .or(row_style)
-                .or_else(|| {
-                    col_styles
-                        .iter()
-                        .find(|s| s.0 <= c && c <= s.1)
-                        .map(|s| s.2)
-                })
+                .or_else(|| col_style_at.at(u64::from(c)).map(|k| col_styles[k].2))
                 .or(table_style)
                 .unwrap_or(0);
             let font = wb.styles.get(style).font.clone();

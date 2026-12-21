@@ -31,6 +31,7 @@ pub struct RegexInput<'h, S: Input + ?Sized> {
     end_text: Option<bool>,
     continue_from_previous_match_end: Option<bool>,
     work: Option<&'h core::cell::Cell<usize>>,
+    max_stack: Option<usize>,
 }
 
 impl<'h, S: Input + ?Sized> Clone for RegexInput<'h, S> {
@@ -46,6 +47,7 @@ impl<'h, S: Input + ?Sized> Clone for RegexInput<'h, S> {
             end_text: self.end_text,
             continue_from_previous_match_end: self.continue_from_previous_match_end,
             work: self.work,
+            max_stack: self.max_stack,
         }
     }
 }
@@ -62,6 +64,7 @@ impl<'h, S: Input + ?Sized> RegexInput<'h, S> {
             end_text: None,
             continue_from_previous_match_end: None,
             work: None,
+            max_stack: None,
         }
     }
 
@@ -158,6 +161,18 @@ impl<'h, S: Input + ?Sized> RegexInput<'h, S> {
 
     pub(crate) fn work_cell(&self) -> Option<&'h core::cell::Cell<usize>> {
         self.work
+    }
+
+    /// Return a copy of this input whose search holds at most `entries`
+    /// backtrack branches, in place of [`MAX_STACK`](crate::fancy_regex::MAX_STACK).
+    /// A search that needs more fails with a stack overflow error.
+    pub fn max_stack(mut self, entries: usize) -> Self {
+        self.max_stack = Some(entries);
+        self
+    }
+
+    pub(crate) fn stack_limit(&self) -> usize {
+        self.max_stack.unwrap_or(crate::fancy_regex::MAX_STACK)
     }
 
     pub(crate) fn effective_start(&self) -> usize {

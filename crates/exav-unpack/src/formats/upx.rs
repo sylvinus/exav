@@ -18,12 +18,19 @@
 //! ported, translated, or otherwise derived from the source of UCL (Oberhumer,
 //! GPL) or ClamAV (GPL); the code expression (bit reader, variable naming,
 //! control flow) is exav's own. The LZMA 2-byte property framing is likewise
-//! from the public on-disk layout; DEFLATE is raw deflate via flate2. The x86
-//! call/jmp un-filter
-//! (`b_ftid`) is not applied; an unhandled block stops the walk and the raw file
-//! is still scanned, so packer signatures still match.
+//! from the public on-disk layout; DEFLATE is raw deflate via flate2. Only the
+//! AArch64 branch filter (`b_ftid` 0x52) is undone, the x86 call/jmp ones are
+//! not; an unhandled block stops the walk and the raw file is still scanned, so
+//! packer signatures still match.
+//!
+//! A Linux AArch64 file has two chains of blocks with the loader between them:
+//! the first holds the file content of the loadable segments, the second the
+//! bytes around them. They are put back in the file's order from its program
+//! headers. A PE has one run, behind a bare `PackHeader`, in any method.
 #![allow(unused_imports)]
+use crate::stream::{hold_prefix, prefix_len};
 use crate::*;
+use exav_pe_emu::pe::{PE32, PE32_PLUS, Pe, field, slice_window};
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 
 const M_NRV2B: u8 = 2;
@@ -36,41 +43,77 @@ const M_DEFLATE: u8 = 15;
 /// validating that a sane `p_info`/`b_info` follow. UPX writes the magic more
 /// than once (a copy sits in the overlay near EOF); we take the first candidate
 /// whose first block is well-formed. Returns the `l_info` start offset.
-pub(crate) fn find_packheader(data: &[u8]) -> Option<usize> {
-    find_packheader_in(data, data.len())
+pub(crate) fn find_packheader(src: &dyn ByteSource) -> Option<usize> {
+    find_packheader_in(src, src.len())
 }
 
-/// [`find_packheader`] in `data`, the start of an object of `len` bytes.
-pub(crate) fn find_packheader_in(data: &[u8], len: usize) -> Option<usize> {
+/// [`find_packheader`] in `seen`, the start of an object of `len` bytes.
+pub(crate) fn find_packheader_in(seen: &dyn ByteSource, len: usize) -> Option<usize> {
     let mut search = 0usize;
-    while let Some(rel) = memchr::memmem::find(&data[search..], b"UPX!") {
-        let magic = search + rel;
+    while let Some(magic) = seen.find(b"UPX!", search, seen.len()) {
         search = magic + 1;
-        // l_info starts 4 bytes before the magic (the checksum).
-        let Some(li) = magic.checked_sub(4) else {
-            continue;
-        };
-        // Need l_info(12) + p_info(12) + first b_info(12).
-        if li + 36 > data.len() {
-            continue;
+        if let Some(li) = l_info_at(seen, len, magic) {
+            return Some(li);
         }
-        let filesize = u32_le(data, li + 16);
-        let bi = li + 24;
-        let sz_unc = u32_le(data, bi);
-        let sz_cpr = u32_le(data, bi + 4);
-        // Sanity: a real first block decompresses to >0 bytes, fits in the file,
-        // and isn't absurdly large; original filesize is plausible.
-        if sz_unc == 0
-            || sz_cpr == 0
-            || filesize == 0
-            || sz_unc > (256 << 20)
-            || (bi + 12).saturating_add(sz_cpr as usize) > len
-        {
-            continue;
-        }
-        return Some(li);
     }
     None
+}
+
+/// The start of the `l_info` whose `UPX!` magic is at `magic`, when a sane
+/// `p_info` and first `b_info` follow it ([`find_packheader_in`]).
+fn l_info_at(seen: &dyn ByteSource, len: usize, magic: usize) -> Option<usize> {
+    // l_info starts 4 bytes before the magic (the checksum).
+    let li = magic.checked_sub(4)?;
+    // Need l_info(12) + p_info(12) + first b_info(12).
+    let head = seen.window(li, 36);
+    if head.len() < 36 {
+        return None;
+    }
+    let filesize = u32_le(&head, 16);
+    let bi = li + 24;
+    let sz_unc = u32_le(&head, 24);
+    let sz_cpr = u32_le(&head, 28);
+    // Sanity: a real first block decompresses to >0 bytes, fits in the file,
+    // and isn't absurdly large; original filesize is plausible.
+    let sane = sz_unc != 0
+        && sz_cpr != 0
+        && filesize != 0
+        && sz_unc <= (256 << 20)
+        && (bi + 12).saturating_add(sz_cpr as usize) <= len;
+    sane.then_some(li)
+}
+
+/// Whether `seen`, the start of an object of `len` bytes, holds either layout
+/// the unpacker handles ([`find_packheader_in`], [`has_packheader_layout_in`]),
+/// in one pass over the `UPX!` candidates.
+pub(crate) fn has_upx_header_in(seen: &dyn ByteSource, len: usize) -> bool {
+    let mut search = 0usize;
+    while let Some(magic) = seen.find(b"UPX!", search, seen.len()) {
+        search = magic + 1;
+        if l_info_at(seen, len, magic).is_some() || packheader_at(seen, len, magic) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bytes of a DOS executable's start that hold the decompressor in front of
+/// the PackHeader.
+const DOS_START: usize = 16 << 10;
+
+/// Whether `start`, the start of an `MZ` file, holds the PackHeader UPX writes
+/// into a DOS executable (the formats it numbers 3 and 6 for one): the magic,
+/// 22 bytes of fields with 24-bit lengths, and the sum of those bytes modulo
+/// 251. The decompressor in front of it is a few kilobytes at most.
+pub(crate) fn has_dos_packheader(start: &[u8]) -> bool {
+    const LEN: usize = 27;
+    start.starts_with(b"MZ")
+        && memchr::memmem::find_iter(&start[..start.len().min(DOS_START)], b"UPX!").any(|at| {
+            start.get(at..at + LEN).is_some_and(|h| {
+                let sum: u32 = h[4..LEN - 1].iter().map(|&b| u32::from(b)).sum();
+                matches!(h[5], 3 | 6) && sum % 251 == u32::from(h[LEN - 1])
+            })
+        })
 }
 
 /// Strong evidence the image really is UPX-packed: the `UPX!` PackHeader magic
@@ -78,11 +121,11 @@ pub(crate) fn find_packheader_in(data: &[u8], len: usize) -> Option<usize> {
 /// failed unpack is worth REPORTING: speculative calls on unrelated bytes must
 /// stay silent, but a file that advertises itself as UPX and whose payload we
 /// could not recover is content present-and-unexamined.
-fn looks_upx(data: &[u8]) -> bool {
-    let head = &data[..data.len().min(64 << 10)];
-    memchr::memmem::find(head, b"UPX!").is_some()
-        || memchr::memmem::find(head, b"UPX0").is_some()
-        || memchr::memmem::find(head, b"UPX1").is_some()
+fn looks_upx(src: &dyn ByteSource) -> bool {
+    let head = src.window(0, 64 << 10);
+    memchr::memmem::find(&head, b"UPX!").is_some()
+        || memchr::memmem::find(&head, b"UPX0").is_some()
+        || memchr::memmem::find(&head, b"UPX1").is_some()
 }
 
 /// What to do when a UPX-packed image could not be decompressed.
@@ -96,27 +139,55 @@ fn looks_upx(data: &[u8]) -> bool {
 /// reader, which needs the header to find the compressed blocks, but it does not
 /// defeat the stub, which still has to decompress the image to run it. Only
 /// when that comes back empty too is the file reported unopened.
-fn report_packed(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
+fn report_packed(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
     #[cfg(feature = "pe-emu")]
-    {
-        match super::pepack::emulated_unpack(data, budget, visit, "UPX")? {
-            super::pepack::Recovered::Halt(r) => return Ok(Some(r)),
-            super::pepack::Recovered::Emitted => return Ok(None),
-            super::pepack::Recovered::Nothing => {}
+    let cut = match crate::stream::read_image(src, budget) {
+        // Not a PE: there is no stub to run.
+        Ok(None) => None,
+        // The image does not fit in memory, which the emulator maps.
+        Err(hit) => Some(hit),
+        Ok(Some(image)) => {
+            match super::pepack::emulated_unpack(&image, budget, visit, super::UPX_NAME)? {
+                super::pepack::Recovered::Halt => return Ok(Some(())),
+                super::pepack::Recovered::Emitted { complete } => {
+                    return super::emit_payload(src, !complete, budget, visit);
+                }
+                super::pepack::Recovered::Nothing => None,
+                super::pepack::Recovered::Cut(hit) => Some(hit),
+            }
         }
-    }
+    };
+    #[cfg(not(feature = "pe-emu"))]
+    let cut = None;
     budget.count_entry()?;
-    Ok(visit(
+    let why = if has_dos_packheader(&src.window(0, DOS_START)) {
+        "UPX-packed DOS executable, which is not unpacked; the packed bytes were \
+         scanned but the original image was not"
+    } else {
+        "UPX-packed executable that could not be decompressed (PackHeader \
+         missing or damaged); the packed bytes were scanned but the original \
+         image was not"
+    };
+    let halt = crate::stream::emit_entry(
         Entry::unsupported(
-            "upx-packed image".to_string(),
-            data.len() as u64,
+            format!("{}-packed image", super::UPX_NAME),
+            src.len() as u64,
             false,
-            "UPX-packed executable that could not be decompressed (PackHeader \
-             missing or damaged); the packed bytes were scanned but the original \
-             image was not",
+            why,
         ),
         budget,
-    ))
+        visit,
+    )?;
+    // The image was not read: its archive is looked for as in any executable.
+    let halt = match halt {
+        None => super::emit_payload(src, true, budget, visit)?,
+        halt => halt,
+    };
+    crate::end_after_report(halt, cut)
 }
 
 /// Adler-32 as UPX computes it over the uncompressed image.
@@ -144,72 +215,114 @@ fn adler32(data: &[u8]) -> u32 {
 /// that also reproduces the recorded Adler-32 (`u_adler`) wins over one that
 /// does not ([`packheader_image`]).
 ///
-/// `data` is the start of an object of `len` bytes.
-pub(crate) fn has_packheader_layout_in(data: &[u8], len: usize) -> bool {
+/// `seen` is the start of an object of `len` bytes.
+pub(crate) fn has_packheader_layout_in(seen: &dyn ByteSource, len: usize) -> bool {
     let mut search = 0usize;
-    while let Some(rel) = memchr::memmem::find(&data[search..], b"UPX!") {
-        let m = search + rel;
+    while let Some(m) = seen.find(b"UPX!", search, seen.len()) {
         search = m + 1;
-        if m + 32 > data.len() {
-            break;
-        }
-        let method = data[m + 6];
-        let u_len = u32_le(data, m + 16) as usize;
-        let c_len = u32_le(data, m + 20) as usize;
-        if u_len != 0
-            && c_len != 0
-            && c_len <= len.saturating_sub(m + 32)
-            && matches!(method, M_NRV2B | M_NRV2D | M_NRV2E)
-        {
+        if packheader_at(seen, len, m) {
             return true;
         }
     }
     false
 }
 
+/// Whether the `UPX!` at `m` starts a PackHeader that describes a run in one
+/// of the methods read ([`has_packheader_layout_in`]).
+fn packheader_at(seen: &dyn ByteSource, len: usize, m: usize) -> bool {
+    let head = seen.window(m, 32);
+    if head.len() < 32 {
+        return false;
+    }
+    let method = head[6];
+    let u_len = u32_le(&head, 16) as usize;
+    let c_len = u32_le(&head, 20) as usize;
+    u_len != 0
+        && c_len != 0
+        && c_len <= len.saturating_sub(m + 32)
+        && matches!(method, M_NRV2B | M_NRV2D | M_NRV2E | M_LZMA)
+}
+
 /// The run a `UPX!` PackHeader describes, decoded: the first whose Adler-32
 /// matches, else (unless `verify`) the first that decodes in full to its
 /// size, as a checksum mismatch after a full decode hides nothing.
-fn packheader_image(data: &[u8], cap: u64, verify: bool) -> Option<Vec<u8>> {
+///
+/// When none fits `cap`, the first run that is larger is decoded as far as
+/// `cap` goes, and it is handed over if that decodes without error; the flag
+/// is then set.
+fn packheader_image(
+    src: &dyn ByteSource,
+    cap: u64,
+    verify: bool,
+    budget: &Budget,
+) -> Option<(Vec<u8>, bool)> {
+    let len = src.len();
     let mut unverified = None;
+    let mut larger = None;
     let mut search = 0usize;
-    while let Some(rel) = memchr::memmem::find(&data[search..], b"UPX!") {
-        let m = search + rel;
+    while let Some(m) = src.find(b"UPX!", search, len) {
         search = m + 1;
-        if m + 32 > data.len() {
+        let head = src.window(m, 32);
+        if head.len() < 32 {
             break;
         }
-        let method = data[m + 6];
-        let u_adler = u32_le(data, m + 8);
-        let u_len = u32_le(data, m + 16) as usize;
-        let c_len = u32_le(data, m + 20) as usize;
+        let method = head[6];
+        let u_adler = u32_le(&head, 8);
+        let u_len = u32_le(&head, 16) as usize;
+        let c_len = u32_le(&head, 20) as usize;
         let start = m + 32;
-        if u_len == 0 || c_len == 0 || u_len as u64 > cap || c_len > data.len() - start {
+        if u_len == 0 || c_len == 0 || c_len > len - start {
             continue;
         }
-        let cdata = &data[start..start + c_len];
-        let mut out = Vec::with_capacity(u_len.min(1 << 20));
-        let decoded = match method {
-            M_NRV2B => nrv2b_decompress(cdata, u_len, &mut out),
-            M_NRV2D => nrv2d_decompress(cdata, u_len, &mut out),
-            M_NRV2E => nrv2e_decompress(cdata, u_len, &mut out),
-            _ => continue,
+        if u_len as u64 > cap {
+            if larger.is_none() && matches!(method, M_NRV2B | M_NRV2D | M_NRV2E | M_LZMA) {
+                larger = Some((method, start, c_len, u_len));
+            }
+            continue;
+        }
+        // A run is no longer packed than unpacked, as a block is not.
+        let cdata = hold_prefix(src, start, c_len.min(u_len), budget);
+        // Decoded in part, a run falls short of `u_len` below.
+        let Some((out, ok)) = decode_run(method, &cdata, u_len, u_len) else {
+            continue;
         };
-        if decoded.is_err() || out.len() != u_len {
+        if !ok || out.len() != u_len {
             continue;
         }
         if adler32(&out) == u_adler {
-            return Some(out);
+            return Some((out, false));
         }
         if !verify && unverified.is_none() {
             unverified = Some(out);
         }
     }
-    unverified
+    if let Some(out) = unverified {
+        return Some((out, false));
+    }
+    let (method, start, c_len, u_len) = larger?;
+    let want = usize::try_from(cap).ok()?;
+    let cdata = hold_prefix(src, start, c_len.min(u_len), budget);
+    let (out, ok) = decode_run(method, &cdata, u_len, want)?;
+    (ok && out.len() == want).then_some((out, true))
 }
 
-/// Ceiling on a rebuilt image, mirroring the packed-PE path.
-const MAX_INNER: usize = 128 << 20;
+/// What `cdata` of a PackHeader run of `len` bytes decodes to, up to `want`
+/// of them, and whether it decoded without error. `None` for a method that is
+/// not read here.
+fn decode_run(method: u8, cdata: &[u8], len: usize, want: usize) -> Option<(Vec<u8>, bool)> {
+    let mut out = Vec::with_capacity(want.min(1 << 20));
+    let ok = match method {
+        M_NRV2B => nrv2b_decompress(cdata, want, &mut out).is_ok(),
+        M_NRV2D => nrv2d_decompress(cdata, want, &mut out).is_ok(),
+        M_NRV2E => nrv2e_decompress(cdata, want, &mut out).is_ok(),
+        M_LZMA => {
+            out = lzma_block_decompress(cdata, len, want)?.data;
+            true
+        }
+        _ => return None,
+    };
+    Some((out, ok))
+}
 
 fn u16_le(d: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([
@@ -270,54 +383,69 @@ fn clamav_dos_stub() -> Option<[u8; STUB_LEN]> {
 /// * every section: `VirtualSize` = `SizeOfRawData` = `VirtualSize` rounded up
 ///   to `SectionAlignment`, and `PointerToRawData` := `VirtualAddress`, so
 ///   the file is flattened so a file offset equals its RVA.
-fn rebuild_clamav_pe(image: &[u8], first_rva: u32) -> Option<Vec<u8>> {
+///
+/// `max_image` bounds the rebuilt image, as it does the packed-PE path: half
+/// of `--max-object-bytes`.
+fn rebuild_clamav_pe(image: &[u8], first_rva: u32, max_image: u64) -> Option<Vec<u8>> {
     // The original header block sits near the end of the decompressed run; take
     // the last `PE\0\0` whose COFF/optional fields are self-consistent.
+    let window = |off: usize, len: usize| slice_window(image, off, len);
     let mut i = image.len();
     let hdr = loop {
         i = memchr::memmem::rfind(&image[..i], b"PE\0\0")?;
-        let nsec = u16_le(image, i + 6) as usize;
-        let optsz = u16_le(image, i + 20) as usize;
-        if (1..=96).contains(&nsec)
-            && (optsz == 224 || optsz == 240)
-            && i + 24 + optsz + nsec * 40 <= image.len()
-            && matches!(u16_le(image, i + 24), 0x10b | 0x20b)
-        {
+        let plausible = u32::try_from(i)
+            .ok()
+            .and_then(|at| Pe::read_at(&window, at))
+            .is_some_and(|pe| {
+                (1..=96).contains(&usize::from(pe.section_count))
+                    && matches!(pe.optional_size, 224 | 240)
+                    && !pe.sections_cut
+                    && pe
+                        .optional
+                        .is_some_and(|o| matches!(o.magic, PE32 | PE32_PLUS))
+            });
+        if plausible {
             break i;
         }
         if i == 0 {
             return None;
         }
     };
-    let nsec = u16_le(image, hdr + 6) as usize;
-    let optsz = u16_le(image, hdr + 20) as usize;
-    let hdrlen = 24 + optsz + nsec * 40;
+    let nsec = u16_le(image, hdr + field::COFF_SECTIONS) as usize;
+    let optsz = u16_le(image, hdr + field::COFF_OPTIONAL_SIZE) as usize;
+    let hdrlen = field::COFF_END + optsz + nsec * field::SECTION_SIZE;
     let mut blk = crate::bytes::at(image, hdr, hdrlen)?.to_vec();
-    blk[8..12].copy_from_slice(b"CLAM");
+    blk[field::COFF_TIMESTAMP..field::COFF_TIMESTAMP + 4].copy_from_slice(b"CLAM");
 
-    let sa = u32_le(&blk, 24 + 32);
+    let sa = u32_le(&blk, field::COFF_END + field::OPT_SECTION_ALIGNMENT);
     if sa == 0 || sa > (1 << 24) {
         return None;
     }
-    blk[24 + 36..24 + 40].copy_from_slice(&sa.to_le_bytes());
+    let falign = field::COFF_END + field::OPT_FILE_ALIGNMENT;
+    blk[falign..falign + 4].copy_from_slice(&sa.to_le_bytes());
 
-    let st = 24 + optsz;
+    let st = field::COFF_END + optsz;
     let mut total: u64 = 0;
     for s in 0..nsec {
-        let o = st + s * 40;
-        let vsz = u32_le(&blk, o + 8);
-        let va = u32_le(&blk, o + 12);
+        let o = st + s * field::SECTION_SIZE;
+        let (vsize_at, va_at) = (
+            o + field::SECTION_VIRTUAL_SIZE,
+            o + field::SECTION_VIRTUAL_ADDRESS,
+        );
+        let (raw_size_at, raw_at) = (o + field::SECTION_RAW_SIZE, o + field::SECTION_RAW_POINTER);
+        let vsz = u32_le(&blk, vsize_at);
+        let va = u32_le(&blk, va_at);
         let n = (vsz as u64).div_ceil(sa as u64) * sa as u64;
         if n > u32::MAX as u64 {
             return None;
         }
         let n = n as u32;
-        blk[o + 8..o + 12].copy_from_slice(&n.to_le_bytes());
-        blk[o + 16..o + 20].copy_from_slice(&n.to_le_bytes());
-        blk[o + 20..o + 24].copy_from_slice(&va.to_le_bytes());
+        blk[vsize_at..vsize_at + 4].copy_from_slice(&n.to_le_bytes());
+        blk[raw_size_at..raw_size_at + 4].copy_from_slice(&n.to_le_bytes());
+        blk[raw_at..raw_at + 4].copy_from_slice(&va.to_le_bytes());
         total = total.max(va as u64 + n as u64);
     }
-    if total == 0 || total > MAX_INNER as u64 {
+    if total == 0 || total > max_image {
         return None;
     }
 
@@ -338,45 +466,462 @@ fn rebuild_clamav_pe(image: &[u8], first_rva: u32) -> Option<Vec<u8>> {
 }
 
 /// RVA of the first section of a PE, which is where the decompressed run starts.
-fn first_section_rva(data: &[u8]) -> Option<u32> {
-    let e = u32_le(data, 0x3c) as usize;
-    if crate::bytes::at(data, e, 4)? != b"PE\0\0" {
-        return None;
-    }
-    let nsec = u16_le(data, e + 6) as usize;
-    let optsz = u16_le(data, e + 20) as usize;
-    if nsec == 0 {
-        return None;
-    }
-    let st = e + 24 + optsz;
-    crate::bytes::at(data, st, 40)?;
-    Some(u32_le(data, st + 12))
+fn first_section_rva(src: &dyn ByteSource) -> Option<u32> {
+    let window = |off, len| src.window(off, len);
+    let e_lfanew = u32_le(&window(field::DOS_E_LFANEW, 4), 0);
+    let pe = Pe::read_at(&window, e_lfanew)?;
+    pe.sections.first().map(|s| s.virtual_address)
 }
 
-pub(crate) fn extract_upx(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
-    let Some(li) = find_packheader(data) else {
+/// `l_format` of a Linux AArch64 executable.
+const FORMAT_LINUX_ARM64: u8 = 42;
+/// `b_ftid` of the AArch64 branch filter.
+const FILTER_ARM64_BRANCH: u8 = 0x52;
+
+/// What a walk over a chain of `b_info` blocks found.
+struct Walk {
+    out: Vec<u8>,
+    /// Bytes the first block decoded to.
+    first: usize,
+    /// A block did not decode in full, or the chain is not one.
+    part_way: bool,
+    cut_file: bool,
+    /// Where the walk stopped: at the chain's end (a `sz_unc` of 0, or the end
+    /// of the file), at bytes that are not a block, or in a block that did not
+    /// decode.
+    end: usize,
+    /// It stopped at bytes that are not a block.
+    stray: bool,
+    /// The next block decodes to more than the room left: it was decoded as
+    /// far as the room goes, and the walk ends there.
+    over: bool,
+}
+
+/// Undo the AArch64 branch filter of a block: B and BL hold their target
+/// relative to the start of the block, not to themselves.
+fn unfilter_arm64(block: &mut [u8]) {
+    for k in 0..block.len() / 4 {
+        let word = &mut block[4 * k..4 * k + 4];
+        let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        if matches!(w >> 26, 0x05 | 0x25) {
+            let target = w.wrapping_sub(k as u32) & 0x03ff_ffff;
+            word.copy_from_slice(&((w & 0xfc00_0000) | target).to_le_bytes());
+        }
+    }
+}
+
+/// Decode the blocks of the chain that starts at `start`, as far as they go.
+/// `cap` bounds the bytes they decode to: the block that would pass it is
+/// decoded as far as it fits.
+fn walk_chain(src: &dyn ByteSource, start: usize, cap: u64, format: u8, budget: &Budget) -> Walk {
+    let len = src.len();
+    let mut walk = Walk {
+        out: Vec::new(),
+        first: 0,
+        part_way: false,
+        cut_file: false,
+        end: start,
+        stray: false,
+        over: false,
+    };
+    let mut pos = start;
+    let mut blocks = 0usize;
+    loop {
+        walk.end = pos;
+        let head = src.window(pos, 12);
+        if head.len() < 12 {
+            break;
+        }
+        let sz_unc = u32_le(&head, 0) as usize;
+        let sz_cpr = u32_le(&head, 4) as usize;
+        let method = head[8];
+        let filter = head[9];
+        if sz_unc == 0 {
+            break; // terminator
+        }
+        let dstart = pos + 12;
+        // A block is smaller packed than unpacked, or stored at the same size.
+        if sz_cpr == 0 || sz_cpr > sz_unc {
+            walk.part_way = true;
+            walk.stray = true;
+            break; // malformed chain: stop, keep what we have
+        }
+        // A block cut by the end of the file is decoded as far as it goes:
+        // the rest of it is absent.
+        let end = dstart.saturating_add(sz_cpr);
+        let rest_absent = end > len;
+        if dstart > len {
+            walk.part_way = true;
+            walk.stray = true;
+            break;
+        }
+        let room = cap.saturating_sub(walk.out.len() as u64);
+        let want = if sz_unc as u64 > room {
+            walk.over = true;
+            if room == 0 {
+                break;
+            }
+            room as usize
+        } else {
+            sz_unc
+        };
+        let held = hold_prefix(src, dstart, end.min(len) - dstart, budget);
+        let cdata = &*held;
+        let mut block = if sz_cpr == sz_unc {
+            Salvaged {
+                data: cdata[..cdata.len().min(want)].to_vec(), // stored
+                over_cap: false,
+                undecoded: false,
+                cut_short: rest_absent,
+            }
+        } else if method == M_NRV2B {
+            nrv_block(nrv2b_decompress, cdata, want)
+        } else if method == M_NRV2D {
+            nrv_block(nrv2d_decompress, cdata, want)
+        } else if method == M_NRV2E {
+            nrv_block(nrv2e_decompress, cdata, want)
+        } else if method == M_LZMA {
+            match lzma_block_decompress(cdata, sz_unc, want) {
+                Some(b) => b,
+                None => {
+                    // unfilter/variant we can't handle: keep what we have
+                    walk.part_way = true;
+                    walk.stray = true;
+                    break;
+                }
+            }
+        } else if method == M_DEFLATE {
+            deflate_block_decompress(cdata, want)
+        } else {
+            walk.part_way = true;
+            walk.stray = true;
+            break; // unknown method: stop the walk, keep what we have
+        };
+        // What decoded is kept whatever stopped it. A block that did not
+        // decode to its size, with no cut to explain it, left bytes unread.
+        let short = block.data.len() != want && !(block.cut_short && rest_absent);
+        walk.part_way |= block.undecoded || short;
+        if format == FORMAT_LINUX_ARM64 && filter == FILTER_ARM64_BRANCH && !short {
+            unfilter_arm64(&mut block.data);
+        }
+        if blocks == 0 {
+            walk.first = block.data.len();
+        }
+        blocks += 1;
+        walk.out.extend_from_slice(&block.data);
+        walk.cut_file = rest_absent;
+        if walk.part_way || rest_absent || walk.over {
+            break;
+        }
+        pos = end;
+    }
+    walk
+}
+
+/// The second chain of blocks of a file whose first chain ended at bytes that
+/// are no block (the loader stub of a Linux AArch64 executable sits between the
+/// two), looked for from `from` on: [`second_chain_in`] of the bytes from there,
+/// as many as can be held. Also says whether that was not all of them.
+fn find_second_chain(
+    src: &dyn ByteSource,
+    from: usize,
+    want: usize,
+    budget: &Budget,
+) -> (Option<(usize, bool)>, bool) {
+    let rest = src.len().saturating_sub(from);
+    let most = prefix_len(src, rest, budget);
+    // The loader is near the chain, so the bytes are taken `CHUNK` at a time
+    // to begin with, twice as many each time; all of them at once when they
+    // are in memory.
+    let mut part = if src.as_slice().is_some() {
+        most
+    } else {
+        crate::source::CHUNK.min(most)
+    };
+    loop {
+        let tail = src.window(from, part);
+        let found = second_chain_in(&tail, want, src.len().saturating_mul(4))
+            .map(|(at, skip_first)| (from + at, skip_first));
+        if found.is_some() || part >= most {
+            return (found, most < rest);
+        }
+        part = part.saturating_mul(2).min(most);
+    }
+}
+
+/// The first offset in `data` where a chain that ends in a terminator decodes
+/// to `want` bytes in all, or to `want` once its first block, the loader's own
+/// code, is left out. Also says whether that block is left out.
+///
+/// The state is one chain walked, and the work is `steps` at most: a block
+/// start that lies on the chain walked last is told from it, one that does not
+/// is walked from, and when the steps run out nothing is found.
+fn second_chain_in(data: &[u8], want: usize, steps: usize) -> Option<(usize, bool)> {
+    let want = want as u64;
+    let mut steps = steps;
+    let mut path: Option<Path> = None;
+    for at in 0..data.len() {
+        let Probe::Block(first, _) = probe(data, at) else {
+            continue;
+        };
+        let first = u64::from(first);
+        let on_path = match path.as_mut() {
+            Some(p) => p.reach(data, at, &mut steps)?,
+            None => false,
+        };
+        let total = match &path {
+            Some(p) if on_path => p.total.map(|t| t - p.before),
+            _ => {
+                let mut sum = 0u64;
+                let mut p = at;
+                let mut last = at;
+                let total = loop {
+                    steps = steps.checked_sub(1)?;
+                    match probe(data, p) {
+                        Probe::Block(unc, len) => {
+                            last = p;
+                            sum += u64::from(unc);
+                            p = advance(p, len);
+                        }
+                        Probe::End => break Some(sum),
+                        Probe::Stray => break None,
+                    }
+                };
+                // The longer chain is the one worth following.
+                if path
+                    .as_ref()
+                    .is_none_or(|old| old.last < at || old.last <= last)
+                {
+                    path = Some(Path {
+                        at,
+                        last,
+                        before: 0,
+                        total,
+                    });
+                }
+                total
+            }
+        };
+        match total {
+            Some(sum) if sum == want => return Some((at, false)),
+            Some(sum) if sum == want + first => return Some((at, true)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What stands at an offset of a chain of blocks.
+enum Probe {
+    /// The terminator.
+    End,
+    /// A block: the bytes it decodes to, and its length in the file (a `u64`:
+    /// `b_info` and a `u32` of data can pass what a `usize` holds).
+    Block(u32, u64),
+    /// Neither.
+    Stray,
+}
+
+/// `at` moved on by `len`. Past what a `usize` holds there is no byte to read:
+/// `usize::MAX`, where [`probe`] finds a stray.
+fn advance(at: usize, len: u64) -> usize {
+    u64::try_from(at)
+        .ok()
+        .and_then(|at| at.checked_add(len))
+        .and_then(|to| usize::try_from(to).ok())
+        .unwrap_or(usize::MAX)
+}
+
+fn probe(data: &[u8], at: usize) -> Probe {
+    crate::work::note(crate::work::Work::BlockProbes, 1);
+    let Some(unc) = data.get(at..at.saturating_add(4)) else {
+        return Probe::Stray;
+    };
+    let sz_unc = u32::from_le_bytes([unc[0], unc[1], unc[2], unc[3]]);
+    if sz_unc == 0 {
+        return Probe::End;
+    }
+    let Some(head) = data.get(at..at.saturating_add(12)) else {
+        return Probe::Stray;
+    };
+    let sz_cpr = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let known = matches!(
+        head[8],
+        0 | M_NRV2B | M_NRV2D | M_NRV2E | M_LZMA | M_DEFLATE
+    );
+    if sz_cpr == 0 || sz_cpr > sz_unc || !known {
+        return Probe::Stray;
+    }
+    Probe::Block(sz_unc, 12 + u64::from(sz_cpr))
+}
+
+/// A chain walked from its start in [`find_second_chain`]: how far the scan
+/// has followed it, the bytes of the blocks before that, and the bytes of all
+/// of it when it ends at a terminator.
+struct Path {
+    at: usize,
+    /// Where its last block starts.
+    last: usize,
+    before: u64,
+    total: Option<u64>,
+}
+
+impl Path {
+    /// Follow the chain up to `to`; whether it has a block there. `None` when
+    /// the steps run out.
+    fn reach(&mut self, data: &[u8], to: usize, steps: &mut usize) -> Option<bool> {
+        while self.at < to {
+            let Probe::Block(unc, len) = probe(data, self.at) else {
+                return Some(false);
+            };
+            *steps = steps.checked_sub(1)?;
+            self.before += u64::from(unc);
+            self.at = advance(self.at, len);
+        }
+        Some(self.at == to)
+    }
+}
+
+/// The original file of an ELF whose blocks were packed in two chains: the
+/// first holds the file content of the loadable segments, in order, the second
+/// the bytes between them and after the last. `first` is the length of the
+/// first block of `c1`, which holds the ELF header and the program headers.
+/// `None` when they do not describe such a layout.
+fn elf_layout(c1: &[u8], first: usize, c2: &[u8]) -> Option<Vec<u8>> {
+    let head = c1.get(..first)?;
+    if head.get(..4)? != b"\x7fELF" || *head.get(5)? != 1 {
+        return None;
+    }
+    let is64 = match head.get(4)? {
+        2 => true,
+        1 => false,
+        _ => return None,
+    };
+    let (phoff, entsize, count) = if is64 {
+        (word_at(head, 32)?, u16_le(head, 54), u16_le(head, 56))
+    } else {
+        (
+            u64::from(u32_le(head, 28)),
+            u16_le(head, 42),
+            u16_le(head, 44),
+        )
+    };
+    let mut loads: Vec<(usize, usize)> = Vec::new();
+    for i in 0..u64::from(count) {
+        let at = crate::bytes::to_usize(phoff.checked_add(i.checked_mul(u64::from(entsize))?)?);
+        let ph = crate::bytes::at(head, at, usize::from(entsize))?;
+        let (offset, size) = if is64 {
+            (word_at(ph, 8)?, word_at(ph, 32)?)
+        } else {
+            (u64::from(u32_le(ph, 4)), u64::from(u32_le(ph, 16)))
+        };
+        if u32_le(ph, 0) == 1 && size != 0 {
+            loads.push((crate::bytes::to_usize(offset), crate::bytes::to_usize(size)));
+        }
+    }
+    loads.sort_unstable();
+    let total = loads
+        .iter()
+        .try_fold(0usize, |t, &(_, n)| t.checked_add(n))?;
+    if total != c1.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(c1.len().checked_add(c2.len())?);
+    let (mut from1, mut from2) = (0usize, 0usize);
+    for (offset, size) in loads {
+        let gap = offset.checked_sub(out.len())?;
+        out.extend_from_slice(crate::bytes::at(c2, from2, gap)?);
+        from2 += gap;
+        out.extend_from_slice(crate::bytes::at(c1, from1, size)?);
+        from1 += size;
+    }
+    out.extend_from_slice(&c2[from2..]);
+    Some(out)
+}
+
+fn word_at(d: &[u8], off: usize) -> Option<u64> {
+    crate::bytes::at(d, off, 8)
+        .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
+/// The UPX-packed executable `src`, read where its blocks are: the blocks of
+/// its `l_info` chain one at a time, or the run its `PackHeader` describes,
+/// then the bytes after the image for an archive. Whatever the object's size,
+/// what is held is a block or a run and what it decodes to
+/// ([`Limits::max_buffer_bytes`] at most each), and the image of a PE whose
+/// stub is run (see [`report_packed`]).
+pub(crate) fn walk(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    extract_upx(src, budget, visit)
+}
+
+/// Emit the image a `UPX!` PackHeader describes ([`packheader_image`]), with
+/// the archive after it. `None` when no run of the file decodes within `cap`.
+fn emit_packheader_image(
+    src: &dyn ByteSource,
+    cap: u64,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<Option<()>>, LimitHit> {
+    let Some((image, over)) = packheader_image(src, cap, budget.should_verify_checksums(), budget)
+    else {
+        return Ok(None);
+    };
+    // Hand over the rebuilt PE rather than the raw run: it carries the
+    // same bytes plus the headers, so ordinary pattern signatures still
+    // match, and ClamAV's hash signatures over packed malware, computed
+    // across its own rebuilt artifact, match too. Fall back to the raw
+    // image if the headers could not be recovered, since scanning the
+    // content still beats reporting nothing. A run cut at the room is
+    // handed over as it is: the headers sit at its end.
+    let (name, out) = match over {
+        true => ("upx-decompressed", image),
+        false => (
+            "upx-rebuilt-pe",
+            first_section_rva(src)
+                .and_then(|rva| rebuild_clamav_pe(&image, rva, budget.packed_image_cap()))
+                .unwrap_or(image),
+        ),
+    };
+    if out.len() as u64 > cap {
+        return Ok(None);
+    }
+    budget.commit(out.len() as u64);
+    let entry = Entry::new(name.to_string(), out);
+    if let Some(stop) = crate::stream::emit_entry(entry, budget, visit)? {
+        return Ok(Some(Some(stop)));
+    }
+    let halt = super::emit_payload(src, over, budget, visit)?;
+    Ok(Some(crate::end_after_report(
+        halt,
+        over.then(|| over_budget(cap, budget)),
+    )?))
+}
+
+fn extract_upx(
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    // A PE carries a bare PackHeader, never an `l_info` chain, and its stub
+    // reads the PackHeader: when one is there, the same bytes read as a chain
+    // (`u_file_size` taken for the size of a block, which the file can set to
+    // fit) are not the image, whatever they decode to.
+    let bare = src.window(0, 2).starts_with(b"MZ") && has_packheader_layout_in(src, src.len());
+    let Some(li) = find_packheader(src).filter(|_| !bare) else {
         // No `l_info` chain. Try the PackHeader layout before giving up; if that
         // fails too and the image still advertises UPX, the payload is there and
         // unexamined: say so rather than returning clean.
         budget.count_entry()?;
         let cap = budget.reserve()?;
-        if let Some(image) = packheader_image(data, cap, budget.should_verify_checksums()) {
-            // Hand over the rebuilt PE rather than the raw run: it carries the
-            // same bytes plus the headers, so ordinary pattern signatures still
-            // match, and ClamAV's hash signatures over packed malware, computed
-            // across its own rebuilt artifact, match too. Fall back to the raw
-            // image if the headers could not be recovered, since scanning the
-            // content still beats reporting nothing.
-            let out = first_section_rva(data)
-                .and_then(|rva| rebuild_clamav_pe(&image, rva))
-                .unwrap_or(image);
-            if out.len() as u64 <= cap {
-                budget.commit(out.len() as u64);
-                return Ok(visit(Entry::new("upx-rebuilt-pe".to_string(), out), budget));
-            }
+        if let Some(done) = emit_packheader_image(src, cap, budget, visit)? {
+            return Ok(done);
         }
-        return if looks_upx(data) {
-            report_packed(data, budget, visit)
+        return if looks_upx(src) {
+            report_packed(src, budget, visit)
         } else {
             Ok(None)
         };
@@ -384,82 +929,60 @@ pub(crate) fn extract_upx(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
     budget.count_entry()?;
     let cap = budget.reserve()?;
 
-    let mut out: Vec<u8> = Vec::new();
-    let mut pos = li + 24; // first b_info
-    let mut part_way = false;
-    loop {
-        if pos + 12 > data.len() {
-            break;
-        }
-        let sz_unc = u32_le(data, pos) as usize;
-        let sz_cpr = u32_le(data, pos + 4) as usize;
-        let method = data[pos + 8];
-        if sz_unc == 0 {
-            break; // terminator
-        }
-        let dstart = pos + 12;
-        // A block is smaller packed than unpacked, or stored at the same size.
-        if sz_cpr == 0 || sz_cpr > sz_unc {
-            break; // malformed chain: stop, keep what we have
-        }
-        // A block cut by the end of the file is decoded as far as it goes:
-        // the rest of it is absent.
-        let end = dstart.saturating_add(sz_cpr);
-        let rest_absent = end > data.len();
-        if dstart > data.len() {
-            break;
-        }
-        if out.len() as u64 + sz_unc as u64 > cap {
-            return Err(LimitHit::new(
-                "upx: decompressed size exceeds budget".into(),
-            ));
-        }
-        let cdata = &data[dstart..end.min(data.len())];
-        let block = if sz_cpr == sz_unc {
-            Salvaged {
-                data: cdata.to_vec(), // stored
-                over_cap: false,
-                undecoded: false,
-                cut_short: rest_absent,
+    let l_info = src.window(li, 24);
+    let format = l_info.get(11).copied().unwrap_or(0);
+    let filesize = u32_le(&l_info, 16) as usize;
+    let first = walk_chain(src, li + 24, cap, format, budget);
+    let (mut part_way, mut cut_file, mut over) = (first.part_way, first.cut_file, first.over);
+    let mut out = first.out;
+    // The second chain was looked for in part of the rest of the file.
+    let mut search_cut = None;
+    // A Linux AArch64 executable has a second chain after its loader stub; the
+    // first ended there, and the two together decode to the file's size.
+    let ended = !first.over && (first.stray || (!first.part_way && !first.cut_file));
+    if ended && out.len() < filesize {
+        match find_second_chain(src, first.end, filesize - out.len(), budget) {
+            (Some((at, skip_first)), _) => {
+                let second = walk_chain(src, at, cap - out.len() as u64, format, budget);
+                part_way = second.part_way;
+                cut_file = second.cut_file;
+                over = second.over;
+                let mut rest = second.out;
+                if skip_first {
+                    rest.drain(..second.first.min(rest.len()));
+                }
+                out = match elf_layout(&out, first.first, &rest) {
+                    Some(file) if !part_way && !cut_file && !over => file,
+                    _ => {
+                        out.extend_from_slice(&rest);
+                        out
+                    }
+                };
             }
-        } else if method == M_NRV2B {
-            nrv_block(nrv2b_decompress, cdata, sz_unc)
-        } else if method == M_NRV2D {
-            nrv_block(nrv2d_decompress, cdata, sz_unc)
-        } else if method == M_NRV2E {
-            nrv_block(nrv2e_decompress, cdata, sz_unc)
-        } else if method == M_LZMA {
-            match lzma_block_decompress(cdata, sz_unc) {
-                Some(b) => b,
-                None => break, // unfilter/variant we can't handle: keep what we have
+            (None, true) => {
+                search_cut = Some(LimitHit::new(format!(
+                    "upx: the bytes after the first chain of blocks are more than \
+                     --max-object-bytes {}, and the second chain was not in the part read",
+                    budget.limits().max_buffer_bytes
+                )));
             }
-        } else if method == M_DEFLATE {
-            deflate_block_decompress(cdata, sz_unc)
-        } else {
-            break; // unknown method: stop the walk, keep what we have
-        };
-        // What decoded is kept whatever stopped it. A block that did not
-        // decode to its size, with no cut to explain it, left bytes unread.
-        let short = block.data.len() != sz_unc && !(block.cut_short && rest_absent);
-        part_way |= block.undecoded || short;
-        out.extend_from_slice(&block.data);
-        if part_way || rest_absent {
-            break;
+            (None, false) => {}
         }
-        pos = end;
     }
-    // NOTE: `b_ftid` (x86 call/jmp filter) is intentionally not reversed. Modern
-    // `upx` does not filter ELF (the id is 0), and the filter only rewrites the
-    // 4-byte operands of CALL/JMP; strings and data, which signatures mostly key
-    // on, are recovered exactly regardless. Reversing it for PE needs a nonzero
-    // `addvalue` derived from the unpacked PE layout, and no filtered-ELF test
-    // vector exists to validate against, so it is deferred rather than shipped
-    // unvalidated (a wrong inverse would corrupt code bytes).
+    // NOTE: `b_ftid` is reversed for the AArch64 branch filter only. The x86
+    // call/jmp filters are not: they only rewrite the 4-byte operands of
+    // CALL/JMP, strings and data are recovered exactly regardless, and the PE
+    // ones need an address derived from the unpacked layout that no test vector
+    // here validates.
 
     if out.is_empty() {
-        // Decompression yielded nothing: same situation, same duty to report.
-        return if looks_upx(data) {
-            report_packed(data, budget, visit)
+        // Decompression yielded nothing: the PackHeader layout is tried before
+        // the duty to report.
+        if let Some(done) = emit_packheader_image(src, cap, budget, visit)? {
+            return Ok(done);
+        }
+        return if looks_upx(src) {
+            report_packed(src, budget, visit)
         } else {
             Ok(None)
         };
@@ -468,13 +991,33 @@ pub(crate) fn extract_upx(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
     let why = part_way.then_some(
         "UPX block failed to decompress part way; the bytes before the failure were scanned",
     );
-    Ok(visit(
-        Entry {
-            unsupported: why,
-            ..Entry::new("upx-decompressed".to_string(), out)
-        },
-        budget,
-    ))
+    let unpacked = Entry {
+        unsupported: why,
+        ..Entry::new("upx-decompressed".to_string(), out)
+    };
+    if let Some(stop) = crate::stream::emit_entry(unpacked, budget, visit)? {
+        return Ok(Some(stop));
+    }
+    // An image read in part is searched whole for an archive, as any
+    // executable is; one read in full, after its image only.
+    let halt = super::emit_payload(src, part_way || cut_file || over, budget, visit)?;
+    crate::end_after_report(halt, over.then(|| over_budget(cap, budget)).or(search_cut))
+}
+
+/// The limit that cut an image at the room `cap` that [`Budget::reserve`] gave.
+fn over_budget(cap: u64, budget: &Budget) -> LimitHit {
+    let max = budget.limits().max_buffer_bytes;
+    if cap < max {
+        LimitHit::new(format!(
+            "upx: extracted bytes > {}, the total a scan may hold (exav's \
+             --max-extracted-bytes sets it)",
+            budget.limits().max_extracted_bytes
+        ))
+    } else {
+        LimitHit::new(format!(
+            "upx: the unpacked image is larger than --max-object-bytes {max}"
+        ))
+    }
 }
 
 /// Decompress a UPX DEFLATE (method 15) block: a raw DEFLATE stream (no zlib
@@ -496,8 +1039,10 @@ fn u32_le(d: &[u8], off: usize) -> u32 {
 /// Decompress a UPX LZMA (method 14) block. UPX stores the LZMA lc/lp/pb
 /// properties in a 2-byte header at the start of the compressed payload (NOT the
 /// standard 5-byte header), and the uncompressed size comes from `b_info.sz_unc`
-/// (not embedded). `None` when the properties are not LZMA's.
-fn lzma_block_decompress(cdata: &[u8], sz_unc: usize) -> Option<Salvaged> {
+/// (not embedded). Decoded as far as `want` bytes, of the `sz_unc` it holds: the
+/// size stays the stream's, as a decoder told a shorter one fails at its end.
+/// `None` when the properties are not LZMA's.
+fn lzma_block_decompress(cdata: &[u8], sz_unc: usize, want: usize) -> Option<Salvaged> {
     if cdata.len() < 2 {
         return None;
     }
@@ -513,11 +1058,10 @@ fn lzma_block_decompress(cdata: &[u8], sz_unc: usize) -> Option<Salvaged> {
     // The standard single LZMA properties byte; the dictionary is never
     // larger than the output it looks back into.
     let props = ((pb * 5 + lp) * 9 + lc) as u8;
-    let dict = (sz_unc as u32).max(1 << 12);
-    let lzma = lzma_rust2::LzmaStream::new_with_props(sz_unc as u64, props, dict, None).ok()?;
+    let dict = (want as u32).max(1 << 12);
     Some(salvage(
-        super::lzma::SansIo::new(&cdata[2..], lzma),
-        sz_unc as u64,
+        super::lzma::member_reader(&cdata[2..], sz_unc as u64, props, dict)?,
+        want as u64,
     ))
 }
 
@@ -841,7 +1385,7 @@ mod rebuild_tests {
         image[sec + 8..sec + 12].copy_from_slice(&0x800u32.to_le_bytes());
         image[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
 
-        let out = rebuild_clamav_pe(&image, 0x1000).expect("rebuild");
+        let out = rebuild_clamav_pe(&image, 0x1000, 128 << 20).expect("rebuild");
         let e = u32_le(&out, 0x3c) as usize;
         assert_eq!(&out[e..e + 4], b"PE\0\0");
         assert_eq!(&out[e + 8..e + 12], b"CLAM", "TimeDateStamp");
@@ -863,9 +1407,58 @@ mod rebuild_tests {
     }
 }
 
+/// A DOS executable as UPX packs one, for tests: an `MZ` header, a stub, then
+/// the PackHeader of `format` with the checksum UPX writes, then data.
+#[cfg(test)]
+pub(crate) fn dos_upx_exe(format: u8) -> Vec<u8> {
+    let mut f = b"MZ".to_vec();
+    f.resize(300, 0x90);
+    // The magic, then version, format, method (NRV2B), level, two Adler-32
+    // sums and the three 24-bit lengths.
+    let mut header = vec![13, format, 3, 10];
+    header.extend_from_slice(&[0x11; 18]);
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    f.extend_from_slice(b"UPX!");
+    f.extend_from_slice(&header);
+    f.push((sum % 251) as u8);
+    f.resize(600, 0x55);
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UPX writes a PackHeader into a DOS executable, after its decompressor:
+    /// it is told by its checksum and its format, behind an `MZ` start, and
+    /// not where the stub is longer than the stub of any version.
+    #[test]
+    fn a_dos_packheader_is_told_by_its_checksum_and_format() {
+        for format in [3, 6] {
+            assert!(has_dos_packheader(&dos_upx_exe(format)), "format {format}");
+        }
+        // Another format (PE, COM, a Linux executable) or another checksum.
+        for format in [1, 9, 10] {
+            assert!(!has_dos_packheader(&dos_upx_exe(format)), "format {format}");
+        }
+        let mut wrong = dos_upx_exe(3);
+        wrong[300 + 26] ^= 1;
+        assert!(!has_dos_packheader(&wrong));
+        let mut field = dos_upx_exe(3);
+        field[300 + 12] ^= 1;
+        assert!(!has_dos_packheader(&field));
+        let mut elf = dos_upx_exe(3);
+        elf[..2].copy_from_slice(b"\x7fE");
+        assert!(!has_dos_packheader(&elf));
+        // Past the stub: the header is not one of a DOS executable.
+        let mut far = vec![b'M', b'Z'];
+        far.resize(DOS_START + 100, 0x90);
+        far.extend_from_slice(&dos_upx_exe(3)[300..]);
+        assert!(!has_dos_packheader(&far));
+        // A header that ends the file is whole, and one cut is not.
+        assert!(has_dos_packheader(&dos_upx_exe(3)[..327]));
+        assert!(!has_dos_packheader(&dos_upx_exe(3)[..326]));
+    }
 
     /// An NRV2B gamma stream for `m`: the bits after its leading 1, each
     /// followed by a stop bit (1 on the last), packed as `Br` reads them.
@@ -933,6 +1526,117 @@ mod tests {
         assert_eq!(out.data, orig);
     }
 
+    /// An `MZ` buffer with a UPX chain (the first block stored, then `second`
+    /// as the next `b_info`) and a ZIP at 0x100.
+    #[cfg(feature = "sfx")]
+    fn chain_with_zip(second: Option<[u32; 2]>, method: u8) -> Vec<u8> {
+        let mut b = vec![0u8; 0x100];
+        b[..2].copy_from_slice(b"MZ");
+        b[4..8].copy_from_slice(b"UPX!");
+        b[16..20].copy_from_slice(&100u32.to_le_bytes());
+        b[24..28].copy_from_slice(&8u32.to_le_bytes());
+        b[28..32].copy_from_slice(&8u32.to_le_bytes());
+        b[36..44].copy_from_slice(b"UNPACKED");
+        // The next b_info, or the terminator.
+        let [unc, cpr] = second.unwrap_or([0, 0]);
+        b[44..48].copy_from_slice(&unc.to_le_bytes());
+        b[48..52].copy_from_slice(&cpr.to_le_bytes());
+        b[52] = method;
+        b.extend_from_slice(&crate::formats::sfx::tests::zip_entry(
+            b"inside::MALWARETEST::body",
+        ));
+        b
+    }
+
+    /// An image read in part is searched whole for an archive; one read in
+    /// full is not (this one has no image to place an archive after).
+    #[cfg(feature = "sfx")]
+    #[test]
+    fn a_chain_that_stops_early_is_searched_whole_for_an_archive() {
+        let names = |data: &[u8]| -> Vec<(String, bool)> {
+            let mut budget = Budget::new(Limits::default());
+            extract(Format::Upx, &data, &mut budget)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, e.unsupported.is_some()))
+                .collect()
+        };
+        let whole = |name: &str, unread| (name.to_string(), unread);
+        let full = chain_with_zip(None, 0);
+        assert!(crate::is_upx(&full));
+        assert_eq!(names(&full), [whole("upx-decompressed", false)]);
+        // A method that is not known, and a block that is larger packed than
+        // unpacked.
+        for (second, method) in [(Some([8, 4]), 99), (Some([8, 9]), 2)] {
+            let data = chain_with_zip(second, method);
+            assert!(crate::is_upx(&data));
+            let got = names(&data);
+            assert_eq!(
+                got,
+                [whole("upx-decompressed", true), whole("sfx-payload", false)],
+                "{second:?}"
+            );
+        }
+    }
+
+    /// A `b_info` of a block of `unc` bytes, `cpr` of them in the file, method 2.
+    fn b_info(unc: u32, cpr: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 12];
+        b[..4].copy_from_slice(&unc.to_le_bytes());
+        b[4..8].copy_from_slice(&cpr.to_le_bytes());
+        b[8] = M_NRV2B;
+        b
+    }
+
+    /// The sizes of a block are `u32`s and a `usize` is one in a WebAssembly
+    /// build: `12 + sz_cpr` and the position after it are not taken in a
+    /// `usize`.
+    #[test]
+    fn a_block_longer_than_32_bits_ends_the_chain_in_a_stray() {
+        let Probe::Block(unc, len) = probe(&b_info(u32::MAX, u32::MAX), 0) else {
+            panic!("not a block");
+        };
+        assert_eq!((unc, len), (u32::MAX, u64::from(u32::MAX) + 12));
+        assert_eq!(advance(4, 12), 16);
+        assert_eq!(advance(usize::MAX - 1, 12), usize::MAX);
+        assert_eq!(
+            advance(4, len),
+            usize::try_from(4 + len).unwrap_or(usize::MAX)
+        );
+        assert!(matches!(probe(&b_info(1, 1), usize::MAX), Probe::Stray));
+
+        // A block of that size, then a chain of one block that decodes to
+        // `want`: found past the first, which is not followed.
+        let mut data = b_info(u32::MAX - 7, u32::MAX - 7);
+        data.extend_from_slice(&b_info(8, 8));
+        data.extend_from_slice(b"UNPACKED");
+        data.extend_from_slice(&[0; 12]);
+        assert_eq!(second_chain_in(&data, 8, 1000), Some((12, false)));
+        assert_eq!(second_chain_in(&data, u32::MAX as usize - 7, 1000), None);
+    }
+
+    /// The same, whole: the first chain of a file ends at a block that is not
+    /// one, and the second is looked for among bytes that start with one of
+    /// 4 GiB.
+    #[test]
+    fn a_file_with_a_block_longer_than_32_bits_after_its_first_chain_is_read() {
+        let mut b = vec![0u8; 0x100];
+        b[..2].copy_from_slice(b"MZ");
+        b[4..8].copy_from_slice(b"UPX!");
+        b[16..20].copy_from_slice(&100u32.to_le_bytes());
+        b[24..28].copy_from_slice(&8u32.to_le_bytes());
+        b[28..32].copy_from_slice(&8u32.to_le_bytes());
+        b[36..44].copy_from_slice(b"UNPACKED");
+        // A block larger packed than unpacked ends the chain.
+        b[44..56].copy_from_slice(&b_info(8, 9));
+        b[56..68].copy_from_slice(&b_info(u32::MAX - 7, u32::MAX - 7));
+        let mut budget = Budget::new(Limits::default());
+        let got = extract(Format::Upx, &b, &mut budget).unwrap();
+        assert_eq!(got[0].name, "upx-decompressed");
+        assert_eq!(got[0].data, b"UNPACKED");
+        assert!(got[0].unsupported.is_some());
+    }
+
     #[test]
     fn nrv2b_block_roundtrips() {
         // Synthetic minimal UPX-ELF file with one NRV2B block (real upx output).
@@ -984,6 +1688,34 @@ mod tests {
             d.windows(MARKER.len()).any(|w| w == MARKER),
             "marker recovered"
         );
+        // What `upx -d` writes: the three hold the same program.
+        let want = include_bytes!("../../tests/fixtures/upx_arm64_expected.bin");
+        assert!(
+            d == want,
+            "{} bytes, not the original's {}",
+            d.len(),
+            want.len()
+        );
+    }
+
+    /// The three AArch64 fixtures hold their blocks in two chains with the
+    /// loader between them: all of it is read, with nothing reported unread.
+    #[test]
+    fn an_arm64_executable_is_read_whole() {
+        for packed in [
+            &include_bytes!("../../tests/fixtures/upx_nrv2d.upx")[..],
+            include_bytes!("../../tests/fixtures/upx_nrv2e.upx"),
+            include_bytes!("../../tests/fixtures/upx_lzma.upx"),
+        ] {
+            let entries =
+                extract(Format::Upx, &packed, &mut Budget::new(Limits::default())).unwrap();
+            let image = entries
+                .iter()
+                .find(|e| e.name == "upx-decompressed")
+                .unwrap();
+            assert!(image.unsupported.is_none(), "{:?}", image.unsupported);
+            assert_eq!(image.data.len(), 70496);
+        }
     }
 
     /// A PackHeader (no `l_info` chain) over the first NRV2B block of

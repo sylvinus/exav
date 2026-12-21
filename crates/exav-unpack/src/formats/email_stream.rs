@@ -1,26 +1,38 @@
-//! Email past the buffer limit, read from its place in the source: a mailbox
-//! split message by message at its `From ` lines, a message within the limit
-//! read whole by [`super::email::extract_email`] as one in memory is, and a
-//! larger one read part by part, each leaf's body decoded (base64,
-//! quoted-printable) as it is read and handed over as it goes.
+//! Email read from its place in the source: a mailbox split message by message
+//! at the `From ` lines that a message follows, whatever its size, a message
+//! within the buffer limit read whole by [`super::email::extract_email`] as
+//! one in memory is, and a larger one read part by part, each leaf's body
+//! decoded (base64, quoted-printable) as it is read and handed over as it
+//! goes.
 //!
 //! What a message read part by part holds is one header block at a time,
 //! under the buffer limit, the boundaries of the multiparts it is in, and a
-//! line piece (see [`LINE_PIECE`]).
+//! line piece (see [`LINE_PIECE`]); with [`Budget::set_unheld_lines`], also
+//! where the body of each part lies, to hand over the lines no part holds
+//! once the message has been read.
+//!
+//! The headers of a part are read by the parser of the in-memory reader
+//! ([`super::email::part_head`]), and a delimiter is `--boundary` anywhere in
+//! a line, as that parser finds it. A message attached to a message is taken
+//! apart where it lies: its headers are the next header block, down to the
+//! depth of the nesting setting, and so are the multiparts nested in a message.
 
-use super::email::MULTIPART_NOT_FOUND;
+use super::email::{
+    MULTIPART_NOT_FOUND, PartHead, delimiter_of, extract_email_with, part_head, too_deep,
+    too_nested,
+};
+use super::email_lines::{Rest, Unheld};
 use crate::source::{ByteSource, Reader};
 use crate::stream::{MemberMeta, Visit, emit_entry, emit_stream, whole};
+use crate::text_kind::{EMAIL_HEAD, is_message};
 use crate::{Budget, Entry, Format, LimitHit};
+use memchr::memmem::Finder;
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Range;
 
-/// Deepest nesting of multiparts taken apart in a message read part by part:
-/// the stack of their boundaries. A deeper one is handed over whole as one
-/// part, reported as not taken apart.
-const MAX_NESTED_MULTIPARTS: usize = 64;
-/// The longest piece of a line read at once, plus the length of the longest
-/// boundary read so far. A delimiter is a piece, so a longer line is body,
-/// handed over in pieces.
+/// The longest piece of a line read at once, plus what is held back at its
+/// end (see [`Lines::hold_for`]). A longer line is body, handed over in
+/// pieces; a delimiter cut by the end of a piece is found in the next.
 const LINE_PIECE: u64 = 64 * 1024;
 
 pub(crate) fn walk(
@@ -29,34 +41,22 @@ pub(crate) fn walk(
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let max = budget.limits.max_buffer_bytes;
-    if src.as_slice().is_some() || src.len() as u64 <= max {
+    let mbox = is_mbox(src);
+    if !mbox
+        && (src.as_slice().is_some() || src.len() as u64 <= max)
+        && in_memory(budget, src.len())
+    {
         return whole(Format::Email, src, budget, visit);
     }
     let len = src.len();
-    let mbox = src.window(0, 5).as_ref() == b"From ";
     let mut at = 0usize;
     let mut k = 0usize;
     while at < len {
-        // A message of a mailbox starts after its `From ` line and ends
-        // where the next one starts.
-        let (from, to) = if mbox {
-            let from = src.find(b"\n", at, len).map_or(len, |p| p + 1);
-            let to = src
-                .find(b"\nFrom ", from.saturating_sub(1), len)
-                .map_or(len, |p| p + 1);
-            (from, to.max(from))
+        let (from, to, prefix) = message_at(src, mbox, at, k);
+        let stopped = if (to - from) as u64 <= max && in_memory(budget, to - from) {
+            whole_message(src, at, from, to, &prefix, budget, visit)?
         } else {
-            (0, len)
-        };
-        let prefix = if mbox {
-            format!("mbox-{k}/")
-        } else {
-            String::new()
-        };
-        let stopped = if (to - from) as u64 <= max {
-            whole_message(src, from, to, &prefix, budget, visit)?
-        } else {
-            by_parts(src, from, to, &prefix, budget, visit)?
+            by_parts(src, at, from, to, &prefix, budget, visit)?
         };
         if stopped.is_some() {
             return Ok(stopped);
@@ -67,18 +67,77 @@ pub(crate) fn walk(
     Ok(None)
 }
 
+/// Whether `src` starts as a mailbox does, with a `From ` line.
+fn is_mbox(src: &dyn ByteSource) -> bool {
+    src.window(0, 5).as_ref() == b"From "
+}
+
+/// Whether a message of `len` bytes that is within the buffer limit may be read
+/// in memory. The parser gives the offsets of the parts as 32 bits, so a message
+/// whose lines no part holds are asked for, and that is longer, is read part
+/// by part.
+fn in_memory(budget: &Budget, len: usize) -> bool {
+    !budget.unheld_lines || len as u64 <= u64::from(u32::MAX)
+}
+
+/// The message number `k` of `src`, read from `at`: where its headers start,
+/// where it ends, and what the names of its members start with. A message of
+/// a mailbox starts after its `From ` line and ends where the next message
+/// starts (see [`next_message`]); anything else is one message.
+fn message_at(src: &dyn ByteSource, mbox: bool, at: usize, k: usize) -> (usize, usize, String) {
+    let len = src.len();
+    if !mbox {
+        return (0, len, String::new());
+    }
+    let from = src.find(b"\n", at, len).map_or(len, |p| p + 1);
+    let to = next_message(src, from);
+    (from, to.max(from), format!("mbox-{k}/"))
+}
+
+/// Where the next message of a mailbox starts after `from`: the first `From `
+/// line that what follows it starts as a message does, by the scanner's own
+/// test ([`is_message`]), or the end. Any other `From ` line is part of the
+/// message before it. What follows a line is read up to the next `From `
+/// line, so that the lines are read once in all.
+fn next_message(src: &dyn ByteSource, from: usize) -> usize {
+    let len = src.len();
+    let line = |at: usize| {
+        src.find(b"\nFrom ", at.saturating_sub(1), len)
+            .map(|p| p + 1)
+    };
+    let mut candidate = line(from);
+    while let Some(at) = candidate {
+        let after = src.find(b"\n", at, len).map_or(len, |p| p + 1);
+        let next = line(after);
+        // Another `From ` line is how the scanner types a message too.
+        if next == Some(after) {
+            return at;
+        }
+        let end = next.unwrap_or(len).min(after.saturating_add(EMAIL_HEAD));
+        if is_message(&src.window(after, end - after)) {
+            return at;
+        }
+        candidate = next;
+    }
+    len
+}
+
 /// A message within the buffer limit, read into memory and taken apart as
-/// one in memory is, its members' names after `prefix`.
+/// one in memory is, its members' names after `prefix`. `at` is where it starts
+/// in `src` and `from` where the parser starts: the line of a mailbox that
+/// starts the message is between them.
 fn whole_message(
     src: &dyn ByteSource,
+    at: usize,
     from: usize,
     to: usize,
     prefix: &str,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
+    let lead = src.window(at, from - at);
     let data = src.window(from, to - from);
-    let stopped = super::email::extract_email(&data, budget, &mut |mut e: Entry, budget| {
+    let stopped = extract_email_with(&data, &lead, budget, &mut |mut e: Entry, budget| {
         e.name = format!("{prefix}{}", e.name);
         emit_entry(e, budget, visit).transpose()
     })?;
@@ -111,35 +170,70 @@ struct Lines<R> {
     line: Vec<u8>,
     /// The most a piece holds.
     piece: u64,
-    /// Bytes read so far, and where the last piece started.
+    /// The bytes of the end of a piece that stops short of its line, kept for
+    /// the next one: a delimiter cut by the end of a piece starts in them. At
+    /// least the longest delimiter and what closes it.
+    hold: usize,
+    carry: Vec<u8>,
+    /// A line given back by [`Lines::unread`], the next one read.
+    back: Option<(Vec<u8>, Brk)>,
+    /// Bytes handed over so far, and where the last piece started.
     pos: u64,
     last: u64,
 }
 
 impl<R: Read> Lines<R> {
     fn new(r: R) -> Self {
+        Lines::at(r, 0)
+    }
+
+    /// Lines read from `r`, which starts at `pos` of the message.
+    fn at(r: R, pos: u64) -> Self {
         Lines {
             r: BufReader::with_capacity(64 * 1024, r),
             at_start: true,
             line: Vec::new(),
             piece: LINE_PIECE,
-            pos: 0,
-            last: 0,
+            hold: 0,
+            carry: Vec::new(),
+            back: None,
+            pos,
+            last: pos,
         }
+    }
+
+    /// Read again from `r`, which starts at `pos` of the message.
+    fn restart(&mut self, r: R, pos: u64) {
+        *self = Lines {
+            piece: self.piece,
+            hold: self.hold,
+            ..Lines::at(r, pos)
+        };
+    }
+
+    /// Delimiters of `len` bytes, and the `--` that closes one, are found
+    /// where a long line is cut.
+    fn hold_for(&mut self, len: usize) {
+        self.hold = self.hold.max(len + 2);
+        self.piece = self.piece.max(LINE_PIECE + self.hold as u64);
     }
 
     /// The next line or piece of one into `self.line`, without its break;
     /// `None` at the end. The flag says it starts a line.
     fn next(&mut self) -> io::Result<Option<(Brk, bool)>> {
+        if let Some((rest, brk)) = self.back.take() {
+            self.line = rest;
+            self.last = self.pos;
+            self.at_start = brk != Brk::None;
+            return Ok(Some((brk, true)));
+        }
         self.line.clear();
-        let n = (&mut self.r)
-            .take(self.piece)
-            .read_until(b'\n', &mut self.line)?;
-        if n == 0 {
+        self.line.append(&mut self.carry);
+        let want = self.piece - self.line.len() as u64;
+        let n = (&mut self.r).take(want).read_until(b'\n', &mut self.line)?;
+        if self.line.is_empty() {
             return Ok(None);
         }
-        self.last = self.pos;
-        self.pos += n as u64;
         let start = self.at_start;
         let brk = if self.line.last() == Some(&b'\n') {
             self.line.pop();
@@ -152,96 +246,111 @@ impl<R: Read> Lines<R> {
         } else {
             Brk::None
         };
+        // A piece that is full and not the end of its line.
+        if brk == Brk::None && n as u64 == want && self.line.len() > self.hold {
+            self.carry = self.line.split_off(self.line.len() - self.hold);
+        }
+        self.last = self.pos;
+        self.pos += (self.line.len() + brk.bytes().len()) as u64;
         self.at_start = brk != Brk::None;
         Ok(Some((brk, start)))
+    }
+
+    /// Give back the rest of the line just read, which the next call reads
+    /// as a line of its own, ended by `brk`.
+    fn unread(&mut self, rest: &[u8], brk: Brk) {
+        self.back = Some((rest.to_vec(), brk));
+    }
+
+    /// The delimiter in the line just read, with the length of what comes
+    /// before it in the line. What follows an opening one on the line, if it
+    /// is not blank, is given back to be read as the first line after it, as
+    /// the parser in memory reads it.
+    fn find_delimiter(&mut self, brk: Brk, stack: &[Delim]) -> Option<(End, usize)> {
+        let found = delimiter(&self.line, stack)?;
+        if !found.close {
+            let rest = self.line[found.rest..].trim_ascii_start();
+            if !rest.trim_ascii_end().is_empty() {
+                let rest = rest.to_vec();
+                self.unread(&rest, brk);
+            }
+        }
+        let end = End::Delim {
+            depth: found.depth,
+            close: found.close,
+            at: self.last + found.at as u64,
+        };
+        Some((end, found.at))
     }
 }
 
 /// What ended a body: the delimiter of the multipart at that depth of the
-/// stack, closing it or not, or the end of the message.
+/// stack, closing it or not, starting at that offset of the message, or the
+/// end of the message.
 #[derive(Clone, Copy)]
 enum End {
-    Delim { depth: usize, close: bool },
+    Delim { depth: usize, close: bool, at: u64 },
     Eof,
 }
 
-/// The delimiter `line` is, of the innermost multipart it names.
-fn delimiter(line: &[u8], stack: &[Vec<u8>]) -> Option<End> {
-    let rest = line.strip_prefix(b"--")?.trim_ascii_end();
-    stack.iter().enumerate().rev().find_map(|(depth, b)| {
-        let after = rest.strip_prefix(b.as_slice())?;
-        match after {
-            b"" => Some(End::Delim {
-                depth,
-                close: false,
-            }),
-            b"--" => Some(End::Delim { depth, close: true }),
-            _ => None,
-        }
-    })
+/// The delimiter of a multipart: `--` and its boundary.
+struct Delim {
+    token: Vec<u8>,
+    finder: Finder<'static>,
 }
 
-/// The headers of a part that matter here.
-#[derive(Default)]
-struct Head {
-    /// `type/subtype`, lowercased.
-    mime: String,
-    boundary: Option<Vec<u8>>,
-    /// The transfer encoding, lowercased.
-    encoding: String,
-}
-
-/// The value of parameter `name` in a header value (`; name="v"`).
-fn param(value: &str, name: &str) -> Option<String> {
-    value.split(';').skip(1).find_map(|p| {
-        let (k, v) = p.split_once('=')?;
-        if !k.trim().eq_ignore_ascii_case(name) {
-            return None;
-        }
-        let v = v.trim();
-        let v = v
-            .strip_prefix('"')
-            .map_or(v, |v| v.split('"').next().unwrap_or(v));
-        Some(v.to_string())
-    })
-}
-
-fn parse_head(block: &[u8]) -> Head {
-    let text = String::from_utf8_lossy(block);
-    let mut head = Head::default();
-    // Unfolded: a line that starts with a space or a tab continues the last.
-    let mut fields: Vec<String> = Vec::new();
-    for line in text.split('\n') {
-        let line = line.trim_end_matches('\r');
-        match fields.last_mut() {
-            Some(last) if line.starts_with([' ', '\t']) => {
-                last.push(' ');
-                last.push_str(line.trim_start());
-            }
-            _ => fields.push(line.to_string()),
-        }
+impl Delim {
+    fn new(boundary: &[u8]) -> Self {
+        let token = [b"--", boundary].concat();
+        let finder = Finder::new(&token).into_owned();
+        Delim { token, finder }
     }
-    for f in &fields {
-        let Some((name, value)) = f.split_once(':') else {
+}
+
+/// A delimiter in a line: where it starts, the multipart of the stack it
+/// belongs to, whether it closes it, and where what follows it starts.
+struct Found {
+    at: usize,
+    depth: usize,
+    close: bool,
+    rest: usize,
+}
+
+/// The first delimiter in `line`, of the innermost multipart it names, as
+/// the parser in memory finds one: `--` and the boundary anywhere in the
+/// line, closing the multipart when `--` follows.
+fn delimiter(line: &[u8], stack: &[Delim]) -> Option<Found> {
+    let mut best: Option<Found> = None;
+    for (depth, d) in stack.iter().enumerate().rev() {
+        let Some(at) = d.finder.find(line) else {
             continue;
         };
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("content-type") && head.mime.is_empty() {
-            head.mime = value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            head.boundary = param(value, "boundary")
-                .filter(|b| !b.is_empty())
-                .map(String::into_bytes);
-        } else if name.eq_ignore_ascii_case("content-transfer-encoding") && head.encoding.is_empty()
-        {
-            head.encoding = value.trim().to_ascii_lowercase();
+        if best.as_ref().is_some_and(|b| b.at <= at) {
+            continue;
         }
+        let end = at + d.token.len();
+        let close = line[end..].starts_with(b"--");
+        best = Some(Found {
+            at,
+            depth,
+            close,
+            rest: end + if close { 2 } else { 0 },
+        });
     }
-    head
+    best
+}
+
+/// The delimiter `line` is, of the innermost multipart it names, as a line of
+/// its own: the parser in memory reads no delimiter in a header block, so only
+/// the plainest one ends it.
+fn delimiter_line(line: &[u8], stack: &[Delim]) -> Option<End> {
+    stack.iter().enumerate().rev().find_map(|(depth, d)| {
+        delimiter_of(line, &d.token).map(|close| End::Delim {
+            depth,
+            close,
+            at: 0,
+        })
+    })
 }
 
 /// Base64 as mail readers decode it, fed a piece at a time: every byte outside
@@ -291,7 +400,7 @@ enum Enc {
 /// A leaf's body, decoded as it is read, up to the delimiter that ends it.
 struct Body<'l, R> {
     lines: &'l mut Lines<R>,
-    stack: &'l [Vec<u8>],
+    stack: &'l [Delim],
     enc: Enc,
     out: Vec<u8>,
     at: usize,
@@ -305,15 +414,23 @@ struct Body<'l, R> {
 impl<R: Read> Body<'_, R> {
     /// Decode the next line into `out`, or note the end of the body.
     fn fill(&mut self) -> io::Result<()> {
-        let Some((brk, start)) = self.lines.next()? else {
+        let Some((brk, _)) = self.lines.next()? else {
             self.end = Some(End::Eof);
             return Ok(());
         };
-        if start && let Some(end) = delimiter(&self.lines.line, self.stack) {
-            self.end = Some(end);
-            return Ok(());
-        }
-        let line = &self.lines.line;
+        // What comes before a delimiter in its line is the body's: the break
+        // before the delimiter at the start of a line is the delimiter's.
+        let (brk, before) = match self.lines.find_delimiter(brk, self.stack) {
+            Some((end, at)) => {
+                self.end = Some(end);
+                if at == 0 {
+                    return Ok(());
+                }
+                (Brk::None, at)
+            }
+            None => (brk, self.lines.line.len()),
+        };
+        let line = &self.lines.line[..before];
         match self.enc {
             Enc::Plain => {
                 self.out.extend_from_slice(self.pending.bytes());
@@ -324,7 +441,7 @@ impl<R: Read> Body<'_, R> {
             Enc::Qp => {
                 self.out.extend_from_slice(self.pending.bytes());
                 let line = match brk {
-                    Brk::None => &line[..],
+                    Brk::None => line,
                     _ => line.trim_ascii_end(),
                 };
                 let (line, soft) = match line.strip_suffix(b"=") {
@@ -379,11 +496,11 @@ impl<R: Read> Read for Body<'_, R> {
 /// Read lines up to a delimiter of `stack`, or the end, dropping them: a
 /// multipart's preamble and epilogue. The flag says one of them was not
 /// blank.
-fn skip<R: Read>(lines: &mut Lines<R>, stack: &[Vec<u8>]) -> io::Result<(End, bool)> {
+fn skip<R: Read>(lines: &mut Lines<R>, stack: &[Delim]) -> io::Result<(End, bool)> {
     let mut text = false;
-    while let Some((_, start)) = lines.next()? {
-        if start && let Some(end) = delimiter(&lines.line, stack) {
-            return Ok((end, text));
+    while let Some((brk, _)) = lines.next()? {
+        if let Some((end, at)) = lines.find_delimiter(brk, stack) {
+            return Ok((end, text || !lines.line[..at].trim_ascii().is_empty()));
         }
         text = text || !lines.line.trim_ascii().is_empty();
     }
@@ -394,7 +511,7 @@ fn skip<R: Read>(lines: &mut Lines<R>, stack: &[Vec<u8>]) -> io::Result<(End, bo
 /// `max`; or the delimiter that came first.
 fn header_block<R: Read>(
     lines: &mut Lines<R>,
-    stack: &[Vec<u8>],
+    stack: &[Delim],
     max: u64,
 ) -> Result<(Vec<u8>, Option<End>), LimitHit> {
     let mut block = Vec::new();
@@ -405,7 +522,7 @@ fn header_block<R: Read>(
         if start && lines.line.is_empty() && brk != Brk::None {
             return Ok((block, None));
         }
-        if start && let Some(end) = delimiter(&lines.line, stack) {
+        if start && let Some(end) = delimiter_line(&lines.line, stack) {
             return Ok((block, Some(end)));
         }
         block.extend_from_slice(&lines.line);
@@ -422,18 +539,28 @@ fn io_hit(e: io::Error) -> LimitHit {
     LimitHit::corrupt(format!("email: {e}"))
 }
 
-/// Why a message attached to a message is reported.
-const ATTACHED_MESSAGE: &str =
-    "email: attached message not taken apart, its parts read as its bytes";
-
-/// Whether the parser of a message in memory takes this leaf apart as a
+/// Whether the parser of a message in memory takes this part apart as a
 /// message of its own: `message/rfc822` or `message/global` that is not
 /// encoded, or a part of a digest with no type.
-fn is_attached_message(head: &Head, in_digest: bool) -> bool {
+fn is_attached_message(head: &PartHead, in_digest: bool) -> bool {
     let plain = !matches!(head.encoding.as_str(), "base64" | "quoted-printable");
     let message = matches!(head.mime.as_str(), "message/rfc822" | "message/global")
         || (head.mime.is_empty() && in_digest);
     plain && message
+}
+
+/// Where a body ends that a delimiter starting at `at` of `src` ends, no
+/// earlier than `start`: before the break that comes before the delimiter when
+/// it starts a line, as the parser in memory ends it. The break is the
+/// delimiter's.
+fn held_end(src: &dyn ByteSource, at: usize, start: usize) -> usize {
+    let before = src.window(at.saturating_sub(2), at.min(2));
+    let cut = match &*before {
+        b if b.ends_with(b"\r\n") => 2,
+        b if b.ends_with(b"\n") => 1,
+        _ => 0,
+    };
+    at.saturating_sub(cut).max(start)
 }
 
 /// A leaf read from `lines` up to a delimiter of `stack` or the end, decoded
@@ -441,7 +568,7 @@ fn is_attached_message(head: &Head, in_digest: bool) -> bool {
 /// walk with, and what ended the body.
 fn leaf<R: Read>(
     lines: &mut Lines<R>,
-    stack: &[Vec<u8>],
+    stack: &[Delim],
     encoding: &str,
     meta: &MemberMeta,
     budget: &mut Budget,
@@ -466,50 +593,207 @@ fn leaf<R: Read>(
     if let Some(t) = emit_stream(meta, &mut body, budget, visit)? {
         return Ok((Some(t), End::Eof));
     }
-    // What the visitor left of the body, to find where it ends.
-    io::copy(&mut body, &mut io::sink()).map_err(io_hit)?;
+    // What the visitor left of the body, to find where it ends: decoded, and
+    // charged to the scan as it is.
+    if let Some(e) = crate::stream::skip_decoded(&mut body, u64::MAX, budget)?.failed {
+        return Err(io_hit(e));
+    }
     Ok((None, body.end.unwrap_or(End::Eof)))
+}
+
+/// A message in the course of being read part by part: what names its parts,
+/// how many multiparts were open where it began (the delimiters of those end
+/// it), and which of the [`Messages`] it is.
+struct Frame {
+    name: String,
+    next: usize,
+    base: usize,
+    message: usize,
+}
+
+/// A delimiter of the multipart at `depth` of the stack, that starts at `end`
+/// of the source, ends the messages that began inside it.
+fn leave(frames: &mut Vec<Frame>, depth: usize, messages: &mut Messages, end: usize) {
+    while frames.len() > 1 && frames.last().is_some_and(|f| f.base > depth) {
+        if let Some(child) = frames.pop() {
+            let parent = frames.last().map_or(0, |f| f.message);
+            messages.close(child.message, parent, end);
+        }
+    }
+}
+
+/// What is known, as a message is read part by part, of the lines no part of
+/// it holds: kept only when they are asked for ([`Budget::set_unheld_lines`]).
+/// The messages are the one being read and those attached to it, in the order
+/// they start; the ranges are of the source.
+struct Messages {
+    keep: bool,
+    list: Vec<Unheld>,
+}
+
+impl Messages {
+    /// A message attached to the one that is being read, called `name` and
+    /// starting at `start`: its index.
+    fn open(&mut self, name: &str, start: usize) -> usize {
+        if !self.keep {
+            return 0;
+        }
+        self.list.push(Unheld::attached(name, start..start));
+        self.list.len() - 1
+    }
+
+    /// The body of a part of `message` lies in `range`.
+    fn hold(&mut self, message: usize, range: Range<usize>) {
+        if self.keep {
+            self.list[message].held.push(range);
+        }
+    }
+
+    /// The message `child` ends at `end`: it is not the lines of `parent`, the
+    /// message it is attached to.
+    fn close(&mut self, child: usize, parent: usize, end: usize) {
+        if !self.keep {
+            return;
+        }
+        let region = &mut self.list[child].region;
+        region.end = end.max(region.start);
+        let region = region.clone();
+        self.list[parent].held.push(region);
+    }
+
+    /// Every message still open ends at `end`.
+    fn close_all(&mut self, frames: &mut Vec<Frame>, end: usize) {
+        while frames.len() > 1 {
+            if let Some(child) = frames.pop() {
+                let parent = frames.last().map_or(0, |f| f.message);
+                self.close(child.message, parent, end);
+            }
+        }
+    }
 }
 
 /// A message past the buffer limit, `[from, to)` of `src`, read part by part.
 /// Its leaves are named `email-part-N` after `prefix`, N counting every part
-/// in the order they come, multiparts too.
+/// in the order they come, multiparts too; those of a message attached to
+/// it, `email-part-N-M`.
 ///
 /// A multipart that is not taken apart is a leaf, and says so: one with no
-/// boundary that can be read, one nested past the depth read, and one whose
-/// delimiter never comes before the end or the delimiter of the multipart
-/// around it. The parser of a message in memory finds a delimiter anywhere in
-/// a line, and reads a boundary in forms this does not, so a message it takes
-/// apart can come out here as one part. So does a message attached to the
-/// message: its bytes are handed over, not its parts.
+/// boundary that can be read, and one whose delimiter never comes before the
+/// end or the delimiter of the multipart around it. A message attached to the
+/// message is taken apart down to the nesting setting, as one in memory is,
+/// and so are the multiparts open at once in one message (a deeper one is a
+/// limit stop); one with no end to its headers before the next delimiter is a
+/// text part, as there.
+///
+/// With [`Budget::set_unheld_lines`] the lines no part holds follow, a member
+/// for each message; `at` is where the first starts (`from`, or the line of a
+/// mailbox before it).
 fn by_parts(
     src: &dyn ByteSource,
+    at: usize,
     from: usize,
     to: usize,
     prefix: &str,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
+    let mut messages = Messages {
+        keep: budget.unheld_lines,
+        list: vec![Unheld::first(prefix, at..to)],
+    };
+    let stopped = read_parts(src, from, to, prefix, &mut messages, budget, visit)?;
+    if stopped.is_some() || !messages.keep {
+        return Ok(stopped);
+    }
+    for message in messages.list {
+        let meta = message.meta();
+        let mut rest = Rest::new(src, &[], message.region, message.held);
+        if rest.is_empty() {
+            continue;
+        }
+        budget.count_entry()?;
+        if let Some(t) = emit_stream(&meta, &mut rest, budget, visit)? {
+            return Ok(Some(t));
+        }
+    }
+    Ok(None)
+}
+
+/// The parts of the message [`by_parts`] reads, handed over as they are read,
+/// and the places of their bodies noted in `messages`.
+fn read_parts(
+    src: &dyn ByteSource,
+    from: usize,
+    to: usize,
+    prefix: &str,
+    messages: &mut Messages,
+    budget: &mut Budget,
+    visit: Visit<()>,
+) -> Result<Option<()>, LimitHit> {
     let max = budget.limits.max_buffer_bytes;
+    let nesting = budget.limits.max_recursion as usize;
     let mut lines = Lines::new(Reader::range(src, from, to));
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut stack: Vec<Delim> = Vec::new();
     // For each multipart of the stack, whether it is a digest.
     let mut digest: Vec<bool> = Vec::new();
-    let mut n = 0usize;
+    let mut frames = vec![Frame {
+        name: format!("{prefix}email-part"),
+        next: 0,
+        base: 0,
+        message: 0,
+    }];
+    // The header block of a message that is attached, already read.
+    let mut ahead: Option<Vec<u8>> = None;
     loop {
-        let (block, cut) = header_block(&mut lines, &stack, max)?;
-        let mut head = parse_head(&block);
+        let (block, cut) = match ahead.take() {
+            Some(block) => (block, None),
+            None => header_block(&mut lines, &stack, max)?,
+        };
+        let mut head = part_head(&block);
         drop(block);
-        let index = n;
-        n += 1;
-        let name = format!("{prefix}email-part-{index}");
-        let multipart = head.mime.starts_with("multipart/");
+        let frame = frames.last_mut().expect("the message itself");
+        let name = format!("{}-{}", frame.name, frame.next);
+        frame.next += 1;
+        let frame_message = frame.message;
+        // Only a digest of this message types a part as one.
+        let in_digest = digest.last() == Some(&true) && stack.len() > frame.base;
+        // The multiparts of this message that are open.
+        let open = stack.len().saturating_sub(frame.base);
+        if cut.is_none() && is_attached_message(&head, in_digest) {
+            if frames.len() > nesting {
+                return Err(too_deep(nesting));
+            }
+            let body_at = lines.pos;
+            match header_block(&mut lines, &stack, max) {
+                Ok((inner, None)) => {
+                    let message = messages.open(&name, from + body_at as usize);
+                    frames.push(Frame {
+                        name,
+                        next: 0,
+                        base: stack.len(),
+                        message,
+                    });
+                    ahead = Some(inner);
+                    continue;
+                }
+                Err(e) if e.is_corrupt() => return Err(e),
+                // No end to its headers before a delimiter or the buffer
+                // limit: the parser in memory reads its bytes as a text
+                // part, and so is it, from the start.
+                _ => lines.restart(Reader::range(src, from + body_at as usize, to), body_at),
+            }
+        }
+        let multipart = head.is_multipart();
         let mut end = match cut {
             Some(end) => end,
-            None if multipart && head.boundary.is_some() && stack.len() < MAX_NESTED_MULTIPARTS => {
+            None if multipart && head.boundary.is_some() => {
+                if open >= nesting {
+                    return Err(too_nested(nesting));
+                }
                 let boundary = head.boundary.take().unwrap_or_default();
-                lines.piece = lines.piece.max(LINE_PIECE + boundary.len() as u64);
-                stack.push(boundary);
+                let delim = Delim::new(&boundary);
+                lines.hold_for(delim.token.len());
+                stack.push(delim);
                 digest.push(head.mime == "multipart/digest");
                 let body_at = lines.pos;
                 let (end, text) = skip(&mut lines, &stack).map_err(io_hit)?;
@@ -519,10 +803,16 @@ fn by_parts(
                     // read is its body, read again from where it lies.
                     let body_end = match end {
                         End::Eof => lines.pos,
-                        End::Delim { .. } => lines.last,
-                    };
+                        End::Delim { at, .. } => at,
+                    }
+                    .clamp(body_at, (to - from) as u64);
                     let (a, b) = (from + body_at as usize, from + body_end as usize);
-                    let mut again = Lines::new(Reader::range(src, a, b));
+                    let held_to = match end {
+                        End::Delim { .. } => held_end(src, b, a),
+                        End::Eof => b,
+                    };
+                    messages.hold(frame_message, a..held_to);
+                    let mut again = Lines::at(Reader::range(src, a, b), body_at);
                     let meta = MemberMeta {
                         name,
                         unsupported: Some(MULTIPART_NOT_FOUND),
@@ -536,27 +826,23 @@ fn by_parts(
                 end
             }
             None => {
-                let unsupported = if multipart {
-                    Some(if head.boundary.is_some() {
-                        "email: multipart nested too deep, its parts read as its bytes"
-                    } else {
-                        MULTIPART_NOT_FOUND
-                    })
-                } else if is_attached_message(&head, digest.last() == Some(&true)) {
-                    Some(ATTACHED_MESSAGE)
-                } else {
-                    None
-                };
                 let meta = MemberMeta {
                     name,
-                    unsupported,
+                    unsupported: multipart.then_some(MULTIPART_NOT_FOUND),
                     ..MemberMeta::default()
                 };
+                let body_at = lines.pos;
                 let (stopped, end) =
                     leaf(&mut lines, &stack, &head.encoding, &meta, budget, visit)?;
                 if stopped.is_some() {
                     return Ok(stopped);
                 }
+                let start = from + body_at as usize;
+                let held_to = match end {
+                    End::Delim { at, .. } => held_end(src, from + at as usize, start),
+                    End::Eof => from + lines.pos as usize,
+                };
+                messages.hold(frame_message, start..held_to);
                 end
             }
         };
@@ -564,24 +850,65 @@ fn by_parts(
         // delimiter of the one around it, is its epilogue.
         loop {
             match end {
-                End::Eof => return Ok(None),
+                End::Eof => {
+                    messages.close_all(&mut frames, to);
+                    return Ok(None);
+                }
                 End::Delim {
                     depth,
                     close: false,
+                    at,
                 } => {
                     stack.truncate(depth + 1);
                     digest.truncate(depth + 1);
+                    leave(
+                        &mut frames,
+                        depth,
+                        messages,
+                        held_end(src, from + at as usize, 0),
+                    );
                     break;
                 }
-                End::Delim { depth, close: true } => {
+                End::Delim {
+                    depth,
+                    close: true,
+                    at,
+                } => {
                     stack.truncate(depth);
                     digest.truncate(depth);
+                    leave(
+                        &mut frames,
+                        depth,
+                        messages,
+                        held_end(src, from + at as usize, 0),
+                    );
                     if stack.is_empty() {
+                        messages.close_all(&mut frames, to);
                         return Ok(None);
                     }
                     end = skip(&mut lines, &stack).map_err(io_hit)?.0;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+
+    /// The parser gives offsets of 32 bits: a message longer than that is read
+    /// part by part when its lines no part holds are asked for, and not else.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_message_the_parser_cannot_place_is_read_part_by_part_when_its_lines_are_asked_for() {
+        let len = u32::MAX as usize + 1;
+        let mut budget = Budget::new(Limits::default());
+        assert!(in_memory(&budget, len));
+        assert!(in_memory(&budget, len - 1));
+        budget.set_unheld_lines(true);
+        assert!(!in_memory(&budget, len));
+        assert!(in_memory(&budget, len - 1));
     }
 }

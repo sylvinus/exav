@@ -3,7 +3,7 @@
  * coordinates against the scene's, the camera as a region, the limits of a
  * tile, the ground. `raster.ts` draws with it.
  */
-import { RasterError, type Tile } from "../core/pictures.js";
+import { RasterError, scaleFov, type Tile } from "../core/pictures.js";
 import { isColor } from "../core/theme.js";
 import type { CameraRegion } from "../core/types.js";
 
@@ -97,6 +97,20 @@ export function sameRegion(a: CameraRegion, b: CameraRegion): boolean {
       ? near(a.projection.fov, b.projection.fov, 1)
       : a.projection.type === "orthographic" && b.projection.type === "orthographic" && near(a.projection.height, b.projection.height, a.projection.height);
   return lens && near(a.aspect, b.aspect, a.aspect) && same(a.position, b.position) && same(a.target, b.target) && au.every((v, i) => near(v, bu[i]!, 1));
+}
+
+/** How much farther than the distance that just holds a model the viewer puts its camera, so that some floor shows around it. */
+export const FIT_MARGIN = 1.15;
+
+/**
+ * How far from its centre a camera must be to hold a sphere of `radius`
+ * whole, `fov` being its vertical field of view (degrees) and `aspect` the
+ * view's width over height: the narrower of the two fields decides, and
+ * `margin` is more than just holding it.
+ */
+export function fitDistance(radius: number, fov: number, aspect: number, margin = FIT_MARGIN): number {
+  const narrow = aspect > 0 && aspect < 1 ? scaleFov(fov, aspect) : fov;
+  return (Math.max(radius, 0) * margin) / Math.sin((narrow * Math.PI) / 360);
 }
 
 /**

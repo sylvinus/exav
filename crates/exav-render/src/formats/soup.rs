@@ -9,11 +9,21 @@
 // Each reader uses some of the helpers.
 #![allow(dead_code)]
 
-use super::mesh::{Batch, Element, Range, Scene, cross, dot, sub};
+use std::collections::HashMap;
+
+use super::mesh::{Batch, Element, Range, Scene, UV_SETS, cross, dot, sub};
 
 /// Elements a scene may hold. Past them the triangles join the last one:
 /// a file of a million one-face groups would otherwise hold a million names.
 pub(crate) const MAX_ELEMENTS: usize = 10_000;
+
+/// Ranges an element keeps. A triangle past them is drawn all the same, and
+/// is no longer in the element's ranges: an element that changes material
+/// that often is not a thing to pick.
+const MAX_RANGES: usize = 4096;
+
+/// A corner without texture coordinates.
+pub(crate) const NO_UV: [[f32; 2]; UV_SETS] = [[0.0; 2]; UV_SETS];
 
 /// Characters of an element's name kept.
 pub(crate) const MAX_NAME: usize = 128;
@@ -42,17 +52,35 @@ pub(crate) struct Corner {
     /// Not necessarily of unit length, or finite; those are not used.
     pub n: Option<[f32; 3]>,
     pub c: Option<[u8; 3]>,
+    /// Texture coordinates of each set; those the current material has no
+    /// map on (`Soup::material`) are not kept.
+    pub uv: [[f32; 2]; UV_SETS],
 }
 
-/// Collects triangles within a budget.
-pub(crate) struct Soup {
+/// The triangles of one material.
+struct Group {
     batch: Batch,
     colors: Vec<u8>,
+    /// The sets of texture coordinates that are kept, one bit each.
+    sets: u8,
+}
+
+/// Collects triangles within a budget, into one batch for each material.
+pub(crate) struct Soup {
+    groups: Vec<Group>,
+    /// The group of each material (and sets) the triangles went to.
+    by_material: HashMap<(Option<u32>, u8), usize>,
+    /// What the next triangles are drawn with, and which sets of texture
+    /// coordinates they keep.
+    material: (Option<u32>, u8),
     elements: Vec<Element>,
     /// The name of the element the next triangle starts, if one is due.
     pending: Option<String>,
     max: usize,
     triangles: usize,
+    /// Triangles of no area, left out of the batches and kept for the
+    /// figures: they count against `max` with the others.
+    undrawn: Vec<[[f32; 3]; 3]>,
     work: u64,
     pub truncated: bool,
     /// Polygons with a corner out of range, and indices out of range, as the
@@ -65,12 +93,14 @@ impl Soup {
         // Indices are `u32`: three vertices per triangle.
         let max = max_triangles.min(u32::MAX as usize / 3 - 1);
         Self {
-            batch: Batch::default(),
-            colors: Vec::new(),
+            groups: Vec::new(),
+            by_material: HashMap::new(),
+            material: (None, 0),
             elements: Vec::new(),
             pending: Some(String::new()),
             max,
             triangles: 0,
+            undrawn: Vec::new(),
             work: 0,
             truncated: false,
             invalid: 0,
@@ -83,12 +113,20 @@ impl Soup {
         self.pending = Some(name.chars().take(MAX_NAME).collect());
     }
 
+    /// The next triangles are drawn with `material` (an index into
+    /// [`Scene::materials`]); each of them keeps the texture coordinates of
+    /// the sets in `sets` (bit `n` for set `n`).
+    pub fn material(&mut self, material: Option<u32>, sets: u8) {
+        self.material = (material, sets);
+    }
+
+    /// Triangles drawn.
     pub fn triangles(&self) -> usize {
         self.triangles
     }
 
     pub fn full(&self) -> bool {
-        self.triangles >= self.max
+        self.triangles + self.undrawn.len() >= self.max
     }
 
     /// Adds the polygon as triangles. False once the budget is spent, which
@@ -186,9 +224,9 @@ impl Soup {
     }
 
     /// One triangle. False once the budget is spent; a triangle with no
-    /// area is dropped without a word.
+    /// area is not drawn, and is kept for the figures.
     fn emit(&mut self, a: &Corner, b: &Corner, c: &Corner) -> bool {
-        if self.triangles >= self.max {
+        if self.full() {
             self.truncated = true;
             return false;
         }
@@ -196,36 +234,76 @@ impl Soup {
         let flat = cross(sub(p[1], p[0]), sub(p[2], p[0]));
         let len = dot(flat, flat).sqrt();
         if !len.is_finite() || len <= 0.0 {
+            self.undrawn.push([a.p, b.p, c.p]);
             return true;
         }
         let flat = flat.map(|v| v / len);
         if self.pending.is_some() {
             self.open();
         }
-        let base = (self.batch.positions.len() / 3) as u32;
+        let at = self.group();
+        let group = &mut self.groups[at];
+        let base = (group.batch.positions.len() / 3) as u32;
         let any_color = [a, b, c].iter().any(|c| c.c.is_some());
-        if any_color && self.colors.is_empty() {
+        if any_color && group.colors.is_empty() {
             // The vertices before this one had none.
-            for _ in 0..self.batch.positions.len() / 3 {
-                self.colors.extend_from_slice(&NO_COLOR);
+            for _ in 0..group.batch.positions.len() / 3 {
+                group.colors.extend_from_slice(&NO_COLOR);
             }
         }
         for corner in [a, b, c] {
-            self.batch.positions.extend_from_slice(&corner.p);
+            group.batch.positions.extend_from_slice(&corner.p);
             let n = corner.n.and_then(unit).unwrap_or(flat.map(|v| v as f32));
-            self.batch.normals.extend_from_slice(&n);
-            if any_color || !self.colors.is_empty() {
-                self.colors.extend_from_slice(&corner.c.unwrap_or(NO_COLOR));
+            group.batch.normals.extend_from_slice(&n);
+            if any_color || !group.colors.is_empty() {
+                group
+                    .colors
+                    .extend_from_slice(&corner.c.unwrap_or(NO_COLOR));
+            }
+            for (set, uvs) in group.batch.uvs.iter_mut().enumerate() {
+                if group.sets >> set & 1 == 1 {
+                    uvs.extend_from_slice(&corner.uv[set]);
+                }
             }
         }
-        self.batch
+        let first = group.batch.indices.len() as u32;
+        group
+            .batch
             .indices
             .extend_from_slice(&[base, base + 1, base + 2]);
         self.triangles += 1;
-        if let Some(r) = self.elements.last_mut().and_then(|e| e.ranges.first_mut()) {
-            r.count += 3;
+        if let Some(e) = self.elements.last_mut() {
+            let room = e.ranges.len() < MAX_RANGES;
+            match e.ranges.last_mut() {
+                Some(r) if r.batch == at as u32 && r.first + r.count == first => r.count += 3,
+                _ if room => e.ranges.push(Range {
+                    batch: at as u32,
+                    first,
+                    count: 3,
+                }),
+                _ => {}
+            }
         }
         true
+    }
+
+    /// The group of the current material, made when the first triangle of it
+    /// comes: a batch with no triangle is not in the scene.
+    fn group(&mut self) -> usize {
+        if let Some(&at) = self.by_material.get(&self.material) {
+            return at;
+        }
+        let at = self.groups.len();
+        self.groups.push(Group {
+            batch: Batch {
+                material: self.material.0,
+                ..Batch::default()
+            },
+            colors: Vec::new(),
+            sets: self.material.1,
+        });
+        self.by_material.insert(self.material, at);
+        at
     }
 
     fn open(&mut self) {
@@ -235,25 +313,23 @@ impl Soup {
         }
         self.elements.push(Element {
             name,
-            ranges: vec![Range {
-                batch: 0,
-                first: self.batch.indices.len() as u32,
-                count: 0,
-            }],
             ..Element::default()
         });
     }
 
-    pub fn finish(mut self) -> Scene {
+    pub fn finish(self) -> Scene {
         let mut scene = Scene::default();
         if self.triangles > 0 {
-            if !self.colors.is_empty() {
-                self.batch.colors = Some(self.colors);
+            for mut group in self.groups {
+                if !group.colors.is_empty() {
+                    group.batch.colors = Some(group.colors);
+                }
+                super::mesh::grow(&mut scene.bounds, &group.batch.positions);
+                scene.batches.push(group.batch);
             }
-            super::mesh::grow(&mut scene.bounds, &self.batch.positions);
-            scene.batches.push(self.batch);
             scene.elements = self.elements;
         }
+        scene.undrawn = self.undrawn;
         scene.warnings.truncated = u32::from(self.truncated);
         scene.warnings.invalid = self.invalid;
         scene

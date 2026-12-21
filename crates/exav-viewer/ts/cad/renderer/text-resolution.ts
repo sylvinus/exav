@@ -17,7 +17,7 @@
  * is visible.
  */
 
-import { TEXT_RECORD_BYTES } from './text-layout.js'
+import { SEARCH_ONLY_AT, TEXT_RECORD_BYTES } from './text-layout.js'
 
 /** The camera, as this module needs it. Local (origin-relative) coordinates. */
 export interface ViewRect {
@@ -81,7 +81,7 @@ export function neededEm(records: ArrayBuffer, view: ViewRect): number {
   for (let i = 0; i < runs; i++) {
     const o = i * TEXT_RECORD_BYTES
     const len = v.getUint16(o + 36, true)
-    if (len === 0) continue
+    if (len === 0 || v.getUint8(o + SEARCH_ONLY_AT) === 1) continue
     // The longer unit of the run's frame: a cap height, or a cap height of
     // advance stretched by a width factor or a block's scale.
     const height = Math.max(

@@ -62,6 +62,21 @@ impl Edge {
 /// Guard against a pathological boundary generating unbounded geometry.
 const MAX_TRIANGLES: usize = 200_000;
 
+#[cfg(test)]
+thread_local! {
+    /// The band and edge pairs the fill has tested on this thread.
+    static EDGE_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Note `n` edges tested against a band, for the tests that count them.
+#[inline]
+fn count_tests(n: usize) {
+    #[cfg(test)]
+    EDGE_TESTS.with(|c| c.set(c.get() + n as u64));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
 /// Pair tests the self-intersection sweep may do before giving up.
 ///
 /// Reached only by a boundary whose edges all span the same heights, which is
@@ -264,6 +279,7 @@ pub fn fill_region(loops: &[Vec<[f64; 2]>], style: IslandStyle) -> Vec<[f64; 2]>
             next += 1;
         }
         let started = active.len() > before;
+        count_tests(active.len());
         // Half-open in y, so a vertex shared by two edges is counted once.
         active.retain(|&i| edges[i].y1 > mid);
         if started {
@@ -475,14 +491,19 @@ mod scan_cost {
 
     /// Each band tested every edge of the boundary for whether it crosses it:
     /// 60,000 bands over 60,000 edges, though a handful cross any one. The
-    /// area is the polygon's, so the sweep keeps what the scan found.
+    /// tests are counted: the sweep does a few per band (120,000 in all), the
+    /// scan of all edges billions. The area is the polygon's, so the sweep
+    /// keeps what the scan found.
     #[test]
-    #[cfg_attr(target_family = "wasm", ignore = "timing")]
     fn the_bands_of_a_large_boundary_do_not_each_test_all_its_edges() {
         let n = 60_000;
-        let t = std::time::Instant::now();
+        EDGE_TESTS.with(|c| c.set(0));
         let tris = fill_even_odd(&[circle(0.0, 0.0, 100.0, n)]);
-        assert!(t.elapsed().as_millis() < 300, "took {:?}", t.elapsed());
+        let tests = EDGE_TESTS.with(|c| c.get());
+        assert!(
+            tests > 0 && tests < 20 * n as u64,
+            "{tests} band and edge pairs tested"
+        );
         let polygon = 0.5 * n as f64 * 100.0 * 100.0 * (std::f64::consts::TAU / n as f64).sin();
         let got = area(&tris);
         assert!(

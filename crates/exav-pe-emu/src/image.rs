@@ -23,6 +23,7 @@
 //! one runs this file, it is matched against.
 
 use crate::mem::Mem;
+use crate::pe::{LOADER_MAX_SECTIONS, PE32, Pe, field};
 
 #[derive(Debug, Clone)]
 pub struct Section {
@@ -59,9 +60,9 @@ pub struct PeImage {
     pub tls_dir: (u32, u32),
     pub sections: Vec<Section>,
     /// Offset of the section table within the file, so the dump can patch it.
-    sec_table_off: usize,
+    pub(crate) sec_table_off: usize,
     /// Offset of the PE signature.
-    pe_off: usize,
+    pub(crate) pe_off: usize,
 }
 
 fn u16_at(d: &[u8], o: usize) -> Option<u16> {
@@ -81,62 +82,37 @@ impl PeImage {
     /// a non-PE, a PE32+ (the interpreter is 32-bit), or headers that do not
     /// fit the file.
     pub fn parse(data: &[u8]) -> Option<PeImage> {
-        if data.len() < 0x40 || &data[..2] != b"MZ" {
+        let pe = Pe::parse(data)?;
+        let opt = pe.optional.as_ref()?;
+        // PE32+ and ROM images have another magic.
+        if pe.machine != 0x14c
+            || opt.magic != PE32
+            || !(1..=LOADER_MAX_SECTIONS).contains(&usize::from(pe.section_count))
+            || pe.sections_cut
+        {
             return None;
         }
-        let pe_off = u32_at(data, 0x3c)? as usize;
-        let coff = pe_off.checked_add(4)?;
-        if data.get(pe_off..coff)? != b"PE\0\0" {
-            return None;
-        }
-        let machine = u16_at(data, coff)?;
-        let num_sections = u16_at(data, coff + 2)? as usize;
-        let opt_size = u16_at(data, coff + 16)? as usize;
-        let is_dll = u16_at(data, coff + 18)? & 0x2000 != 0;
-        if machine != 0x14c || num_sections == 0 || num_sections > 96 {
-            return None;
-        }
-        let opt = coff + 20;
-        if u16_at(data, opt)? != 0x10b {
-            return None; // PE32+ or ROM image
-        }
-        let entry_rva = u32_at(data, opt + 16)?;
-        let base = u32_at(data, opt + 28)?;
-        let section_align = u32_at(data, opt + 32)?.max(0x1000);
-        let file_align = u32_at(data, opt + 36).unwrap_or(0x200);
-        let size_of_image = u32_at(data, opt + 56)?;
-        let size_of_headers = u32_at(data, opt + 60)?;
-        let sec_table_off = opt + opt_size;
-        let num_dirs = u32_at(data, opt + 92).unwrap_or(0);
-        let import_dir = if num_dirs >= 2 {
-            (
-                u32_at(data, opt + 104).unwrap_or(0),
-                u32_at(data, opt + 108).unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
-        // Data directory 9 is the TLS directory, at opt + 96 + 9 * 8.
-        let tls_dir = if num_dirs >= 10 {
-            (
-                u32_at(data, opt + 168).unwrap_or(0),
-                u32_at(data, opt + 172).unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
-
-        let mut sections = Vec::with_capacity(num_sections);
-        for i in 0..num_sections {
-            let s = sec_table_off.checked_add(i * 40)?;
-            let hdr = data.get(s..s + 40)?;
-            sections.push(Section {
-                vsize: u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
-                vaddr: u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]),
-                raw_size: u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]),
-                raw_ptr: u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]),
-            });
-        }
+        let directory = |i: usize| pe.directory(i).map_or((0, 0), |d| (d.address, d.size));
+        let sections = pe
+            .sections
+            .iter()
+            .map(|s| Section {
+                vsize: s.virtual_size,
+                vaddr: s.virtual_address,
+                raw_size: s.raw_size,
+                raw_ptr: s.raw_pointer,
+            })
+            .collect::<Vec<_>>();
+        let (entry_rva, base) = (opt.entry_point, opt.image_base as u32);
+        let section_align = opt.section_alignment.max(0x1000);
+        let (file_align, size_of_image, size_of_headers) =
+            (opt.file_alignment, opt.size_of_image, opt.size_of_headers);
+        let (import_dir, tls_dir) = (
+            directory(field::DIRECTORY_IMPORT),
+            directory(field::DIRECTORY_TLS),
+        );
+        let (is_dll, sec_table_off, pe_off) =
+            (pe.is_dll(), pe.section_table_at(), pe.e_lfanew as usize);
         // A `SizeOfImage` that does not cover the sections is common in packed
         // files; take the larger of the two so nothing is mapped short.
         let span = sections
@@ -220,6 +196,19 @@ impl PeImage {
         Ok(())
     }
 
+    /// Make the pages holding the headers read-only, as the Windows loader maps
+    /// them. Called once the loader-side work that writes into the image
+    /// (import binding, the TLS index) is done. An image with a section inside
+    /// the header page is left writable: there the headers share their page
+    /// with section data.
+    pub fn protect_headers(&self, mem: &mut Mem) {
+        let end = align_up(self.size_of_headers, crate::mem::PAGE_SIZE as u32);
+        if self.sections.iter().any(|s| s.vaddr < end) {
+            return;
+        }
+        mem.set_read_only(self.base, end, true);
+    }
+
     /// End of the part of the image worth dumping: past the last section that
     /// carries data, rounded to the section alignment.
     fn content_end(&self) -> u32 {
@@ -246,7 +235,7 @@ impl PeImage {
         }
         let mut out = mem.snapshot(self.base, total);
         let pe = self.pe_off;
-        if out.len() < pe + 24 + 0xe0 {
+        if out.len() < pe + field::COFF_END + 0xe0 {
             return None;
         }
         // A stub is free to overwrite its own headers once the loader is done
@@ -258,7 +247,7 @@ impl PeImage {
             let hdr_len = (self.size_of_headers as usize)
                 .min(file.len())
                 .min(out.len());
-            if hdr_len < pe + 24 + 0xe0 {
+            if hdr_len < pe + field::COFF_END + 0xe0 {
                 return None;
             }
             out[..hdr_len].copy_from_slice(&file[..hdr_len]);
@@ -279,13 +268,18 @@ impl PeImage {
     fn restore_wiped_addresses(&self, out: &mut [u8]) {
         let pe = self.pe_off;
         let in_memory = |out: &[u8], i: usize| -> Option<(u32, u32)> {
-            let at = self.sec_table_off.checked_add(i.checked_mul(40)?)?;
-            Some((u32_at(out, at + 12)?, u32_at(out, at + 8)?))
+            let at = self
+                .sec_table_off
+                .checked_add(i.checked_mul(field::SECTION_SIZE)?)?;
+            Some((
+                u32_at(out, at + field::SECTION_VIRTUAL_ADDRESS)?,
+                u32_at(out, at + field::SECTION_VIRTUAL_SIZE)?,
+            ))
         };
-        let same_place = u16_at(out, pe.saturating_add(6))
+        let same_place = u16_at(out, pe.saturating_add(field::COFF_SECTIONS))
             .is_some_and(|n| usize::from(n) == self.sections.len())
-            && u16_at(out, pe.saturating_add(20)).is_some_and(|size| {
-                pe.checked_add(24 + usize::from(size)) == Some(self.sec_table_off)
+            && u16_at(out, pe.saturating_add(field::COFF_OPTIONAL_SIZE)).is_some_and(|size| {
+                pe.checked_add(field::COFF_END + usize::from(size)) == Some(self.sec_table_off)
             });
         if !same_place {
             return;
@@ -300,9 +294,9 @@ impl PeImage {
         }
         for i in wiped {
             let s = &self.sections[i];
-            let at = self.sec_table_off + i * 40;
-            write_u32(out, at + 8, s.vsize); // VirtualSize
-            write_u32(out, at + 12, s.vaddr); // VirtualAddress
+            let at = self.sec_table_off + i * field::SECTION_SIZE;
+            write_u32(out, at + field::SECTION_VIRTUAL_SIZE, s.vsize);
+            write_u32(out, at + field::SECTION_VIRTUAL_ADDRESS, s.vaddr);
         }
     }
 
@@ -313,20 +307,20 @@ impl PeImage {
     /// rounded up to the alignment. Nothing but those header fields (and the
     /// entry point) changes.
     pub fn lay_out_as_memory(&self, out: &mut [u8], oep_rva: u32) {
-        let opt = self.pe_off + 24;
-        write_u32(out, opt + 16, oep_rva); // AddressOfEntryPoint
-        write_u32(out, opt + 36, self.section_align); // FileAlignment
-        write_u32(out, opt + 56, self.size_of_image); // SizeOfImage
-        write_u32(out, opt + 60, self.section_align); // SizeOfHeaders
+        let opt = self.pe_off + field::COFF_END;
+        write_u32(out, opt + field::OPT_ENTRY, oep_rva);
+        write_u32(out, opt + field::OPT_FILE_ALIGNMENT, self.section_align);
+        write_u32(out, opt + field::OPT_SIZE_OF_IMAGE, self.size_of_image);
+        write_u32(out, opt + field::OPT_SIZE_OF_HEADERS, self.section_align);
         for (i, s) in self.sections.iter().enumerate() {
-            let off = self.sec_table_off + i * 40;
-            if off + 40 > out.len() {
+            let off = self.sec_table_off + i * field::SECTION_SIZE;
+            if off + field::SECTION_SIZE > out.len() {
                 break;
             }
             let vlen = align_up(s.vsize.max(s.raw_size), self.section_align);
             let vlen = vlen.min(self.size_of_image.saturating_sub(s.vaddr));
-            write_u32(out, off + 16, vlen); // SizeOfRawData
-            write_u32(out, off + 20, s.vaddr); // PointerToRawData
+            write_u32(out, off + field::SECTION_RAW_SIZE, vlen);
+            write_u32(out, off + field::SECTION_RAW_POINTER, s.vaddr);
         }
     }
 }
@@ -416,6 +410,35 @@ mod tests {
         let opt = 0x80 + 24;
         file[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
         assert!(PeImage::parse(&file).is_none());
+    }
+
+    /// The loader takes 1 to 96 sections, a PE header inside the DOS header,
+    /// and a count of data directories that is more than the table holds.
+    #[test]
+    fn the_loader_policy_is_applied_to_what_the_reader_gives() {
+        let names = |n: usize| vec![&b".s"[..]; n];
+        assert!(PeImage::parse(&build_pe(&names(96), b"x", 0)).is_some());
+        assert!(PeImage::parse(&build_pe(&names(97), b"x", 0)).is_none());
+
+        // The PE header at 0x10: `e_lfanew` is then 0x10, where the optional
+        // header's own fields lie over the DOS header.
+        let file = build_pe(&[b".text"], b"x", 0);
+        let mut moved = file.clone();
+        let header = file[0x80..0x80 + 24 + 0xe0 + 40].to_vec();
+        moved[0x10..0x10 + header.len()].copy_from_slice(&header);
+        moved[0x3c..0x40].copy_from_slice(&0x10u32.to_le_bytes());
+        let pe = PeImage::parse(&moved).expect("a header at 0x10 is loaded");
+        assert_eq!(pe.entry_rva, 0x1000);
+
+        // 0x1000 directories are 16: the import directory is read.
+        let mut file = build_pe(&[b".text"], b"x", 0);
+        let opt = 0x80 + 24;
+        file[opt + 92..opt + 96].copy_from_slice(&0x1000u32.to_le_bytes());
+        file[opt + 104..opt + 112].copy_from_slice(&[0x00, 0x20, 0, 0, 0x28, 0, 0, 0]);
+        assert_eq!(PeImage::parse(&file).unwrap().import_dir, (0x2000, 0x28));
+        // And 1 directory has no import directory.
+        file[opt + 92..opt + 96].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(PeImage::parse(&file).unwrap().import_dir, (0, 0));
     }
 
     #[test]

@@ -340,6 +340,44 @@ impl<'a> StepFile<'a> {
         let e = self.entries[self.index(id)?];
         Some(&self.data[e.start as usize..e.end as usize])
     }
+
+    /// The index without the bytes it points into, to be kept beside them
+    /// and put back over them by [`Detached::attach`].
+    pub fn detach(self) -> Detached {
+        Detached {
+            len: self.data.len(),
+            schema: self.schema,
+            entries: self.entries,
+            sorted: self.sorted,
+            types: self.types,
+            damaged: self.damaged,
+        }
+    }
+}
+
+/// The index of a [`StepFile`], with no borrow of its bytes.
+pub struct Detached {
+    len: usize,
+    schema: Schema,
+    entries: Vec<Entry>,
+    sorted: Option<Vec<(u32, u32)>>,
+    types: Vec<Box<[u8]>>,
+    damaged: bool,
+}
+
+impl Detached {
+    /// The file again, over `data`: the bytes it was indexed from. `None`
+    /// for bytes of another length, which the offsets would not fit.
+    pub fn attach(self, data: &[u8]) -> Option<StepFile<'_>> {
+        (data.len() == self.len).then_some(StepFile {
+            data,
+            schema: self.schema,
+            entries: self.entries,
+            sorted: self.sorted,
+            types: self.types,
+            damaged: self.damaged,
+        })
+    }
 }
 
 /// Whether `head`, the start of a file, is a STEP file of any schema: its
@@ -906,6 +944,18 @@ mod tests {
             vec![Value::Str(b"a;b)"), Value::Int(2)]
         );
         assert_eq!(f.params(2).unwrap(), vec![Value::List(vec![Value::Int(3)])]);
+    }
+
+    #[test]
+    fn a_detached_index_is_put_back_over_the_bytes_it_was_made_from_and_no_others() {
+        let src = file("#1=IFCA('a');#2=IFCB(#1);");
+        let index = || StepFile::parse(src.as_bytes()).unwrap().detach();
+        let f = index().attach(src.as_bytes()).unwrap();
+        assert_eq!(f.params(2).unwrap(), vec![Value::Ref(1)]);
+        assert_eq!(f.params(1).unwrap(), vec![Value::Str(b"a")]);
+        // Bytes of another length: the offsets would not fit.
+        assert!(index().attach(&src.as_bytes()[1..]).is_none());
+        assert!(index().attach(b"").is_none());
     }
 
     #[test]

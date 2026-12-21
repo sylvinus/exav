@@ -23,11 +23,24 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   NRW, Sony ARW, SR2 and SRF, Olympus ORF, Panasonic RW2, RAW and Leica RWL,
   Fujifilm RAF, Pentax PEF, Samsung SRW, Hasselblad 3FR, Phase One IIQ, Sigma
   X3F, Kodak, Epson, Mamiya and Leaf, told by their bytes, not their names: a
-  plain TIFF is not one of them and the TIFF decoder reads it. The sensor
-  data is not decoded, so a file that holds no preview (most phones' DNG) is
+  plain TIFF is not one of them and the TIFF decoder reads it. When the
+  largest preview is a thumbnail (under 1024 pixels on its longer side) or
+  there is none, the picture is developed from the sensor data at half its
+  size (`image::raw::develop` does it whatever the previews are): the
+  linearization table, black and white levels, white balance, the colour
+  matrix to sRGB and the sRGB curve, with each 2 by 2 cell of the colour filter
+  array (3 by 3 for X-Trans) as one pixel. Read: DNG (uncompressed or lossless
+  JPEG, strips or tiles, colour filter array or linear raw; lossy DNG as
+  8-bit JPEG tiles; not JPEG XL DNG), Canon CR2, Minolta MRW, Olympus ORF and Nikon NEF and other TIFF/EP
+  files of uncompressed samples, Fujifilm RAF of uncompressed X-Trans samples.
+  Another file that holds no preview (CR3 and the compressed layouts) is
   `Error::NoPreview`. The previews come from the tags TIFF 6.0 and DNG
   define, and from a search of the file for the JPEG streams the makers keep
-  elsewhere. Written from the public specifications, see `raw.rs`.
+  elsewhere. The previews are found by exav-unpack's reader (`exav_unpack::raw`),
+  which the scanner lists the same previews with, as members of the file; this
+  crate decodes the largest or develops the sensor. Written from the public
+  specifications and from sample files read with tools of our own, see
+  `raw.rs` there.
 - **PDF images** (`jp2`, `jbig2`, `ccitt`): the JPXDecode, JBIG2Decode and
   CCITTFaxDecode images of PDF streams, into the buffers pdf.js reads from
   its own decoders (`src/formats/pdf_image/`), which @exav/viewer gives
@@ -68,7 +81,18 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   buildingSMART's schemas and documentation, booleans and openings
   included. See `src/formats/ifc/`. Wavefront OBJ (`obj`), Stanford PLY
   (`ply`) and glTF 2.0 with GLB (`gltf`, with a JSON reader of its own and
-  no dependency) read into the same meshes, never opening another file.
+  no dependency) read into the same meshes, never opening another file: the
+  buffers, material libraries and images of an OBJ or glTF are given to the
+  reader. So does 3MF (`threemf`): the package is read by exav-unpack's
+  package reader and the model's XML as a stream (quick-xml), from the build
+  items with their transforms, components, base material and colour group
+  colours, the textures of the package, the
+  model's `unit` (`Scene::unit`) and the other model parts that the
+  production extension's `path` names (slicers write their objects there);
+  the rest of the extensions are left out and counted. An IFC
+  file opened with `ifc::open` is kept, indexed, in a `Props` that says
+  what the file holds of one element (its type, materials, property sets and
+  quantities, within a byte limit) without reading its geometry.
   B-rep faces on spheres, tori, cylinders and B-spline surfaces are meshed
   in their surface's parameters (B-spline faces cut by their bounds),
   sweeps honour their start and end parameters, IFC4X3 curve segments

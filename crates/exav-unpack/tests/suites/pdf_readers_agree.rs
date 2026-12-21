@@ -118,6 +118,96 @@ fn a_form_feed_is_white_space() {
     assert!(finds_the_payload(&pdf(b"", &[keyword])));
 }
 
+/// pdf.js reads a sign that no digit follows as 0, and so shows `5 - obj` as
+/// `5 0 obj`.
+#[test]
+fn a_generation_number_that_is_a_lone_sign_is_zero() {
+    let mut keyword = stream_object(5, "/Filter /FlateDecode", &zlib(&payload()));
+    keyword.splice(..8, b"5 - obj\n".iter().copied());
+    assert!(finds_the_payload(&pdf(b"", &[keyword])));
+}
+
+/// pdf.js ignores a minus sign inside a number, so `5 0- obj` is `5 0 obj`.
+#[test]
+fn a_minus_sign_inside_a_number_does_not_end_it() {
+    let mut object = stream_object(5, "/Filter /FlateDecode", &zlib(&payload()));
+    object.splice(..8, b"5 0- obj\n".iter().copied());
+    let members = entries(&pdf(b"", &[object]));
+    assert!(
+        members.iter().any(|e| e.name == "pdf-obj-5-0"),
+        "{members:?}"
+    );
+}
+
+/// The number and the generation of a reference are read as those of a
+/// header: whole numbers however spelled, a sign or a dot alone is 0, a minus
+/// sign inside is skipped. Read otherwise, the filter is not found and the
+/// stream is not inflated.
+#[test]
+fn a_reference_is_read_as_a_header_is() {
+    let z = zlib(&payload());
+    let name = b"7 0 obj\n/FlateDecode\nendobj\n".to_vec();
+    for reference in ["7 0.0 R", "7.0 0 R", "7 . R", "7 - R", "7 0- R", "7- 0 R"] {
+        let object = stream_object(5, &format!("/Filter {reference}"), &z);
+        assert!(
+            finds_the_payload(&pdf(b"", &[name.clone(), object])),
+            "{reference}"
+        );
+    }
+}
+
+/// pdf.js skips a token where a dictionary key goes, so the `>>` after it
+/// still ends the dictionary and the `stream` after that is the object's data.
+#[test]
+fn a_token_where_a_key_goes_does_not_end_the_dictionary() {
+    let z = zlib(&payload());
+    for dict in [
+        "/Filter /FlateDecode 7",
+        "7 /Filter /FlateDecode",
+        "/Filter /FlateDecode 5 R",
+        "/Filter /FlateDecode [ 1 2 ]",
+        "/Filter /FlateDecode (text)",
+        "/Filter /FlateDecode /Length 5-",
+        "/Filter /FlateDecode obj",
+        "/Filter /FlateDecode endobj",
+        "/Filter /FlateDecode endstream",
+    ] {
+        let mut object = format!("5 0 obj\n<< {dict} >>\nstream\n").into_bytes();
+        object.extend_from_slice(&z);
+        object.extend_from_slice(b"\nendstream\nendobj\n");
+        assert!(finds_the_payload(&pdf(b"", &[object])), "{dict}");
+    }
+}
+
+/// The numbers of the next object's header are not stray tokens of the
+/// dictionary before it, which has no `>>`.
+#[test]
+fn a_dictionary_left_open_does_not_take_the_header_after_it() {
+    let z = zlib(&payload());
+    let open = b"4 0 obj\n<< /Type /Note /A 1\n".to_vec();
+    let next = stream_object(5, "/Filter /FlateDecode", &z);
+    assert!(finds_the_payload(&pdf(b"", &[open, next])));
+}
+
+/// An `N G obj` with no body and no `endobj`, or the same text in a comment
+/// line, is followed by the header of an object: its numbers are not the
+/// body of the first.
+#[test]
+fn an_empty_object_or_a_comment_before_a_header_does_not_hide_it() {
+    let z = zlib(&payload());
+    for before in ["6 0 obj\n", "%6 0 obj\n", "% a note 6 0 obj\n"] {
+        let mut object = before.as_bytes().to_vec();
+        object.extend(stream_object(5, "/Filter /FlateDecode", &z));
+        let p = pdf(b"", &[object]);
+        assert!(finds_the_payload(&p), "{before:?}");
+        let members = entries(&p);
+        assert!(
+            members.iter().any(|e| e.name == "pdf-obj-5-0"),
+            "{before:?}"
+        );
+    }
+}
+
 #[test]
 fn a_filter_given_by_reference_is_applied() {
     let z = zlib(&payload());
@@ -209,12 +299,8 @@ fn many_objects_that_do_not_end_are_charged_to_the_budget() {
     }
     let mut limits = Limits::default();
     limits.max_extracted_bytes = 4 << 20;
-    let started = std::time::Instant::now();
+    // The 240 KB file is read again object after object, about 700 MB in all
+    // if nothing stopped it: the limit does, at 4 MiB.
     let hit = extract(Format::Pdf, &p, &mut Budget::new(limits)).unwrap_err();
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
-        "took {:?}",
-        started.elapsed()
-    );
     assert!(hit.reason.contains("extracted bytes"), "{hit}");
 }

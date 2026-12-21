@@ -323,6 +323,7 @@ impl Tree {
             if since == power {
                 (mark, power, since) = (n, power.saturating_mul(2), 0);
             }
+            crate::work::note(crate::work::Work::CatalogLeaves, 1);
             let Some(node) = self.node(v, n) else {
                 return false;
             };
@@ -1408,9 +1409,13 @@ mod tests {
             at: 0,
         };
         let mut budget = Budget::new(Limits::default());
-        let started = std::time::Instant::now();
+        crate::work::reset();
         let end = walk_volume(&mut disk, &mut budget, &mut |_, _| None);
-        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+        // Two leaves point at each other: the loop is seen within a few
+        // steps, not after as many nodes as the fork could hold.
+        let read = crate::work::count(crate::work::Work::CatalogLeaves);
+        assert!(read > 0, "the count reaches the leaves");
+        assert!(read <= 8, "{read} leaves read");
         assert!(end.expect_err("a loop").is_corrupt());
     }
 }

@@ -133,6 +133,47 @@ fn an_xz_stream_cut_anywhere_gives_a_prefix_of_the_whole() {
     }
 }
 
+/// An lzip file of `data` with no trailer, so that a cut of it is a cut of the
+/// LZMA stream.
+#[cfg(feature = "lzip")]
+fn lzip_without_trailer(data: &[u8]) -> Vec<u8> {
+    // 0x17: a dictionary of 2^23 bytes, as the preset below has.
+    let mut file = b"LZIP\x01\x17".to_vec();
+    let mut w = lzma_rust2::LzmaWriter::new_no_header(
+        Vec::new(),
+        &lzma_rust2::LzmaOptions::with_preset(6),
+        true,
+    )
+    .unwrap();
+    w.write_all(data).unwrap();
+    file.extend(w.finish().unwrap());
+    file
+}
+
+/// The symbols of the last bytes a decoder was given wait in it for input
+/// that is not there; an lzip stream cut inside its end marker gives them, as
+/// `xz -dc` does for the same stream, and a cut anywhere gives a prefix of the
+/// whole.
+#[cfg(feature = "lzip")]
+#[test]
+fn an_lzip_stream_cut_inside_its_end_marker_gives_its_last_bytes() {
+    let data = words_then_payload();
+    let blob = lzip_without_trailer(&data);
+    for cut in 1..=3 {
+        let got = decoded(Format::Lzip, &blob[..blob.len() - cut]);
+        assert!(data.starts_with(&got), "cut {cut}");
+        assert!(
+            finds_the_payload(&got),
+            "cut {cut}: {} bytes out",
+            got.len()
+        );
+    }
+    for cut in 4..=400 {
+        let got = decoded(Format::Lzip, &blob[..blob.len() - cut]);
+        assert!(data.starts_with(&got), "cut {cut}");
+    }
+}
+
 #[cfg(feature = "lzma")]
 fn lzma_alone(data: &[u8]) -> Vec<u8> {
     let mut w = lzma_rust2::LzmaWriter::new_use_header(

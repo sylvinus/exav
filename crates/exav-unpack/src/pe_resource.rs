@@ -7,7 +7,14 @@
 //! they lead, so what it finds does not depend on how much of the file lies
 //! before it.
 
-use crate::pe::{Headers, Window, le16, le32};
+use exav_pe_emu::pe::resources::Tree;
+use exav_pe_emu::pe::{Pe, Reading, RvaMap, Window, field};
+
+fn le32(d: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        crate::bytes::at(d, o, 4)?.try_into().ok()?,
+    ))
+}
 
 /// The loader table's magic from Inno Setup 5.1.5 on, and the variant some
 /// builds of that version write.
@@ -29,48 +36,101 @@ const OLD_LOADER_HEADER: usize = 0x30;
 pub(crate) const RT_RCDATA: u32 = 10;
 pub(crate) const LOADER_RESOURCE: u32 = 11111;
 
+/// What names a resource of a type: a number, or a string.
+#[derive(Clone, Copy)]
+enum Name<'a> {
+    Id(u32),
+    Text(&'a str),
+}
+
 /// The file offsets of the data of the resource `name` of type `kind` of the
 /// PE executable that `window` reads, one for each language it is in.
 pub(crate) fn resource_offsets(window: &Window, kind: u32, name: u32) -> Option<Vec<usize>> {
-    const ENTRY: usize = 8;
-    const SUBDIRECTORY: u32 = 1 << 31;
-    let headers = Headers::read(window)?;
+    offsets_of(window, kind, Name::Id(name))
+}
+
+/// [`resource_offsets`] for a resource whose name is a string, as Windows
+/// compares them: without regard to case.
+#[cfg_attr(not(any(feature = "autoit", feature = "sfx")), allow(dead_code))]
+pub(crate) fn named_resource_offsets(window: &Window, kind: u32, name: &str) -> Option<Vec<usize>> {
+    offsets_of(window, kind, Name::Text(name))
+}
+
+fn offsets_of(window: &Window, kind: u32, name: Name) -> Option<Vec<usize>> {
+    let pe = Pe::read(window)?;
+    let map = RvaMap::new(&pe, Reading::Loader);
     // The resource table is the third data directory.
-    let root = headers.rva_to_offset(headers.directories.get(2)?.address)?;
-    // The entries of the directory at `at` as `(id, target)`, those named
-    // first: a name is not an id, so they are told apart by their position.
-    let entries = |at: usize| -> Option<(usize, Vec<(u32, u32)>)> {
-        let d = window(at, 16);
-        let named = usize::from(le16(&d, 12)?);
-        let count = named + usize::from(le16(&d, 14)?);
-        let e = window(at.checked_add(16)?, count * ENTRY);
-        let all: Vec<(u32, u32)> = e
-            .as_chunks::<ENTRY>()
-            .0
-            .iter()
-            .filter_map(|c| Some((le32(c, 0)?, le32(c, 4)?)))
-            .collect();
-        (all.len() == count).then_some((named, all))
-    };
-    let subdirectory = |at: usize, id: u32| -> Option<usize> {
-        let (named, all) = entries(at)?;
-        let (_, target) = all[named..].iter().find(|e| e.0 == id)?;
-        if target & SUBDIRECTORY == 0 {
-            return None;
+    let root = map.offset(pe.directory_in_header(field::DIRECTORY_RESOURCE)?.address)?;
+    // The walk is three levels, whatever the tree points at: no budget.
+    let tree = Tree::new(window, map, root, usize::MAX);
+    // The subdirectory of the directory at `at` that has the id `id`, among the
+    // entries that are not named (those come first, and a name is not an id).
+    // The directory must hold all the entries it lists.
+    let subdirectory = |at: usize, name: Name| -> Option<usize> {
+        let dir = tree.directory_at(at)?;
+        if dir.count > 0 {
+            tree.entry(dir, dir.count - 1)?;
         }
-        root.checked_add((target & !SUBDIRECTORY) as usize)
+        let ids = dir.named..dir.count;
+        let names = 0..dir.named;
+        match name {
+            Name::Id(id) => {
+                for i in ids {
+                    let entry = tree.entry(dir, i)?;
+                    if entry.id == id {
+                        return tree.subdirectory(entry);
+                    }
+                }
+            }
+            Name::Text(text) => {
+                for i in names {
+                    let entry = tree.entry(dir, i)?;
+                    if name_is(window, root, entry.id, text) {
+                        return tree.subdirectory(entry);
+                    }
+                }
+            }
+        }
+        None
     };
-    let by_name = subdirectory(subdirectory(root, kind)?, name)?;
-    let (_, languages) = entries(by_name)?;
+    let by_name = subdirectory(subdirectory(root, Name::Id(kind))?, name)?;
+    let languages = tree.directory_at(by_name)?;
+    if languages.count > 0 {
+        tree.entry(languages, languages.count - 1)?;
+    }
     let mut found = Vec::new();
-    for (_, target) in languages {
-        if target & SUBDIRECTORY != 0 {
-            return None;
-        }
-        let leaf = window(root.checked_add(target as usize)?, 8);
-        found.push(headers.rva_to_offset(le32(&leaf, 0)?)?);
+    for i in 0..languages.count {
+        found.push(tree.leaf(tree.entry(languages, i)?)?.offset);
     }
     Some(found)
+}
+
+/// Whether the name of an entry, at `field` (the high bit set, and an offset
+/// from the start of the resource tree), is `text`: a length in characters,
+/// then UTF-16 characters. ASCII letters match in either case.
+fn name_is(window: &Window, root: usize, field: u32, text: &str) -> bool {
+    let Some(at) = root.checked_add((field & !(1 << 31)) as usize) else {
+        return false;
+    };
+    let length = window(at, 2);
+    let Some(&[a, b]) = length.get(..2) else {
+        return false;
+    };
+    let units = usize::from(u16::from_le_bytes([a, b]));
+    if units != text.chars().count() {
+        return false;
+    }
+    let chars = window(at + 2, units * 2);
+    chars.len() == units * 2
+        && chars
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(text.chars())
+            .all(|(c, want)| {
+                char::from_u32(u32::from(u16::from_le_bytes(*c)))
+                    .is_some_and(|got| got.eq_ignore_ascii_case(&want))
+            })
 }
 
 /// Whether `src` is an Inno Setup installer: a PE executable whose resource
@@ -116,8 +176,27 @@ pub(crate) mod tests {
     /// in one language. Its section, and so the resource, starts `raw` bytes
     /// into the file.
     pub(crate) fn pe_with_resource(raw: usize, kind: u32, name: u32, data: &[u8]) -> Vec<u8> {
-        // The tree: the root, the type, the name, a data entry, then the data.
-        let tree = 16 + 8 + 16 + 8 + 16 + 8 + 16;
+        pe_with_named(raw, kind, Err(name), data)
+    }
+
+    /// [`pe_with_resource`] for a resource whose name is a string.
+    pub(crate) fn pe_with_text_resource(raw: usize, kind: u32, name: &str, data: &[u8]) -> Vec<u8> {
+        pe_with_named(raw, kind, Ok(name), data)
+    }
+
+    fn pe_with_named(raw: usize, kind: u32, name: Result<&str, u32>, data: &[u8]) -> Vec<u8> {
+        // The tree: the root, the type, the name, a data entry, then the
+        // name's string if it has one, then the data.
+        let units: Vec<u8> = match name {
+            Ok(text) => {
+                let mut s = (text.encode_utf16().count() as u16).to_le_bytes().to_vec();
+                s.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+                s.resize(s.len().next_multiple_of(2), 0);
+                s
+            }
+            Err(_) => Vec::new(),
+        };
+        let tree = 16 + 8 + 16 + 8 + 16 + 8 + 16 + units.len();
         let size = tree + data.len();
         let mut f = vec![0u8; raw + size];
         put(&mut f, 0, b"MZ");
@@ -146,7 +225,16 @@ pub(crate) mod tests {
             put(f, raw + at + 20, &target.to_le_bytes());
         };
         directory(&mut f, 0, kind, sub | 24);
-        directory(&mut f, 24, name, sub | 48);
+        match name {
+            Err(id) => directory(&mut f, 24, id, sub | 48),
+            Ok(_) => {
+                // A named entry: counted among the named, not the ids.
+                put(&mut f, raw + 24 + 12, &1u16.to_le_bytes());
+                put(&mut f, raw + 24 + 16, &(sub | 88).to_le_bytes());
+                put(&mut f, raw + 24 + 20, &(sub | 48).to_le_bytes());
+                put(&mut f, raw + 88, &units);
+            }
+        }
         directory(&mut f, 48, 0x409, 72);
         // The data entry: where the data is in memory, and how long it is.
         put(&mut f, raw + 72, &(0x1000 + tree as u32).to_le_bytes());
@@ -255,6 +343,33 @@ pub(crate) mod tests {
             assert_eq!(at, vec![raw + 88], "section at {raw}");
             assert!(offsets(&pe, RT_RCDATA, 11112).is_none());
             assert!(offsets(&pe, 3, LOADER_RESOURCE).is_none());
+        }
+    }
+
+    /// A resource with a string for a name is found by it, as Windows
+    /// compares names, whatever the case and however far into the file it is;
+    /// a number does not name it, and a string does not name a numbered one.
+    #[test]
+    fn a_resource_is_found_by_its_name() {
+        let named = |file: &[u8], name: &str| {
+            named_resource_offsets(
+                &|off, len| ByteSource::window(file, off, len),
+                RT_RCDATA,
+                name,
+            )
+        };
+        for raw in [0x400, 5 << 20] {
+            let pe = pe_with_text_resource(raw, RT_RCDATA, "SCRIPT", b"data");
+            // The tree, and the name's length and characters, then the data.
+            let at = vec![raw + 88 + 2 + 12];
+            assert_eq!(named(&pe, "SCRIPT"), Some(at.clone()), "section at {raw}");
+            assert_eq!(named(&pe, "script"), Some(at));
+            assert!(named(&pe, "SCRIPTS").is_none());
+            assert!(named(&pe, "SCRIP").is_none());
+            assert!(named(&pe, "CABINET").is_none());
+            assert!(offsets(&pe, RT_RCDATA, 1).is_none());
+            let numbered = pe_with_resource(raw, RT_RCDATA, 1, b"data");
+            assert!(named(&numbered, "SCRIPT").is_none());
         }
     }
 

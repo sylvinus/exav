@@ -1,0 +1,9 @@
+From: Ann <ann@example.com>
+To: Bob <bob@example.com>
+Subject: Test
+Date: Mon, 7 Dec 2026 10:00:00 +0000
+Message-ID: <1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello.

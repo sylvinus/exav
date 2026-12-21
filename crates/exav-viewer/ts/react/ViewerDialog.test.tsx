@@ -56,12 +56,13 @@ afterEach(async () => {
   host.remove();
 });
 
-function Stack({ locale }: { locale: string }) {
+function Stack({ locale, arrows }: { locale: string; arrows?: "canvas" | "dialog" }) {
   const [index, setIndex] = useState<number | null>(0);
   return (
     <ViewerProvider plugins={[plugin]} locale={locale}>
       <ViewerDialog
         items={items}
+        arrows={arrows}
         index={index}
         onIndexChange={(i) => {
           changes.push(i);
@@ -86,6 +87,94 @@ it("walks the stack with the arrow keys, round from the first to the last", asyn
   await key("ArrowLeft");
   expect([title(), counter()]).toEqual(["CFAKE", "3 / 3"]);
   expect(changes).toEqual([1, 0, 2]);
+});
+
+it("leaves an arrow key to the canvas that took it", async () => {
+  await act(async () => root.render(<Stack locale="en" />));
+  await act(async () => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", cancelable: true })));
+  expect(changes).toEqual([1]);
+  // A canvas that moved its view stopped the key before it reached the window.
+  const taken = new KeyboardEvent("keydown", { key: "ArrowRight", cancelable: true });
+  taken.preventDefault();
+  await act(async () => void window.dispatchEvent(taken));
+  expect(changes).toEqual([1]);
+});
+
+/** A canvas in the dialog that takes every arrow as the viewer's canvases do, and says which it got. */
+function canvasIn(dialog: Element): { canvas: HTMLCanvasElement; got: string[] } {
+  const canvas = document.createElement("canvas");
+  canvas.tabIndex = 0;
+  const got: string[] = [];
+  canvas.addEventListener("keydown", (e) => {
+    got.push((e.shiftKey ? "Shift+" : "") + e.key);
+    e.preventDefault();
+  });
+  dialog.append(canvas);
+  return { canvas, got };
+}
+
+const press = (target: EventTarget, k: string, init: KeyboardEventInit = {}) =>
+  act(async () => void target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...init })));
+
+it("leaves Left and Right to a focused canvas by default", async () => {
+  await act(async () => root.render(<Stack locale="en" />));
+  const { canvas, got } = canvasIn(document.querySelector("dialog.exav-viewer-dialog")!);
+  await press(canvas, "ArrowRight");
+  await press(canvas, "ArrowLeft");
+  await press(canvas, "ArrowUp");
+  expect(got).toEqual(["ArrowRight", "ArrowLeft", "ArrowUp"]);
+  expect(changes).toEqual([]);
+});
+
+it("arrows dialog: takes Left and Right before the canvas, which keeps the rest", async () => {
+  await act(async () => root.render(<Stack locale="en" arrows="dialog" />));
+  const { canvas, got } = canvasIn(document.querySelector("dialog.exav-viewer-dialog")!);
+  await press(canvas, "ArrowRight");
+  await press(canvas, "ArrowLeft");
+  await press(canvas, "ArrowLeft");
+  expect(changes).toEqual([1, 0, 2]);
+  expect(got).toEqual([]);
+  await press(canvas, "ArrowUp");
+  await press(canvas, "ArrowDown");
+  await press(canvas, "ArrowRight", { shiftKey: true });
+  await press(canvas, "+");
+  expect(got).toEqual(["ArrowUp", "ArrowDown", "Shift+ArrowRight", "+"]);
+  expect(changes).toEqual([1, 0, 2]);
+});
+
+it("arrows dialog: one key press goes one file on, and a text box keeps its caret", async () => {
+  await act(async () => root.render(<Stack locale="en" arrows="dialog" />));
+  // On the window itself the capturing and the bubbling listener both run.
+  await press(window, "ArrowRight");
+  expect(changes).toEqual([1]);
+  const box = document.createElement("input");
+  box.type = "search";
+  document.querySelector("dialog.exav-viewer-dialog")!.append(box);
+  await press(box, "ArrowRight");
+  expect(changes).toEqual([1]);
+});
+
+it("arrows dialog: a key with the browser's modifier is not taken", async () => {
+  await act(async () => root.render(<Stack locale="en" arrows="dialog" />));
+  const { canvas, got } = canvasIn(document.querySelector("dialog.exav-viewer-dialog")!);
+  await press(canvas, "ArrowLeft", { altKey: true });
+  expect(got).toEqual(["ArrowLeft"]);
+  expect(changes).toEqual([]);
+});
+
+it("leaves the arrow keys to a text box, where they move the caret", async () => {
+  await act(async () => root.render(<Stack locale="en" />));
+  const box = document.createElement("input");
+  box.type = "search";
+  document.querySelector("dialog.exav-viewer-dialog")!.append(box);
+  await act(async () => void box.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })));
+  expect(changes).toEqual([]);
+  // A checkbox does not use them.
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  document.querySelector("dialog.exav-viewer-dialog")!.append(check);
+  await act(async () => void check.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })));
+  expect(changes).toEqual([1]);
 });
 
 it("closes on Escape, which the browser sends to the dialog as cancel", async () => {
