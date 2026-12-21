@@ -70,8 +70,17 @@ pub fn reset() {
 #[derive(Clone, Copy, Debug, Eq)]
 #[cfg_attr(not(feature = "test-util"), derive(Hash, PartialEq))]
 #[repr(transparent)]
+// Its readers are `html` and `biff` (`ole`, `offcrypto`).
+#[cfg_attr(
+    not(any(feature = "html", feature = "ole", feature = "offcrypto")),
+    allow(dead_code)
+)]
 pub(crate) struct Key<K>(K);
 
+#[cfg_attr(
+    not(any(feature = "html", feature = "ole", feature = "offcrypto")),
+    allow(dead_code)
+)]
 impl<K> Key<K> {
     pub(crate) fn new(value: K) -> Self {
         Key(value)

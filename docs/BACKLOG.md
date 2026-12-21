@@ -405,6 +405,13 @@ scanner's, and are not part of this aim.
   matching core; YARA's `elf` module reads an ELF's image on its own (`Facts` holds only a
   PE's); a packed PE reads its image again after its members when the import
   or static checks run.
+- **A ZIP whose directory does not open, past the limit (0.0.5)**: its members
+  are read from their local headers only when the archive is held whole, so
+  past `--max-object-bytes` it is `LIMITS-EXCEEDED` with no member scanned (a
+  cut download of a large ZIP, say). In 0.0.5 the local headers are read in
+  one forward pass over the source, each member decoded as it is read, as the
+  walk of a directory does; a member whose sizes follow its data needs its end
+  searched for.
 - **The block cache's policy**: a sequential run streams through two blocks of
   its own once the cache is full, and the rest is least recently used, in
   constant time per access. Left: pinning the head of the object (detection,
@@ -1333,11 +1340,26 @@ scanner's, and are not part of this aim.
   A ZIP directory longer than that behind a prefix, or a check that reads the
   middle, is not told (said not checked). exav-grep searches the raw bytes of
   such a member before its members, so a hit in both is reported twice.
-- **Carved candidates with no end record read the rest of the file again**:
-  each is a child that the ZIP reader reads to the end several times (its
-  backward search for an end record, the local-header overlap check, the
-  member names, the base64 search of its text): 32 candidates in a 512 MiB
-  object take 46 s, the object alone 6.5 s.
+- **Carved candidates with no end record read the rest of the file again
+  (0.0.5)**: the search for the end records of carved ZIP candidates
+  (`ArchiveLens`), which also finds the local headers that tell a ZIP magic met
+  by chance from an archive, reads from the first candidate to the end of the
+  object after the scan's own read: 0.8 more reads of a 512 MiB file with one
+  such magic near its start. In 0.0.5 the shared read feeds it, as it feeds
+  carving, with a test that the two ways carving is fed find the same. A
+  candidate that is walked (a directory or local headers) is still read to the
+  end several times by the ZIP reader (its backward search for an end record,
+  the local-header overlap check, the member names, the base64 search of its
+  text): 32 candidates in a 512 MiB object take 46 s, the object alone 6.5 s.
+- **ZIP magics met by chance and the carving cap**: a ZIP candidate is taken
+  on its four bytes, so magics that hold nothing count toward
+  `--max-carved-archives`; 33 of them (about 130 GiB of random data) make the
+  file `LIMITS-EXCEEDED`. Telling them apart in carving needs the search above
+  fed by the shared read.
+- **Carving's next ZIP entry**: after taking a ZIP candidate, carving leaves
+  out a magic exactly where its local header says the next entry starts, the
+  entry its walk reads. That place is taken from any header, one the salvage
+  would not take included; take it only from a header the salvage takes.
 - **`ByteSpan` for the scanner**: `rejoin_byte_split` still holds the parts of
   a byte-split set in memory.
 - **Members the scanner skips that the readers emit**: an MBR entry from sector

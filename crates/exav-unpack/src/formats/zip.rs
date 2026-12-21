@@ -421,8 +421,16 @@ pub(crate) struct EndFinder<'a> {
     /// record is found.
     lens: Vec<Option<u64>>,
     finder: memchr::memmem::Finder<'static>,
+    locals: memchr::memmem::Finder<'static>,
+    /// The last local header met that the salvage of an archive whose
+    /// directory does not open takes ([`plausible_local_header`]).
+    last_local: Option<u64>,
+    /// The last end record met that parses, a directory in it or not.
+    last_record: Option<u64>,
     /// Where the next window is read from; `None` once the pass is over.
     at: Option<usize>,
+    /// Whether the pass read to the end of the object.
+    ended: bool,
     open: usize,
 }
 
@@ -444,8 +452,12 @@ impl<'a> EndFinder<'a> {
             lens: vec![None; starts.len()],
             open: starts.len(),
             at: starts.first().map(|&s| s as usize),
+            ended: false,
             starts,
             finder: memchr::memmem::Finder::new(Self::SIG).into_owned(),
+            locals: memchr::memmem::Finder::new(b"PK\x03\x04").into_owned(),
+            last_local: None,
+            last_record: None,
         }
     }
 
@@ -458,7 +470,28 @@ impl<'a> EndFinder<'a> {
         self.lens[i]
     }
 
-    /// The records of the next window.
+    /// Whether the ZIP at `start` holds nothing its walk would read: no end
+    /// record closes it, its directory does not open, and none of the local
+    /// headers from `start` to the end of the object is one the salvage
+    /// takes, the object having been read without fault.
+    pub(crate) fn holds_nothing(&mut self, start: u64) -> bool {
+        if self.starts.binary_search(&start).is_err()
+            || self.end_of(start).is_some()
+            || !self.ended
+            || self.last_local.is_some_and(|l| l >= start)
+        {
+            return false;
+        }
+        // With no end record from `start` on, no directory opens: looking for
+        // one would read the rest of the object again, back from its end.
+        let opens = self.last_record.is_some_and(|r| r >= start) && {
+            let rest = crate::source::Sub::new(self.src, start as usize, usize::MAX);
+            zip_dir::open(&mut crate::source::Reader::new(&rest)).is_ok()
+        };
+        !opens && self.src.read_error().is_none()
+    }
+
+    /// The records of the next window, and the local headers.
     fn window(&mut self) {
         let Some(at) = self.at else {
             return;
@@ -469,10 +502,13 @@ impl<'a> EndFinder<'a> {
             let here = (at + p) as u64;
             let Some(end) =
                 EndRecord::parse(here, &src.window(at + p, EndRecord::LEN), len as u64 - here)
-                    .filter(EndRecord::has_directory)
             else {
                 continue;
             };
+            self.last_record = Some(here);
+            if !end.has_directory() {
+                continue;
+            }
             // The directory is just before the record, and the archive starts
             // at the offset 0 that its members' offsets count from.
             let Some(origin) = end.origin() else {
@@ -491,6 +527,25 @@ impl<'a> EndFinder<'a> {
                 self.open -= 1;
             }
         }
+        // A header near the end of the window has its name in the next: what
+        // follows the window is read once for all of those.
+        let reach = LFH_LEN + MAX_NAME;
+        let from = w.len().saturating_sub(reach);
+        let mut seam: Option<Vec<u8>> = None;
+        for p in self.locals.find_iter(&w) {
+            let left = len - (at + p);
+            let taken = if w.len() - p >= reach.min(left) {
+                plausible_header_at(&w[p..], left)
+            } else {
+                let seam = seam
+                    .get_or_insert_with(|| [&w[from..], &src.window(at + w.len(), reach)].concat());
+                plausible_header_at(&seam[p - from..], left)
+            };
+            if taken {
+                self.last_local = Some((at + p) as u64);
+            }
+        }
+        self.ended = at + w.len() >= len;
         // Each window runs into the next, so a record across the seam is seen.
         self.at = (self.open > 0 && w.len() >= Self::SIG.len() && at + w.len() < len)
             .then(|| at + w.len() - (Self::SIG.len() - 1));

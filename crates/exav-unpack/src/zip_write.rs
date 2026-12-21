@@ -207,8 +207,13 @@ impl<W: Write + Seek> ZipWriter<W> {
         Ok(self.out)
     }
 
-    #[cfg(test)]
-    fn with_thresholds(mut self, max16: u64, max32: u64) -> Self {
+    /// ZIP64 records from `max16` members, or from `max32` bytes of an offset
+    /// or size, in place of the format's limits.
+    ///
+    /// Test support, not part of the stable API: may change in any release.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_thresholds(mut self, max16: u64, max32: u64) -> Self {
         self.state.max16 = max16;
         self.state.max32 = max32;
         self
