@@ -384,7 +384,9 @@ test.describe("files that refer to others", () => {
         fs.writeFileSync(at, sample(from));
       }
       await start(page, "folder-input", dir);
-      expect(find(await picture(page), red).count).toBeGreaterThan(20);
+      // The demo opens the first file the browser lists, and each browser has its own order.
+      await page.locator(".demo-side").getByRole("button", { name: "sheet.dxf", exact: true }).click();
+      await expect.poll(async () => find(await shot(canvas(page)), red).count).toBeGreaterThan(20);
     });
   }
 });

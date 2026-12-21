@@ -177,6 +177,28 @@ describe("a copy of the scene for another renderer", () => {
     expect(copy.scene.environment).toBeNull();
   });
 
+  it("keeps an instanced geometry instanced, with its attributes, bounds and the material's shader patch", () => {
+    const geometry = new THREE.InstancedBufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0]), 3));
+    const centre = new THREE.InstancedBufferAttribute(new Float32Array([0, 0, 0, 5, 5, 5]), 3);
+    geometry.setAttribute("centre", centre);
+    geometry.instanceCount = 2;
+    geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(2.5, 2.5, 2.5), 5);
+    const material = new THREE.MeshBasicMaterial();
+    const patch = () => {};
+    material.onBeforeCompile = patch;
+    const scene = new THREE.Scene();
+    scene.add(new THREE.Mesh(geometry, material));
+    const copy = cloneScene(THREE, scene);
+    const mesh = copy.scene.children[0] as THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshBasicMaterial>;
+    expect(mesh.geometry).not.toBe(geometry);
+    expect(mesh.geometry.isInstancedBufferGeometry).toBe(true);
+    expect(mesh.geometry.instanceCount).toBe(2);
+    expect(mesh.geometry.attributes.centre).toBe(centre);
+    expect(mesh.geometry.boundingSphere!.radius).toBe(5);
+    expect(mesh.material.onBeforeCompile).toBe(patch);
+  });
+
   it("frees only its own geometry and materials", () => {
     const { scene, geometry, material } = build();
     const freed = { geometry: 0, material: 0 };

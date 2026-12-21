@@ -1,23 +1,18 @@
 /**
- * How a point cloud (a PLY file without faces) is drawn: unlit points, as big
- * in the scene as the cloud is dense, so that a picture drawn at any size, in
- * tiles or not, shows the same points as the viewer.
+ * How a point cloud (a PLY file without faces) is drawn: unlit squares that
+ * face the camera, as big in the scene as the cloud is dense, so that a
+ * picture drawn at any size, in tiles or not, shows the same points as the
+ * viewer.
+ *
+ * They are triangles, not GL points: a wide GL point whose centre is outside
+ * the view is drawn by some drivers and dropped by others, which leaves seams
+ * between the tiles of a picture and points that vanish at the edge of the
+ * view, and WebGL guarantees no point wider than 1 px. Triangles are clipped
+ * the same way everywhere.
  */
 import type * as THREE from "three";
 
 type Three = typeof THREE;
-
-/** The line of three's points vertex shader that sizes a point by its distance. */
-export const SIZING = "if ( isPerspective ) gl_PointSize *= ( scale / - mvPosition.z );";
-
-/**
- * Sizes a point in the scene's own units, from the projection and not from the
- * height of the canvas drawn: three's `scale` is that height over two, which
- * for a tile of a larger picture is the tile's, so its points came out smaller
- * than the picture's others. `projectionMatrix[1][1]` carries the picture's
- * scale, tile or not, for a perspective camera and an orthographic one.
- */
-export const SIZED = "gl_PointSize *= scale * projectionMatrix[ 1 ][ 1 ] / ( isPerspective ? - mvPosition.z : 1.0 );";
 
 /** Smallest and largest point, as a share of the cloud's longest side. */
 const SMALLEST = 1 / 1000;
@@ -36,11 +31,53 @@ export function pointSize(count: number, size: { x: number; y: number; z: number
   return Math.min(span * LARGEST, Math.max(span * SMALLEST, spacing));
 }
 
+/**
+ * The corner of a square is added to its point's centre in view space, after
+ * the model-view transform and before the projection: the square is `size`
+ * wide in the scene's units and faces the camera, whatever the camera.
+ */
+const CENTRE_PARS = "attribute vec3 centre;";
+const CORNER = "vec4 mvPosition = modelViewMatrix * vec4( centre, 1.0 );\nmvPosition.xy += position.xy;\ngl_Position = projectionMatrix * mvPosition;";
+
+/**
+ * The cloud as one square (4 vertices, 2 triangles) drawn once for each of the
+ * points of `points`. The instances' centres and colours are the arrays of the
+ * attributes `position` and `color` of `points`, not copies. The box and the
+ * sphere are those of the points, so that culling does not take the cloud for
+ * the one square; the sphere is widened by the square's half diagonal.
+ * `points` must have its bounding box.
+ */
+function cloudGeometry(three: Three, points: THREE.BufferGeometry, size: number): THREE.InstancedBufferGeometry {
+  const geometry = new three.InstancedBufferGeometry();
+  const h = size / 2;
+  geometry.setAttribute("position", new three.BufferAttribute(new Float32Array([-h, -h, 0, h, -h, 0, h, h, 0, -h, h, 0]), 3));
+  geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  for (const [from, to] of [["position", "centre"], ["color", "color"]] as const) {
+    const attribute = points.getAttribute(from);
+    if (attribute) geometry.setAttribute(to, new three.InstancedBufferAttribute(attribute.array as Float32Array, attribute.itemSize));
+  }
+  const position = points.getAttribute("position");
+  geometry.instanceCount = position ? position.count : 0;
+  const box = points.boundingBox!;
+  geometry.boundingBox = box.clone();
+  geometry.boundingSphere = new three.Sphere(box.getCenter(new three.Vector3()), box.getSize(new three.Vector3()).length() / 2 + h * Math.SQRT2);
+  return geometry;
+}
+
 /** The material of a cloud: the file's colours as they are written (no light, no tone mapping), else `color`. */
-export function cloudMaterial(three: Three, o: { size: number; coloured: boolean; color: number }): THREE.PointsMaterial {
-  const material = new three.PointsMaterial({ size: o.size, sizeAttenuation: true, vertexColors: o.coloured, color: o.coloured ? 0xffffff : o.color, toneMapped: false });
+function cloudMaterial(three: Three, o: { coloured: boolean; color: number }): THREE.MeshBasicMaterial {
+  const material = new three.MeshBasicMaterial({ vertexColors: o.coloured, color: o.coloured ? 0xffffff : o.color, toneMapped: false });
   material.onBeforeCompile = (shader) => {
-    shader.vertexShader = shader.vertexShader.replace(SIZING, SIZED);
+    shader.vertexShader = shader.vertexShader.replace("#include <common>", `#include <common>\n${CENTRE_PARS}`).replace("#include <project_vertex>", CORNER);
   };
   return material;
+}
+
+/** The cloud of the points of `points` (a geometry of `position` and maybe `color`, with its bounding box), drawn as squares of side `size`. */
+export function cloudMesh(
+  three: Three,
+  points: THREE.BufferGeometry,
+  o: { size: number; coloured: boolean; color: number },
+): THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshBasicMaterial> {
+  return new three.Mesh(cloudGeometry(three, points, o.size), cloudMaterial(three, o));
 }

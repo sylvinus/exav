@@ -2,27 +2,71 @@ import * as three from "three";
 import type * as THREE from "three";
 import { describe, expect, it } from "vitest";
 
-import { cloudMaterial, pointSize, SIZED, SIZING } from "./points.js";
+import { cloudMesh, pointSize } from "./points.js";
+
+/** A geometry of the points a reader gives: `position`, and `color` when coloured. */
+const pointsOf = (position: number[], colour?: number[]) => {
+  const g = new three.BufferGeometry();
+  g.setAttribute("position", new three.BufferAttribute(new Float32Array(position), 3));
+  if (colour) g.setAttribute("color", new three.BufferAttribute(new Float32Array(colour), 3));
+  g.computeBoundingBox();
+  return g;
+};
 
 describe("a point cloud's points", () => {
-  it("are sized by the line of three's shader that this replaces", () => {
-    // A three that words the line otherwise must be looked at again.
-    expect(three.ShaderLib.points.vertexShader).toContain(SIZING);
+  it("are triangles placed in the vertex shader, not GL points", () => {
+    const mesh = cloudMesh(three, pointsOf([0, 0, 0]), { size: 0.5, coloured: false, color: 0x112233 });
+    const basic = three.ShaderLib.basic.vertexShader;
+    // A three that words these otherwise must be looked at again.
+    expect(basic).toContain("#include <common>");
+    expect(basic).toContain("#include <project_vertex>");
+    const shader = { vertexShader: basic } as THREE.WebGLProgramParametersWithUniforms;
+    mesh.material.onBeforeCompile(shader, null as never);
+    expect(shader.vertexShader).not.toContain("gl_PointSize");
+    expect(shader.vertexShader).not.toContain("#include <project_vertex>");
+    expect(shader.vertexShader).toContain("attribute vec3 centre;");
+    // The corner is added to the centre after the model-view transform.
+    expect(shader.vertexShader).toMatch(/mvPosition = modelViewMatrix \* vec4\( centre, 1\.0 \);\s*mvPosition\.xy \+= position\.xy;\s*gl_Position = projectionMatrix \* mvPosition;/);
+    expect(mesh.isMesh).toBe(true);
+    expect((mesh as unknown as THREE.Points).isPoints).toBeUndefined();
   });
 
-  it("have the shader's sizing patched in, and nothing else in it changed", () => {
-    const material = cloudMaterial(three, { size: 0.5, coloured: false, color: 0x112233 });
-    const shader = { vertexShader: three.ShaderLib.points.vertexShader } as THREE.WebGLProgramParametersWithUniforms;
-    material.onBeforeCompile(shader, null as never);
-    expect(shader.vertexShader).toContain(SIZED);
-    expect(shader.vertexShader).not.toContain(SIZING);
-    expect(shader.vertexShader.replace(SIZED, SIZING)).toBe(three.ShaderLib.points.vertexShader);
-    expect(material.sizeAttenuation).toBe(true);
-    expect(material.toneMapped).toBe(false);
-    expect(material.vertexColors).toBe(false);
-    expect(material.color.getHex()).toBe(0x112233);
-    // The file's colours as written.
-    const coloured = cloudMaterial(three, { size: 1, coloured: true, color: 0x112233 });
+  it("are one square drawn once for each point, sharing the reader's arrays", () => {
+    const points = pointsOf([0, 0, 0, 10, 0, 0, 0, 4, 2], [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const { geometry } = cloudMesh(three, points, { size: 2, coloured: true, color: 0x112233 });
+    expect(geometry.isInstancedBufferGeometry).toBe(true);
+    expect(geometry.instanceCount).toBe(3);
+    // The square: 4 vertices of side 2 around the origin, 2 triangles.
+    expect(Array.from(geometry.getAttribute("position").array)).toEqual([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]);
+    expect(geometry.index!.count).toBe(6);
+    const centre = geometry.getAttribute("centre") as THREE.InstancedBufferAttribute;
+    const colour = geometry.getAttribute("color") as THREE.InstancedBufferAttribute;
+    expect(centre.isInstancedBufferAttribute).toBe(true);
+    expect(colour.isInstancedBufferAttribute).toBe(true);
+    expect(centre.array).toBe(points.getAttribute("position").array);
+    expect(colour.array).toBe(points.getAttribute("color").array);
+    // No colours in the file: none in the geometry.
+    const plain = cloudMesh(three, pointsOf([0, 0, 0, 1, 1, 1]), { size: 1, coloured: false, color: 0 }).geometry;
+    expect(plain.instanceCount).toBe(2);
+    expect(plain.hasAttribute("color")).toBe(false);
+  });
+
+  it("have the points' box, and a sphere around the points and their squares", () => {
+    const { geometry } = cloudMesh(three, pointsOf([0, 0, 0, 10, 0, 0, 0, 4, 2]), { size: 1, coloured: false, color: 0 });
+    expect(geometry.boundingBox!.min.toArray()).toEqual([0, 0, 0]);
+    expect(geometry.boundingBox!.max.toArray()).toEqual([10, 4, 2]);
+    const sphere = geometry.boundingSphere!;
+    expect(sphere.center.toArray()).toEqual([5, 2, 1]);
+    // Half the box's diagonal and a square's half diagonal.
+    expect(sphere.radius).toBeCloseTo(Math.hypot(10, 4, 2) / 2 + Math.SQRT1_2, 10);
+  });
+
+  it("are unlit, in the file's colours as they are written, else the surface colour", () => {
+    const plain = cloudMesh(three, pointsOf([0, 0, 0]), { size: 1, coloured: false, color: 0x112233 }).material;
+    expect(plain.toneMapped).toBe(false);
+    expect(plain.vertexColors).toBe(false);
+    expect(plain.color.getHex()).toBe(0x112233);
+    const coloured = cloudMesh(three, pointsOf([0, 0, 0], [1, 1, 1]), { size: 1, coloured: true, color: 0x112233 }).material;
     expect(coloured.vertexColors).toBe(true);
     expect(coloured.color.getHex()).toBe(0xffffff);
   });

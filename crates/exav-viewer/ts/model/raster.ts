@@ -206,7 +206,9 @@ export function cloneScene(three: Three, source: THREE.Scene, skip?: (o: THREE.O
     return c;
   };
   const geometry = (g: THREE.BufferGeometry) => {
-    const c = new three.BufferGeometry();
+    const instanced = (g as THREE.InstancedBufferGeometry).isInstancedBufferGeometry === true;
+    const c = instanced ? new three.InstancedBufferGeometry() : new three.BufferGeometry();
+    if (instanced) (c as THREE.InstancedBufferGeometry).instanceCount = (g as THREE.InstancedBufferGeometry).instanceCount;
     for (const [name, attribute] of Object.entries(g.attributes)) c.setAttribute(name, attribute);
     if (g.index) c.setIndex(g.index);
     c.groups = g.groups.map((x) => ({ ...x }));
@@ -220,7 +222,7 @@ export function cloneScene(three: Three, source: THREE.Scene, skip?: (o: THREE.O
     if (skip?.(o)) return null;
     const c = o.clone(false);
     const drawn = o as THREE.Mesh;
-    if (drawn.isMesh || (o as THREE.Line).isLine || (o as THREE.Points).isPoints) {
+    if (drawn.isMesh || (o as THREE.Line).isLine) {
       const into = c as THREE.Mesh;
       into.geometry = geometry(drawn.geometry);
       into.material = Array.isArray(drawn.material) ? drawn.material.map(material) : material(drawn.material);

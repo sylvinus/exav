@@ -21,7 +21,7 @@ import { followFigures } from "./figures.js";
 import { modelInfo } from "./info.js";
 import type { ModelOptions } from "./index.js";
 import { batchMaterial, createTextures, decodeImages } from "./materials.js";
-import { cloudMaterial, pointSize } from "./points.js";
+import { cloudMesh, pointSize } from "./points.js";
 import { createScene } from "./scene.js";
 
 /**
@@ -179,11 +179,11 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worke
       const radius = size.length() / 2 || span / 2;
 
       const surface = ctx.options.surface ?? SURFACE;
-      // A cloud is unlit points, which cast no shadow.
+      // A cloud is unlit squares, which cast no shadow.
       const materials: THREE.Material[] = [];
       disposers.push(() => materials.forEach((m) => m.dispose()));
       const drawn: THREE.Object3D[] = cloud
-        ? [new three.Points(geometries[0]!, cloudMaterial(three, { size: pointSize(model.points.length / 3, size), coloured: coloured[0]!, color: surface }))]
+        ? [cloudMesh(three, geometries[0]!, { size: pointSize(model.points.length / 3, size), coloured: coloured[0]!, color: surface })]
         : geometries.map((g, i) => {
             const b = model.meta.batches[i]!;
             const material = batchMaterial(three, { material: b.material == null ? null : (model.meta.materials?.[b.material] ?? null), coloured: coloured[i]!, surface, textures });
@@ -194,7 +194,11 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worke
             mesh.receiveShadow = true;
             return mesh;
           });
-      if (cloud) materials.push((drawn[0] as THREE.Points).material as THREE.Material);
+      if (cloud) {
+        const mesh = drawn[0] as ReturnType<typeof cloudMesh>;
+        materials.push(mesh.material);
+        disposers.push(() => mesh.geometry.dispose());
+      }
       // The group is the part: it stands on the middle of the floor, so the
       // orbit turns around the part.
       const part = new three.Group();
