@@ -34,7 +34,8 @@
 #
 # ENVIRONMENT:
 #   EXAV_BROWSER   chromium, firefox or webkit: the playwright passes run in
-#                  that browser only, and only its binaries are installed. CI
+#                  that browser only, and only its binaries and Chromium's
+#                  (the e2e setup records a video with it) are installed. CI
 #                  sets it, so that the three browsers run in parallel jobs.
 #                  Unset: all three. The other passes run whatever it is.
 #   EXAV_EXAMPLES_MODES   sandbox or page (or both, comma separated): the modes
@@ -122,10 +123,17 @@ node scripts/check-bundle-sinks.mjs dist/frame/app demo/dist
 node scripts/check-wasm-imports.mjs --all dist/frame/app demo/dist
 
 echo "== playwright (the demo in ${BROWSERS[*]}) =="
+# Chromium whatever the browser: e2e/delivery-setup.ts records the video
+# sample with it.
+INSTALL=("${BROWSERS[@]}")
+case " ${BROWSERS[*]} " in
+  *" chromium "*) ;;
+  *) INSTALL+=(chromium) ;;
+esac
 if [ -n "${CI:-}" ]; then
-  npx playwright install --with-deps "${BROWSERS[@]}"
+  npx playwright install --with-deps "${INSTALL[@]}"
 else
-  npx playwright install "${BROWSERS[@]}"
+  npx playwright install "${INSTALL[@]}"
 fi
 # Firefox's headless mode on Linux has no WebGL, so what is drawn with it would
 # be skipped there: it runs headed on a virtual display, where Mesa's software
