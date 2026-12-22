@@ -272,6 +272,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # `npm pack` names the tarballs from package.json (checked above for
         # the unpacker, by the first job for both), the WASI module is named
-        # after the tag like the native `exav-$tag-$target` archives.
+        # after the tag like the native `exav-$tag-$target` archives. The
+        # module is a bare file, so its LICENSE and NOTICE go beside it.
         # `--clobber` makes re-runs idempotent.
-        run: gh release upload "$GITHUB_REF_NAME" --clobber crates/exav-unpack-wasm/*.tgz crates/exav-viewer/*.tgz "exav-wasm-$GITHUB_REF_NAME-wasm32-wasip1.wasm"
+        run: |
+          wasi="exav-wasm-$GITHUB_REF_NAME-wasm32-wasip1"
+          cp LICENSE "$wasi.LICENSE.txt"
+          cp NOTICE "$wasi.NOTICE.txt"
+          gh release upload "$GITHUB_REF_NAME" --clobber crates/exav-unpack-wasm/*.tgz crates/exav-viewer/*.tgz "$wasi.wasm" "$wasi.LICENSE.txt" "$wasi.NOTICE.txt"

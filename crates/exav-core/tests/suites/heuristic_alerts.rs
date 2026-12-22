@@ -107,9 +107,10 @@ fn flagged_zip(body: &[u8], central_flags: u16, local_flags: u16) -> Vec<u8> {
     z
 }
 
-/// A member whose encryption bit lies is read anyway, and still reported as
-/// encrypted when the alert is on, as ClamAV reports it: after the walk, so a
-/// signature in its content wins.
+/// A member whose encryption bit is set over cleartext is read anyway, and
+/// still reported as encrypted: `PASSWORD-PROTECTED`, or a detection when the
+/// alert is on, as ClamAV reports it. After the walk, so a signature in its
+/// content wins.
 #[test]
 fn a_falsely_encrypted_member_is_read_and_still_alerted() {
     let db = builtin_db();
@@ -117,7 +118,7 @@ fn a_falsely_encrypted_member_is_read_and_still_alerted() {
     let benign = falsely_encrypted_zip(b"dex\n035\0 nothing to see here");
     assert!(matches!(
         analyze(&db, &benign, &opts).verdict,
-        Verdict::Clean
+        Verdict::PasswordProtected { .. }
     ));
     opts.alert_encrypted = true;
     match analyze(&db, &benign, &opts).verdict {

@@ -97,6 +97,126 @@ fn find<'a>(got: &'a [Got], name: &str) -> &'a Got {
     })
 }
 
+/// The transfer encoding is the first token of its header, whatever comes
+/// around it, and one of two headers that names an encoding is enough. Both
+/// readers: the message in memory, and the one read part by part.
+#[test]
+fn a_transfer_encoding_is_read_by_its_first_token() {
+    let coded = b64(b"XXXXXXXX");
+    let quoted = "=58=58=58=58=\r\n=58=58=58=58";
+    let pad = "p".repeat(600);
+    let part = |headers: &str, mime: &str, body: &str| {
+        format!(
+            "From: a@b\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"out\"\r\n\r\n\
+             --out\r\nContent-Type: text/plain\r\n\r\n{pad}\r\n\
+             --out\r\nContent-Type: {mime}\r\n{headers}\r\n\r\n{body}\r\n--out--\r\n"
+        )
+    };
+    let decoded = |blob: &str, cap: u64, what: &str| {
+        let mut seen = Vec::new();
+        let cache =
+            BlockCache::with_sizes(Cursor::new(blob.as_bytes().to_vec()), 4096, 64 * 1024).unwrap();
+        let mut limits = Limits::default();
+        limits.max_buffer_bytes = cap;
+        let mut budget = Budget::new(limits);
+        exav_unpack::walk(Format::Email, &cache, &mut budget, &mut |_, content, _| {
+            match content {
+                Some(Member::Stream(r)) => {
+                    let mut b = Vec::new();
+                    r.read_to_end(&mut b).unwrap();
+                    seen.push(b);
+                }
+                Some(Member::Bytes(b)) => seen.push(b),
+                _ => {}
+            }
+            None::<()>
+        })
+        .unwrap();
+        // The attached message is taken apart in turn.
+        if let Some(inner) = seen.iter().find(|d| d.starts_with(b"From: c@d")) {
+            let entries =
+                exav_unpack::extract(Format::Email, inner, &mut Budget::new(Limits::default()))
+                    .unwrap();
+            seen.extend(entries.into_iter().map(|e| e.data));
+        }
+        assert!(
+            seen.iter().any(|d| d == b"XXXXXXXX"),
+            "{what:?}, cap {cap}: {:?}",
+            seen.iter()
+                .map(|d| String::from_utf8_lossy(d))
+                .collect::<Vec<_>>()
+        );
+    };
+    let cte = "Content-Transfer-Encoding: ";
+    let base64 = [
+        "base64;",
+        "base64,",
+        "\"base64\"",
+        "base64 (x)",
+        "(c) base64",
+        "base64 binary",
+        "base64\"",
+        "base64\u{a0}",
+        "\0base64",
+        "\x0bbase64",
+        "BASE64 ;",
+    ];
+    // In memory (a cap over the message), then part by part.
+    for cap in [CAP, 512] {
+        for v in base64 {
+            let blob = part(&format!("{cte}{v}"), "application/octet-stream", &coded);
+            decoded(&blob, cap, v);
+        }
+        let blob = part(
+            &format!("{cte}quoted-printable;"),
+            "application/octet-stream",
+            quoted,
+        );
+        decoded(&blob, cap, "quoted-printable;");
+        let inner = format!(
+            "From: c@d\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=in\r\n\r\n\
+             --in\r\nContent-Type: application/octet-stream\r\n{cte}base64\r\n\r\n{coded}\r\n--in--\r\n"
+        );
+        let blob = part(
+            &format!("{cte}base64;"),
+            "message/rfc822",
+            &b64(inner.as_bytes()),
+        );
+        decoded(&blob, cap, "an attached message, base64;");
+    }
+    // Two headers that disagree: decoded in either order. Read part by part,
+    // the body is read once, and the member says so.
+    for headers in [
+        format!("{cte}base64\r\n{cte}7bit"),
+        format!("{cte}7bit\r\n{cte}base64"),
+    ] {
+        let blob = part(&headers, "application/octet-stream", &coded);
+        decoded(&blob, CAP, &headers);
+        let cache =
+            BlockCache::with_sizes(Cursor::new(blob.into_bytes()), 4096, 64 * 1024).unwrap();
+        let mut limits = Limits::default();
+        limits.max_buffer_bytes = 512;
+        let mut said = Vec::new();
+        exav_unpack::walk(
+            Format::Email,
+            &cache,
+            &mut Budget::new(limits),
+            &mut |meta, content, _| {
+                if let Some(Member::Stream(r)) = content {
+                    let mut b = Vec::new();
+                    r.read_to_end(&mut b).unwrap();
+                    if b == b"XXXXXXXX" {
+                        said.push(meta.unsupported);
+                    }
+                }
+                None::<()>
+            },
+        )
+        .unwrap();
+        assert!(matches!(said[..], [Some(_)]), "{headers}: {said:?}");
+    }
+}
+
 /// A message five times the buffer limit: every leaf reached, read as it
 /// goes, decoded as the in-memory reader decodes it, the signature at the
 /// end of the attachment there.

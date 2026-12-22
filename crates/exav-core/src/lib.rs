@@ -3448,14 +3448,14 @@ fn member_metadata_scan(
     //
     // Decrypting stays a genuine advantage over clamd: the recovered plaintext is
     // still scanned for real signatures. It just no longer costs us the fact.
-    // A member we could NOT read reports here and now: there is no content
-    // coming that could outrank it. A member we DECRYPTED is different: its
-    // plaintext is about to be scanned, and a real signature in that plaintext
-    // must win over "this was encrypted", so under first-match the heuristic
-    // would otherwise pre-empt the detection it is standing in for.
+    // A member with nothing to scan reports here and now: there is no content
+    // coming that could outrank it. A member with content is different, whether
+    // decrypted or read as it is stored: a real signature in it must win over
+    // "this was encrypted", so under first-match the heuristic would otherwise
+    // pre-empt the detection it is standing in for.
     //
     // Under `--all-matches` both belong in the output and neither pre-empts
-    // anything, so the decrypted case reports there. Under first-match it is
+    // anything, so the second case reports there. Under first-match it is
     // held, and reported once the walk ends if nothing else was found.
     //
     // A ZIP member alerts as ClamAV's does, on its local header: bit 0 set and
@@ -3465,7 +3465,8 @@ fn member_metadata_scan(
         .zip_local_flags
         .map_or(e.encrypted, |f| f & 0x0001 != 0 && f & 0x2000 == 0);
     if alert && cx.opts.alert_encrypted {
-        if e.unsupported.is_some() || sink.wants_all() {
+        let unread = e.unsupported.is_some() && matches!(node.content, tree::Content::None);
+        if unread || sink.wants_all() {
             if let Some(o) = sink.hit(
                 encrypted_heuristic_name(cx.fmt).to_string(),
                 0,

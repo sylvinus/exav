@@ -2,7 +2,9 @@
 use super::email_lines::{Rest, Unheld};
 use crate::source::ByteSource;
 use crate::*;
-use mail_parser::{Message, MessageParser, MessagePart, MimeHeaders, PartType};
+use mail_parser::{
+    Encoding, Header, HeaderName, Message, MessageParser, MessagePart, MimeHeaders, PartType,
+};
 use std::collections::HashSet;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::ops::{Deref, Range};
@@ -78,8 +80,113 @@ impl Drop for Parsed<'_> {
 pub const MULTIPART_NOT_FOUND: &str =
     "email: multipart whose parts were not found, its body read as one part";
 
-/// A leaf of a message: its name, its part, and its bytes.
-type Leaf<'a> = (String, &'a MessagePart<'a>, &'a [u8]);
+/// A leaf of a message: its name, its part, its bytes, and the bytes its
+/// part's offsets are in.
+type Leaf<'a> = (String, &'a MessagePart<'a>, &'a [u8], &'a [u8]);
+
+/// What the `Content-Transfer-Encoding` headers of a part name. Mail readers
+/// pass over what comes around the token, and do not agree on which of two
+/// headers counts, so every encoding named is one the part may be read in.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TransferEncodings {
+    pub base64: bool,
+    pub qp: bool,
+    /// A header names something else: `7bit`, `binary`, an unknown token.
+    pub other: bool,
+}
+
+impl TransferEncodings {
+    /// Whether the part is to be decoded.
+    pub fn any(self) -> bool {
+        self.base64 || self.qp
+    }
+
+    /// Whether the headers name different things.
+    pub fn disagree(self) -> bool {
+        u8::from(self.base64) + u8::from(self.qp) + u8::from(self.other) > 1
+    }
+}
+
+/// The first token of a header value: after white space, control bytes, quotes,
+/// separators and comments, up to the next of them.
+fn first_token(value: &[u8]) -> &[u8] {
+    let in_token =
+        |c: u8| c.is_ascii_graphic() && !matches!(c, b'"' | b'\'' | b'(' | b')' | b';' | b',');
+    let mut comments = 0usize;
+    let mut at = 0;
+    while let Some(&c) = value.get(at) {
+        match c {
+            b'(' => comments += 1,
+            b')' => comments = comments.saturating_sub(1),
+            b'\\' if comments > 0 => at += 1,
+            c if comments == 0 && in_token(c) => break,
+            _ => {}
+        }
+        at += 1;
+    }
+    let rest = value.get(at..).unwrap_or_default();
+    let len = rest.iter().position(|&c| !in_token(c));
+    &rest[..len.unwrap_or(rest.len())]
+}
+
+/// The transfer encodings `headers` name, `raw` being the bytes their offsets
+/// are in. Read from the bytes and from the parser's text, which decodes an
+/// encoded word.
+pub(super) fn transfer_encodings(headers: &[Header<'_>], raw: &[u8]) -> TransferEncodings {
+    let mut found = TransferEncodings::default();
+    let named = headers
+        .iter()
+        .filter(|h| h.name == HeaderName::ContentTransferEncoding);
+    for header in named {
+        let bytes = usize::try_from(header.offset_start)
+            .ok()
+            .zip(usize::try_from(header.offset_end).ok())
+            .and_then(|(from, to)| raw.get(from..to));
+        let text = header.value.as_text().map(str::as_bytes);
+        for value in [bytes, text].into_iter().flatten() {
+            let token = first_token(value);
+            if token.eq_ignore_ascii_case(b"base64") {
+                found.base64 = true;
+            } else if token.eq_ignore_ascii_case(b"quoted-printable") {
+                found.qp = true;
+            } else if !token.is_empty() {
+                found.other = true;
+            }
+        }
+    }
+    found
+}
+
+/// The body of `part` in each encoding its headers name that the parser did
+/// not decode it from. `raw` is the bytes its offsets are in. A body the parser
+/// could not decode as base64 is decoded as far as it goes, as the streamed
+/// reader decodes it (`LenientBase64`).
+fn decode_again(part: &MessagePart<'_>, raw: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let named = transfer_encodings(&part.headers, raw);
+    let wanted = [
+        ("decoded", named.base64 && part.encoding != Encoding::Base64),
+        (
+            "unquoted",
+            named.qp && part.encoding != Encoding::QuotedPrintable,
+        ),
+    ];
+    if wanted.iter().all(|w| !w.1) {
+        return Vec::new();
+    }
+    let body = raw.get(body_range(part)).unwrap_or_default();
+    wanted
+        .into_iter()
+        .filter(|w| w.1)
+        .map(|(suffix, _)| {
+            let mut out = Vec::with_capacity(body.len());
+            match suffix {
+                "decoded" => super::email_stream::LenientBase64::default().feed(body, &mut out),
+                _ => super::email_stream::qp_decode_body(body, &mut out),
+            }
+            (suffix, out)
+        })
+        .collect()
+}
 
 /// Whether a leaf calls itself a multipart: the parser found no delimiter of
 /// its boundary, or no boundary, and left its body as one part.
@@ -112,13 +219,7 @@ fn unended_message<'a>(
     part: &MessagePart<'_>,
     boundaries: &[Vec<u8>],
 ) -> Option<&'a [u8]> {
-    let encoded = part.content_transfer_encoding().is_some_and(|e| {
-        matches!(
-            e.trim().to_ascii_lowercase().as_str(),
-            "base64" | "quoted-printable"
-        )
-    });
-    if encoded {
+    if transfer_encodings(&part.headers, raw).any() {
         return None;
     }
     let from = usize::try_from(part.raw_body_offset()).ok()?;
@@ -196,11 +297,11 @@ fn leaves<'a>(
         match &part.body {
             PartType::Text(t) | PartType::Html(t) => {
                 seen[owner].message.held.push(body_range(part));
-                out.push((leaf, part, t.as_bytes()));
+                out.push((leaf, part, t.as_bytes(), raw));
             }
             PartType::Binary(b) | PartType::InlineBinary(b) => {
                 seen[owner].message.held.push(body_range(part));
-                out.push((leaf, part, b.as_ref()));
+                out.push((leaf, part, b.as_ref(), raw));
             }
             PartType::Message(inner) => {
                 if stack.len() > depth {
@@ -226,7 +327,12 @@ fn leaves<'a>(
                         .message
                         .held
                         .push(body.start..body.start + lines.len());
-                    out.push((leaf.clone(), part, lines));
+                    out.push((leaf.clone(), part, lines, raw));
+                } else if transfer_encodings(&part.headers, raw).any() {
+                    // The parser read the encoded lines as a message: they are
+                    // a part too, decoded with the others.
+                    let lines = raw.get(body.clone()).unwrap_or_default();
+                    out.push((leaf.clone(), part, lines, raw));
                 }
                 seen.push(attached);
                 stack.push((
@@ -292,38 +398,6 @@ fn missing_closings(msg: &Message<'_>, data: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// The bytes of a base64 part the parser could not decode, decoded as the
-/// streamed reader decodes a body (`LenientBase64`), as the mail readers that
-/// show such a part do.
-fn lenient_decode(part: &MessagePart<'_>) -> Option<Vec<u8>> {
-    if !part.is_encoding_problem {
-        return None;
-    }
-    let declared = part
-        .headers
-        .iter()
-        .find(|h| {
-            h.name
-                .as_str()
-                .eq_ignore_ascii_case("content-transfer-encoding")
-        })?
-        .value
-        .as_text()?
-        .trim()
-        .to_ascii_lowercase();
-    if declared != "base64" {
-        return None;
-    }
-    let raw: &[u8] = match &part.body {
-        PartType::Text(t) | PartType::Html(t) => t.as_bytes(),
-        PartType::Binary(b) | PartType::InlineBinary(b) => b.as_ref(),
-        _ => return None,
-    };
-    let mut out = Vec::with_capacity(raw.len() / 4 * 3);
-    super::email_stream::LenientBase64::default().feed(raw, &mut out);
-    Some(out)
 }
 
 /// `data` with the line breaks removed that fold a `Content-Type` or
@@ -409,8 +483,7 @@ pub(super) struct PartHead {
     pub mime: String,
     /// The `boundary` parameter, in any form the parser reads it.
     pub boundary: Option<Vec<u8>>,
-    /// The transfer encoding, lowercased.
-    pub encoding: String,
+    pub encodings: TransferEncodings,
 }
 
 impl PartHead {
@@ -436,10 +509,7 @@ fn read_part_head(block: &[u8]) -> Option<PartHead> {
             .and_then(|c| c.attribute("boundary"))
             .filter(|b| !b.is_empty())
             .map(|b| b.as_bytes().to_vec()),
-        encoding: part
-            .content_transfer_encoding()
-            .map(|e| e.trim().to_ascii_lowercase())
-            .unwrap_or_default(),
+        encodings: transfer_encodings(&part.headers, block),
     })
 }
 
@@ -544,9 +614,9 @@ pub(super) fn extract_email_with(
     );
     let mut entries: Vec<Held<'_>> = Vec::new();
     let (found, seen) = leaves(&msg, depth)?;
-    for (name, part, bytes) in found {
-        if let Some(decoded) = lenient_decode(part) {
-            entries.push((format!("{name}-decoded"), decoded.into(), None, false));
+    for (name, part, bytes, raw) in found {
+        for (suffix, decoded) in decode_again(part, raw) {
+            entries.push((format!("{name}-{suffix}"), decoded.into(), None, false));
         }
         let lost = is_lost_multipart(part) && !bytes.trim_ascii().is_empty();
         entries.push((
