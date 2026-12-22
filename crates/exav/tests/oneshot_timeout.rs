@@ -100,3 +100,24 @@ fn a_run_cut_short_under_clamav_compat_does_not_exit_zero() {
     assert!(err.contains("exceeded --max-scan-secs"), "{err}");
     assert_eq!(o.status.code(), Some(2), "{err}");
 }
+
+/// A policy given with `--partial-as` wins over the one `--clamav-compat`
+/// brings, here too.
+#[test]
+fn a_policy_given_beside_clamav_compat_decides_a_run_cut_short() {
+    let dir = TempDir::new().unwrap();
+    let zeros = slow(&dir);
+    for (policy, code) in [("limits-exceeded=ok", 0), ("found", 1), ("partial", 3)] {
+        let args = [
+            "--clamav-compat",
+            "--max-input-bytes",
+            "off",
+            "--partial-as",
+            policy,
+        ];
+        let o = run(&args, &[&zeros]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("exceeded --max-scan-secs"), "{err}");
+        assert_eq!(o.status.code(), Some(code), "{policy}: {err}");
+    }
+}

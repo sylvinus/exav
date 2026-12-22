@@ -90,7 +90,9 @@ the other codes, and `--clamav-compat` installs `--partial-as ok`. See
 if it did not. A one-shot run stopped by `--max-scan-secs` keeps the ranking:
 `1` if it had found something, then `2` if a file had failed, and otherwise
 the code `--partial-as` gives `LIMITS-EXCEEDED` (`3` by default). Under
-`--clamav-compat` that code is `2`, since files were left unscanned.
+`--clamav-compat` with no `--partial-as` of your own that code is `2`, since
+files were left unscanned; a policy you give decides it as it does without the
+preset.
 
 ## On the clamd wire
 

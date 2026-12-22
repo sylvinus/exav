@@ -2043,16 +2043,22 @@ fn walk_encrypted(
                 if let Some(t) = emit_bytes(&meta, Some(plain), budget, visit)? {
                     return Ok(Some(t));
                 }
+                let again = MemberMeta {
+                    same_member: true,
+                    ..meta
+                };
                 match cleartext {
-                    Some(stored) => emit_bytes(&meta, Some(stored), budget, visit),
+                    Some(stored) => emit_bytes(&again, Some(stored), budget, visit),
                     None => Ok(None),
                 }
             }
             Decrypted::Unconfirmed(plains) => {
+                let mut each = unsupported_meta;
                 for plain in plains.into_iter().chain(cleartext) {
-                    if let Some(t) = emit_bytes(&unsupported_meta, Some(plain), budget, visit)? {
+                    if let Some(t) = emit_bytes(&each, Some(plain), budget, visit)? {
                         return Ok(Some(t));
                     }
+                    each.same_member = true;
                 }
                 Ok(None)
             }

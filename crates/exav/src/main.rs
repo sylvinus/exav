@@ -2436,7 +2436,7 @@ fn main() -> ExitCode {
         daemon::apply_oneshot_limits(
             if serves { None } else { cli.max_scan_time },
             cli.max_scan_memory,
-            cli.clamav_compat,
+            cli.clamav_compat && cli.partial_as.is_none(),
         );
         #[cfg(not(unix))]
         if cli.max_scan_time.is_some() || cli.max_scan_memory.is_some() {

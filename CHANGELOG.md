@@ -547,7 +547,8 @@ scan could not read in full ends with a verdict that says so.
   quotes, a comment), and two headers that disagree, are decoded.
 - **`exav --connect`** works against clamd by path and with `--send-as fd`, and
   a reply it does not know, or one cut short, is an error (exit 2). A run that
-  `--max-scan-secs` cuts short under `--clamav-compat` exits 2, not 0.
+  `--max-scan-secs` cuts short under `--clamav-compat` exits 2, not 0, unless
+  `--partial-as` is given.
 - **`FILDES` on macOS**: several descriptors in one message are all closed, and
   a command sent right after a descriptor is answered.
 - **Notices.** The Docker image holds `LICENSE` and `NOTICE`, and the release

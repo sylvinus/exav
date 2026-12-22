@@ -2544,7 +2544,7 @@ extern "C" fn on_oneshot_alarm(_sig: libc::c_int) {
 pub(crate) fn apply_oneshot_limits(
     max_scan_time: Option<u64>,
     max_scan_memory: Option<u64>,
-    clamav_compat: bool,
+    preset_policy: bool,
 ) {
     if let Some(bytes) = max_scan_memory {
         set_rlimit(libc::RLIMIT_AS as libc::c_int, bytes);
@@ -2553,10 +2553,11 @@ pub(crate) fn apply_oneshot_limits(
         use crate::policy::PartialStatus;
         let code = match crate::policy::current().for_tag("LIMITS-EXCEEDED") {
             PartialStatus::Partial => 3,
-            // Under `--clamav-compat` a run cut short is clamscan's error:
+            // Where the policy is the one `--clamav-compat` brings, and not one
+            // given with `--partial-as`, a run cut short is clamscan's error:
             // clamscan goes on to the files after the one that ran out of
             // time, and this run does not.
-            PartialStatus::Ok if clamav_compat => 2,
+            PartialStatus::Ok if preset_policy => 2,
             PartialStatus::Ok => 0,
             PartialStatus::Found => 1,
             PartialStatus::Error => 2,

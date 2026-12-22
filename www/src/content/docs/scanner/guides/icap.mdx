@@ -131,14 +131,17 @@ unscanned.
 exav scans a body as it was sent and does not read its `Content-Encoding`. A body
 in `gzip` or `zstd` is unpacked all the same, because exav knows those formats. A
 body in `br` (Brotli) or `deflate` is not: only the compressed bytes are scanned,
-and the answer can be `OK`. Have the proxy ask servers for gzip alone, in Squid:
+and the answer can be `OK`. Have the proxy ask servers for uncompressed bodies, in
+Squid:
 
 ```ini
 request_header_access Accept-Encoding deny all
-request_header_replace Accept-Encoding gzip
+request_header_replace Accept-Encoding identity
 ```
 
-A server can still answer in another encoding.
+Every client can read such a body, which is not so of `gzip`: Squid would hand it
+to a client that did not ask for it. A server can still answer in another
+encoding.
 
 ## Verdict mapping
 

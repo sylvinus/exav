@@ -463,13 +463,13 @@ impl<R: Read> Body<'_, R> {
 /// line by line.
 pub(super) fn qp_decode_body(body: &[u8], out: &mut Vec<u8>) {
     for line in body.split_inclusive(|&c| c == b'\n') {
-        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        let Some(text) = line.strip_suffix(b"\n") else {
+            // The end of the body: a CR there is a byte of it.
+            qp_decode(line, out);
+            continue;
+        };
         let text = text.strip_suffix(b"\r").unwrap_or(text);
         let ending = &line[text.len()..];
-        if ending.is_empty() {
-            qp_decode(text, out);
-            continue;
-        }
         let text = text.trim_ascii_end();
         match text.strip_suffix(b"=") {
             Some(soft) => qp_decode(soft, out),
@@ -928,6 +928,38 @@ fn read_parts(
 mod tests {
     use super::*;
     use crate::Limits;
+
+    /// A quoted-printable body decodes the same in memory and line by line,
+    /// whatever ends it: only a line break makes a last `=` a soft break.
+    #[test]
+    fn both_readers_decode_the_end_of_a_quoted_printable_body_alike() {
+        for (body, want) in [
+            (&b"a=\r\nb"[..], &b"ab"[..]),
+            (b"a=\nb", b"ab"),
+            (b"a=\r", b"a=\r"),
+            (b"a=", b"a="),
+            (b"a \r", b"a \r"),
+            (b"a =3D", b"a ="),
+        ] {
+            let mut held = Vec::new();
+            qp_decode_body(body, &mut held);
+            let mut lines = Lines::new(body);
+            let mut read = Vec::new();
+            let mut text = Body {
+                lines: &mut lines,
+                stack: &[],
+                enc: Enc::Qp,
+                out: Vec::new(),
+                at: 0,
+                pending: Brk::None,
+                end: None,
+                b64: LenientBase64::default(),
+            };
+            text.read_to_end(&mut read).unwrap();
+            assert_eq!(held, want, "in memory, {body:?}");
+            assert_eq!(read, want, "line by line, {body:?}");
+        }
+    }
 
     /// The parser gives offsets of 32 bits: a message longer than that is read
     /// part by part when its lines no part holds are asked for, and not else.
