@@ -57,7 +57,9 @@ The grammar is `path: [reason ][CATEGORY ]STATUS`, with the status last, where
   again with `--passwords` (repeatable) or a `.pwdb` database to decrypt it. A
   member exav did decrypt, with one of those or a
   [built-in password](/scanner/reference/formats/#encryption-and-passwords), is scanned like
-  any other and does not make the file `PARTIAL`.
+  any other and does not make the file `PARTIAL`. A ZIP member marked encrypted
+  that no password opens is reported even when its stored bytes read as plain
+  content, which is scanned too.
   `--partial-as password-protected=found` is separate: it reports any
   encryption, decrypted or not (see
   [`--partial-as`](/scanner/reference/cli/#what-an-unscannable-object-becomes)).
@@ -87,8 +89,10 @@ the other codes, and `--clamav-compat` installs `--partial-as ok`. See
 `--ping` sits outside the ranking: it exits `0` if the daemon answered and `2`
 if it did not. A one-shot run stopped by `--max-scan-secs` keeps the ranking:
 `1` if it had found something, then `2` if a file had failed, and otherwise
-the code `--partial-as` gives `LIMITS-EXCEEDED` (`3` by default, `0` under
-`--clamav-compat`).
+the code `--partial-as` gives `LIMITS-EXCEEDED` (`3` by default). Under
+`--clamav-compat` with no `--partial-as` of your own that code is `2`, since
+files were left unscanned; a policy you give decides it as it does without the
+preset.
 
 ## On the clamd wire
 

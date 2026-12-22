@@ -540,6 +540,144 @@ fn an_unexaminable_stream_is_partial_over_the_wire_not_a_hard_error() {
     assert_eq!(code, 3, "which is exit 3, not 2: {out}");
 }
 
+/// What `exav --connect` makes of `reply` to one `INSTREAM`, from a daemon
+/// that says that and closes: its exit code, stdout and stderr.
+fn client_of_reply(reply: &'static [u8], extra: &[&str]) -> (i32, String, String) {
+    use std::io::Write;
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("fake.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        // The command, the chunks, and the zero length that ends them.
+        let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+        while !got.ends_with(&[0; 4]) {
+            let n = conn.read(&mut buf).unwrap();
+            assert!(n > 0, "the client hung up: {got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        conn.write_all(reply).unwrap();
+    });
+    let file = dir.path().join("f.txt");
+    std::fs::write(&file, b"content").unwrap();
+    let out = exav()
+        .arg("--connect")
+        .arg(&sock)
+        .args(["--send-as", "contents"])
+        .args(extra)
+        .arg(&file)
+        .output()
+        .unwrap();
+    daemon.join().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A reply the client does not recognise, or one cut before its terminator, is
+/// an error: never a clean file.
+#[test]
+fn a_reply_that_is_not_a_verdict_is_an_error() {
+    for reply in [
+        &b"UNKNOWN COMMAND\0"[..],
+        b"UNKNOWN COMMAND EXINSTREAM ERROR\0",
+        b"COMMAND READ TIMED OUT\n",
+        b"COMMAND READ TIMED OUT\0",
+        b"stream: Win.Test.EICAR-1 FOU",
+        b"stream: scan exceeded --max-scan-secs LIMITS",
+        b"stream: OK",
+        b"stream: Empty\0",
+        b"\0",
+        b"",
+    ] {
+        let (code, out, err) = client_of_reply(reply, &[]);
+        let said = String::from_utf8_lossy(reply);
+        assert_eq!(code, 2, "{said:?}: {out}{err}");
+        assert!(!out.contains(": OK"), "{said:?}: {out}");
+    }
+    let (code, out, _) = client_of_reply(b"UNKNOWN COMMAND\0", &["--json"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains(r#""status":"ERROR""#), "{out}");
+}
+
+/// clamd answers a `PING` sent behind a scan in a session before the scan is
+/// done. A daemon that does: each file still gets its own verdict.
+#[test]
+fn each_verdict_is_the_files_from_a_daemon_that_answers_ping_first() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("fake.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut command = || {
+                let mut c = Vec::new();
+                (r.read_until(0, &mut c).unwrap() > 0).then_some(c)
+            };
+            let verdict = |c: &[u8]| {
+                let path =
+                    String::from_utf8_lossy(&c[c.iter().position(|&b| b == b' ').unwrap()..]);
+                let path = path.trim_matches(['\0', ' ']).to_string();
+                match path.ends_with("bad") {
+                    true => format!("{path}: Test.Sig FOUND"),
+                    false => format!("{path}: OK"),
+                }
+            };
+            let Some(first) = command() else { continue };
+            if first != b"zIDSESSION\0" {
+                let _ = write!(conn, "{}\0", verdict(&first));
+                continue;
+            }
+            // A session: a ping is answered at once, a scan after it.
+            let (mut id, mut owed) = (0, None);
+            while let Some(c) = command() {
+                if c == b"zEND\0" {
+                    break;
+                }
+                id += 1;
+                if c == b"zPING\0" {
+                    let _ = write!(conn, "{id}: PONG\0");
+                    if let Some(late) = owed.take() {
+                        let _ = write!(conn, "{late}\0");
+                    }
+                } else {
+                    owed = Some(format!("{id}: {}", verdict(&c)));
+                }
+            }
+        }
+    });
+    let (bad, good) = (dir.path().join("bad"), dir.path().join("good"));
+    std::fs::write(&bad, b"x").unwrap();
+    std::fs::write(&good, b"y").unwrap();
+    let out = exav()
+        .arg("--connect")
+        .arg(&sock)
+        .args([&bad, &good])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("bad: Test.Sig FOUND"), "{stdout}");
+    assert!(stdout.contains("good: OK"), "{stdout}");
+    assert_eq!(summary_count(&stdout, "Scanned files:"), 2, "{stdout}");
+}
+
+/// clamd's answers for a file with nothing found: `OK`, and `Excluded` for a
+/// path its settings leave out, which `clamdscan` exits 0 on too.
+#[test]
+fn the_clean_answers_of_clamd_stay_clean() {
+    for reply in [&b"stream: OK\0"[..], b"stream: Excluded\0"] {
+        for extra in [&[][..], &["--json"]] {
+            let (code, out, err) = client_of_reply(reply, extra);
+            assert_eq!(code, 0, "{out}{err}");
+        }
+    }
+}
+
 /// A temp file that cannot be made is the daemon's failure, not the client's:
 /// the stream gets an `ERROR` line, not a connection closed with nothing.
 #[test]
@@ -1181,48 +1319,17 @@ fn every_reply_message_of_a_scan_is_reported() {
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let server = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().expect("the client connected");
-        // Commands arrive NUL-terminated and can share a write, so they are
-        // taken from a buffer rather than one per read.
-        let mut pending: Vec<u8> = Vec::new();
-        let mut id = 0u64;
-        loop {
-            let mut chunk = [0u8; 1024];
-            let n = match s.read(&mut chunk) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
-            };
-            pending.extend_from_slice(&chunk[..n]);
-            while let Some(i) = pending.iter().position(|&b| b == 0) {
-                let cmd = String::from_utf8_lossy(&pending[..i])
-                    .trim_start_matches(['z', 'n'])
-                    .to_string();
-                pending.drain(..=i);
-                let word = cmd.split_whitespace().next().unwrap_or("");
-                let replies = match word {
-                    "IDSESSION" => continue,
-                    "END" => return,
-                    "PING" => {
-                        id += 1;
-                        vec![format!("{id}: PONG")]
-                    }
-                    _ => {
-                        id += 1;
-                        vec![
-                            format!("{id}: /t/one: OK"),
-                            format!("{id}: /t/two: Eicar-Test-Signature FOUND"),
-                        ]
-                    }
-                };
-                for r in replies {
-                    if s.write_all(r.as_bytes())
-                        .and_then(|()| s.write_all(b"\0"))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
+        // The command, then the answer, and the connection closed, as a
+        // daemon does outside a session.
+        let mut cmd = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !cmd.contains(&0) {
+            let n = s.read(&mut chunk).expect("the command");
+            assert!(n > 0, "the client hung up");
+            cmd.extend_from_slice(&chunk[..n]);
         }
+        s.write_all(b"/t/one: OK\0/t/two: Eicar-Test-Signature FOUND\0")
+            .expect("the answer is read");
     });
 
     let out = exav()

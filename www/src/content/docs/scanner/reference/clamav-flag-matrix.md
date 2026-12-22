@@ -354,7 +354,7 @@ exav acts as a daemon client when given `--connect` together with paths.
 | `--copy=DIRECTORY` | Copy infected files | none | absent | Same. |
 | `--config-file=FILE`, `-c` | Read configuration from FILE | none | absent | exav reads no configuration file; name the daemon with `--connect`. |
 | `--allmatch`, `-z` | Keep scanning after a match | `--all-matches` | renamed | Sends `ALLMATCHSCAN`. **`-z` is absent**, and it cannot be combined with `--send-as contents`/`fd`: one `INSTREAM` gets one verdict back, so an all-match scan is not expressible over them. |
-| `--multiscan`, `-m` | Force `MULTISCAN` mode | none | absent | exav's client sends one `SCAN` per file inside an `IDSESSION`. The daemon answers `MULTISCAN` on the wire. |
+| `--multiscan`, `-m` | Force `MULTISCAN` mode | none | absent | exav's client sends one `SCAN` per file, each on its own connection. The daemon answers `MULTISCAN` on the wire. |
 | `--infected`, `-i` | Only print infected files | `--quiet` | renamed | |
 | `--no-summary` | No summary at end | `--quiet` | renamed | Same dial. |
 | `--reload` | Ask the daemon to reload | none | absent | The daemon answers `RELOAD` on the wire; no client flag sends it. |

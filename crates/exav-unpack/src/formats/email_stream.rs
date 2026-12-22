@@ -18,8 +18,8 @@
 //! depth of the nesting setting, and so are the multiparts nested in a message.
 
 use super::email::{
-    MULTIPART_NOT_FOUND, PartHead, delimiter_of, extract_email_with, part_head, too_deep,
-    too_nested,
+    MULTIPART_NOT_FOUND, PartHead, TransferEncodings, delimiter_of, extract_email_with, part_head,
+    too_deep, too_nested,
 };
 use super::email_lines::{Rest, Unheld};
 use crate::source::{ByteSource, Reader};
@@ -34,6 +34,9 @@ use std::ops::Range;
 /// end (see [`Lines::hold_for`]). A longer line is body, handed over in
 /// pieces; a delimiter cut by the end of a piece is found in the next.
 const LINE_PIECE: u64 = 64 * 1024;
+
+const ENCODINGS_DISAGREE: &str =
+    "email: a part whose transfer encoding headers disagree, read as one of them";
 
 pub(crate) fn walk(
     src: &dyn ByteSource,
@@ -456,6 +459,28 @@ impl<R: Read> Body<'_, R> {
     }
 }
 
+/// A whole quoted-printable body in memory, decoded as [`Body`] decodes one
+/// line by line.
+pub(super) fn qp_decode_body(body: &[u8], out: &mut Vec<u8>) {
+    for line in body.split_inclusive(|&c| c == b'\n') {
+        let Some(text) = line.strip_suffix(b"\n") else {
+            // The end of the body: a CR there is a byte of it.
+            qp_decode(line, out);
+            continue;
+        };
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let ending = &line[text.len()..];
+        let text = text.trim_ascii_end();
+        match text.strip_suffix(b"=") {
+            Some(soft) => qp_decode(soft, out),
+            None => {
+                qp_decode(text, out);
+                out.extend_from_slice(ending);
+            }
+        }
+    }
+}
+
 /// Quoted-printable: `=XX` is a byte, an `=` that is not one is kept.
 fn qp_decode(line: &[u8], out: &mut Vec<u8>) {
     let hex = |c: u8| (c as char).to_digit(16);
@@ -543,7 +568,7 @@ fn io_hit(e: io::Error) -> LimitHit {
 /// message of its own: `message/rfc822` or `message/global` that is not
 /// encoded, or a part of a digest with no type.
 fn is_attached_message(head: &PartHead, in_digest: bool) -> bool {
-    let plain = !matches!(head.encoding.as_str(), "base64" | "quoted-printable");
+    let plain = !head.encodings.any();
     let message = matches!(head.mime.as_str(), "message/rfc822" | "message/global")
         || (head.mime.is_empty() && in_digest);
     plain && message
@@ -564,22 +589,29 @@ fn held_end(src: &dyn ByteSource, at: usize, start: usize) -> usize {
 }
 
 /// A leaf read from `lines` up to a delimiter of `stack` or the end, decoded
-/// from `encoding` and handed over as `meta`: what the visitor stopped the
-/// walk with, and what ended the body.
+/// from `encodings` and handed over as `meta`: what the visitor stopped the
+/// walk with, and what ended the body. The body is read as it goes by, so
+/// headers that disagree are reported.
 fn leaf<R: Read>(
     lines: &mut Lines<R>,
     stack: &[Delim],
-    encoding: &str,
-    meta: &MemberMeta,
+    encodings: TransferEncodings,
+    meta: MemberMeta,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<(Option<()>, End), LimitHit> {
     budget.count_entry()?;
-    let enc = match encoding {
-        "base64" => Enc::Base64,
-        "quoted-printable" => Enc::Qp,
-        _ => Enc::Plain,
+    let enc = if encodings.base64 {
+        Enc::Base64
+    } else if encodings.qp {
+        Enc::Qp
+    } else {
+        Enc::Plain
     };
+    let mut meta = meta;
+    if encodings.any() && encodings.disagree() {
+        meta.unsupported = meta.unsupported.or(Some(ENCODINGS_DISAGREE));
+    }
     let mut body = Body {
         lines,
         stack,
@@ -590,7 +622,7 @@ fn leaf<R: Read>(
         end: None,
         b64: LenientBase64::default(),
     };
-    if let Some(t) = emit_stream(meta, &mut body, budget, visit)? {
+    if let Some(t) = emit_stream(&meta, &mut body, budget, visit)? {
         return Ok((Some(t), End::Eof));
     }
     // What the visitor left of the body, to find where it ends: decoded, and
@@ -818,7 +850,7 @@ fn read_parts(
                         unsupported: Some(MULTIPART_NOT_FOUND),
                         ..MemberMeta::default()
                     };
-                    let (stopped, _) = leaf(&mut again, &[], &head.encoding, &meta, budget, visit)?;
+                    let (stopped, _) = leaf(&mut again, &[], head.encodings, meta, budget, visit)?;
                     if stopped.is_some() {
                         return Ok(stopped);
                     }
@@ -832,8 +864,7 @@ fn read_parts(
                     ..MemberMeta::default()
                 };
                 let body_at = lines.pos;
-                let (stopped, end) =
-                    leaf(&mut lines, &stack, &head.encoding, &meta, budget, visit)?;
+                let (stopped, end) = leaf(&mut lines, &stack, head.encodings, meta, budget, visit)?;
                 if stopped.is_some() {
                     return Ok(stopped);
                 }
@@ -897,6 +928,38 @@ fn read_parts(
 mod tests {
     use super::*;
     use crate::Limits;
+
+    /// A quoted-printable body decodes the same in memory and line by line,
+    /// whatever ends it: only a line break makes a last `=` a soft break.
+    #[test]
+    fn both_readers_decode_the_end_of_a_quoted_printable_body_alike() {
+        for (body, want) in [
+            (&b"a=\r\nb"[..], &b"ab"[..]),
+            (b"a=\nb", b"ab"),
+            (b"a=\r", b"a=\r"),
+            (b"a=", b"a="),
+            (b"a \r", b"a \r"),
+            (b"a =3D", b"a ="),
+        ] {
+            let mut held = Vec::new();
+            qp_decode_body(body, &mut held);
+            let mut lines = Lines::new(body);
+            let mut read = Vec::new();
+            let mut text = Body {
+                lines: &mut lines,
+                stack: &[],
+                enc: Enc::Qp,
+                out: Vec::new(),
+                at: 0,
+                pending: Brk::None,
+                end: None,
+                b64: LenientBase64::default(),
+            };
+            text.read_to_end(&mut read).unwrap();
+            assert_eq!(held, want, "in memory, {body:?}");
+            assert_eq!(read, want, "line by line, {body:?}");
+        }
+    }
 
     /// The parser gives offsets of 32 bits: a message longer than that is read
     /// part by part when its lines no part holds are asked for, and not else.

@@ -88,6 +88,8 @@ RUN mkdir -m 0755 /data && chown 65532:65532 /data
 # ---- runtime: distroless static, nonroot -------------------------------------
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=binsrc /exav /exav
+# The licenses of everything linked into the binary go with it (NOTICE).
+COPY LICENSE NOTICE /usr/share/doc/exav/
 COPY --from=dirs --chown=65532:65532 /data /var/lib/exav
 # Not writable by anyone else: whoever can write the socket's directory can
 # replace the socket.

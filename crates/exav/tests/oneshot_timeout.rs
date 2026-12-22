@@ -82,3 +82,42 @@ fn the_file_that_ran_out_of_time_is_what_partial_as_says() {
     assert_eq!(by(&["--partial-as", "error"]), Some(2));
     assert_eq!(by(&["--partial-as", "limits-exceeded=ok"]), Some(0));
 }
+
+/// `--clamav-compat` passes what could not be examined, and a run the alarm
+/// ended has files it never opened: it exits with clamscan's error code.
+#[test]
+fn a_run_cut_short_under_clamav_compat_does_not_exit_zero() {
+    let dir = TempDir::new().unwrap();
+    let zeros = slow(&dir);
+    let after = dir.path().join("b.txt");
+    std::fs::write(&after, b"not reached").unwrap();
+    // The size limit compat brings would end the slow file in time.
+    let o = run(
+        &["--clamav-compat", "--max-input-bytes", "off"],
+        &[&zeros, &after],
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("exceeded --max-scan-secs"), "{err}");
+    assert_eq!(o.status.code(), Some(2), "{err}");
+}
+
+/// A policy given with `--partial-as` wins over the one `--clamav-compat`
+/// brings, here too.
+#[test]
+fn a_policy_given_beside_clamav_compat_decides_a_run_cut_short() {
+    let dir = TempDir::new().unwrap();
+    let zeros = slow(&dir);
+    for (policy, code) in [("limits-exceeded=ok", 0), ("found", 1), ("partial", 3)] {
+        let args = [
+            "--clamav-compat",
+            "--max-input-bytes",
+            "off",
+            "--partial-as",
+            policy,
+        ];
+        let o = run(&args, &[&zeros]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("exceeded --max-scan-secs"), "{err}");
+        assert_eq!(o.status.code(), Some(code), "{policy}: {err}");
+    }
+}

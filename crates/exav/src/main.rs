@@ -2436,6 +2436,7 @@ fn main() -> ExitCode {
         daemon::apply_oneshot_limits(
             if serves { None } else { cli.max_scan_time },
             cli.max_scan_memory,
+            cli.clamav_compat && cli.partial_as.is_none(),
         );
         #[cfg(not(unix))]
         if cli.max_scan_time.is_some() || cli.max_scan_memory.is_some() {
@@ -4269,14 +4270,18 @@ fn read_reply(r: &mut impl std::io::BufRead) -> io::Result<Option<String>> {
 }
 
 /// [`read_reply`] as bytes: a file name that is not UTF-8 stays as the daemon
-/// wrote it.
+/// wrote it. A reply the connection closed on before its terminator is an
+/// error: what is missing may be what made it a detection or a failure.
 fn read_reply_bytes(r: &mut impl std::io::BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
     if r.read_until(0, &mut buf)? == 0 {
         return Ok(None);
     }
-    if buf.last() == Some(&0) {
-        buf.pop();
+    if buf.pop_if(|last| *last == 0).is_none() {
+        return Err(io::Error::other(format!(
+            "the daemon's reply was cut short: {}",
+            String::from_utf8_lossy(buf.trim_ascii_end())
+        )));
     }
     buf.truncate(buf.trim_ascii_end().len());
     Ok(Some(buf))
@@ -4303,72 +4308,6 @@ fn read_replies_until_close(r: &mut impl std::io::BufRead) -> (Vec<Vec<u8>>, Opt
             }
             Ok(None) => return (out, None),
             Err(e) => return (out, Some(e.to_string())),
-        }
-    }
-}
-
-/// Split an IDSESSION reply message into the command id it answers and the
-/// reply itself. Only a leading run of digits counts as an id: a verdict line
-/// carries colons of its own, starting with the one after the path.
-fn split_session_id(msg: &[u8]) -> (Option<u64>, &[u8]) {
-    let Some(at) = msg.windows(2).position(|w| w == b": ") else {
-        return (None, msg);
-    };
-    match std::str::from_utf8(&msg[..at])
-        .ok()
-        .and_then(|h| h.parse().ok())
-    {
-        Some(id) => (Some(id), &msg[at + 2..]),
-        None => (None, msg),
-    }
-}
-
-/// Read one session command's replies, up to the `PONG` that ends them.
-///
-/// A session announces no reply count and sends no terminator between commands,
-/// and a scan can answer with any number of messages: `SCAN` on a directory
-/// answers one per file in it. A client that reads a fixed single line reports
-/// the first verdict, drops every other one, and then reads the leftovers as
-/// the next command's answer. `PING` is therefore sent behind each scan: the
-/// daemon numbers replies in command order, so the `PONG` carrying the ping's
-/// id is the first message that is not the scan's, and everything before it is.
-///
-/// `Err` is a daemon that closed, failed, or answered out of order before the
-/// marker arrived: the command is then unanswered, which is not the same as
-/// answered clean.
-fn read_session_replies(r: &mut impl std::io::BufRead, marker_id: u64) -> io::Result<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    loop {
-        let Some(msg) = read_reply_bytes(r)? else {
-            return Err(io::Error::other("the daemon closed the connection"));
-        };
-        let (id, body) = split_session_id(&msg);
-        match id {
-            // The marker, whatever it says: the scan has finished answering.
-            Some(n) if n == marker_id => return Ok(out),
-            // A later command's answer means the replies have lost step with the
-            // commands, and a verdict read under the wrong file's name is worse
-            // than none at all.
-            Some(n) if n > marker_id => {
-                return Err(io::Error::other(format!(
-                    "the daemon answered command {n} while {} was outstanding",
-                    marker_id - 1
-                )));
-            }
-            Some(_) => {
-                if !body.is_empty() {
-                    out.push(body.to_vec());
-                }
-            }
-            // A daemon that tags no ids leaves nothing to find the marker by, so
-            // its message is taken as the whole answer rather than blocking on
-            // one that may never come. `PONG` is the marker answering untagged.
-            None => {
-                if !body.is_empty() && body != b"PONG" {
-                    out.push(body.to_vec());
-                }
-                return Ok(out);
-            }
         }
     }
 }
@@ -4442,17 +4381,24 @@ fn write_chunks<W: std::io::Write, R: io::Read>(
 
 /// Replace the daemon's own name for a streamed target with the local one.
 ///
-/// `INSTREAM` answers about `stream` and `FILDES` about `fd`; neither means
-/// anything to whoever named a file on the command line, and clamdscan rewrites
-/// the same way. A protocol-level error (`No file descriptor received.`) is
-/// left alone: it is about the request, not about a file.
+/// `INSTREAM` answers about `stream` and `FILDES` about `fd` (clamd says which,
+/// `fd[10]`); neither means anything to whoever named a file on the command
+/// line, and clamdscan rewrites the same way. A protocol-level error (`No file
+/// descriptor received.`) is left alone: it is about the request, not about a
+/// file.
 fn retarget(line: &str, target: &str) -> String {
-    for prefix in ["stream: ", "fd: "] {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            return format!("{target}: {rest}");
-        }
+    let numbered = || {
+        let (number, rest) = line.strip_prefix("fd[")?.split_once("]: ")?;
+        number.bytes().all(|b| b.is_ascii_digit()).then_some(rest)
+    };
+    let rest = line
+        .strip_prefix("stream: ")
+        .or_else(|| line.strip_prefix("fd: "))
+        .or_else(numbered);
+    match rest {
+        Some(rest) => format!("{target}: {rest}"),
+        None => line.to_string(),
     }
-    line.to_string()
 }
 
 /// Stream one source's bytes to the daemon over a connection of its own, and
@@ -4488,7 +4434,7 @@ fn client_fdpass(cli: &Cli, path: &Path) -> io::Result<String> {
     };
     let file = std::fs::File::open(path)?;
     let stream = std::os::unix::net::UnixStream::connect(sock)?;
-    daemon::send_fd_command(&stream, b"zFILDES\0", &[file.as_fd()])?;
+    daemon::send_fildes(&stream, file.as_fd())?;
     let mut r = BufReader::new(stream.try_clone()?);
     match read_reply(&mut r)? {
         Some(line) => Ok(retarget(&line, &path.display().to_string())),
@@ -4638,7 +4584,6 @@ fn set_entry_line(target: &str, entry: &serde_json::Value) -> String {
 /// so a daemon that shares no filesystem with this host can still answer.
 fn run_client(cli: &Cli) -> ExitCode {
     use std::collections::BTreeMap;
-    use std::io::{BufReader, Write};
 
     let started = std::time::Instant::now();
     // Expand the requested paths into individual files (the client walks dirs so
@@ -4762,98 +4707,40 @@ fn run_client(cli: &Cli) -> ExitCode {
         return client_summary(cli, &totals, started.elapsed());
     }
 
-    // `--all-matches` reports EVERY matching signature, so one file yields an
-    // unknown number of reply messages, and a connection of its own is what
-    // bounds them.
-    if cli.allmatch {
-        for f in &files {
-            let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
-            let lines = match client_oneshot(cli, "ALLMATCHSCAN", &abs, &mut totals) {
-                Ok(lines) => lines,
-                Err(code) => return code,
-            };
-            // One command per file, so the extra lines are further signatures
-            // for the same file and the summary counts it once. A file the
-            // daemon never answered about is counted too: it was named, and the
-            // summary says what became of each name.
-            totals.scanned += 1;
-            for line in lines {
-                print_daemon_reply(&line, cli, &mut totals);
-            }
-        }
-        if let Err(code) = client_rejoin_sets(cli, &rejoin_dirs, &mut totals) {
-            return code;
-        }
-        return client_summary(cli, &totals, started.elapsed());
-    }
-
-    // Everything left goes by path: the files on one session, and each split set
-    // on a connection of its own. With nothing left there is no daemon to ask.
-    if files.is_empty() && rejoin_dirs.is_empty() {
-        return client_summary(cli, &totals, started.elapsed());
-    }
-
-    let mut conn: Box<dyn ReadWrite> = match client_connect(cli) {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-    let mut reader = BufReader::new(conn.try_clone_box());
-    // Batch all scans on one connection via IDSESSION (the daemon otherwise
-    // closes after a single command).
-    if conn.write_all(b"zIDSESSION\0").is_err() {
-        eprintln!("exav: daemon connection lost");
-        return ExitCode::from(2);
-    }
-    // The daemon numbers session replies in the order it reads the commands, so
-    // counting the commands here says which id answers which scan.
-    let mut last_id = 0u64;
+    // Each file goes by path on a connection of its own, which the daemon
+    // closes once it has answered: the replies on it are that file's and no
+    // other's, however many there are. A session has no end marker: clamd
+    // answers a `PING` sent behind a scan before the scan is done.
     for f in &files {
         let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
         let name = abs.display().to_string();
         // A URL is not a path the daemon can open: ask for SCANURL and let
         // the daemon decide (it honours it only with --allow-http-scan). The
         // client needs no flag of its own: it fetches nothing itself.
-        let verb = if name.starts_with("http://") || name.starts_with("https://") {
+        let verb = if cli.allmatch {
+            "ALLMATCHSCAN"
+        } else if name.starts_with("http://") || name.starts_with("https://") {
             "SCANURL"
         } else {
             "SCAN"
         };
-        client_verbose_cmd(cli, verb, &name);
-        // `PING` rides behind the scan as its end marker. See
-        // [`read_session_replies`] for why a session needs one.
-        let mut cmd = format!("z{verb} ").into_bytes();
-        cmd.extend_from_slice(&exav_core::unpack::tree::path_bytes(&abs));
-        cmd.extend_from_slice(b"\0zPING\0");
-        if conn.write_all(&cmd).and_then(|_| conn.flush()).is_err() {
-            eprintln!("exav: daemon connection lost");
-            return ExitCode::from(2);
-        }
-        last_id += 2;
-        let lines = match read_session_replies(&mut reader, last_id) {
+        let lines = match client_oneshot(cli, verb, &abs, &mut totals) {
             Ok(lines) => lines,
-            Err(e) => {
-                eprintln!("exav: {e}");
-                return ExitCode::from(2);
-            }
+            Err(code) => return code,
         };
-        // A scan the daemon answered nothing about is not a scan that came back
-        // clean, and the summary has to be able to say so.
-        if lines.is_empty() {
-            report_error(
-                &abs.display().to_string(),
-                "the daemon answered nothing",
-                cli,
-                &mut totals,
-            );
-        }
-        // One verdict per file, whether the daemon answered about the one file
-        // asked for or about a tree, so the count follows the replies.
-        for line in lines {
+        // With `--all-matches` the extra lines are further signatures for the
+        // same file, which is counted once, answered or not: it was named, and
+        // the summary says what became of each name.
+        if cli.allmatch {
             totals.scanned += 1;
+        }
+        for line in lines {
+            if !cli.allmatch {
+                totals.scanned += 1;
+            }
             print_daemon_reply(&line, cli, &mut totals);
         }
     }
-    let _ = conn.write_all(b"zEND\0");
 
     if let Err(code) = client_rejoin_sets(cli, &rejoin_dirs, &mut totals) {
         return code;
@@ -5013,9 +4900,21 @@ fn print_daemon_reply(line: &[u8], cli: &Cli, totals: &mut Totals) {
             totals.errors += 1;
             err_bytes(line);
         }
-    } else if !cli.quiet {
-        out_bytes(line);
+    } else if clean_reply(verdict) {
+        if !cli.quiet {
+            out_bytes(line);
+        }
+    } else {
+        totals.errors += 1;
+        err_bytes(&[b"exav: unrecognised reply from the daemon: ", line].concat());
     }
+}
+
+/// Whether a reply says nothing was found: `OK`, or clamd's `Excluded` for a
+/// path its settings leave out. Anything a client does not recognise is an
+/// error, never a clean file.
+fn clean_reply(line: &str) -> bool {
+    line.ends_with(": OK") || line.ends_with(": Excluded")
 }
 
 /// A daemon reply with any trailing `" (in <set>)"` removed.
@@ -5070,6 +4969,10 @@ fn json_daemon_reply(line: &str, cli: &Cli, totals: &mut Totals) {
             let reason = status.strip_suffix(" ERROR").unwrap_or(status);
             serde_json::json!({"file": file, "status": "ERROR", "reason": reason})
         }
+    } else if !clean_reply(line) {
+        totals.errors += 1;
+        let reason = format!("unrecognised reply from the daemon: {line}");
+        serde_json::json!({"file": file, "status": "ERROR", "reason": reason})
     } else {
         if cli.quiet {
             return;
@@ -5921,82 +5824,22 @@ mod tests {
         );
     }
 
-    /// A session command answers with as many messages as it has files to
-    /// answer about, and only the marker says it has stopped.
-    ///
-    /// Reading a fixed single line takes the first verdict, drops the rest, and
-    /// leaves them in the socket for the next command to read as its own answer:
-    /// a detection lost and a verdict misattributed from one read.
+    /// The daemon's name for a descriptor, exav's `fd` or clamd's `fd[N]`,
+    /// gives way to the file's.
     #[test]
-    fn a_session_reply_runs_to_its_marker() {
-        let wire: &[u8] = b"1: /t/a: OK\x001: /t/b: Eicar-Test-Signature FOUND\x00\
-                            2: PONG\x003: /t/c: OK\x00";
-        let mut r = std::io::BufReader::new(wire);
-
-        let replies = read_session_replies(&mut r, 2).expect("the marker arrived");
-        assert_eq!(
-            replies,
-            vec![
-                b"/t/a: OK".to_vec(),
-                b"/t/b: Eicar-Test-Signature FOUND".to_vec(),
-            ],
-            "every message before the marker belongs to the scan"
-        );
-        assert_eq!(
-            read_reply(&mut r).unwrap().as_deref(),
-            Some("3: /t/c: OK"),
-            "and the next command's answer is still waiting, unconsumed"
-        );
-    }
-
-    /// A daemon that stops talking before the marker has not answered the
-    /// command. Handing back the lines that did arrive as the whole answer
-    /// would report a tree as scanned on the strength of its first files.
-    #[test]
-    fn a_session_reply_cut_short_is_an_error() {
-        let wire: &[u8] = b"1: /t/a: OK\x00";
-        let mut r = std::io::BufReader::new(wire);
-        assert!(
-            read_session_replies(&mut r, 2).is_err(),
-            "an answer that never ended is not an answer"
-        );
-    }
-
-    /// Two ways a daemon can fail to mark the end, neither of which may leave
-    /// the client waiting on a message that is not coming: replies that have
-    /// lost step with the commands, and a daemon that tags no ids at all.
-    #[test]
-    fn a_session_reply_out_of_step_does_not_block() {
-        let ahead: &[u8] = b"5: /t/a: OK\x00";
-        assert!(
-            read_session_replies(&mut std::io::BufReader::new(ahead), 2).is_err(),
-            "an answer to a command that has not been sent yet is not this \
-             command's answer"
-        );
-
-        let untagged: &[u8] = b"/t/a: OK\x00";
-        assert_eq!(
-            read_session_replies(&mut std::io::BufReader::new(untagged), 2).unwrap(),
-            vec![b"/t/a: OK".to_vec()],
-            "an untagged reply is taken as the whole answer, not waited on"
-        );
-    }
-
-    /// Only a leading number is a command id. A verdict line carries colons of
-    /// its own (the one after the path, and any inside the path), and reading
-    /// one of those as the id would strip part of the file name off the reply.
-    #[test]
-    fn only_a_leading_number_is_a_session_id() {
-        assert_eq!(
-            split_session_id(b"7: /t/x: OK"),
-            (Some(7), &b"/t/x: OK"[..])
-        );
-        assert_eq!(
-            split_session_id(b"/t/od: d: OK"),
-            (None, &b"/t/od: d: OK"[..]),
-            "a path with a colon in it is not an id"
-        );
-        assert_eq!(split_session_id(b"PONG"), (None, &b"PONG"[..]));
+    fn the_daemons_name_for_a_target_gives_way_to_the_files() {
+        for (reply, want) in [
+            ("stream: OK", "a: OK"),
+            ("fd: Sig FOUND", "a: Sig FOUND"),
+            ("fd[10]: OK", "a: OK"),
+            ("fd[x]: OK", "fd[x]: OK"),
+            (
+                "No file descriptor received. ERROR",
+                "No file descriptor received. ERROR",
+            ),
+        ] {
+            assert_eq!(retarget(reply, "a"), want);
+        }
     }
 
     /// A reachable daemon must not be stoppable by whoever reaches it.

@@ -186,8 +186,8 @@ compression, and deleted-but-resident records a directory walk cannot see).
 - Members named with a trailing slash, which ZIP tools discard as folders while
   the JVM loads them as classes.
 - Members flagged encrypted that are not: a packer sets the bit on every member
-  because Android's ZIP reader ignores it. exav checks the claim against the
-  member's CRC-32.
+  because Android's ZIP reader ignores it. exav scans the bytes when they match
+  the member's CRC-32, and still reports the member.
 - An encrypted ZIP appended to a picture or document, opened by archive tools
   through its trailing directory, is reported `PASSWORD-PROTECTED`.
 

@@ -126,6 +126,23 @@ adaptation_access exav_req allow all
 Keep `bypass=off`: with `bypass=on`, a scanner that is down lets traffic through
 unscanned.
 
+### Compressed pages
+
+exav scans a body as it was sent and does not read its `Content-Encoding`. A body
+in `gzip` or `zstd` is unpacked all the same, because exav knows those formats. A
+body in `br` (Brotli) or `deflate` is not: only the compressed bytes are scanned,
+and the answer can be `OK`. Have the proxy ask servers for uncompressed bodies, in
+Squid:
+
+```ini
+request_header_access Accept-Encoding deny all
+request_header_replace Accept-Encoding identity
+```
+
+Every client can read such a body, which is not so of `gzip`: Squid would hand it
+to a client that did not ask for it. A server can still answer in another
+encoding.
+
 ## Verdict mapping
 
 The mapping is keyed on the status, so a new partial condition is already mapped
@@ -357,6 +374,8 @@ Encapsulated: null-body=0
 
 ## Not implemented yet
 
+* **`Content-Encoding`**: a body in `br` or `deflate` is scanned compressed
+  ([Compressed pages](#compressed-pages)).
 * **Trickling** (`SendPercentData` / `StartSendPercentDataAfter`): c-icap can send
   part of a body while scanning so a slow download does not time out. exav
   buffers the whole object first.

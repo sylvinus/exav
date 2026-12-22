@@ -41,6 +41,39 @@ fn dual_extension_js_detected_on_streamed_zip() {
     }
 }
 
+/// A member marked encrypted over cleartext is scanned as it is stored and as
+/// what the passwords give: it is one member, and the next one is the second.
+#[cfg(feature = "decrypt")]
+#[test]
+fn a_member_read_in_several_ways_has_one_position() {
+    use exav_core::unpack::zip_write::{FileOptions, Method, ZipWriter};
+    use std::io::Write;
+    let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = FileOptions::default().method(Method::Stored);
+    for name in ["first.txt", "second.txt"] {
+        w.start_file(name, stored).unwrap();
+        w.write_all(b"the same words in each member").unwrap();
+    }
+    let mut zip = w.finish().unwrap().into_inner();
+    // The encryption bit of the first member, in both its headers.
+    let central = zip.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
+    zip[6] |= 1;
+    zip[central + 8] |= 1;
+    let mut opts = ScanOptions::default();
+    // The one-byte check of the cipher lets about one in 256 through.
+    opts.passwords = (0..2000).map(|n| n.to_string()).collect();
+    let at = |pos: u32| {
+        let cdb = format!("Test.Second:CL_TYPE_ZIP:*:second:*:*:*:{pos}:*:");
+        let mut loader = loader::Builder::new();
+        loader.add_named_bytes("t.cdb", cdb.as_bytes(), true);
+        let db = loader.build().expect("build db");
+        let report = scan_seekable(&db, Cursor::new(&zip), zip.len() as u64, &opts).unwrap();
+        matches!(report.verdict, Verdict::Infected { .. })
+    };
+    let matched: Vec<u32> = (1..30).filter(|&pos| at(pos)).collect();
+    assert_eq!(matched, [2]);
+}
+
 #[test]
 fn single_extension_not_flagged() {
     let db = db_with_dualext();

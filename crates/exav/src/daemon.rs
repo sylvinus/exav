@@ -290,12 +290,12 @@ impl<'a> AncillaryReader<'a> {
     /// `self.passed`.
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-        // Room for one fd (`msg_controllen` below): the kernel installs no
-        // more, closes the rest of a message that passes more and sets
-        // `MSG_CTRUNC`. The array is `u64` rather than `u8` for the alignment
-        // `cmsghdr` needs, as in `send_fd_command`, and holds `CMSG_SPACE` of
-        // one fd on any target.
-        let mut cmsg = [0u64; 3];
+        // Room for the most fds one message passes (253 on Linux, 254 on
+        // macOS). Linux closes the ones that do not fit; macOS leaves them open
+        // in this process without giving their numbers. The array is `u64`
+        // rather than `u8` for the alignment `cmsghdr` needs, as in
+        // `send_fd_command`.
+        let mut cmsg = [0u64; 130];
         let mut count = 0usize;
         let mut first: Option<OwnedFd> = None;
         let mut iov = libc::iovec {
@@ -311,30 +311,34 @@ impl<'a> AncillaryReader<'a> {
         //   outlive the call, which sets `msg_controllen` to what it wrote.
         // - `CMSG_FIRSTHDR` and `CMSG_NXTHDR` give null or a header within
         //   those bytes, so `*c` reads a `cmsghdr` the kernel wrote.
-        // - For `SCM_RIGHTS` the kernel sets `cmsg_len` to `CMSG_LEN` of the
-        //   descriptors it installed, within the buffer: `data.add(i * 4)` for
-        //   `i < n_fds` stays in it, and `copy_nonoverlapping` copies 4 bytes
-        //   into the local `fd`, with no alignment needed.
+        // - `n_fds` counts the descriptors that lie before `end`, the end of
+        //   what the kernel wrote: `cmsg_len` alone does not bound them, since
+        //   macOS leaves it at the full length when it cuts the message short.
+        //   So `data.add(i * 4)` for `i < n_fds` stays in the buffer, and
+        //   `copy_nonoverlapping` copies 4 bytes into the local `fd`, with no
+        //   alignment needed.
         // - Each descriptor is new to this process and owned by nothing else,
         //   and is wrapped in an `OwnedFd` once, so each is closed once, when
-        //   that value is dropped. The ones the kernel did not fit in the buffer
-        //   it closed itself (`MSG_CTRUNC`).
+        //   that value is dropped.
         let (n, truncated) = unsafe {
             let mut msg: libc::msghdr = std::mem::zeroed();
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cmsg.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+            msg.msg_controllen = std::mem::size_of_val(&cmsg) as _;
             let n = libc::recvmsg(self.stream.as_raw_fd(), &mut msg, 0);
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
+            let end = msg.msg_control as usize + msg.msg_controllen as usize;
             // Walk the control messages for SCM_RIGHTS fd arrays.
             let mut c = libc::CMSG_FIRSTHDR(&msg);
             while !c.is_null() {
                 if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                     let data = libc::CMSG_DATA(c);
-                    let payload = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    let payload = ((*c).cmsg_len as usize)
+                        .saturating_sub(libc::CMSG_LEN(0) as usize)
+                        .min(end.saturating_sub(data as usize));
                     let n_fds = payload / std::mem::size_of::<RawFd>();
                     for i in 0..n_fds {
                         let mut fd: RawFd = -1;
@@ -383,9 +387,10 @@ impl Read for AncillaryReader<'_> {
 impl FdSource for AncillaryReader<'_> {
     fn take_fd(&mut self) -> Passed {
         if matches!(self.passed, Passed::Nothing) {
-            // The descriptor comes in a message of its own after the command.
-            let mut scratch = [0u8; 64];
-            let _ = self.recv(&mut scratch);
+            // The descriptor comes in a message of one byte after the command.
+            // Read no more than that byte: macOS returns what was sent after
+            // it in the same read, and that is the next command.
+            let _ = self.recv(&mut [0u8; 1]);
         }
         std::mem::replace(&mut self.passed, Passed::Nothing)
     }
@@ -398,9 +403,20 @@ impl SetReadTimeout for AncillaryReader<'_> {
     }
 }
 
+/// The client's `FILDES` request: the command, then the descriptor with one
+/// byte of its own, as clamd's client sends them. clamd refuses a descriptor
+/// that comes with a command.
+#[cfg(unix)]
+pub(crate) fn send_fildes(
+    stream: &std::os::unix::net::UnixStream,
+    fd: std::os::fd::BorrowedFd<'_>,
+) -> io::Result<()> {
+    (&*stream).write_all(b"zFILDES\0")?;
+    send_fd_command(stream, b"\0", &[fd])
+}
+
 /// Send `cmd` on `stream` with `fds` (one for a `FILDES`) attached as
-/// `SCM_RIGHTS` ancillary data: the client half of `FILDES`, and the one thing
-/// a plain `write` cannot do.
+/// `SCM_RIGHTS` ancillary data: the one thing a plain `write` cannot do.
 ///
 /// A descriptor the daemon receives is its own, pointing at the same open
 /// file: it reads the bytes this client already has access to, without needing
@@ -2525,7 +2541,11 @@ extern "C" fn on_oneshot_alarm(_sig: libc::c_int) {
 /// an allocation the budget cannot see, or a decoder that loops without
 /// producing output.
 #[cfg(unix)]
-pub(crate) fn apply_oneshot_limits(max_scan_time: Option<u64>, max_scan_memory: Option<u64>) {
+pub(crate) fn apply_oneshot_limits(
+    max_scan_time: Option<u64>,
+    max_scan_memory: Option<u64>,
+    preset_policy: bool,
+) {
     if let Some(bytes) = max_scan_memory {
         set_rlimit(libc::RLIMIT_AS as libc::c_int, bytes);
     }
@@ -2533,6 +2553,11 @@ pub(crate) fn apply_oneshot_limits(max_scan_time: Option<u64>, max_scan_memory: 
         use crate::policy::PartialStatus;
         let code = match crate::policy::current().for_tag("LIMITS-EXCEEDED") {
             PartialStatus::Partial => 3,
+            // Where the policy is the one `--clamav-compat` brings, and not one
+            // given with `--partial-as`, a run cut short is clamscan's error:
+            // clamscan goes on to the files after the one that ran out of
+            // time, and this run does not.
+            PartialStatus::Ok if preset_policy => 2,
             PartialStatus::Ok => 0,
             PartialStatus::Found => 1,
             PartialStatus::Error => 2,
@@ -7820,6 +7845,44 @@ mod tests {
     /// Send `data` plus file descriptors as SCM_RIGHTS over the socket.
     fn send_with_fd(stream: &UnixStream, data: &[u8], fds: &[std::os::fd::BorrowedFd<'_>]) {
         super::send_fd_command(stream, data, fds).unwrap();
+    }
+
+    /// The descriptor comes after the command, in a message of its own: clamd
+    /// refuses it with the command.
+    #[test]
+    fn the_client_sends_a_descriptor_after_its_command() {
+        use super::{FdSource, Passed};
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        let (w, r) = UnixStream::pair().unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        super::send_fildes(&w, file.as_fd()).unwrap();
+        let mut r = super::AncillaryReader::new(&r);
+        // A read of the command's length: a descriptor sent with the command
+        // would come with it.
+        let mut got = [0u8; 8];
+        let n = r.read(&mut got).unwrap();
+        assert_eq!(&got[..n], b"zFILDES\0");
+        assert!(matches!(r.take_held(), Passed::Nothing));
+        assert!(matches!(r.take_fd(), Passed::One(_)));
+    }
+
+    /// What follows the byte that carries the descriptor is the next command,
+    /// also when the kernel would return both in one read, as macOS does.
+    #[test]
+    fn the_descriptor_is_taken_with_its_own_byte_alone() {
+        use super::{FdSource, Passed};
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        let (w, r) = UnixStream::pair().unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        send_with_fd(&w, b"\0zPING\0", &[file.as_fd()]);
+        drop(w);
+        let mut r = super::AncillaryReader::new(&r);
+        assert!(matches!(r.take_fd(), Passed::One(_)));
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"zPING\0");
     }
 
     #[test]

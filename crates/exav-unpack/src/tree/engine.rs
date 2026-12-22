@@ -724,7 +724,9 @@ impl<'t, T> Taking<'t, T> {
                 return Flow::Leaf;
             }
         };
-        self.index += 1;
+        if !meta.same_member {
+            self.index += 1;
+        }
         // How the bytes were taken is on the node: not told.
         self.reasons.merge_at(found, &path);
         match (body, again) {

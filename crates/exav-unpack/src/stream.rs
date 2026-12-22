@@ -346,6 +346,10 @@ pub struct MemberMeta {
     /// a caller shows the name of the file it came from instead. Not set for
     /// other names a reader makes up.
     pub stream_member: bool,
+    /// Whether these are other bytes of the member handed over just before (an
+    /// encrypted ZIP member decrypted, then as it is stored): it counts once,
+    /// at one position in the container.
+    pub same_member: bool,
 }
 
 /// When a member was last modified.

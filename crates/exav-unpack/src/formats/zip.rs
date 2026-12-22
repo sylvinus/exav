@@ -20,9 +20,9 @@ pub struct EncryptedMember {
     /// Real compression method of the *decrypted* payload (0 = Store, 8 = Deflate).
     pub method: u16,
     /// High byte of the member's DOS mod-time, the ZipCrypto password-check byte
-    /// for streaming (data-descriptor) archives (Info-ZIP `zip`'s default). `None`
-    /// if the header carried no timestamp. Ignored for AES.
-    pub dos_time_hi: Option<u8>,
+    /// for streaming (data-descriptor) archives (Info-ZIP `zip`'s default).
+    /// Ignored for AES.
+    pub dos_time_hi: u8,
 }
 
 /// Read the raw stored bytes of an encrypted member and classify its encryption
@@ -247,6 +247,11 @@ fn extra_field(mut extra: &[u8], id: u16) -> Option<&[u8]> {
 pub enum Decrypted {
     /// The plaintext, decompressed.
     Plain(Vec<u8>),
+    /// No password opens it, but these bytes are to be scanned, and the member
+    /// still reported as encrypted: what a password that passed the check byte
+    /// gave, where its CRC-32 does not match or its method is not decoded here.
+    /// Their length is already charged to the budget.
+    Unconfirmed(Vec<Vec<u8>>),
     /// No password opens it.
     Locked,
     /// The scan spent its bound on key derivations before every password was
@@ -258,8 +263,10 @@ pub enum Decrypted {
 }
 
 /// Try each pool password against the encrypted member; on the first that
-/// decrypts (verifier/MAC for AES, CRC check byte for ZipCrypto), decompress per
-/// the real method and return the plaintext.
+/// decrypts (verifier/MAC for AES; check byte, then the CRC-32 of the plaintext,
+/// for ZipCrypto), decompress per the real method and return the plaintext.
+/// Where the CRC does not match, what the caller's or the database's passwords
+/// gave is returned as [`Decrypted::Unconfirmed`].
 #[cfg(feature = "decrypt")]
 pub fn decrypt_zip_member(
     enc: &EncryptedMember,
@@ -283,20 +290,14 @@ pub fn decrypt_zip_member(
     // is the recovery below: a candidate whose plaintext fails to decompress is
     // treated as the wrong password and the next one is tried, rather than the
     // garbage being raised as an error that discards the whole archive.
-    let mut check_bytes = [(crc >> 24) as u8; 2];
-    let check_bytes: &[u8] = match enc.dos_time_hi {
-        Some(t) => {
-            check_bytes[1] = t;
-            &check_bytes
-        }
-        None => &check_bytes[..1],
-    };
+    let check_bytes: &[u8] = &[(crc >> 24) as u8, enc.dos_time_hi];
     // Candidate passwords: the caller/DB pool first, then exav's built-in list of
     // passwords commonly used by malware-distribution ZIPs (the AV-sharing
     // convention "infected", etc.) so a password-protected dropper is cracked with
     // no configuration, mirroring the Office `VelvetSweatshop` default. Taken by
     // index so that `budget` is not borrowed across the mutable `reserve()`.
     let pooled = budget.passwords.len();
+    let mut unconfirmed = Vec::new();
     for i in 0..pooled + super::DEFAULT_ARCHIVE_PASSWORDS.len() {
         let pw = match budget.passwords.get(i) {
             Some(p) => p.as_bytes(),
@@ -355,31 +356,41 @@ pub fn decrypt_zip_member(
                 }
                 buf
             }
-            // A method we don't decode: hand back the decrypted (still-compressed)
-            // bytes so name/size sigs and any embedded plaintext still match.
+            // A method not decoded here: the decrypted bytes are still
+            // compressed, so name and size signatures and any embedded
+            // plaintext can match, but the member is not opened.
             _ => {
                 if decrypted.len() as u64 > cap {
                     return over(budget, decrypted.len());
                 }
-                decrypted
+                budget.commit(decrypted.len() as u64);
+                unconfirmed.push(decrypted);
+                // AES authenticates the password: no other one to look for.
+                if enc.aes_strength.is_some() {
+                    break;
+                }
+                continue;
             }
         };
-        // Legacy ZipCrypto accepts on a single CRC byte (1/256 false-accept).
+        // Legacy ZipCrypto accepts on a single check byte (1/256 false-accept).
         // Validate the decompressed plaintext against the central-directory
-        // CRC-32; on mismatch the password was wrong (or the member is corrupt),
-        // so keep trying other passwords rather than handing back garbage that
-        // would then be scanned as if it were the real cleartext. AES is already
-        // authenticated by its verifier + HMAC, so this guards ZipCrypto only;
-        // methods we don't decompress here can't be CRC-checked and fall through.
-        if enc.aes_strength.is_none()
-            && matches!(enc.method, 0 | 8)
-            && zip_crypto::crc32_ieee(&out) != crc
-        {
+        // CRC-32; on mismatch the password is wrong, or the member's CRC field
+        // is, so keep trying the other passwords. AES is already authenticated
+        // by its verifier + HMAC, so this guards ZipCrypto only.
+        if enc.aes_strength.is_none() && zip_crypto::crc32_ieee(&out) != crc {
+            // Not for the built-in list: nobody said those are this member's.
+            if i < pooled {
+                budget.commit(out.len() as u64);
+                unconfirmed.push(out);
+            }
             continue;
         }
         return Ok(Decrypted::Plain(out));
     }
-    Ok(Decrypted::Locked)
+    Ok(match unconfirmed.is_empty() {
+        true => Decrypted::Locked,
+        false => Decrypted::Unconfirmed(unconfirmed),
+    })
 }
 
 /// Where a ZIP begins when it is appended to something else: the bytes before
@@ -1128,16 +1139,12 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Whether a member whose "encrypted" bit is set in fact decodes as cleartext.
+/// Whether the stored bytes of a member whose "encrypted" bit is set decode as
+/// cleartext, by the CRC-32 its header declares. Android ignores the bit, and
+/// APK packers set it on members that are not encrypted.
 ///
-/// Verified by CRC-32 over the decoded bytes, so a `true` here is proof rather
-/// than a guess: no key stream produces output matching the CRC the header
-/// itself declares. Used to defeat the APK packer trick of flagging every
-/// member encrypted (Android ignores the bit) purely to make scanners decline.
-///
-/// Conservative in both directions: it only ever *reduces* the number of
-/// members treated as encrypted, and when it declines the member is still
-/// reported, never silently dropped.
+/// A guess: the header's writer chose the CRC. It decides that the bytes are
+/// scanned as they are, never that the member goes unreported.
 fn encryption_flag_is_a_lie(
     data: &[u8],
     data_start: usize,
@@ -1153,9 +1160,8 @@ fn encryption_flag_is_a_lie(
         return false;
     }
     // The probe decodes before any budget is reserved, so bound it by the
-    // buffer limit (`--max-object-bytes`). A member larger than this stays
-    // reported-as-encrypted rather than scanned, which is the safe direction:
-    // visible, not silent.
+    // buffer limit (`--max-object-bytes`). A member larger than this is
+    // reported as encrypted and not scanned.
     if comp as u64 > max {
         return false;
     }
@@ -1174,33 +1180,40 @@ fn encryption_flag_is_a_lie(
     crc32_ieee(&plain) == crc
 }
 
-/// The plaintext of a member flagged encrypted whose bytes are in fact
-/// cleartext, or `None` when the flag is telling the truth.
+/// The stored bytes of a member flagged encrypted, decoded as cleartext, when
+/// that reading matches the CRC-32 the member's header declares.
 ///
-/// Proof, not inference: the returned bytes reproduce the CRC-32 the member's
-/// own header declares. Only ever *reduces* the set of members treated as
-/// encrypted; when it declines, the member is still reported as before.
+/// The writer chose that CRC, so this is content to scan as well as what the
+/// passwords give, and the member is still encrypted.
 ///
-/// Not gated on `decrypt`: no cipher is involved; the point is that these bytes
-/// were never encrypted.
-pub(crate) fn cleartext_despite_flag(enc: &EncryptedMember, crc: u32) -> Option<Vec<u8>> {
+/// Not gated on `decrypt`: no cipher is involved.
+pub(crate) fn cleartext_despite_flag(
+    enc: &EncryptedMember,
+    crc: u32,
+    budget: &mut Budget,
+) -> Result<Option<Vec<u8>>, LimitHit> {
     // A real AES member carries the 0x9901 extra field, which no cleartext
     // member has any reason to; and with no CRC there is nothing to check.
     if crc == 0 || enc.aes_strength.is_some() {
-        return None;
+        return Ok(None);
     }
     let plain = match enc.method {
         0 => enc.raw.clone(),
         8 => {
-            let mut out = Vec::new();
-            flate2::read::DeflateDecoder::new(Cursor::new(&enc.raw[..]))
-                .read_to_end(&mut out)
-                .ok()?;
+            let cap = budget.reserve()?;
+            let inflate = flate2::read::DeflateDecoder::new(Cursor::new(&enc.raw[..]));
+            let Ok((out, over)) = bounded_read(inflate, cap) else {
+                return Ok(None);
+            };
+            if over {
+                budget.over_cap(cap, out.len() as u64, format_args!("encrypted zip member"))?;
+                return Ok(None);
+            }
             out
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    (crc32_ieee(&plain) == crc).then_some(plain)
+    Ok((crc32_ieee(&plain) == crc).then_some(plain))
 }
 
 /// Parse one Local File Header at `off` (already vetted by
@@ -1253,22 +1266,16 @@ fn parse_local_member(
         )))
     };
 
-    // Bit 0: the member is encrypted. The orphan path has no central-directory
-    // CRC to drive the ZipCrypto password check, so report it rather than guess.
-    //
-    // But the flag is checkable, not merely trustworthy, and on a live corpus it
-    // lies: Android's ZIP reader ignores bit 0, so APK packers set it on *every*
-    // member to make analysis tools refuse an archive the platform installs
-    // happily. A member reported PASSWORD-PROTECTED is a member never scanned,
-    // which is precisely the outcome the packer is buying. So before believing
-    // the bit, try decoding the member as cleartext: a CRC-32 match over the
-    // result proves the bytes were never encrypted, whatever the header claims.
-    if flags & 0x01 != 0 {
+    // Bit 0: the member is encrypted, and reported so. Android's ZIP reader
+    // ignores the bit, so where the stored bytes read as cleartext they are
+    // scanned too.
+    let encrypted = flags & 0x01 != 0;
+    if encrypted {
         let crc = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
         let probe = usize::try_from(comp).unwrap_or(usize::MAX);
         let max = budget.limits().max_buffer_bytes;
         if !encryption_flag_is_a_lie(data, data_start, probe, method, flags, crc, max) {
-            return report("encrypted zip member (orphan local header)", true, budget);
+            return report(ENCRYPTED_ORPHAN, true, budget);
         }
     }
     // Bit 3: the sizes follow the member data, in a data descriptor, and the
@@ -1426,12 +1433,19 @@ fn parse_local_member(
     };
     Ok(Some(Entry {
         comp_size: comp,
-        unsupported,
+        unsupported: match encrypted {
+            true => Some(ENCRYPTED_ORPHAN),
+            false => unsupported,
+        },
+        encrypted,
         name,
         data: out,
         ..Entry::default()
     }))
 }
+
+/// The reason of a member marked encrypted that was found by its local header.
+const ENCRYPTED_ORPHAN: &str = "encrypted zip member (orphan local header)";
 
 /// Why a ZIP member's entry holds only part of its content.
 const PART_WAY: &str =
@@ -1977,8 +1991,9 @@ const ZIP_KDF_STOPPED: &str = "encrypted ZIP member: the passwords were not all 
                                bound on key derivations (--max-kdf-rounds) was reached";
 
 /// One encrypted ZIP member: try the password pool and hand over the
-/// plaintext on success, else a metadata-only unsupported member, so the
-/// caller reports it without masking later members.
+/// plaintext on success, else an unsupported member, so the caller reports it
+/// without masking later members. That one carries whatever bytes there are to
+/// scan all the same, and is visited once for each.
 #[inline(never)]
 fn walk_encrypted(
     src: &dyn crate::source::ByteSource,
@@ -1994,8 +2009,6 @@ fn walk_encrypted(
         unsupported: Some("encrypted ZIP member"),
         ..meta.clone()
     };
-    // Disprove the flag BEFORE any `decrypt` gating: the check decrypts nothing,
-    // it proves by CRC-32 that these bytes were never ciphertext.
     let max_buffer = budget.limits.max_buffer_bytes;
     let crc = entry.crc;
     let enc = {
@@ -2005,21 +2018,20 @@ fn walk_encrypted(
             Err(_) => return Ok(visit(&unsupported_meta, None, budget)),
         }
     };
-    // The bit can lie: an APK packer sets it on every member because
-    // Android's ZIP reader ignores it, buying a PASSWORD-PROTECTED report on
-    // an archive the platform installs happily. A CRC-32 match over a plain
-    // decode proves the bytes were never encrypted.
+    // The bit may be set on bytes that were never encrypted (Android ignores
+    // it): those that read as cleartext are scanned whatever the passwords
+    // give, and are no reason to leave a member unreported.
     // The member stays `encrypted`, as its header says: that is what `.cdb`
-    // signatures and `--alert-encrypted` key on. Its content is handed over.
-    if let Some(plain) = cleartext_despite_flag(&enc, crc) {
+    // signatures and `--alert-encrypted` key on.
+    let cleartext = cleartext_despite_flag(&enc, crc, budget)?;
+    if let Some(plain) = &cleartext {
         budget.commit(plain.len() as u64);
-        return emit_bytes(&meta, Some(plain), budget, visit);
     }
-    // Actually encrypted. Without the `decrypt` feature there is no cipher
-    // stack compiled in, so report it: never decrypted, never silently clean.
+    // Without the `decrypt` feature there is no cipher stack compiled in, so
+    // report it: never decrypted, never silently clean.
     #[cfg(not(feature = "decrypt"))]
     {
-        Ok(visit(&unsupported_meta, None, budget))
+        emit_bytes(&unsupported_meta, cleartext, budget, visit)
     }
     #[cfg(feature = "decrypt")]
     {
@@ -2028,18 +2040,41 @@ fn walk_encrypted(
                 budget.commit(plain.len() as u64);
                 // Decrypted: the plaintext is scanned AND the member is still
                 // reported as having been encrypted.
-                emit_bytes(&meta, Some(plain), budget, visit)
+                if let Some(t) = emit_bytes(&meta, Some(plain), budget, visit)? {
+                    return Ok(Some(t));
+                }
+                let again = MemberMeta {
+                    same_member: true,
+                    ..meta
+                };
+                match cleartext {
+                    Some(stored) => emit_bytes(&again, Some(stored), budget, visit),
+                    None => Ok(None),
+                }
             }
-            Decrypted::Locked => Ok(visit(&unsupported_meta, None, budget)),
+            Decrypted::Unconfirmed(plains) => {
+                let mut each = unsupported_meta;
+                for plain in plains.into_iter().chain(cleartext) {
+                    if let Some(t) = emit_bytes(&each, Some(plain), budget, visit)? {
+                        return Ok(Some(t));
+                    }
+                    each.same_member = true;
+                }
+                Ok(None)
+            }
+            Decrypted::Locked => emit_bytes(&unsupported_meta, cleartext, budget, visit),
             Decrypted::Stopped => {
                 let stopped_meta = MemberMeta {
                     unsupported: Some(ZIP_KDF_STOPPED),
                     reason_kind: Some(crate::tree::ReasonKind::KDF_BOUND),
                     ..unsupported_meta
                 };
-                Ok(visit(&stopped_meta, None, budget))
+                emit_bytes(&stopped_meta, cleartext, budget, visit)
             }
-            Decrypted::Over => Ok(None),
+            Decrypted::Over => match cleartext {
+                Some(stored) => emit_bytes(&unsupported_meta, Some(stored), budget, visit),
+                None => Ok(None),
+            },
         }
     }
 }

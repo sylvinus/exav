@@ -4,7 +4,7 @@ Notable changes per release. Dates are release dates; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely, and versions
 follow [semantic versioning](https://semver.org/).
 
-## [0.0.4] - 2026-12-21
+## [0.0.4] - 2026-12-22
 
 A viewer that draws 3D models with their materials and textures and opens 3MF,
 Apple Pages and camera RAW files; ZIP, PE and ELF files read by readers of
@@ -537,6 +537,22 @@ scan could not read in full ends with a verdict that says so.
   command line sending a split archive to the daemon (`EXINSTREAM MULTI`) parsed
   its reply with `serde_json` 1.0.154, where a deeply nested reply could
   overflow the stack (RUSTSEC-2026-0650): it uses 1.0.157.
+- **A ZIP member marked encrypted is reported** (`PASSWORD-PROTECTED`) unless a
+  password opens it; stored bytes that match its CRC are scanned too. So is the
+  output of a password of yours that gives the wrong CRC. A member whose method
+  is not decoded after decryption is no longer `OK`, the CRC test of a flagged
+  member is held to `--max-object-bytes`, and a member whose date is not a real
+  one opens with its password.
+- **Mail: a `Content-Transfer-Encoding` with more than the token** (`base64;`,
+  quotes, a comment), and two headers that disagree, are decoded.
+- **`exav --connect`** works against clamd by path and with `--send-as fd`, and
+  a reply it does not know, or one cut short, is an error (exit 2). A run that
+  `--max-scan-secs` cuts short under `--clamav-compat` exits 2, not 0, unless
+  `--partial-as` is given.
+- **`FILDES` on macOS**: several descriptors in one message are all closed, and
+  a command sent right after a descriptor is answered.
+- **Notices.** The Docker image holds `LICENSE` and `NOTICE`, and the release
+  carries both beside the WASI module.
 - **QR codes, exav-unpack and file names.** The check that decides whether an
   object is read for codes asks the decoder's dispatch, so camera RAW files with
   a signature of their own (CR3, CRW, RAF, ORF, RW2, X3F, MRW), BigTIFF, cursor

@@ -170,31 +170,171 @@ fn genuine_directory_entry_is_still_skipped() {
     );
 }
 
-/// A member flagged encrypted whose bytes are in fact cleartext (proven by the
-/// CRC-32 in its own header) must be scanned, not reported password-protected.
+/// Members a [`walk`] visitor sees under `budget`, as `(encrypted, reported,
+/// contents)`.
+fn visited(blob: &[u8], budget: &mut Budget) -> Vec<(bool, bool, Vec<u8>)> {
+    let mut seen = Vec::new();
+    walk::<()>(
+        Format::Zip,
+        &blob,
+        budget,
+        &mut |meta: &MemberMeta, content: Option<Member<'_>>, _b: &mut Budget| {
+            let data = match content {
+                None => Vec::new(),
+                Some(Member::Bytes(d)) => d,
+                Some(Member::Stream(r)) => {
+                    let mut d = Vec::new();
+                    let _ = r.read_to_end(&mut d);
+                    d
+                }
+            };
+            seen.push((meta.encrypted, meta.unsupported.is_some(), data));
+            None
+        },
+    )
+    .expect("walk");
+    seen
+}
+
+/// A member flagged encrypted whose stored bytes match the CRC-32 of its own
+/// header: the bytes are scanned as they are, and the member is still reported.
 ///
-/// From live APKs: the packer sets bit 0 on *every* member (Android's ZIP reader
-/// ignores it), so scanners decline an archive the platform installs happily.
-/// Reporting it is not good enough here: the report is exactly what the packer
-/// is buying.
+/// Android's ZIP reader ignores the bit, and APK packers set it on members that
+/// are not encrypted.
 #[test]
-fn lying_encryption_flag_is_seen_through() {
+fn a_flagged_member_that_reads_as_cleartext_is_scanned_and_reported() {
     let blob = zip_stored(&[("classes.dex", PAYLOAD, 0x0001, crc32(PAYLOAD))]);
+    // Without its central directory the member is found by its local header.
+    let orphan = &blob[..30 + "classes.dex".len() + PAYLOAD.len()];
 
-    let s = streamed(&blob);
-    assert!(
-        s.iter().any(|(_, d)| d == PAYLOAD),
-        "streaming walker believed a false encryption flag: {s:?}"
-    );
+    for blob in [&blob[..], orphan] {
+        let s = visited(blob, &mut Budget::new(Limits::default()));
+        assert_eq!(s, [(true, true, PAYLOAD.to_vec())]);
 
-    let b = buffered(&blob);
-    assert!(
-        b.iter().any(|e| e.data == PAYLOAD),
-        "buffered walker believed a false encryption flag: {:?}",
-        b.iter()
-            .map(|e| (&e.name, e.encrypted, e.unsupported))
-            .collect::<Vec<_>>()
+        let b = buffered(blob);
+        assert!(
+            b.iter()
+                .any(|e| e.data == PAYLOAD && e.encrypted && e.unsupported.is_some()),
+            "{:?}",
+            b.iter()
+                .map(|e| (&e.name, e.encrypted, e.unsupported))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// The CRC test decodes no more than the object limit allows.
+#[test]
+fn the_cleartext_test_of_a_flagged_member_is_bounded() {
+    let plain = vec![b'a'; 1 << 16];
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut enc, &plain).unwrap();
+    let packed = enc.finish().unwrap();
+    let mut blob = zip_stored(&[("a", &packed, 0x0001, crc32(&plain))]);
+    // Method 8, in the local header and the central one.
+    let central = 30 + 1 + packed.len();
+    blob[8] = 8;
+    blob[central + 10] = 8;
+
+    let mut limits = Limits::default();
+    limits.max_buffer_bytes = 4096;
+    let mut budget = Budget::new(limits);
+    let mut seen = Vec::new();
+    let _ = walk::<()>(
+        Format::Zip,
+        &blob.as_slice(),
+        &mut budget,
+        &mut |meta, content, _| {
+            let data = match content {
+                Some(Member::Bytes(d)) => d.len(),
+                _ => 0,
+            };
+            seen.push((meta.unsupported.is_some(), data));
+            None
+        },
     );
+    assert_eq!(seen, [(true, 0)]);
+}
+
+/// A ZIP of one stored member, `PAYLOAD` encrypted with the password `pw`, its
+/// CRC-32 in a data descriptor and the password check byte taken from a DOS
+/// time whose date (month 0) is not a real one.
+#[cfg(feature = "decrypt")]
+fn zip_zipcrypto() -> Vec<u8> {
+    use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
+    use std::io::Write;
+    let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = FileOptions::default()
+        .method(Method::Stored)
+        .modified(0x5000, 0x6000)
+        .zipcrypto(b"pw");
+    w.start_file("a", options).unwrap();
+    w.write_all(PAYLOAD).unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+/// Where the central header of a one-member ZIP starts.
+#[cfg(feature = "decrypt")]
+fn central_of(blob: &[u8]) -> usize {
+    blob.windows(4).position(|w| w == b"PK\x01\x02").unwrap()
+}
+
+#[cfg(feature = "decrypt")]
+fn with_password(blob: &[u8], password: &str) -> Vec<(bool, bool, Vec<u8>)> {
+    let mut budget = Budget::with_passwords(Limits::default(), vec![password.to_string()]);
+    visited(blob, &mut budget)
+}
+
+/// The check byte is the DOS time field's high byte, whether or not the date
+/// beside it is a real one.
+#[cfg(feature = "decrypt")]
+#[test]
+fn a_password_opens_a_member_whose_date_is_not_a_real_one() {
+    let blob = zip_zipcrypto();
+    assert_eq!(
+        with_password(&blob, "pw"),
+        [(true, false, PAYLOAD.to_vec())]
+    );
+}
+
+/// A CRC-32 field that is not the plaintext's cannot confirm the password: what
+/// it gives is scanned, and the member stays reported. When the field is that
+/// of the stored bytes, those are scanned too.
+#[cfg(feature = "decrypt")]
+#[test]
+fn a_supplied_password_s_plaintext_is_scanned_when_the_crc_is_wrong() {
+    let clean = zip_zipcrypto();
+    let stored = clean[31..31 + 12 + PAYLOAD.len()].to_vec();
+    let crc_at = central_of(&clean) + 16;
+
+    let mut wrong = clean.clone();
+    wrong[crc_at..crc_at + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        with_password(&wrong, "pw"),
+        [(true, true, PAYLOAD.to_vec())]
+    );
+    assert_eq!(with_password(&wrong, "other"), [(true, true, Vec::new())]);
+
+    let mut of_stored = clean;
+    of_stored[crc_at..crc_at + 4].copy_from_slice(&crc32(&stored).to_le_bytes());
+    assert_eq!(
+        with_password(&of_stored, "pw"),
+        [(true, true, PAYLOAD.to_vec()), (true, true, stored.clone())]
+    );
+    assert_eq!(with_password(&of_stored, "other"), [(true, true, stored)]);
+}
+
+/// Decrypting is not opening: a member whose method is not decoded after
+/// decryption stays reported, its decrypted bytes scanned.
+#[cfg(feature = "decrypt")]
+#[test]
+fn an_encrypted_member_of_a_method_not_decoded_stays_reported() {
+    let mut blob = zip_zipcrypto();
+    let central = central_of(&blob);
+    // Method 14 (LZMA), in the local header and the central one.
+    blob[8] = 14;
+    blob[central + 10] = 14;
+    assert_eq!(with_password(&blob, "pw"), [(true, true, PAYLOAD.to_vec())]);
 }
 
 /// Typing a ZIP that is not held in memory, then walking it without reading its

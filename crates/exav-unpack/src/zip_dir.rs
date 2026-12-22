@@ -345,11 +345,11 @@ impl Entry {
         self.stamp.or_else(|| dos_time(self.date, self.time))
     }
 
-    /// The high byte of its DOS time, `None` when the DOS date and time are
-    /// not a real one: what ZipCrypto checks the password against in a member
-    /// whose CRC-32 follows its data.
-    pub(crate) fn dos_time_hi(&self) -> Option<u8> {
-        dos_time(self.date, self.time).map(|_| (self.time >> 8) as u8)
+    /// The high byte of its DOS time field: what ZipCrypto checks the password
+    /// against in a member whose CRC-32 follows its data. The field's own
+    /// bits, whether or not the date and time are a real one.
+    pub(crate) fn dos_time_hi(&self) -> u8 {
+        (self.time >> 8) as u8
     }
 
     /// Its Unix mode, from the high half of the external attributes when it
@@ -1942,18 +1942,18 @@ mod tests {
         extra.extend(aes(1, 0));
         extra.extend(aes(3, 8));
         assert_eq!(one_with(&base(), b"a", &extra).aes, Some((1, 0)));
-        // The high byte of the DOS time 10:20:30, none for a day that is not one.
+        // The high byte of the DOS time 10:20:30, whether or not the day is one.
         let dos = Fields {
             date: (46 << 9) | (11 << 5) | 22,
             time: (10 << 11) | (20 << 5) | 15,
             ..base()
         };
-        assert_eq!(one_with(&dos, b"a", b"").dos_time_hi(), Some(0x52));
+        assert_eq!(one_with(&dos, b"a", b"").dos_time_hi(), 0x52);
         let feb30 = Fields {
             date: (20 << 9) | (2 << 5) | 30,
             ..dos
         };
-        assert_eq!(one_with(&feb30, b"a", b"").dos_time_hi(), None);
+        assert_eq!(one_with(&feb30, b"a", b"").dos_time_hi(), 0x52);
     }
 
     #[test]

@@ -67,6 +67,10 @@ jobs:
           echo "healthcheck: $HC"
           [ "$HC" = '["CMD","/exav","--ping"]' ]
           docker exec exav /exav --ping
+          # The license files are in the image, as the repository has them.
+          for f in LICENSE NOTICE; do
+            docker cp "exav:/usr/share/doc/exav/$f" - | tar -xOf - | cmp - "$f"
+          done
           docker rm -f exav
 
   # Static musl binaries for the published image, cross-compiled natively on
