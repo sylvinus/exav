@@ -1,0 +1,132 @@
+{
+  "version": "0.0.4",
+  "date": "2026-12-22",
+  "rust_lines": {
+    "code": 263484,
+    "tests": 189992,
+    "tools": 3602,
+    "vendored": 41918,
+    "dependencies": 824785
+  },
+  "unsafe": {
+    "code": 62,
+    "tests": 54,
+    "tools": 0,
+    "vendored": 7
+  },
+  "built_from": {
+    "exav": {
+      "crates": 121,
+      "direct": 56,
+      "lines": 824785,
+      "unsafe": 4234,
+      "unsafe_crates": 66
+    },
+    "exav-unpack": {
+      "crates": 53,
+      "direct": 28,
+      "lines": 314394,
+      "unsafe": 1601,
+      "unsafe_crates": 30
+    }
+  },
+  "dependencies": {
+    "all": 287,
+    "lockfile": 282,
+    "viewer_npm": {
+      "required": 0,
+      "optional": 6
+    }
+  },
+  "formats": {
+    "registry": 130,
+    "extractor": 92,
+    "viewer": 86
+  },
+  "tests": {
+    "rust": 6822,
+    "js": 1260,
+    "e2e": 355,
+    "fuzz_targets": 53
+  },
+  "sizes": {
+    "binaries": {
+      "aarch64-apple-darwin": {
+        "exav": 15582944,
+        "exav-grep": 9707200,
+        "exav-imagehash": 2186960,
+        "exav-pe-emu": 1135616,
+        "exav-qr": 9669616,
+        "exav-unpack": 5053952
+      },
+      "aarch64-unknown-linux-musl": {
+        "exav": 16878960,
+        "exav-grep": 10608264,
+        "exav-imagehash": 2433696,
+        "exav-pe-emu": 1302360,
+        "exav-qr": 10572112,
+        "exav-unpack": 5568400
+      },
+      "x86_64-pc-windows-msvc": {
+        "exav": 16811520,
+        "exav-grep": 10909696,
+        "exav-imagehash": 2203648,
+        "exav-pe-emu": 927744,
+        "exav-qr": 10850816,
+        "exav-unpack": 5518848
+      },
+      "x86_64-unknown-linux-musl": {
+        "exav": 18671664,
+        "exav-grep": 11890192,
+        "exav-imagehash": 2692208,
+        "exav-pe-emu": 1337872,
+        "exav-qr": 11856560,
+        "exav-unpack": 6014576
+      }
+    },
+    "wasi": 12514308,
+    "npm": {
+      "@exav/unpack-wasm": {
+        "tarball": 1058442,
+        "unpacked": 2386156,
+        "wasm": {
+          "pkg/exav_unpack_wasm_bg.wasm": 2288212
+        }
+      },
+      "@exav/viewer": {
+        "tarball": 20334047,
+        "unpacked": 46017553,
+        "wasm": {
+          "assets/pdfjs/absent.wasm": 0,
+          "dist/frame/app/docx_parser_bg.wasm": 2279952,
+          "dist/frame/app/exav-viewer/pdfjs/6.4.299/wasm-acb7bbaa0a/jbig2.wasm": 0,
+          "dist/frame/app/exav-viewer/pdfjs/6.4.299/wasm-acb7bbaa0a/openjpeg.wasm": 0,
+          "dist/frame/app/exav-viewer/pdfjs/6.4.299/wasm-acb7bbaa0a/qcms_bg.wasm": 96589,
+          "dist/frame/app/exav_unpack_wasm_bg.wasm": 2288212,
+          "dist/frame/app/exav_viewer_docs_bg.wasm": 1112596,
+          "dist/frame/app/exav_viewer_dwg_bg.wasm": 933497,
+          "dist/frame/app/exav_viewer_image_bg.wasm": 2211567,
+          "dist/frame/app/exav_viewer_model_bg.wasm": 545094,
+          "dist/frame/app/exav_viewer_sheets_bg.wasm": 1316354,
+          "dist/frame/app/exav_viewer_slides_bg.wasm": 1047840,
+          "dist/frame/app/exav_viewer_sniff_bg.wasm": 166227,
+          "dist/frame/app/exav_viewer_table_bg.wasm": 238057,
+          "dist/frame/app/exav_viewer_text_bg.wasm": 219181,
+          "dist/frame/app/exav_viewer_threemf_bg.wasm": 267293,
+          "dist/frame/app/pptx_parser_bg.wasm": 2020305,
+          "dist/frame/app/xlsx_parser_bg.wasm": 1940081,
+          "wasm/exav_viewer_docs_bg.wasm": 1112596,
+          "wasm/exav_viewer_dwg_bg.wasm": 933497,
+          "wasm/exav_viewer_image_bg.wasm": 2211567,
+          "wasm/exav_viewer_model_bg.wasm": 545094,
+          "wasm/exav_viewer_sheets_bg.wasm": 1316354,
+          "wasm/exav_viewer_slides_bg.wasm": 1047840,
+          "wasm/exav_viewer_sniff_bg.wasm": 166227,
+          "wasm/exav_viewer_table_bg.wasm": 238057,
+          "wasm/exav_viewer_text_bg.wasm": 219181,
+          "wasm/exav_viewer_threemf_bg.wasm": 267293
+        }
+      }
+    }
+  }
+}
