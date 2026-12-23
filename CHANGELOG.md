@@ -4,6 +4,17 @@ Notable changes per release. Dates are release dates; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely, and versions
 follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The daemon reloads its signatures only when a file it loads changes.
+  `freshclam` makes a temporary directory in the signature directory on every
+  check, which reloaded databases that had not changed, and a change to a file
+  behind a symlink went unnoticed.
+- `STATS`, `/metrics` and the slow-scan line count the scans of a descriptor
+  passed with `FILDES`.
+
 ## [0.0.4] - 2026-12-22
 
 A viewer that draws 3D models with their materials and textures and opens 3MF,

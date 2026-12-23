@@ -344,13 +344,17 @@ the daemon keeps serving the current database.
 
 Every ~10 seconds the supervisor checks the `-d` source and reloads when it
 changed, as clamd's `SelfCheck` does. It compares the name, size,
-modification time and inode of every entry with what it saw when the serving
-database was read, so a new or renamed file counts even when it carries the
-same timestamp as the rest (some filesystems stamp from a coarse clock), and a
-database replaced by one with an older mtime is still picked up. It watches
+modification time and inode of every file it loads with what it saw when the
+serving database was read, so a new or renamed file counts even when it carries
+the same timestamp as the rest (some filesystems stamp from a coarse clock), and
+a database replaced by one with an older mtime is still picked up. It watches
 whichever form `-d` names:
 
-- a directory of signature files: the whole tree, subdirectories included;
+- a directory of signature files: the files with a
+  [signature extension](/scanner/guides/signatures/#formats-exav-loads) in the
+  whole tree, subdirectories included and symlinks followed. Anything else that
+  changes there, such as the temporary directory `freshclam` makes on every
+  check, reloads nothing;
 - a single database file (`-d db.exavdb`): that file, which an atomic swap
   replaces.
 

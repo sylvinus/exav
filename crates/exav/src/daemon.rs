@@ -1908,21 +1908,35 @@ impl Watch {
 
 /// A digest of the watched source, the reload trigger for a sidecar that writes
 /// the volume without sending `RELOAD` (clamd's `SelfCheck`): the path, size,
-/// mtime and inode of every entry. For a **directory** that is the whole tree,
-/// since the loader reads it recursively (including the updater's
-/// `env/<host>/…` subtree). For a single **file** (a prebuilt database) it is
-/// that file; an atomic swap replaces its inode. `None` if the path can't be
-/// stat'd. Symlinks are not followed (no cycles).
+/// mtime and inode of every file the loader would read. For a **directory**
+/// those are the signature files of the tree, hidden subdirectories left out
+/// (the updater's `env/<host>/…` subtree is in). For a single **file** (a
+/// prebuilt database) it is that file; an atomic swap replaces its inode.
+/// `None` if the path can't be stat'd. Symlinks are followed, as the loader
+/// follows them, so a file changed behind one counts; a cycle ends the walk of
+/// that branch.
 ///
 /// Not the newest mtime alone: some filesystems stamp from a coarse clock, and
 /// a file written within one tick of the baseline (a sidecar finishing just
 /// after a load started) carries the same mtime as everything before it.
-pub(crate) fn source_state(dir: &std::path::Path) -> Option<u64> {
+pub(crate) fn source_state(source: &std::path::Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
+    let is_dir = std::fs::metadata(source).ok()?.is_dir();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::fs::metadata(dir).ok()?.modified().ok().hash(&mut h);
-    let entries = WalkDir::new(dir).follow_links(false).sort_by_file_name();
-    for entry in entries.into_iter().flatten() {
+    let entries = WalkDir::new(source)
+        .follow_links(true)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let hidden = e.file_name().to_str().is_some_and(|n| n.starts_with('.'));
+            e.depth() == 0 || !e.file_type().is_dir() || !hidden
+        });
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy();
+        let read = !is_dir || exav_core::loader::loads_by_extension(&name);
+        if !entry.file_type().is_file() || !read {
+            continue;
+        }
         entry.path().hash(&mut h);
         if let Ok(m) = entry.metadata() {
             m.len().hash(&mut h);
@@ -4579,7 +4593,10 @@ fn fildes<R: Read + FdSource>(
                 std::io::BufRead::consume(reader, 1);
             }
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let line = match contained(|| exav_core::scan_seekable(db, file, size, opts)) {
+            let scanned = counted("fd", size, || {
+                exav_core::scan_seekable(db, file, size, opts)
+            });
+            let line = match scanned {
                 Ok(report) => verdict_line("fd", &report),
                 Err(e) => format!("fd: {e} ERROR"),
             };
@@ -4866,17 +4883,27 @@ fn scan_one_path(db: &Scanner, opts: &ScanOptions, path: &Path) -> Vec<u8> {
         return reply;
     }
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    match counted(&path.display().to_string(), size, || {
+        scan_path(db, path, opts)
+    }) {
+        Ok(report) => named(path, &verdict_line("", &report)),
+        Err(e) => named(path, &format!(": {e} ERROR")),
+    }
+}
+
+fn counted(
+    target: &str,
+    size: u64,
+    scan: impl FnOnce() -> io::Result<ScanReport>,
+) -> io::Result<ScanReport> {
     let timer = crate::metrics::ScanTimer::start();
-    let scanned = contained(|| scan_path(db, path, opts));
+    let scanned = contained(scan);
     let category = match &scanned {
         Ok(report) => report.verdict.category().into(),
         Err(_) => crate::metrics::Category::Partial,
     };
-    timer.finish(&path.display().to_string(), size, category);
-    match scanned {
-        Ok(report) => named(path, &verdict_line("", &report)),
-        Err(e) => named(path, &format!(": {e} ERROR")),
-    }
+    timer.finish(target, size, category);
+    scanned
 }
 
 /// CONTSCAN/MULTISCAN: a single file scans like SCAN; a directory yields one
@@ -6443,6 +6470,41 @@ mod tests {
         assert!(watch.changed(), "a database file swapped in by a rename");
     }
 
+    #[test]
+    fn a_source_is_only_the_files_the_loader_reads() {
+        let dir = crate::tmpfile::TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("daily.cld"), "a").unwrap();
+        let mut watch = Watch::new(dir.path().to_path_buf());
+
+        std::fs::create_dir(at("tmp.0a1b2c")).unwrap();
+        std::fs::write(at("tmp.0a1b2c").join("part"), "x").unwrap();
+        assert!(!watch.changed(), "a temporary directory made");
+        std::fs::remove_dir_all(at("tmp.0a1b2c")).unwrap();
+        assert!(!watch.changed(), "a temporary directory removed");
+        std::fs::write(at("freshclam.dat"), "x").unwrap();
+        std::fs::create_dir(at(".cache")).unwrap();
+        std::fs::write(at(".cache").join("old.ndb"), "x").unwrap();
+        assert!(!watch.changed(), "files the loader does not read");
+
+        std::fs::create_dir(at("feeds")).unwrap();
+        std::fs::write(at("feeds").join("extra.yara"), "a").unwrap();
+        assert!(watch.changed(), "a signature file in a subdirectory");
+        assert!(!watch.changed());
+
+        let elsewhere = crate::tmpfile::TempDir::new().unwrap();
+        let target = elsewhere.path().join("rules");
+        std::fs::write(&target, "a").unwrap();
+        std::os::unix::fs::symlink(&target, at("local.yara")).unwrap();
+        assert!(watch.changed(), "a symlink to a signature file");
+        assert!(!watch.changed());
+        std::fs::write(&target, "ab").unwrap();
+        assert!(watch.changed(), "the file behind the symlink");
+
+        std::fs::remove_file(at("daily.cld")).unwrap();
+        assert!(watch.changed(), "a signature file removed");
+    }
+
     /// Clamping only ever lowers: a generous grant must leave the operator's
     /// configuration exactly as they set it.
     #[test]
@@ -7810,6 +7872,24 @@ mod tests {
         // Bytes and time are what turn a scan count into a throughput figure.
         assert!(stats.contains("scan-seconds"), "{stats}");
         assert!(stats.contains("throughput-MBps"), "{stats}");
+    }
+
+    #[test]
+    fn stats_counts_the_scan_of_a_passed_descriptor() {
+        use std::os::fd::AsFd;
+        crate::metrics::own_counters();
+        let dir = crate::tmpfile::TempDir::new().unwrap();
+        let path = dir.path().join("bad");
+        std::fs::write(&path, eicar()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let (w, r) = UnixStream::pair().unwrap();
+        super::send_fildes(&w, file.as_fd()).unwrap();
+        let mut r = BufReader::new(super::AncillaryReader::new(&r));
+        let mut command = Vec::new();
+        r.read_until(0, &mut command).unwrap();
+        let (reply, _) = super::fildes(&mut r, &Scanner::builtin(), &ScanOptions::default());
+        assert_eq!(reply, "fd: Exav.Test.EICAR FOUND");
+        assert_eq!(crate::metrics::scans(), 1);
     }
 
     #[test]
