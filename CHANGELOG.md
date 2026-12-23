@@ -4,6 +4,16 @@ Notable changes per release. Dates are release dates; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely, and versions
 follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- A YARA hex or regexp pattern is searched for only where the most selective
+  literal it requires occurs, one between its wildcards included, not only one
+  it begins or ends with. With a large rule set, binary content takes a small
+  part of the YARA time it took. A database built by an earlier version still
+  loads, with its YARA rules compiled again.
+
 ## [0.0.4] - 2026-12-22
 
 A viewer that draws 3D models with their materials and textures and opens 3MF,

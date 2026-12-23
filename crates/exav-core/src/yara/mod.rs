@@ -112,9 +112,10 @@ use serde::{Deserialize, Serialize};
 /// shortcut. (This is independent of the outer `.exavdb` format serial in
 /// `crate::database`, which guards the whole file.) Version 1 is exav 0.0.1's;
 /// version 2 replaced the atom automaton with the anchor index the signature
-/// engine uses. Bumped once per release at most.
+/// engine uses; version 3 takes atoms from inside a pattern too. Bumped once
+/// per release at most.
 #[cfg(feature = "yara")]
-const YARA_BLOB_VERSION: u32 = 2;
+const YARA_BLOB_VERSION: u32 = 3;
 
 /// The data fields are always present (so the on-disk database format is identical
 /// whether or not the `yara` feature is built), but the actual compilation and

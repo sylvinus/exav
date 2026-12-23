@@ -384,15 +384,17 @@ How it works:
   literals, the lowercased window for `nocase` (looked up on the bytes
   lowercased, so case variants are never enumerated), the `searched` bytes for
   `base64`, and, for
-  regexp/hex, the required prefix/suffix literal `Seq` from `regex-syntax`'s
-  extractor (the same analysis the `regex` crate trusts for its own prefilters).
+  regexp/hex, the most selective required literal `Seq` from `regex-syntax`'s
+  extractor (the same analysis the `regex` crate trusts for its own prefilters):
+  of the pattern's prefix, of its suffix, and of what follows each wildcard
+  inside it.
 - **One shared index of all atoms**, the one the signature engine finds its
   anchors with (`grams/`), case-sensitive and `nocase` atoms in two partitions.
   The object is read once, with no lowercased copy.
 - **The gate is FN-safe:** a pattern is skipped **only** when a literal that must
   appear in every match is provably absent; when no sound required literal exists
-  (`xor`, whose bytes are transformed; `/a*/`, optional/alternation branches, `/.abc/`
-  with no fixed prefix/suffix) the pattern is **ungated** and always scanned. On
+  (`xor`, whose bytes are transformed; `/a*/`, optional/alternation branches) the
+  pattern is **ungated** and always scanned. On
   that vendor ruleset all 1437 patterns gated, 0 ungated, hence the speedup.
 - Two independent matcher fixes: `anchored_matches` went **O(n²) → O(matches)**
   (leftmost-first unanchored sweep, same overlapping set), and literals use

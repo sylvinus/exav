@@ -23,12 +23,15 @@
 //! `regex_syntax`'s literal `Extractor` (the same analysis the `regex` crate uses
 //! for its own prefilters): a finite prefix (or suffix) literal `Seq` with no
 //! empty member is a sound set of required literals: every match begins (ends)
-//! with one of them. When the extractor gives up it returns an infinite `Seq`,
-//! which we treat as "no required literal" → ungated.
+//! with one of them. A part of a concatenation is in every match as well, so
+//! the prefixes of what follows a wildcard are such a set too. When the
+//! extractor gives up it returns an infinite `Seq`, which we treat as "no
+//! required literal" → ungated.
 
 use std::collections::HashMap;
 
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
+use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::{Deserialize, Serialize};
 
 use crate::byte_source::ByteSource;
@@ -184,19 +187,54 @@ pub(crate) fn regex_gate_ex(
 /// The most bytes from the start of a match of the regexp or hex pattern `hir`
 /// to the start of an atom of its gate ([`regex_gate_ex`] makes the gate from
 /// the same HIR): known when the atoms are cut from literals that every match
-/// begins with, and not when they come from the end of the match. It is worked
+/// begins with, or holds after a part of bounded length, and not when they
+/// come from the end of the match. It is worked
 /// out again when a stored rule set is loaded, so a change in how atoms are
 /// chosen needs a new database version: the stored gate keeps the old ones.
 pub(crate) fn regex_lead(hir: &regex_syntax::hir::Hir) -> Option<usize> {
     chosen_literals(hir)?.lead
 }
 
-/// The required literals the gate of `hir` is made from: the prefix ones or
-/// the suffix ones, whichever are more selective.
+/// The required literals the gate of `hir` is made from: those a match begins
+/// with, ends with, or holds between its wildcards, whichever are most
+/// selective.
 fn chosen_literals(hir: &regex_syntax::hir::Hir) -> Option<Required> {
     let prefix = required_literals(hir, ExtractKind::Prefix);
     let suffix = required_literals(hir, ExtractKind::Suffix);
-    pick_more_selective(prefix, suffix)
+    pick_more_selective(pick_more_selective(prefix, suffix), inner_literals(hir))
+}
+
+fn inner_literals(hir: &Hir) -> Option<Required> {
+    let HirKind::Concat(parts) = hir.kind() else {
+        return None;
+    };
+    let mut best = None;
+    let mut before = Some(0usize);
+    let mut in_run = false;
+    for (i, part) in parts.iter().enumerate() {
+        let literal = matches!(part.kind(), HirKind::Literal(_));
+        let narrow = literal || is_narrow_class(part);
+        if i > 0 && (literal || (narrow && !in_run)) {
+            let end = parts.len().min(i + MAX_ATOM);
+            let rest = Hir::concat(parts[i..end].to_vec());
+            let found = required_literals(&rest, ExtractKind::Prefix).map(|r| Required {
+                lead: before.zip(r.lead).and_then(|(b, l)| b.checked_add(l)),
+                atoms: r.atoms,
+            });
+            best = pick_more_selective(best, found);
+        }
+        in_run = narrow;
+        before = before
+            .zip(part.properties().maximum_len())
+            .and_then(|(b, l)| b.checked_add(l));
+    }
+    best
+}
+
+fn is_narrow_class(hir: &Hir) -> bool {
+    const MOST: usize = 4;
+    matches!(hir.kind(), HirKind::Class(Class::Bytes(c))
+        if c.ranges().iter().map(|r| r.len()).sum::<usize>() <= MOST)
 }
 
 /// Combines two gates for a pattern that matches iff EITHER branch matches (used
@@ -592,7 +630,27 @@ mod tests {
             Gate::Atoms { atoms, .. } => atoms,
             Gate::Ungated => Vec::new(),
         };
-        let cases: [(String, Option<usize>, Vec<Vec<u8>>); 7] = [
+        let cases: [(String, Option<usize>, Vec<Vec<u8>>); 11] = [
+            (
+                r"(?s-u)\x8b.\xff.{2,4}?\x01tok0001.\x6a".into(),
+                Some(7),
+                vec![b"\x01tok0001".to_vec()],
+            ),
+            (
+                r"(?s-u)\x8b.{4,}?tok0001.\x6a".into(),
+                None,
+                vec![b"tok0001".to_vec()],
+            ),
+            (
+                "[a-z][0-9]=[xy]tok[a-z]".into(),
+                Some(2),
+                vec![b"=xtok".to_vec(), b"=ytok".to_vec()],
+            ),
+            (
+                "[0-9]{3}[xy]tok0001[a-z]".into(),
+                Some(3),
+                vec![b"xtok0001".to_vec(), b"ytok0001".to_vec()],
+            ),
             (
                 format!("{long}[0-9]+"),
                 Some(26),
@@ -638,6 +696,60 @@ mod tests {
             want.sort();
             assert_eq!(got, want, "/{src}/");
         }
+    }
+
+    #[test]
+    fn every_match_holds_an_atom_no_further_in_than_the_lead() {
+        let pieces: Vec<&str> =
+            r"a ab bca [ab] [a-c] . .{0,3}? .{1,}? (?:ab|c) (?:a|bc)? c{2} (?:ab)+ \b $"
+                .split(' ')
+                .collect();
+        let mut state = 0x5eed_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut matched, mut inner) = (0, 0);
+        for _ in 0..4000 {
+            let mut src = "(?s)".to_string();
+            for _ in 0..2 + next(6) {
+                src += pieces[next(pieces.len())];
+            }
+            let nocase = next(2) == 0;
+            let hir = parse_hir(&src, nocase, true).unwrap();
+            let Gate::Atoms { atoms, .. } = regex_gate(&src, nocase, true) else {
+                continue;
+            };
+            let lead = regex_lead(&hir);
+            let ends = pick_more_selective(
+                required_literals(&hir, ExtractKind::Prefix),
+                required_literals(&hir, ExtractKind::Suffix),
+            );
+            inner += usize::from(ends.is_none());
+            let re = regex_automata::meta::Regex::builder()
+                .configure(regex_automata::meta::Regex::config().utf8_empty(false))
+                .build_from_hir(&hir)
+                .unwrap();
+            for _ in 0..8 {
+                let mut hay: Vec<u8> = (0..next(40)).map(|_| b"abcABC \0"[next(8)]).collect();
+                let found: Vec<_> = re.find_iter(&hay).map(|m| m.range()).collect();
+                if nocase {
+                    hay.make_ascii_lowercase();
+                }
+                for m in found {
+                    matched += 1;
+                    let at = atoms
+                        .iter()
+                        .filter_map(|a| hay[m.clone()].windows(a.len()).position(|w| w == a))
+                        .min();
+                    let at = at.unwrap_or_else(|| panic!("/{src}/ {hay:?} {m:?}: no atom"));
+                    assert!(lead.is_none_or(|l| at <= l), "/{src}/ {hay:?} {m:?}: {at}");
+                }
+            }
+        }
+        assert!(matched > 1000 && inner > 100, "{matched} {inner}");
     }
 
     /// A pattern with no atom runs always. A gate read back is refused unless
