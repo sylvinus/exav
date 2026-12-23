@@ -4,6 +4,16 @@ Notable changes per release. Dates are release dates; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely, and versions
 follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Scans with large YARA rule sets are faster: an object takes memory only for
+  the patterns whose atoms occur in it, a rule that cannot hold without a match
+  is evaluated only when one of its patterns has one (and otherwise spends no
+  `--max-yara-steps`), and a regexp search makes the state tables of its two
+  DFAs when it first needs them.
+
 ## [0.0.4] - 2026-12-22
 
 A viewer that draws 3D models with their materials and textures and opens 3MF,

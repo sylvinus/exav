@@ -10,7 +10,7 @@ use regex_automata::{Input, meta::Regex};
 use serde::{Deserialize, Serialize};
 
 use crate::byte_source::ByteSource;
-use crate::yara::matcher::{Match, build_regex};
+use crate::yara::matcher::{Match, MatchesByPattern, build_regex};
 use crate::yara::modules::{self, FuncId, ModuleCtx, ModuleKind};
 
 /// A compiled `matches` regexp plus the source it was built from.
@@ -606,6 +606,50 @@ impl Quant {
             Quant::Count(c) | Quant::Percent(c) => c.uses(u),
         }
     }
+
+    fn fails_with(&self, satisfied: usize, total: usize) -> bool {
+        let required = match self {
+            Quant::All => total as i64,
+            Quant::Any => 1,
+            Quant::None => return false,
+            Quant::Count(n) => match **n {
+                Cond::Int(n) => n,
+                _ => return false,
+            },
+            Quant::Percent(p) => match **p {
+                Cond::Int(p) => (total as f64 * p as f64 / 100.0).ceil() as i64,
+                _ => return false,
+            },
+        };
+        (satisfied as i64) < required
+    }
+}
+
+impl Cond {
+    pub(crate) fn needs_match(&self) -> bool {
+        match self {
+            Cond::Bool(b) => !b,
+            Cond::Pattern(..)
+            | Cond::Count(..)
+            | Cond::Offset(..)
+            | Cond::Length(..)
+            | Cond::PatternVar(..)
+            | Cond::CountVar(..)
+            | Cond::OffsetVar(..)
+            | Cond::LengthVar(..) => true,
+            Cond::And(cs) => cs.iter().any(Cond::needs_match),
+            Cond::Or(cs) => cs.iter().all(Cond::needs_match),
+            Cond::Of(quant, OfItems::Patterns(ps), _) => quant.fails_with(0, ps.len()),
+            Cond::Of(quant, OfItems::Exprs(cs), _) => {
+                let satisfiable = cs.iter().filter(|c| !c.needs_match()).count();
+                quant.fails_with(satisfiable, cs.len())
+            }
+            Cond::ForOf(f) => f.body.needs_match() && f.quant.fails_with(0, f.patterns.len()),
+            Cond::ForIn(f) => f.body.needs_match() && f.quant.fails_with(0, 1),
+            Cond::With(w) => w.body.needs_match(),
+            _ => false,
+        }
+    }
 }
 
 /// The uses of a pattern in the expressions of `anchor`.
@@ -632,7 +676,7 @@ pub(crate) enum Binding {
 pub(crate) struct EvalCtx<'a> {
     pub data: &'a dyn ByteSource,
     /// Per global-pattern-id, the sorted match list.
-    pub matches: &'a [Vec<Match>],
+    pub matches: &'a MatchesByPattern,
     /// Results of rules that were evaluated earlier (by rule index).
     pub rule_results: &'a [bool],
     /// Per-scan module state (value trees + PE entry point + parsed imports).

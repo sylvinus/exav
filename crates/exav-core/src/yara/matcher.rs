@@ -324,6 +324,33 @@ pub(crate) struct Found {
     pub regex_cut: Option<RegexCut>,
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct MatchesByPattern(Vec<(usize, Vec<Match>)>);
+
+impl MatchesByPattern {
+    pub(crate) fn push(&mut self, pid: usize, matches: Vec<Match>) {
+        debug_assert!(self.0.last().is_none_or(|&(last, _)| last < pid));
+        if !matches.is_empty() {
+            self.0.push((pid, matches));
+        }
+    }
+
+    pub(crate) fn matched_patterns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().map(|&(pid, _)| pid)
+    }
+}
+
+impl std::ops::Index<usize> for MatchesByPattern {
+    type Output = [Match];
+
+    fn index(&self, pid: usize) -> &[Match] {
+        match self.0.binary_search_by_key(&pid, |&(p, _)| p) {
+            Ok(i) => &self.0[i].1,
+            Err(_) => &[],
+        }
+    }
+}
+
 /// Why the search of a regexp or hex pattern did not finish.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum RegexCut {

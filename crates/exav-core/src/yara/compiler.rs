@@ -22,7 +22,7 @@ use crate::yara::matcher::{
     Base64SubDef, Needle, PatternDef, PatternMatcher, build_regex, build_wide_regex, widen,
 };
 use crate::yara::modules::{self, FieldName, ModuleKind, SchemaNode};
-use crate::yara::scanner::{CompiledRule, Rules};
+use crate::yara::scanner::{CompiledRule, RuleSchedule, Rules};
 
 /// The value/type of a host-supplied external variable, mirroring yara-x's
 /// `Variable`. Passed to [`Compiler::define_external`] to DECLARE an external
@@ -246,6 +246,7 @@ impl Compiler {
         let anchored = anchors(self.rules.iter().map(|r| &r.cond), self.patterns.len());
         Rules {
             anchored,
+            schedule: RuleSchedule::new(&self.rules, self.patterns.len()),
             patterns: self.patterns,
             stream_regexes: self.defs.iter().map(|_| OnceLock::new()).collect(),
             defs: self.defs,
