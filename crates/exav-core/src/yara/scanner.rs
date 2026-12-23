@@ -66,7 +66,7 @@ pub struct Rules {
 pub(crate) struct RuleSchedule {
     without_match: Vec<usize>,
     global: Vec<usize>,
-    rule_of_pattern: Vec<usize>,
+    rule_of_pattern: Vec<Option<usize>>,
 }
 
 impl RuleSchedule {
@@ -74,11 +74,11 @@ impl RuleSchedule {
         let select = |keep: fn(&CompiledRule) -> bool| {
             (0..rules.len()).filter(|&i| keep(&rules[i])).collect()
         };
-        let mut rule_of_pattern = vec![0; patterns];
+        let mut rule_of_pattern = vec![None; patterns];
         for (i, rule) in rules.iter().enumerate() {
             for &pid in &rule.pattern_ids {
                 if let Some(owner) = rule_of_pattern.get_mut(pid) {
-                    *owner = i;
+                    *owner = Some(i);
                 }
             }
         }
@@ -94,7 +94,7 @@ impl RuleSchedule {
         due.extend(
             matches
                 .matched_patterns()
-                .map(|pid| self.rule_of_pattern[pid]),
+                .filter_map(|pid| self.rule_of_pattern[pid]),
         );
         due.sort_unstable();
         due.dedup();
@@ -477,7 +477,7 @@ impl<'r> Scanner<'r> {
     /// The rule and the pattern of the pattern with the given id.
     fn owner(&self, id: usize) -> (&'r str, &'r str) {
         let rules = self.rules;
-        let rule = rules.rules.get(rules.schedule.rule_of_pattern[id]);
+        let rule = rules.schedule.rule_of_pattern[id].map(|i| &rules.rules[i]);
         (
             rule.map_or("", |r| r.name.as_str()),
             rules.pattern_names[id].as_str(),
@@ -2172,6 +2172,16 @@ mod source_tests {
         );
         assert!(evaluate(&rules, &&b"wxyz"[..], 0).matching.is_empty());
         assert_eq!(evaluate(&rules, &&b"abcd"[..], 0).matching, [0, 1]);
+    }
+
+    #[test]
+    fn a_pattern_left_by_a_rule_that_did_not_compile_schedules_none() {
+        let mut c = Compiler::new();
+        let bad = r#"rule bad { strings: $a = "abcd" condition: $a and nosuch }"#;
+        assert!(c.add_source(bad).is_err());
+        let rules = c.build();
+        assert_eq!((rules.patterns.len(), rules.rules.len()), (1, 0));
+        assert!(evaluate(&rules, &&b"abcd"[..], 0).matching.is_empty());
     }
 
     /// A `hash` or `math` call is charged to the step budget for the bytes it
