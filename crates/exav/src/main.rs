@@ -26,6 +26,7 @@
 //! The `icap` module, whose parsers read straight off the network, carries
 //! `#![forbid(unsafe_code)]` of its own.
 
+mod clean_cache;
 mod daemon;
 mod endpoint;
 // Compiled only by `fuzz/exav-cli`, which builds this file as a library for
@@ -667,6 +668,18 @@ struct Cli {
         value_parser = parse_count
     )]
     max_jobs_per_worker: Option<u64>,
+
+    #[arg(
+        long = "clean-cache-bytes",
+        value_name = "SIZE|off",
+        env = "EXAV_CLEAN_CACHE_BYTES",
+        value_parser = parse_size,
+        help = "Memory in which a daemon remembers what it found clean, so that the same \
+                bytes are not scanned again until the signatures change. One table for all \
+                the workers, 33 bytes an object. K/M/G/T suffixes; `off` or `0` scans them \
+                every time. [default: 4M]"
+    )]
+    clean_cache_bytes: Option<u64>,
 
     /// Largest top-level input exav will scan. A larger one has its first bytes
     /// scanned and is reported LIMITS-EXCEEDED unless they hold a detection
@@ -2667,8 +2680,14 @@ fn run_listeners(
     // rotation) or `SIGUSR2` that lands during a start must not end the daemon.
     // The pool installs its own handlers for the two later, as it always has.
     let signals = daemon::arm_supervisor_signals();
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut opts = build_scan_options(cli);
+    let clean_cache_bytes = cli.clean_cache_bytes.unwrap_or(clean_cache::DEFAULT_BYTES);
+    if clean_cache_bytes > 0 && scan_listener(cli) {
+        match clean_cache::Table::new(clean_cache_bytes) {
+            Ok(table) => opts.clean_cache = Some(std::sync::Arc::new(table)),
+            Err(e) => eprintln!("exav: no memory for --clean-cache-bytes, so it is off: {e}"),
+        }
+    }
     // The pool does this per worker (`run_prefork`). Everywhere else it happens
     // here: the in-core extraction budget has to fit inside the address space
     // the operator asked for, or the kernel wins and a scan that should report
@@ -3353,6 +3372,13 @@ fn drop_unused_env_settings(cli: &mut Cli, matches: &clap::ArgMatches) -> Vec<St
             POOL,
             |c| c.max_jobs_per_worker = None,
         ),
+        row(
+            "clean_cache_bytes",
+            cli.clean_cache_bytes.is_some(),
+            scans,
+            SCANS,
+            |c| c.clean_cache_bytes = None,
+        ),
     ];
 
     let command = Cli::command();
@@ -3418,6 +3444,13 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
         return Err(
             "--workers is the worker model of the scan listeners; it needs --listen \
              clamd://… or icap://…"
+                .to_string(),
+        );
+    }
+    if cli.clean_cache_bytes.is_some() && !scan_listener(cli) {
+        return Err(
+            "--clean-cache-bytes is what the scan listeners remember between scans; it needs \
+             --listen clamd://… or icap://…"
                 .to_string(),
         );
     }

@@ -1110,6 +1110,39 @@ fn a_rewritten_signature_directory_is_reloaded() {
     }
 }
 
+#[test]
+fn what_one_worker_found_clean_no_other_scans_again() {
+    for (size, cached) in [("4M", 11), ("off", 0)] {
+        let sigs = sig_dir();
+        let args = [
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+            "--workers",
+            "4",
+            "--max-jobs-per-worker",
+            "1",
+            "--clean-cache-bytes",
+            size,
+        ];
+        let server = Server::start(TempDir::new().unwrap(), &args);
+        let port = server.clamd();
+        for _ in 0..12 {
+            assert_eq!(clamd_instream(port, b"nothing in it"), "stream: OK");
+            assert!(clamd_instream(port, b"malwareA").ends_with("FOUND"));
+        }
+        let stats = until_answered(port, "stats", || {
+            let mut s = dial(port, "clamd");
+            s.write_all(b"zSTATS\0")?;
+            let mut out = Vec::new();
+            s.read_to_end(&mut out)?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        });
+        assert!(stats.contains(&format!(" cached {cached}\n")), "{stats}");
+    }
+}
+
 /// Bytes `pid` has read so far, from `/proc/<pid>/io`.
 #[cfg(target_os = "linux")]
 fn bytes_read(pid: u32) -> u64 {
