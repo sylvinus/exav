@@ -737,7 +737,12 @@ fn grey_of_every_rgb8_colour() {
         .as_chunks::<3>()
         .0
         .iter()
-        .map(|p| luma_bt601(p[0], p[1], p[2]))
+        .map(|p| {
+            let [r, g, b] = p.map(f32::from);
+            let luma = (0.299 * r + 0.587 * g + 0.114 * b).round() as u8;
+            assert_eq!(luma_bt601(p[0], p[1], p[2]), luma, "{p:?}");
+            luma
+        })
         .collect();
     let img = DynamicImage::ImageRgb8(ImageBuffer::from_raw(4096, 4096, raw).unwrap());
     assert!(gray_bt601(img).into_raw() == want);

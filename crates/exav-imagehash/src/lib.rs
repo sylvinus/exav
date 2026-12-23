@@ -719,7 +719,9 @@ fn dynamic(p: Pixels) -> DynamicImage {
 /// BT.601 luma, rounded half away from zero: not the `image` crate's
 /// grayscale, which uses other coefficients.
 fn luma_bt601(r: u8, g: u8, b: u8) -> u8 {
-    (0.299_f32 * r as f32 + 0.587_f32 * g as f32 + 0.114_f32 * b as f32).round() as u8
+    let y = 0.299_f32 * r as f32 + 0.587_f32 * g as f32 + 0.114_f32 * b as f32;
+    let whole = y as u8;
+    (u32::from(whole) + u32::from(y - f32::from(whole) >= 0.5)) as u8
 }
 
 /// The luma of each grey level as an RGB8 pixel repeating it.

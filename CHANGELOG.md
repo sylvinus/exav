@@ -4,6 +4,13 @@ Notable changes per release. Dates are release dates; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely, and versions
 follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- The perceptual hash of an image turns it grey without a call per pixel to
+  round it.
+
 ## [0.0.4] - 2026-12-22
 
 A viewer that draws 3D models with their materials and textures and opens 3MF,
