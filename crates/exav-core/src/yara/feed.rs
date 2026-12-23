@@ -729,7 +729,10 @@ mod tests {
                 }
             }
             let cache = BlockCache::with_sizes(Cursor::new(hay.clone()), 64, 1024).unwrap();
-            let want = rules.gate.select(&cache);
+            let mut want = vec![false; rules.patterns.len()];
+            for (i, _) in rules.gate.select(&cache) {
+                want[i] = true;
+            }
             for (i, &w) in want.iter().enumerate() {
                 slated[w as usize] += (!rules.gate.is_ungated(i)) as usize;
             }

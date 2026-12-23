@@ -327,6 +327,7 @@ pub(crate) struct PatternGate {
     groups: [Vec<Vec<usize>>; 2],
     /// Per pattern id: `true` = always scan (ungated).
     ungated: Vec<bool>,
+    ungated_ids: Vec<usize>,
 }
 
 impl PatternGate {
@@ -366,10 +367,16 @@ impl PatternGate {
             .collect();
         let grams = Grams::build(&anchors, &stats);
         let [cs, ci] = pools;
+        PatternGate::new(grams, [cs.groups, ci.groups], ungated)
+    }
+
+    fn new(grams: Grams, groups: [Vec<Vec<usize>>; 2], ungated: Vec<bool>) -> PatternGate {
+        let ungated_ids = (0..ungated.len()).filter(|&pid| ungated[pid]).collect();
         PatternGate {
             grams,
-            groups: [cs.groups, ci.groups],
+            groups,
             ungated,
+            ungated_ids,
         }
     }
 
@@ -389,35 +396,26 @@ impl PatternGate {
         self.ungated.iter().filter(|&&u| !u).count()
     }
 
-    /// Returns, per pattern id, whether `find_all` must be run: `true` for every
-    /// ungated pattern, plus every gated pattern one of whose atoms occurs in
-    /// `data`. A gated pattern whose atoms are all absent provably has no match.
-    pub(crate) fn select(&self, src: &dyn ByteSource) -> Vec<bool> {
-        self.select_at(src).0
-    }
-
-    /// [`Self::select`], and per pattern where its first atom was found, if
-    /// it was. The sweep reports an atom at its indexed window, which is not
-    /// always where the atom starts (see `ATOM_SKEW`).
-    pub(crate) fn select_at(&self, src: &dyn ByteSource) -> (Vec<bool>, Vec<Option<usize>>) {
-        let mut run = self.ungated.clone();
-        let mut first = vec![None; run.len()];
+    pub(crate) fn select(&self, src: &dyn ByteSource) -> Vec<(usize, Option<usize>)> {
+        let mut slated: Vec<_> = self.ungated_ids.iter().map(|&pid| (pid, None)).collect();
         // Number of gated patterns still to resolve; lets us stop scanning once
         // every pattern is already slated to run (dense buffers).
-        let mut pending = run.iter().filter(|&&r| !r).count();
+        let mut pending = self.ungated.len() - slated.len();
         if pending == 0 {
-            return (run, first);
+            return slated;
         }
+        let mut run = self.ungated.clone();
         sweep(&self.grams, &BOTH, src, &mut |part, value, at, _, _| {
-            mark(
-                &self.groups[part],
-                value,
-                at,
-                (&mut run, &mut first),
-                &mut pending,
-            )
+            for &pid in &self.groups[part][value as usize] {
+                if !std::mem::replace(&mut run[pid], true) {
+                    slated.push((pid, Some(at)));
+                    pending -= 1;
+                }
+            }
+            pending > 0
         });
-        (run, first)
+        slated.sort_unstable_by_key(|&(pid, _)| pid);
+        slated
     }
 
     /// The search of `src` for the atoms, for an object that is handed over a
@@ -450,24 +448,6 @@ impl PatternGate {
 
 /// Both partitions of the gate: case-sensitive atoms and `nocase` ones.
 static BOTH: [bool; 2] = [true, true];
-
-/// Slates the patterns of atom `value` to run. `false` once none is left.
-fn mark(
-    groups: &[Vec<usize>],
-    value: u32,
-    at: usize,
-    (run, first): (&mut [bool], &mut [Option<usize>]),
-    pending: &mut usize,
-) -> bool {
-    for &pid in &groups[value as usize] {
-        if !run[pid] {
-            run[pid] = true;
-            first[pid] = Some(at);
-            *pending -= 1;
-        }
-    }
-    *pending > 0
-}
 
 // ---------------------------------------------------------------------------
 // Serialization of the compiled gate
@@ -507,11 +487,7 @@ impl<'de> Deserialize<'de> for PatternGate {
         if !index.is_empty() {
             return Err(serde::de::Error::custom("bad atom index: trailing bytes"));
         }
-        Ok(PatternGate {
-            grams,
-            groups,
-            ungated,
-        })
+        Ok(PatternGate::new(grams, groups, ungated))
     }
 }
 
@@ -559,23 +535,31 @@ mod tests {
                 }
             }
             let lower = hay.to_ascii_lowercase();
-            let want: Vec<bool> = gates
+            let want: Vec<(usize, bool)> = gates
                 .iter()
-                .map(|g| match g {
-                    Gate::Ungated => true,
+                .enumerate()
+                .filter_map(|(pid, g)| match g {
+                    Gate::Ungated => Some((pid, false)),
                     Gate::Atoms { atoms, nocase } => {
                         let h = if *nocase { &lower } else { &hay };
                         atoms
                             .iter()
                             .any(|a| h.windows(a.len()).any(|w| w == &a[..]))
+                            .then_some((pid, true))
                     }
                 })
                 .collect();
             let slice: &[u8] = &hay;
             let cache =
                 BlockCache::with_sizes(std::io::Cursor::new(hay.clone()), 64, 1024).unwrap();
-            assert_eq!(gate.select(&slice), want, "{hay:?}");
-            assert_eq!(gate.select(&cache), want, "{hay:?}");
+            let slated = |src: &dyn ByteSource| -> Vec<(usize, bool)> {
+                gate.select(src)
+                    .iter()
+                    .map(|&(pid, hit)| (pid, hit.is_some()))
+                    .collect()
+            };
+            assert_eq!(slated(&slice), want, "{hay:?}");
+            assert_eq!(slated(&cache), want, "{hay:?}");
         }
     }
 
@@ -656,7 +640,7 @@ mod tests {
             },
         ];
         let gate = PatternGate::from_gates(&gates);
-        assert_eq!(gate.select(&&b"nothing"[..]), [false, true]);
+        assert_eq!(gate.select(&&b"nothing"[..]), [(1, None)]);
         assert!(gate.fits(2) && !gate.fits(3));
         let bytes = rmp_serde::to_vec(&gate).unwrap();
         let mut orphan: PatternGate = rmp_serde::from_slice(&bytes).unwrap();

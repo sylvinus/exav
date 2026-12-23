@@ -44,9 +44,10 @@ const DEFAULT_CACHE_BYTES: usize = 16 << 20;
 pub(crate) struct GaveUp;
 
 /// The lazy DFAs' state tables, grown as a search needs them.
+#[derive(Default)]
 pub(crate) struct Caches {
-    fwd: Cache,
-    rev: Cache,
+    fwd: Option<Cache>,
+    rev: Option<Cache>,
     /// The cache of [`StreamRegex::counting`], made when it is first used.
     counting: Option<Cache>,
     /// What the searches made with these caches since [`Self::take_read`] are
@@ -68,7 +69,8 @@ impl Caches {
     /// The memory the DFAs' state tables take.
     #[cfg_attr(not(feature = "yara"), allow(dead_code))]
     pub(crate) fn memory(&self) -> usize {
-        self.fwd.memory_usage() + self.rev.memory_usage()
+        let used = |cache: &Option<Cache>| cache.as_ref().map_or(0, Cache::memory_usage);
+        used(&self.fwd) + used(&self.rev)
     }
 }
 
@@ -232,12 +234,15 @@ impl StreamRegex {
 
     /// Scratch space for searches with this regex, kept across searches.
     pub(crate) fn caches(&self) -> Caches {
-        Caches {
-            fwd: self.fwd.create_cache(),
-            rev: self.rev.create_cache(),
-            counting: None,
-            read: 0,
-        }
+        Caches::default()
+    }
+
+    fn fwd_cache<'c>(&self, caches: &'c mut Caches) -> &'c mut Cache {
+        caches.fwd.get_or_insert_with(|| self.fwd.create_cache())
+    }
+
+    fn rev_cache<'c>(&self, caches: &'c mut Caches) -> &'c mut Cache {
+        caches.rev.get_or_insert_with(|| self.rev.create_cache())
     }
 
     /// Whether the pattern matches anywhere in `src`.
@@ -271,7 +276,7 @@ impl StreamRegex {
                 dfa,
                 caches.counting.get_or_insert_with(|| dfa.create_cache()),
             ),
-            None => (&self.fwd, &mut caches.fwd),
+            None => (&self.fwd, self.fwd_cache(caches)),
         };
         let (before, clears) = (cache.search_total_len(), cache.clear_count());
         dfa.try_search_fwd(cache, &input).ok()?;
@@ -297,7 +302,7 @@ impl StreamRegex {
         let from = match end == start || self.anchored {
             true => start,
             false => self
-                .reverse(src, &mut caches.rev, start, end)?
+                .reverse(src, self.rev_cache(caches), start, end)?
                 .ok_or(GaveUp)?,
         };
         caches.read = caches.read.saturating_add(end - from);
@@ -364,7 +369,8 @@ impl StreamRegex {
         anchored: Anchored,
     ) -> Result<Option<usize>, GaveUp> {
         let mut at = start;
-        let out = self.forward_to(&mut caches.fwd, src, start, earliest, anchored, &mut at);
+        let cache = self.fwd_cache(caches);
+        let out = self.forward_to(cache, src, start, earliest, anchored, &mut at);
         caches.read = caches.read.saturating_add(at.saturating_sub(start));
         out
     }
@@ -609,7 +615,8 @@ impl<'a> Enumerator<'a> {
         let search = if first > len {
             None
         } else {
-            Some(sr.forward_begin(&mut caches.fwd, first, behind, Anchored::No)?)
+            let cache = sr.fwd_cache(&mut caches);
+            Some(sr.forward_begin(cache, first, behind, Anchored::No)?)
         };
         Ok(Enumerator {
             sr,
@@ -673,6 +680,7 @@ impl<'a> Enumerator<'a> {
         on_match: &mut dyn FnMut(usize, usize, usize) -> bool,
     ) -> Result<bool, GaveUp> {
         let upto = at + w.len();
+        let sr = self.sr;
         loop {
             let Some(f) = self.search.as_mut() else {
                 return Ok(false);
@@ -687,10 +695,8 @@ impl<'a> Enumerator<'a> {
                 if chunk.is_empty() {
                     return Err(GaveUp);
                 }
-                if let Some(end) = self
-                    .sr
-                    .forward_take(&mut self.caches.fwd, f, &chunk, false)?
-                {
+                let cache = sr.fwd_cache(&mut self.caches);
+                if let Some(end) = sr.forward_take(cache, f, &chunk, false)? {
                     over = Some(end);
                     break;
                 }
@@ -700,7 +706,7 @@ impl<'a> Enumerator<'a> {
                 None if last => {
                     let (start, read) = (f.start, f.at - f.start);
                     let f = self.search.take().ok_or(GaveUp)?;
-                    let end = self.sr.forward_eoi(&mut self.caches.fwd, f)?;
+                    let end = sr.forward_eoi(sr.fwd_cache(&mut self.caches), f)?;
                     (start, read, end)
                 }
                 None => return Ok(true),
@@ -709,11 +715,10 @@ impl<'a> Enumerator<'a> {
                 self.stop();
                 return Ok(false);
             };
-            let s = match end == start || self.sr.anchored {
+            let s = match end == start || sr.anchored {
                 true => start,
-                false => self
-                    .sr
-                    .reverse(src, &mut self.caches.rev, start, end)?
+                false => sr
+                    .reverse(src, sr.rev_cache(&mut self.caches), start, end)?
                     .ok_or(GaveUp)?,
             };
             let read = read
@@ -726,11 +731,8 @@ impl<'a> Enumerator<'a> {
                 return Ok(false);
             }
             let behind = Some(byte(src, s));
-            self.search =
-                Some(
-                    self.sr
-                        .forward_begin(&mut self.caches.fwd, next, behind, Anchored::No)?,
-                );
+            let cache = sr.fwd_cache(&mut self.caches);
+            self.search = Some(sr.forward_begin(cache, next, behind, Anchored::No)?);
         }
     }
 }

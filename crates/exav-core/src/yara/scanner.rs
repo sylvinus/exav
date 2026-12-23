@@ -14,7 +14,8 @@ use crate::yara::error::{Error, Result};
 use crate::yara::feed::{FeedPlan, YaraFeed, YaraPass};
 use crate::yara::ir::{Cond, EvalCtx, Value, anchors};
 use crate::yara::matcher::{
-    Match, PatternDef, PatternMatcher, RegexCut, StreamRegexes, find_all_held, find_all_windowed,
+    Found, Match, MatchesByPattern, PatternDef, PatternMatcher, RegexCut, StreamRegexes,
+    find_all_held, find_all_windowed,
 };
 use crate::yara::modules::ranges::WholeUse;
 use crate::yara::modules::{ModuleCtx, ModuleKind};
@@ -59,6 +60,46 @@ pub struct Rules {
     /// Per pattern, the offset it is anchored at, if it is
     /// ([`crate::yara::ir::anchors`]): worked out from `rules`, not stored.
     pub(crate) anchored: Vec<Option<usize>>,
+    pub(crate) schedule: RuleSchedule,
+}
+
+pub(crate) struct RuleSchedule {
+    without_match: Vec<usize>,
+    global: Vec<usize>,
+    rule_of_pattern: Vec<Option<usize>>,
+}
+
+impl RuleSchedule {
+    pub(crate) fn new(rules: &[CompiledRule], patterns: usize) -> Self {
+        let select = |keep: fn(&CompiledRule) -> bool| {
+            (0..rules.len()).filter(|&i| keep(&rules[i])).collect()
+        };
+        let mut rule_of_pattern = vec![None; patterns];
+        for (i, rule) in rules.iter().enumerate() {
+            for &pid in &rule.pattern_ids {
+                if let Some(owner) = rule_of_pattern.get_mut(pid) {
+                    *owner = Some(i);
+                }
+            }
+        }
+        RuleSchedule {
+            without_match: select(|r| !r.cond.needs_match()),
+            global: select(|r| r.global),
+            rule_of_pattern,
+        }
+    }
+
+    fn due(&self, matches: &MatchesByPattern) -> Vec<usize> {
+        let mut due = self.without_match.clone();
+        due.extend(
+            matches
+                .matched_patterns()
+                .filter_map(|pid| self.rule_of_pattern[pid]),
+        );
+        due.sort_unstable();
+        due.dedup();
+        due
+    }
 }
 
 /// The serialized form of a compiled [`Rules`] set. Everything here is cheap to
@@ -125,6 +166,7 @@ impl Rules {
         }
         let anchored = anchors(blob.rules.iter().map(|r| &r.cond), patterns.len());
         Ok(Rules {
+            schedule: RuleSchedule::new(&blob.rules, patterns.len()),
             patterns,
             stream_regexes: blob.defs.iter().map(|_| OnceLock::new()).collect(),
             defs: blob.defs,
@@ -277,30 +319,34 @@ impl<'r> Scanner<'r> {
         //    O(n) scan and hand them an empty match list, an identical result.
         //    A read of the object may have made the prefilter's search and
         //    found some of the matches already.
-        let (run, mut fed, whole_facts, hits) = match pass {
-            Some(p) => (p.run, p.found, p.whole, Vec::new()),
-            None => {
-                let (run, hits) = rules.gate.select_at(data);
-                (run, Vec::new(), None, hits)
-            }
+        let (mut slated, whole_facts): (Vec<Slated>, _) = match pass {
+            Some(p) => (
+                (0..)
+                    .zip(p.run.iter().zip(p.found))
+                    .filter(|(_, (run, _))| **run)
+                    .map(|(pid, (_, found))| Slated {
+                        pid,
+                        hit: None,
+                        found,
+                    })
+                    .collect(),
+                p.whole,
+            ),
+            None => (
+                rules
+                    .gate
+                    .select(data)
+                    .into_iter()
+                    .map(|(pid, hit)| Slated {
+                        pid,
+                        hit,
+                        found: None,
+                    })
+                    .collect(),
+                None,
+            ),
         };
-        fed.resize_with(rules.patterns.len(), || None);
-        // An object held in memory has the patterns whose searches skip to
-        // their literals found as the read of one not held finds them.
-        if let Some(held) = data.as_slice() {
-            for pid in (0..fed.len()).filter(|&pid| run[pid] && rules.anchored[pid].is_none()) {
-                let Some(fullword) = rules.patterns[pid].regex_fullword() else {
-                    continue;
-                };
-                let regexes = rules.stream_regexes[pid]
-                    .get_or_init(|| rules.defs[pid].stream_regexes(whole.search_bytes))
-                    .as_ref();
-                let hit = hits.get(pid).copied().flatten();
-                fed[pid] = regexes.and_then(|regexes| {
-                    find_all_held(regexes, fullword, whole.regex_budget(held.len()), held, hit)
-                });
-            }
-        }
+        let regex_steps = whole.regex_budget(data.len());
         let mut complete = true;
         // A search did not finish and none of the reasons below says why: part
         // of the object came back unread.
@@ -312,68 +358,51 @@ impl<'r> Scanner<'r> {
         // Over an object not held in memory, the literal and base64 patterns
         // the read did not search are searched in one read of it together,
         // but for those anchored at an offset, looked for there alone.
-        let mut windowed = vec![Vec::new(); rules.patterns.len()];
-        let together: Vec<usize> = match data.as_slice() {
-            Some(_) => Vec::new(),
-            None => (0..rules.patterns.len())
-                .filter(|&i| {
-                    run[i]
-                        && fed[i].is_none()
-                        && rules.patterns[i].windowed()
-                        && rules.anchored[i].is_none()
+        if data.as_slice().is_none() {
+            let together: Vec<&mut Slated> = slated
+                .iter_mut()
+                .filter(|s| {
+                    s.found.is_none()
+                        && rules.patterns[s.pid].windowed()
+                        && rules.anchored[s.pid].is_none()
                 })
-                .collect(),
-        };
-        let pats: Vec<&PatternMatcher> = together.iter().map(|&i| &rules.patterns[i]).collect();
-        for (&i, found) in together.iter().zip(find_all_windowed(&pats, data)) {
-            complete &= found.complete;
-            unread |= !found.complete && !found.capped;
-            if found.capped {
-                capped = Some(capped.map_or(i, |c| c.min(i)));
+                .collect();
+            let pats: Vec<&PatternMatcher> =
+                together.iter().map(|s| &rules.patterns[s.pid]).collect();
+            let found = find_all_windowed(&pats, data);
+            for (s, found) in together.into_iter().zip(found) {
+                s.found = Some(found);
             }
-            windowed[i] = found.matches;
         }
-        let matches: Vec<Vec<Match>> = rules
-            .patterns
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                if !run[i] {
-                    return Vec::new();
-                }
-                if let Some(found) = fed[i].take() {
-                    complete &= found.complete;
-                    return found.matches;
-                }
-                if together.contains(&i) {
-                    return std::mem::take(&mut windowed[i]);
-                }
-                let stream = || {
-                    rules.stream_regexes[i]
-                        .get_or_init(|| rules.defs[i].stream_regexes(whole.search_bytes))
-                        .as_ref()
-                };
-                let only = rules.anchored[i];
-                let found = p.find_all(
-                    data,
-                    &stream,
-                    materialize,
-                    whole.regex_budget(data.len()),
-                    only,
-                );
-                complete &= found.complete;
-                unread |= !found.complete && !found.capped && found.regex_cut.is_none();
-                if found.capped {
-                    capped = Some(capped.map_or(i, |c| c.min(i)));
-                }
-                if let Some(why) = found.regex_cut
-                    && regex_cut.is_none_or(|(c, _)| i < c)
-                {
-                    regex_cut = Some((i, why));
-                }
-                found.matches
-            })
-            .collect();
+        let mut matches = MatchesByPattern::default();
+        for Slated { pid, hit, found } in slated {
+            let pattern = &rules.patterns[pid];
+            let only = rules.anchored[pid];
+            let stream = || {
+                rules.stream_regexes[pid]
+                    .get_or_init(|| rules.defs[pid].stream_regexes(whole.search_bytes))
+                    .as_ref()
+            };
+            // An object held in memory has the patterns whose searches skip to
+            // their literals found as the read of one not held finds them.
+            let held = || {
+                let held = data.as_slice().filter(|_| only.is_none())?;
+                let fullword = pattern.regex_fullword()?;
+                find_all_held(stream()?, fullword, regex_steps, held, hit)
+            };
+            let found = found
+                .or_else(held)
+                .unwrap_or_else(|| pattern.find_all(data, &stream, materialize, regex_steps, only));
+            complete &= found.complete;
+            unread |= !found.complete && !found.capped && found.regex_cut.is_none();
+            if found.capped {
+                capped.get_or_insert(pid);
+            }
+            if let Some(why) = found.regex_cut {
+                regex_cut.get_or_insert((pid, why));
+            }
+            matches.push(pid, found.matches);
+        }
 
         // 2. Build the per-scan module state (parse PE, etc.) once.
         let mut module_cut = None;
@@ -400,10 +429,11 @@ impl<'r> Scanner<'r> {
         //    condition work one buffer can cost is bounded no matter how the
         //    ruleset is shaped.
         let steps = std::cell::Cell::new(whole.yara_steps.unwrap_or(u64::MAX));
-        let mut results: Vec<bool> = Vec::with_capacity(rules.rules.len());
+        let mut results = vec![false; rules.rules.len()];
+        let mut matching = Vec::new();
         // The rule whose evaluation took the budget to zero.
         let mut spent_by: Option<usize> = None;
-        for (i, rule) in rules.rules.iter().enumerate() {
+        for i in rules.schedule.due(&matches) {
             let ctx = EvalCtx {
                 data,
                 matches: &matches,
@@ -413,35 +443,23 @@ impl<'r> Scanner<'r> {
                 env: std::cell::RefCell::new(Vec::new()),
                 steps: &steps,
             };
-            let r = rule.cond.eval_bool(&ctx);
-            results.push(r);
-            if spent_by.is_none() && steps.get() == 0 {
+            let r = rules.rules[i].cond.eval_bool(&ctx);
+            results[i] = r;
+            if r && !rules.rules[i].private {
+                matching.push(i);
+            }
+            if steps.get() == 0 {
                 spent_by = Some(i);
+                break;
             }
         }
-        let steps_exhausted = steps.get() == 0;
+        let steps_exhausted = spent_by.is_some();
 
         // 4. Global rules gate the whole set: if any global rule is false, no
         //    rule matches.
-        let global_pass = rules
-            .rules
-            .iter()
-            .zip(&results)
-            .filter(|(r, _)| r.global)
-            .all(|(_, &res)| res);
-
-        let matching: Vec<usize> = if global_pass {
-            rules
-                .rules
-                .iter()
-                .zip(&results)
-                .enumerate()
-                .filter(|&(_, (r, &res))| res && !r.private)
-                .map(|(i, _)| i)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if rules.schedule.global.iter().any(|&i| !results[i]) {
+            matching.clear();
+        }
 
         Evaluated {
             matches,
@@ -459,7 +477,7 @@ impl<'r> Scanner<'r> {
     /// The rule and the pattern of the pattern with the given id.
     fn owner(&self, id: usize) -> (&'r str, &'r str) {
         let rules = self.rules;
-        let rule = rules.rules.iter().find(|r| r.pattern_ids.contains(&id));
+        let rule = rules.schedule.rule_of_pattern[id].map(|i| &rules.rules[i]);
         (
             rule.map_or("", |r| r.name.as_str()),
             rules.pattern_names[id].as_str(),
@@ -467,9 +485,15 @@ impl<'r> Scanner<'r> {
     }
 }
 
+struct Slated {
+    pid: usize,
+    hit: Option<usize>,
+    found: Option<Found>,
+}
+
 /// What evaluating the rules over one object found.
 struct Evaluated {
-    matches: Vec<Vec<Match>>,
+    matches: MatchesByPattern,
     matching: Vec<usize>,
     steps_exhausted: bool,
     /// The first rule (by index) after which no steps were left.
@@ -514,7 +538,7 @@ pub(crate) struct SourceResults<'r> {
 pub struct ScanResults<'r, 'd> {
     rules: &'r Rules,
     data: &'d [u8],
-    matches: Vec<Vec<Match>>,
+    matches: MatchesByPattern,
     matching: Vec<usize>,
     steps_exhausted: bool,
     complete: bool,
@@ -993,8 +1017,9 @@ mod source_tests {
             want.complete && got.complete,
             "{what}: a search was cut short"
         );
-        for (i, (w, g)) in want.matches.iter().zip(&got.matches).enumerate() {
-            assert_eq!(w, g, "{what}: pattern {} ({})", i, rules.pattern_names[i]);
+        for (i, name) in rules.pattern_names.iter().enumerate() {
+            let (w, g) = (&want.matches[i], &got.matches[i]);
+            assert_eq!(w, g, "{what}: pattern {i} ({name})");
         }
         assert_eq!(want.matching, got.matching, "{what}");
     }
@@ -1202,11 +1227,11 @@ mod source_tests {
         }
         // Every kind of rule had something to find, or the comparison proves little.
         let e = evaluate(&rules, &h, usize::MAX);
-        let found = e.matches.iter().filter(|m| !m.is_empty()).count();
+        let found = e.matches.matched_patterns().count();
+        let patterns = rules.patterns.len();
         assert!(
-            found + 4 >= e.matches.len(),
-            "{found} of {} patterns matched",
-            e.matches.len()
+            found + 4 >= patterns,
+            "{found} of {patterns} patterns matched"
         );
     }
 
@@ -1261,11 +1286,10 @@ mod source_tests {
             assert_same_fed(&rules, &h, block, piece, "runs");
         }
         let e = evaluate(&rules, &h, usize::MAX);
-        assert!(
-            e.matches.iter().all(|m| m.len() > 100),
-            "{:?}",
-            e.matches.iter().map(Vec::len).collect::<Vec<_>>()
-        );
+        let found: Vec<usize> = (0..rules.patterns.len())
+            .map(|i| e.matches[i].len())
+            .collect();
+        assert!(found.iter().all(|&n| n > 100), "{found:?}");
     }
 
     /// The read hands the bytes in windows that leave gaps, overlap and
@@ -1486,8 +1510,9 @@ mod source_tests {
             }
         }
         let want = evaluate(&rules, &h, usize::MAX);
-        assert!(
-            want.matches.iter().all(|m| !m.is_empty()),
+        assert_eq!(
+            want.matches.matched_patterns().count(),
+            rules.patterns.len(),
             "{:?}",
             want.matches
         );
@@ -1524,8 +1549,8 @@ mod source_tests {
         let rules = rules(&text);
         let want = evaluate(&rules, &h, usize::MAX);
         // Most have matches, and the fullword ones set off by letters have none.
-        let found = want.matches.iter().filter(|m| !m.is_empty()).count();
-        assert!(found >= 30 && found < want.matches.len());
+        let found = want.matches.matched_patterns().count();
+        assert!(found >= 30 && found < rules.patterns.len());
         let whole = WholeLimits {
             materialize: 0,
             ..WholeLimits::NONE
@@ -1952,9 +1977,8 @@ mod source_tests {
         let e = evaluate_steps(&rules, &cache, usize::MAX, Some(pass));
         assert!(!e.complete);
         assert!(
-            e.matches
-                .iter()
-                .all(|m| m.len() == super::super::matcher::MAX_MATCHES)
+            (0..rules.patterns.len())
+                .all(|i| e.matches[i].len() == super::super::matcher::MAX_MATCHES)
         );
     }
 
@@ -2084,6 +2108,82 @@ mod source_tests {
         assert_eq!(r.spent_by, None);
     }
 
+    #[test]
+    fn the_rules_not_evaluated_are_those_that_need_a_match() {
+        let conditions = [
+            ("any of them", true),
+            ("all of them", true),
+            ("2 of them", true),
+            ("50% of them", true),
+            ("$a and $b", true),
+            ("$a or $b", true),
+            ("filesize < 100 and ($a or 1 of ($b))", true),
+            ("$a at 0 or $b in (0..filesize)", true),
+            ("#a", true),
+            ("@a", true),
+            ("!a", true),
+            ("for any of them : ($)", true),
+            ("for all of them : (# and @ and !)", true),
+            ("for any i in (1..#a) : (@a[i])", true),
+            ("with n = 1 : ($a and n == 1)", true),
+            ("2 of (filesize < 100, $a)", true),
+            ("all of (filesize < 100, $a)", true),
+            ("false or $a", true),
+            ("none of them", false),
+            ("0 of them", false),
+            ("0% of them", false),
+            ("filesize of them", false),
+            ("not $a", false),
+            ("not defined @a", false),
+            ("$a or filesize < 100", false),
+            ("#a == 0", false),
+            ("#a + #b < 3", false),
+            ("for none of them : ($)", false),
+            ("for all of them : (# == 0)", false),
+            ("any of (filesize < 100, $a)", false),
+            ("true", false),
+        ];
+        let mut text = String::new();
+        for (i, (condition, _)) in conditions.iter().enumerate() {
+            text += &format!(
+                "rule r{i} {{ strings: $a = \"abcd\" $b = \"wxyz\" condition: {condition} }}\n"
+            );
+        }
+        text += "rule holds { condition: r0 }\nrule fails { condition: not r0 }";
+        let scheduled = rules(&text);
+        for (i, (condition, needs_match)) in conditions.iter().enumerate() {
+            let found = scheduled.rules[i].cond.needs_match();
+            assert_eq!(found, *needs_match, "{condition}");
+        }
+        let mut all = rules(&text);
+        all.schedule.without_match = (0..all.rules.len()).collect();
+        for h in [&b""[..], b"-", b"abcd", b"-wxyz", b"abcdwxyz", b"abcdabcd"] {
+            let want = evaluate(&all, &h, usize::MAX).matching;
+            let got = evaluate(&scheduled, &h, usize::MAX).matching;
+            assert_eq!(want, got, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn a_global_rule_that_needs_a_match_gates_the_others() {
+        let rules = rules(
+            r#"global rule g { strings: $a = "abcd" condition: $a }
+               rule r { condition: true }"#,
+        );
+        assert!(evaluate(&rules, &&b"wxyz"[..], 0).matching.is_empty());
+        assert_eq!(evaluate(&rules, &&b"abcd"[..], 0).matching, [0, 1]);
+    }
+
+    #[test]
+    fn a_pattern_left_by_a_rule_that_did_not_compile_schedules_none() {
+        let mut c = Compiler::new();
+        let bad = r#"rule bad { strings: $a = "abcd" condition: $a and nosuch }"#;
+        assert!(c.add_source(bad).is_err());
+        let rules = c.build();
+        assert_eq!((rules.patterns.len(), rules.rules.len()), (1, 0));
+        assert!(evaluate(&rules, &&b"abcd"[..], 0).matching.is_empty());
+    }
+
     /// A `hash` or `math` call is charged to the step budget for the bytes it
     /// reads, and the same call over the same range, in any number of rules, is
     /// read and charged once.
@@ -2144,7 +2244,7 @@ mod source_tests {
                     assert!(e.complete, "{src}");
                     assert_eq!(e.matching == [0], matching, "{src}");
                     let want = if matching { &[][..] } else { &at_zero[..] };
-                    assert_eq!(e.matches[0], want, "{src}");
+                    assert_eq!(&e.matches[0], want, "{src}");
                 }
             }
             // One search, which no limit on the steps of a search for every
@@ -2238,7 +2338,7 @@ mod source_tests {
             ))
         };
         for decl in decls {
-            let all = evaluate(&rule(decl, "$x"), &h, usize::MAX).matches[0].clone();
+            let all = evaluate(&rule(decl, "$x"), &h, usize::MAX).matches[0].to_vec();
             assert!(!all.is_empty(), "{decl}");
             let mut offsets: Vec<usize> =
                 all.iter().flat_map(|m| [m.offset, m.offset + 1]).collect();
