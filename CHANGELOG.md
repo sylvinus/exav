@@ -12,7 +12,8 @@ follow [semantic versioning](https://semver.org/).
   not scan the same bytes again until its signatures change
   (`--clean-cache-bytes`, 4M by default, `off` to scan every time). `STATS` counts
   such objects as `cached`, `/metrics` as `exav_clean_cache_hits_total`. A library
-  user passes a `CleanCache` in `ScanOptions::clean_cache`.
+  user passes a `CleanCache` in `ScanOptions::clean_cache` and gets reports without
+  findings.
 
 ## [0.0.4] - 2026-12-22
 

@@ -769,7 +769,8 @@ impl Finding {
 /// database format) so a database round-trips identically regardless of features.
 pub(crate) type PhishingPartsOwned = (Vec<String>, Vec<(String, String)>, Vec<(String, String)>);
 
-/// Full result of a scan.
+/// Full result of a scan. One with a [`ScanOptions::clean_cache`] has no
+/// findings: the cache keeps only that an object was clean.
 ///
 /// New fields may appear in any release. Build with [`ScanReport::new`],
 /// never with a struct literal, which a new field would break.
@@ -2844,6 +2845,10 @@ fn report_of_outcome(
     findings: Vec<Finding>,
     opts: &ScanOptions,
 ) -> ScanReport {
+    let findings = match opts.clean_cache {
+        Some(_) => Vec::new(),
+        None => findings,
+    };
     match outcome {
         DeepOutcome::Infected {
             signature,
@@ -3586,13 +3591,80 @@ fn clean_cache_for<'a>(
 }
 
 #[inline(never)]
-fn clean_cache_key(db: &Scanner, depth: u32, memo: &[u8; 32]) -> [u8; 32] {
+fn clean_cache_key(db: &Scanner, opts: &ScanOptions, depth: u32, memo: &[u8; 32]) -> [u8; 32] {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     h.update(db.generation.to_le_bytes());
     h.update(depth.to_le_bytes());
     h.update(memo);
+    h.update(verdict_options(opts));
     h.finalize().into()
+}
+
+fn verdict_options(opts: &ScanOptions) -> String {
+    let ScanOptions {
+        max_scan_size,
+        object_cache_bytes,
+        object_cache_block_bytes,
+        http_request_bytes,
+        http_timeout_secs,
+        http_max_redirects,
+        http_redirect_private,
+        http_spill,
+        max_pcre_bytes,
+        max_regex_steps,
+        max_yara_steps,
+        max_matcher_steps,
+        min_scan_bytes,
+        heuristics,
+        clamav_heuristics,
+        clamav_compat,
+        limits,
+        restrict_extractors,
+        decode_base64,
+        unofficial_suffix,
+        passwords,
+        verify_checksums,
+        structured_cc_count,
+        structured_ssn_count,
+        alert_encrypted,
+        alert_macros,
+        alert_exceeds_max,
+        alert_partition_intersection,
+        alert_broken,
+        alert_broken_media,
+        alert_packed,
+        alert_phishing,
+        qr_codes,
+        max_qr_pixels,
+        max_qr_millis,
+        max_qr_codes,
+        max_qr_finders,
+        max_qr_grids,
+        max_qr_frames,
+        max_qr_draw_ops,
+        max_qr_pages,
+        max_qr_grid_cells,
+        alert_broken_authenticode,
+        filename: _,
+        spill,
+        clean_cache: _,
+    } = opts;
+    let spill = spill.is_some();
+    format!(
+        "{max_scan_size:?}|{object_cache_bytes}|{object_cache_block_bytes}|\
+         {http_request_bytes}|{http_timeout_secs:?}|{http_max_redirects:?}|\
+         {http_redirect_private}|{http_spill}|{max_pcre_bytes:?}|{max_regex_steps:?}|\
+         {max_yara_steps:?}|{max_matcher_steps:?}|{min_scan_bytes}|{heuristics}|\
+         {clamav_heuristics}|{clamav_compat}|{limits:?}|{restrict_extractors}|\
+         {decode_base64}|{unofficial_suffix}|{passwords:?}|{verify_checksums}|\
+         {structured_cc_count:?}|{structured_ssn_count:?}|{alert_encrypted}|\
+         {alert_macros}|{alert_exceeds_max}|{alert_partition_intersection}|\
+         {alert_broken}|{alert_broken_media}|{alert_packed}|{alert_phishing}|\
+         {qr_codes}|{max_qr_pixels:?}|{max_qr_millis:?}|{max_qr_codes:?}|\
+         {max_qr_finders:?}|{max_qr_grids:?}|{max_qr_frames:?}|{max_qr_draw_ops:?}|\
+         {max_qr_pages:?}|{max_qr_grid_cells:?}|{alert_broken_authenticode}|{spill}"
+    )
 }
 
 fn scan_unless_clean(
@@ -3611,7 +3683,7 @@ fn scan_unless_clean(
     if seen.as_ref().is_some_and(|k| {
         engine::clean_seen(k, obj.depth)
             || clean_cache_for(db, opts, data)
-                .is_some_and(|cache| cache.contains(&clean_cache_key(db, obj.depth, k)))
+                .is_some_and(|cache| cache.contains(&clean_cache_key(db, opts, obj.depth, k)))
     }) {
         return DeepOutcome::Clean;
     }
@@ -3627,7 +3699,7 @@ fn scan_unless_clean(
             && !sink.wants_all()
             && let Some(cache) = clean_cache_for(db, opts, data)
         {
-            cache.insert(&clean_cache_key(db, obj.depth, &k));
+            cache.insert(&clean_cache_key(db, opts, obj.depth, &k));
         }
     }
     outcome
@@ -8699,6 +8771,28 @@ mod tests {
         assert_eq!(hits(&cache), 1);
         let db = db_from(&[("r.ndb", "Test.Delta:0:*:6d616c7761726544\n")]);
         assert_eq!(infected_as(&seekable(&db, data, &opts)), Some("Test.Delta"));
+        assert_eq!(hits(&cache), 1);
+    }
+
+    #[test]
+    fn an_object_clean_under_other_options_is_scanned_again() {
+        let (cache, mut opts) = remembering();
+        let data = b"some text with malwareD in it";
+        let db = db_from(&[("r.ndb", "Test.Delta:0:*:6d616c7761726544\n")]);
+        opts.min_scan_bytes = 100;
+        assert_eq!(seekable(&db, data, &opts), Verdict::Clean);
+        opts.min_scan_bytes = 0;
+        assert_eq!(infected_as(&seekable(&db, data, &opts)), Some("Test.Delta"));
+        assert_eq!(hits(&cache), 0);
+    }
+
+    #[test]
+    fn a_report_does_not_tell_a_remembered_object_from_a_scanned_one() {
+        let (cache, opts) = remembering();
+        let db = Scanner::builtin();
+        let [scanned, remembered] =
+            [(); 2].map(|()| format!("{:?}", analyze(&db, b"just some text", &opts)));
+        assert_eq!(scanned, remembered);
         assert_eq!(hits(&cache), 1);
     }
 
