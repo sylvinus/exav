@@ -315,7 +315,7 @@ $ printf 'zSTATS\0' | nc 127.0.0.1 3310
 …
 SCANSTATS: scans 3 bytes 20135159 scan-seconds 5.435 mean-ms 1811.617
   slowest-ms 5382.013 throughput-MBps 3.7 in-flight 0 slow 0 infected 1 partial 0
-  waiting 0 refused 0
+  waiting 0 refused 0 cached 0
 MATCHERSTATS: engine=2278.692ms/7calls/60405341b normalize=566.013ms/4calls/40270182b
 END
 ```
@@ -410,6 +410,7 @@ stderr, so an image that sets it for its daemon can still run a one-shot scan
 | `--max-scan-secs <SECS\|off>` | `120` in the pool, unset otherwise | Unix. Per job in the pool (wall clock, plus CPU time via `RLIMIT_CPU`): a job past it is answered `LIMITS-EXCEEDED` and its worker replaced. The clock starts when the command is read, so the time a client takes to send an `INSTREAM` counts; an ICAP object is received first, so its upload does not. In a one-shot run it bounds the whole run, which exits 1 if it found something, else 2 on an error, else as `--partial-as` says (3 by default). Refused under `--workers threads`, which can only stop the whole daemon. |
 | `--max-process-bytes <SIZE\|off>` | `2G` in the pool (lowered to what the host can back), unset otherwise | Unix. The memory a scan may use, as an address-space cap (`RLIMIT_AS`): per worker in the pool, the whole process in a one-shot run or under `--workers threads`. What a scan holds is kept inside it, with room for matching copies, so a scan reports a limit rather than being killed. See [Limits](/scanner/reference/limits/#the-kernel-backstops) and [sizing a server](/scanner/guides/sizing/). |
 | `--max-jobs-per-worker <N\|off>` | `1000` | Prefork only: recycle a worker after this many jobs (a clamd connection, or one ICAP scan); `0` or `off` never does. |
+| `--clean-cache-bytes <SIZE\|off>` | `4M` | Memory in which a daemon [remembers what it found clean](/scanner/guides/daemon/#what-is-remembered-as-clean), so that the same bytes are not scanned again until the signatures change: one table for all the workers, 33 bytes an object. Refused without a scan listener. |
 | `--allow-shutdown` | off | Honour the clamd `SHUTDOWN` command, letting any client that can reach the daemon stop it. Refused without a `clamd://` listener. |
 | `--allow-http-scan` | off | Fetch `http(s)://` scan targets (`exav URL` one-shot, the daemon's `SCANURL`). Needs an `http-scan` build. |
 
@@ -476,6 +477,7 @@ it to a loopback or private address.
 | `exav_scans_in_flight` | gauge | Scans running now. |
 | `exav_scans_waiting` | gauge | ICAP scans handed to the worker pool that no worker has taken yet. |
 | `exav_icap_refused_total` | counter | ICAP requests answered `503`: no scan worker free within `?queue-secs=`, or a connection past `?max-connections=`. |
+| `exav_clean_cache_hits_total` | counter | Objects, archive members included, not scanned again: the same bytes were found clean before. |
 | `exav_scan_slowest_seconds` | gauge | The longest scan since the daemon started. |
 | `exav_workers_max` | gauge | The most scans the daemon runs at once. |
 | `exav_matcher_seconds_total{matcher}` | counter | Seconds spent in a matcher. Only with `--profile`. |

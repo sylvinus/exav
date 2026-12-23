@@ -197,7 +197,7 @@ examine.
 | `--pcre-match-limit=#n` | Max PCRE match calls | none | absent | Not renamed: exav bounds PCRE by `--max-regex-steps`, counted in backtracks and bytes read instead of match calls. |
 | `--pcre-recmatch-limit=#n` | Max recursive PCRE match calls | none | absent | Same. |
 | `--pcre-max-filesize=#n` | Max file size for PCRE subsignatures | `--max-pcre-bytes` | renamed | Per object, as in ClamAV: a member under the limit is matched inside a larger archive. exav's default is no limit, since an object is matched without being copied; `--clamav-compat` makes it ClamAV's 100M. |
-| `--disable-cache` | Disable the clean-file hash cache | none | absent | exav has no scan cache, so there is nothing to disable. |
+| `--disable-cache` | Disable the clean-file hash cache | none | absent | Only a daemon keeps one (`--clean-cache-bytes`), so there is nothing to disable. |
 
 ## `clamd`
 
@@ -292,7 +292,7 @@ gives the flag or environment variable that does the same job, or "none".
 | `PCREMatchLimit`, `PCRERecMatchLimit` | PCRE backtracking bounds | none | Bounded by `--max-regex-steps`, counted in backtracks and bytes read, per MiB of the object (an object under 50 MiB counts as 50 MiB). |
 | `StreamMaxLength` | Max `INSTREAM` upload | `--max-input-bytes`, `--max-spill-bytes` | clamd defaults to 100M and refuses more; exav's stream limit is larger and answers differently. `--max-spill-bytes` (2G by default) bounds the temp space one streamed object may occupy: a stream past it is scanned as far as it was held and answered `LIMITS-EXCEEDED`, not clean. `--max-total-spill-bytes` (8G by default) bounds all the objects in flight in one process together. `--max-input-bytes` has no default (100M under `--clamav-compat`): set it if a client relied on the daemon to bound its uploads to less than 2G. |
 | `StreamMinPort` / `StreamMaxPort` | Legacy `STREAM` port range | none | The `STREAM` command is removed from ClamAV too. |
-| `CacheSize` / `DisableCache` | Clean-file hash cache | none | exav has no scan cache. |
+| `CacheSize` / `DisableCache` | Clean-file hash cache | `--clean-cache-bytes` | A size in bytes, not a count of files: 33 bytes an object. `off` disables it. See [what is remembered as clean](/scanner/guides/daemon/#what-is-remembered-as-clean). |
 
 #### Parser and alert toggles
 
@@ -391,6 +391,7 @@ Two client-mode behaviours have no flag:
 | `--allow-no-db` | Run against the built-in EICAR-only baseline instead of refusing. Testing only. |
 | `--workers <N\|threads>` | Prefork worker processes, or the in-process thread model. |
 | `--max-jobs-per-worker <N\|off>` | Recycle a worker process after this many jobs. |
+| `--clean-cache-bytes <SIZE\|off>` | Memory in which a daemon remembers what it found clean. |
 | `--max-process-bytes <SIZE\|off>` | Address-space cap (`RLIMIT_AS`): per worker in the pool, the whole process otherwise. |
 | `--allow-shutdown` | Honour the clamd `SHUTDOWN` command. Off by default. |
 | `--allow-http-scan` | Fetch `http(s)://` scan targets, one-shot or through `SCANURL`. Off by default. |

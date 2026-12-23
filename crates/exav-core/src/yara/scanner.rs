@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::byte_source::ByteSource;
 use crate::engine::WholeLimits;
+use crate::yara::OutsideUse;
 use crate::yara::PeBytes;
 use crate::yara::atoms::PatternGate;
 use crate::yara::compiler::ExternalValue;
@@ -17,7 +18,7 @@ use crate::yara::matcher::{
     Match, PatternDef, PatternMatcher, RegexCut, StreamRegexes, find_all_held, find_all_windowed,
 };
 use crate::yara::modules::ranges::WholeUse;
-use crate::yara::modules::{ModuleCtx, ModuleKind};
+use crate::yara::modules::{FuncId, ModuleCtx, ModuleKind};
 
 /// A compiled rule (internal representation).
 #[derive(Serialize, Deserialize)]
@@ -56,6 +57,7 @@ pub struct Rules {
     /// What the conditions ask of all of an object, worked out on first use
     /// from `rules`, not stored.
     pub(crate) whole_use: OnceLock<WholeUse>,
+    pub(crate) outside: OnceLock<OutsideUse>,
     /// Per pattern, the offset it is anchored at, if it is
     /// ([`crate::yara::ir::anchors`]): worked out from `rules`, not stored.
     pub(crate) anchored: Vec<Option<usize>>,
@@ -135,6 +137,7 @@ impl Rules {
             gate: blob.gate,
             feed_plan: OnceLock::new(),
             whole_use: OnceLock::new(),
+            outside: OnceLock::new(),
             anchored,
         })
     }
@@ -145,6 +148,17 @@ impl Rules {
         *self
             .whole_use
             .get_or_init(|| WholeUse::of(self.rules.iter().map(|r| &r.cond)))
+    }
+
+    pub(crate) fn outside(&self) -> OutsideUse {
+        *self.outside.get_or_init(|| {
+            let mut used = OutsideUse::default();
+            for node in self.rules.iter().flat_map(|r| r.cond.nodes()) {
+                used.name |= matches!(node, Cond::External(..));
+                used.clock |= matches!(node, Cond::ModCall(FuncId::TimeNow, _));
+            }
+            used
+        })
     }
 
     /// The search of the patterns in `src`, to be fed it as it is read, and

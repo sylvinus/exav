@@ -609,6 +609,7 @@ fn read_payload<R: PayloadRead>(mut r: R) -> io::Result<Scanner> {
         db_version,
         #[cfg(feature = "phishing")]
         phishing: crate::phishing::PhishingDb::from_cache_parts(phishing_parts),
+        generation: crate::next_generation(),
     })
 }
 

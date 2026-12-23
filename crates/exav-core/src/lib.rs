@@ -769,7 +769,8 @@ impl Finding {
 /// database format) so a database round-trips identically regardless of features.
 pub(crate) type PhishingPartsOwned = (Vec<String>, Vec<(String, String)>, Vec<(String, String)>);
 
-/// Full result of a scan.
+/// Full result of a scan. One with a [`ScanOptions::clean_cache`] has no
+/// findings: the cache keeps only that an object was clean.
 ///
 /// New fields may appear in any release. Build with [`ScanReport::new`],
 /// never with a struct literal, which a new field would break.
@@ -1137,6 +1138,12 @@ pub struct ScanOptions {
     /// where a read needs it, and a text view is not made: the scan is
     /// reported as not fully scanned. See [`spill`].
     pub spill: Option<std::sync::Arc<dyn spill::Spill>>,
+    pub clean_cache: Option<std::sync::Arc<dyn CleanCache>>,
+}
+
+pub trait CleanCache: Send + Sync {
+    fn contains(&self, key: &[u8; 32]) -> bool;
+    fn insert(&self, key: &[u8; 32]);
 }
 
 impl ScanOptions {
@@ -1258,6 +1265,7 @@ impl Default for ScanOptions {
             alert_broken_authenticode: false,
             filename: None,
             spill: None,
+            clean_cache: None,
         }
     }
 }
@@ -1326,6 +1334,7 @@ impl ScanOptions {
             alert_broken_authenticode: false,
             filename: None,
             spill: None,
+            clean_cache: None,
         }
     }
 }
@@ -1378,6 +1387,13 @@ pub struct Scanner {
     /// phishing heuristic (`--alert-phishing`) for scoping / FP suppression.
     #[cfg(feature = "phishing")]
     pub(crate) phishing: phishing::PhishingDb,
+    pub(crate) generation: u64,
+}
+
+pub(crate) fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Low-level access to the internal signature engine. Gated behind
@@ -1446,6 +1462,7 @@ impl Scanner {
             db_version: None,
             #[cfg(feature = "phishing")]
             phishing: phishing::PhishingDb::default(),
+            generation: next_generation(),
         }
     }
 
@@ -1697,6 +1714,7 @@ fn allowlisted(db: &Scanner, facts: &Facts) -> bool {
 pub fn warm_up(db: &Scanner) {
     const PROBE: &[u8] = b"MZ\x90\x00\x00\x00\x00\x00";
     let _ = analyze(db, PROBE, &ScanOptions::default());
+    let _ = db.yara.outside();
 }
 
 /// As [`scan_seekable`], additionally returning the container-member path of the
@@ -2800,7 +2818,7 @@ fn analyze_source_at(
     engine::reset_scan_truncated();
     let mut findings = Vec::new();
     let mut budget = scan_budget(db, opts);
-    let outcome = scan_object(
+    let outcome = scan_unless_clean(
         db,
         data,
         Obj::top(opts),
@@ -2827,6 +2845,10 @@ fn report_of_outcome(
     findings: Vec<Finding>,
     opts: &ScanOptions,
 ) -> ScanReport {
+    let findings = match opts.clean_cache {
+        Some(_) => Vec::new(),
+        None => findings,
+    };
     match outcome {
         DeepOutcome::Infected {
             signature,
@@ -3559,7 +3581,131 @@ fn member_metadata_scan(
 const CLEAN_MEMO_MIN: usize = 64 * 1024;
 const CLEAN_MEMO_MAX: usize = 512 * 1024 * 1024;
 
-/// A digest of a member's bytes and of what a scan of it reads from its place:
+fn clean_cache_for<'a>(
+    db: &Scanner,
+    opts: &'a ScanOptions,
+    data: &dyn ByteSource,
+) -> Option<&'a dyn CleanCache> {
+    let cache = opts.clean_cache.as_deref()?;
+    (data.as_slice().is_some() && !db.yara.outside().clock).then_some(cache)
+}
+
+#[inline(never)]
+fn clean_cache_key(db: &Scanner, opts: &ScanOptions, depth: u32, memo: &[u8; 32]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(db.generation.to_le_bytes());
+    h.update(depth.to_le_bytes());
+    h.update(memo);
+    h.update(verdict_options(opts));
+    h.finalize().into()
+}
+
+fn verdict_options(opts: &ScanOptions) -> String {
+    let ScanOptions {
+        max_scan_size,
+        object_cache_bytes,
+        object_cache_block_bytes,
+        http_request_bytes,
+        http_timeout_secs,
+        http_max_redirects,
+        http_redirect_private,
+        http_spill,
+        max_pcre_bytes,
+        max_regex_steps,
+        max_yara_steps,
+        max_matcher_steps,
+        min_scan_bytes,
+        heuristics,
+        clamav_heuristics,
+        clamav_compat,
+        limits,
+        restrict_extractors,
+        decode_base64,
+        unofficial_suffix,
+        passwords,
+        verify_checksums,
+        structured_cc_count,
+        structured_ssn_count,
+        alert_encrypted,
+        alert_macros,
+        alert_exceeds_max,
+        alert_partition_intersection,
+        alert_broken,
+        alert_broken_media,
+        alert_packed,
+        alert_phishing,
+        qr_codes,
+        max_qr_pixels,
+        max_qr_millis,
+        max_qr_codes,
+        max_qr_finders,
+        max_qr_grids,
+        max_qr_frames,
+        max_qr_draw_ops,
+        max_qr_pages,
+        max_qr_grid_cells,
+        alert_broken_authenticode,
+        filename: _,
+        spill,
+        clean_cache: _,
+    } = opts;
+    let spill = spill.is_some();
+    format!(
+        "{max_scan_size:?}|{object_cache_bytes}|{object_cache_block_bytes}|\
+         {http_request_bytes}|{http_timeout_secs:?}|{http_max_redirects:?}|\
+         {http_redirect_private}|{http_spill}|{max_pcre_bytes:?}|{max_regex_steps:?}|\
+         {max_yara_steps:?}|{max_matcher_steps:?}|{min_scan_bytes}|{heuristics}|\
+         {clamav_heuristics}|{clamav_compat}|{limits:?}|{restrict_extractors}|\
+         {decode_base64}|{unofficial_suffix}|{passwords:?}|{verify_checksums}|\
+         {structured_cc_count:?}|{structured_ssn_count:?}|{alert_encrypted}|\
+         {alert_macros}|{alert_exceeds_max}|{alert_partition_intersection}|\
+         {alert_broken}|{alert_broken_media}|{alert_packed}|{alert_phishing}|\
+         {qr_codes}|{max_qr_pixels:?}|{max_qr_millis:?}|{max_qr_codes:?}|\
+         {max_qr_finders:?}|{max_qr_grids:?}|{max_qr_frames:?}|{max_qr_draw_ops:?}|\
+         {max_qr_pages:?}|{max_qr_grid_cells:?}|{alert_broken_authenticode}|{spill}"
+    )
+}
+
+fn scan_unless_clean(
+    db: &Scanner,
+    data: &dyn ByteSource,
+    obj: Obj<'_>,
+    opts: &ScanOptions,
+    budget: &mut Budget,
+    findings: &mut Vec<Finding>,
+    sink: &mut Sink,
+) -> DeepOutcome {
+    // The same bytes in the same place, already scanned clean at this depth or
+    // shallower, cannot give a different answer, and a document that holds
+    // copies of itself would otherwise be scanned once per copy.
+    let seen = clean_memo_key(db, &obj, opts, data);
+    if seen.as_ref().is_some_and(|k| {
+        engine::clean_seen(k, obj.depth)
+            || clean_cache_for(db, opts, data)
+                .is_some_and(|cache| cache.contains(&clean_cache_key(db, opts, obj.depth, k)))
+    }) {
+        return DeepOutcome::Clean;
+    }
+    let truncated_before = engine::scan_was_truncated();
+    let outcome = scan_object(db, data, obj, opts, budget, findings, sink);
+    if let (DeepOutcome::Clean, Some(k)) = (&outcome, seen) {
+        // A scan that stopped short on the way has not seen all of it.
+        let finished = !engine::scan_was_truncated();
+        if truncated_before || finished {
+            engine::clean_seen_insert(k, obj.depth);
+        }
+        if finished
+            && !sink.wants_all()
+            && let Some(cache) = clean_cache_for(db, opts, data)
+        {
+            cache.insert(&clean_cache_key(db, opts, obj.depth, &k));
+        }
+    }
+    outcome
+}
+
+/// A digest of an object's bytes and of what a scan of it reads from its place:
 /// the type of its container, the type its container forces on it, the types
 /// above it, the extension of its name (its whole name when the text view
 /// reads it), how its bytes are read as pixels and whether it is a PDF object
@@ -3567,18 +3713,28 @@ const CLEAN_MEMO_MAX: usize = 512 * 1024 * 1024;
 /// so that the digest is not on the stack while the member is scanned.
 #[inline(never)]
 fn clean_memo_key(
-    cx: &MemberCtx<'_>,
-    name: &str,
-    core_type: Option<FileType>,
-    raster: Option<&unpack::Raster>,
-    object_stream: bool,
+    db: &Scanner,
+    obj: &Obj<'_>,
+    opts: &ScanOptions,
     data: &dyn ByteSource,
 ) -> Option<[u8; 32]> {
     use sha2::Digest;
     let len = data.len();
-    if !(CLEAN_MEMO_MIN..=CLEAN_MEMO_MAX).contains(&len) {
+    let least = match obj.depth {
+        0 => clean_cache_for(db, opts, data).map(|_| 0)?,
+        _ => CLEAN_MEMO_MIN,
+    };
+    if !(least..=CLEAN_MEMO_MAX).contains(&len) {
         return None;
     }
+    let Obj {
+        core_type,
+        raster,
+        object_stream,
+        ..
+    } = *obj;
+    let filename = obj.filename.filter(|_| db.yara.outside().name);
+    let name = obj.name.unwrap_or("");
     let ext = name
         .rsplit_once('.')
         .map_or("", |(_, e)| e)
@@ -3586,7 +3742,7 @@ fn clean_memo_key(
     // The text view reads a part by its whole name (`word/document.xml` has
     // text, `a.xml` none), so a member it reads is remembered by its name.
     #[cfg(feature = "visible-text")]
-    let part = if !cx.opts.clamav_compat && exav_render::text::wants(name, data) {
+    let part = if !opts.clamav_compat && exav_render::text::wants(name, data) {
         name
     } else {
         ""
@@ -3612,9 +3768,9 @@ fn clean_memo_key(
     let mut h = sha2::Sha256::new();
     h.update(
         format!(
-            "{:?}|{core_type:?}|{:?}|{ext}|{part:?}|{raster:?}|{object_stream}|{globals_len:?}|{len}|",
-            cx.member_container,
-            cx.ancestry.snapshot()
+            "{:?}|{core_type:?}|{:?}|{ext:?}|{part:?}|{filename:?}|{raster:?}|{object_stream}|{globals_len:?}|{len}|",
+            obj.container,
+            obj.ancestry.snapshot()
         )
         .as_bytes(),
     );
@@ -3688,25 +3844,7 @@ fn member_content_scan(
         in_sectors: false,
         message_inside: false,
     };
-    // The same bytes in the same place, already scanned clean at this depth or
-    // shallower, cannot give a different answer, and a document that holds
-    // copies of itself would otherwise be scanned once per copy.
-    let seen = clean_memo_key(cx, name, core_type, raster, object_stream, data);
-    if seen
-        .as_ref()
-        .is_some_and(|k| engine::clean_seen(k, obj.depth))
-    {
-        return None;
-    }
-    let truncated_before = engine::scan_was_truncated();
-    let outcome = scan_object(cx.db, data, obj, cx.opts, budget, findings, sink);
-    if let (DeepOutcome::Clean, Some(k)) = (&outcome, seen) {
-        // A scan that stopped short on the way has not seen all of it.
-        if truncated_before || !engine::scan_was_truncated() {
-            engine::clean_seen_insert(k, obj.depth);
-        }
-    }
-    match outcome {
+    match scan_unless_clean(cx.db, data, obj, cx.opts, budget, findings, sink) {
         DeepOutcome::Clean => None,
         // What was not fully examined under the member is kept as a reason of
         // this container, not propagated as a stop: keep scanning the rest of
@@ -8588,6 +8726,157 @@ mod tests {
         let (v, skips) = clean_skips_of(&z);
         assert_eq!(skips, 2);
         assert!(matches!(v, Verdict::Infected { .. }), "{v:?}");
+    }
+
+    #[derive(Default)]
+    struct Remembered {
+        keys: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+        hits: std::sync::atomic::AtomicU64,
+    }
+
+    impl CleanCache for Remembered {
+        fn contains(&self, key: &[u8; 32]) -> bool {
+            let hit = self.keys.lock().unwrap().contains(key);
+            self.hits
+                .fetch_add(hit.into(), std::sync::atomic::Ordering::Relaxed);
+            hit
+        }
+
+        fn insert(&self, key: &[u8; 32]) {
+            self.keys.lock().unwrap().insert(*key);
+        }
+    }
+
+    fn remembering() -> (std::sync::Arc<Remembered>, ScanOptions) {
+        let cache = std::sync::Arc::new(Remembered::default());
+        let opts = ScanOptions {
+            clean_cache: Some(cache.clone()),
+            ..ScanOptions::default()
+        };
+        (cache, opts)
+    }
+
+    fn hits(cache: &Remembered) -> u64 {
+        cache.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_clean_object_is_remembered_until_the_signatures_change() {
+        let (cache, opts) = remembering();
+        let data = b"some text with malwareD in it";
+        let db = Scanner::builtin();
+        assert_eq!(seekable(&db, data, &opts), Verdict::Clean);
+        assert_eq!(hits(&cache), 0);
+        assert_eq!(seekable(&db, data, &opts), Verdict::Clean);
+        assert_eq!(hits(&cache), 1);
+        let db = db_from(&[("r.ndb", "Test.Delta:0:*:6d616c7761726544\n")]);
+        assert_eq!(infected_as(&seekable(&db, data, &opts)), Some("Test.Delta"));
+        assert_eq!(hits(&cache), 1);
+    }
+
+    #[test]
+    fn an_object_clean_under_other_options_is_scanned_again() {
+        let (cache, mut opts) = remembering();
+        let data = b"some text with malwareD in it";
+        let db = db_from(&[("r.ndb", "Test.Delta:0:*:6d616c7761726544\n")]);
+        opts.min_scan_bytes = 100;
+        assert_eq!(seekable(&db, data, &opts), Verdict::Clean);
+        opts.min_scan_bytes = 0;
+        assert_eq!(infected_as(&seekable(&db, data, &opts)), Some("Test.Delta"));
+        assert_eq!(hits(&cache), 0);
+    }
+
+    #[test]
+    fn a_report_does_not_tell_a_remembered_object_from_a_scanned_one() {
+        let (cache, opts) = remembering();
+        let db = Scanner::builtin();
+        let [scanned, remembered] =
+            [(); 2].map(|()| format!("{:?}", analyze(&db, b"just some text", &opts)));
+        assert_eq!(scanned, remembered);
+        assert_eq!(hits(&cache), 1);
+    }
+
+    #[test]
+    fn only_a_finished_clean_scan_is_remembered() {
+        let (cache, opts) = remembering();
+        let db = Scanner::builtin();
+        for _ in 0..2 {
+            let v = seekable(&db, eicar(), &opts);
+            assert!(matches!(v, Verdict::Infected { .. }), "{v:?}");
+        }
+        assert!(cache.keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "yara")]
+    fn a_scan_out_of_steps_is_not_remembered() {
+        let (cache, opts) = remembering();
+        let rules = "rule endless { condition: for all i in (0..100000000) : ( i >= 0 ) }\n";
+        let db = db_from(&[("r.yar", rules)]);
+        for _ in 0..2 {
+            let v = seekable(&db, b"just some text", &opts);
+            assert!(matches!(v, Verdict::LimitsExceeded { .. }), "{v:?}");
+        }
+        assert!(cache.keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "all-formats")]
+    fn a_clean_member_is_remembered_from_one_archive_to_the_next() {
+        let (cache, opts) = remembering();
+        let db = Scanner::builtin();
+        assert_eq!(seekable(&db, &memo_zip(1, true), &opts), Verdict::Clean);
+        assert_eq!(hits(&cache), 0);
+        assert_eq!(seekable(&db, &memo_zip(2, true), &opts), Verdict::Clean);
+        assert_eq!(hits(&cache), 2);
+    }
+
+    #[test]
+    #[cfg(feature = "all-formats")]
+    fn an_all_match_scan_does_not_pass_a_detection_for_clean() {
+        let (cache, opts) = remembering();
+        let db = Scanner::builtin();
+        let mut dirty = memo_body(0);
+        dirty.extend_from_slice(eicar());
+        let zip = build_zip_deflated(&[("dirty.bin", &dirty)]);
+        assert_eq!(analyze_all(&db, &zip, &opts).len(), 1);
+        assert!(cache.keys.lock().unwrap().is_empty());
+        let v = seekable(&db, &zip, &opts);
+        assert!(matches!(v, Verdict::Infected { .. }), "{v:?}");
+    }
+
+    #[test]
+    #[cfg(feature = "yara")]
+    fn a_name_or_the_clock_counts_where_a_rule_reads_it() {
+        let data = b"just some text";
+        let as_file = |opts: &ScanOptions, name: &str| ScanOptions {
+            filename: Some(name.to_string()),
+            ..opts.clone()
+        };
+
+        let (cache, opts) = remembering();
+        let db = db_from(&[("r.yar", "rule any { condition: filesize == 1 }\n")]);
+        for name in ["/a/x.bin", "/b/y.bin"] {
+            assert_eq!(seekable(&db, data, &as_file(&opts, name)), Verdict::Clean);
+        }
+        assert_eq!(hits(&cache), 1);
+
+        let (_, opts) = remembering();
+        let db = db_from(&[("r.yar", "rule named { condition: filename == \"y.bin\" }\n")]);
+        assert_eq!(
+            seekable(&db, data, &as_file(&opts, "/a/x.bin")),
+            Verdict::Clean
+        );
+        assert_eq!(
+            infected_as(&seekable(&db, data, &as_file(&opts, "/b/y.bin"))),
+            Some("YARA.named")
+        );
+
+        let (cache, opts) = remembering();
+        let rule = "import \"time\"\nrule past { condition: time.now() < 1 }\n";
+        let db = db_from(&[("r.yar", rule)]);
+        assert_eq!(seekable(&db, data, &opts), Verdict::Clean);
+        assert!(cache.keys.lock().unwrap().is_empty());
     }
 
     /// The memo remembers the shallowest depth a clean scan was at: a copy

@@ -256,6 +256,7 @@ impl Compiler {
             gate,
             feed_plan: OnceLock::new(),
             whole_use: OnceLock::new(),
+            outside: OnceLock::new(),
         }
     }
 

@@ -161,6 +161,12 @@ pub struct YaraDb {
     compiled: std::sync::OnceLock<Option<Rules>>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OutsideUse {
+    pub(crate) name: bool,
+    pub(crate) clock: bool,
+}
+
 impl YaraDb {
     pub fn new() -> Self {
         Self::default()
@@ -261,6 +267,14 @@ impl YaraDb {
                 Some(rules)
             })
             .as_ref()
+    }
+
+    pub(crate) fn outside(&self) -> OutsideUse {
+        #[cfg(feature = "yara")]
+        let used = self.rules().map(Rules::outside);
+        #[cfg(not(feature = "yara"))]
+        let used = None;
+        used.unwrap_or_default()
     }
 
     /// Whether any rule came from an unofficial database, for the report

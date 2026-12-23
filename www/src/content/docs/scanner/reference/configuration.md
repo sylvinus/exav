@@ -21,8 +21,8 @@ container image can carry its whole configuration in the environment:
   `EXAV_LISTEN=` serves nothing, which is how a container switches off its
   image's listener.
 - A setting for a listener the run does not have (`--workers`,
-  `--allow-shutdown`, `--listen-health`, `--max-jobs-per-worker`) that only its
-  variable sets is ignored, with a warning on stderr: the
+  `--allow-shutdown`, `--listen-health`, `--max-jobs-per-worker`,
+  `--clean-cache-bytes`) that only its variable sets is ignored, with a warning on stderr: the
   variable that serves a daemon in an image must not stop a one-shot scan in
   it. On the command line it is refused.
 

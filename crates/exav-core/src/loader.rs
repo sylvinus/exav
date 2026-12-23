@@ -451,6 +451,7 @@ impl Builder {
             db_version: self.db_version,
             #[cfg(feature = "phishing")]
             phishing: self.phishing,
+            generation: crate::next_generation(),
         })
     }
 }

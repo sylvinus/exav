@@ -4,6 +4,17 @@ Notable changes per release. Dates are release dates; the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely, and versions
 follow [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- The daemon remembers what it found clean, in memory its workers share, and does
+  not scan the same bytes again until its signatures change
+  (`--clean-cache-bytes`, 4M by default, `off` to scan every time). `STATS` counts
+  such objects as `cached`, `/metrics` as `exav_clean_cache_hits_total`. A library
+  user passes a `CleanCache` in `ScanOptions::clean_cache` and gets reports without
+  findings.
+
 ## [0.0.4] - 2026-12-22
 
 A viewer that draws 3D models with their materials and textures and opens 3MF,

@@ -284,6 +284,29 @@ stopping the daemon: see [Limits](/scanner/reference/limits/).
 they bound the whole process: the run ends instead of a worker being replaced.
 </Aside>
 
+## What is remembered as clean
+
+The same files come back: a build writes its dependencies again, a mail carries
+the same logo. The daemon remembers the objects it found clean and answers for
+the same bytes without scanning them again. `--clean-cache-bytes` (`4M`) is the
+memory it does that in, one table for all the workers, 33 bytes an object. When
+it is full, what was not asked for again goes first. `off` scans everything
+every time.
+
+An object is known by the SHA-256 of its bytes and of what else its scan
+reads: where it sits in an archive, its extension, and its name when a YARA rule
+asks for it. Three things follow:
+
+- Only a scan that finished and found nothing is remembered. A detection, a limit
+  reached or a member that could not be read is scanned again each time.
+- A new signature database starts over, so a file it detects is found however
+  often it passed before.
+- With a YARA rule that reads the clock (`time.now()`), nothing is remembered.
+
+An archive member is remembered from 64 KiB up, and an object over
+`--max-object-bytes` is not. `cached` in `STATS` and
+`exav_clean_cache_hits_total` on `/metrics` count what was not scanned again.
+
 ## Logging what was answered
 
 `--log FILE` records one line per scan the daemon serves, appended and flushed as

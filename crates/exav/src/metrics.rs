@@ -96,6 +96,7 @@ struct Counters {
     /// ICAP requests answered `503`: no scan worker free in time, or past the
     /// connection cap.
     refused: AtomicU64,
+    cached: AtomicU64,
     /// Scans running, by process. Apart because a worker killed mid-scan (its
     /// time ran out) would otherwise leave the gauge one too high for good;
     /// the supervisor clears the slot of a child it reaps ([`release`]).
@@ -117,6 +118,7 @@ impl Counters {
             infected: AtomicU64::new(0),
             partial: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            cached: AtomicU64::new(0),
             in_flight: [const { AtomicU64::new(0) }; SLOTS],
             waiting: [const { AtomicU64::new(0) }; SLOTS],
             cells: [const { MatcherCell::new() }; CELLS],
@@ -174,15 +176,28 @@ fn c() -> &'static Counters {
 /// On failure the counters stay each process's own and the reason is returned.
 #[cfg(unix)]
 pub(crate) fn share_across_fork() -> std::io::Result<()> {
+    let counters = shared_slice(1, Counters::new)?;
+    SHARED.store(counters.as_ptr().cast_mut(), Ordering::Release);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn shared_slice<T: Sync>(
+    count: usize,
+    value: impl Fn() -> T,
+) -> std::io::Result<&'static [T]> {
+    let bytes = std::alloc::Layout::array::<T>(count)
+        .map_err(std::io::Error::other)?
+        .size();
     // SAFETY: `mmap` with a null address, no file and length
-    // `size_of::<Counters>()` (non-zero) has no memory precondition; it maps
+    // `bytes` (non-zero) has no memory precondition; it maps
     // new page-aligned pages, zero-filled for `MAP_ANONYMOUS` (Linux, the
     // BSDs, macOS), which nothing unmaps, so storing it keeps the invariant
     // of `SHARED`.
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            std::mem::size_of::<Counters>(),
+            bytes,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED | libc::MAP_ANONYMOUS,
             -1,
@@ -192,8 +207,25 @@ pub(crate) fn share_across_fork() -> std::io::Result<()> {
     if ptr == libc::MAP_FAILED {
         return Err(std::io::Error::last_os_error());
     }
-    SHARED.store(ptr.cast(), Ordering::Release);
-    Ok(())
+    let first = ptr.cast::<T>();
+    Ok(unsafe {
+        for i in 0..count {
+            first.add(i).write(value());
+        }
+        std::slice::from_raw_parts(first, count)
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn shared_slice<T: Sync>(
+    count: usize,
+    value: impl Fn() -> T,
+) -> std::io::Result<&'static [T]> {
+    Ok(Vec::leak((0..count).map(|_| value()).collect()))
+}
+
+pub(crate) fn count_cached() {
+    c().cached.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Clear the scans in flight of child `pid`, which has exited: whatever it was
@@ -515,6 +547,7 @@ pub(crate) struct Snapshot {
     in_flight: u64,
     waiting: u64,
     refused: u64,
+    cached: u64,
     profiling: bool,
     /// `(name, ns, calls, bytes)` per matcher that ran.
     matchers: Vec<(&'static str, u64, u64, u64)>,
@@ -533,6 +566,7 @@ fn snapshot() -> Snapshot {
         in_flight: in_flight(),
         waiting: waiting(),
         refused: k.refused.load(Ordering::Relaxed),
+        cached: k.cached.load(Ordering::Relaxed),
         profiling: profiling(),
         matchers: MATCHERS
             .iter()
@@ -571,7 +605,7 @@ fn render(s: &Snapshot) -> String {
         "SCANSTATS: scans {scans} bytes {bytes} scan-seconds {secs:.3} \
          mean-ms {mean:.3} slowest-ms {slowest:.3} throughput-MBps {tput:.1} \
          in-flight {inflight} slow {slow} infected {infected} partial {partial} \
-         waiting {waiting} refused {refused}",
+         waiting {waiting} refused {refused} cached {cached}",
         mean = if scans == 0 {
             0.0
         } else {
@@ -592,6 +626,7 @@ fn render(s: &Snapshot) -> String {
         partial = s.partial,
         waiting = s.waiting,
         refused = s.refused,
+        cached = s.cached,
     );
 
     if !s.profiling {
@@ -671,6 +706,12 @@ fn render_prometheus(s: &Snapshot, workers_max: u64) -> String {
         "counter",
         "ICAP requests answered 503: no scan worker free in time, or past the connection cap.",
         &s.refused,
+    );
+    family(
+        "exav_clean_cache_hits_total",
+        "counter",
+        "Objects, archive members included, not scanned again: the same bytes were found clean before.",
+        &s.cached,
     );
     family(
         "exav_scan_slowest_seconds",
@@ -755,6 +796,7 @@ mod tests {
             in_flight: 3,
             waiting: 4,
             refused: 6,
+            cached: 9,
             profiling: true,
             matchers: vec![("yara", 1_000_000_000, 7, 2048)],
         };
@@ -769,6 +811,7 @@ mod tests {
             "exav_scans_in_flight 3",
             "exav_scans_waiting 4",
             "exav_icap_refused_total 6",
+            "exav_clean_cache_hits_total 9",
             "exav_scan_slowest_seconds 1.5",
             "exav_workers_max 8",
             "exav_matcher_seconds_total{matcher=\"yara\"} 1",
