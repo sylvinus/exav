@@ -348,6 +348,22 @@ fn a_from_line_in_the_text_of_a_message_does_not_split_the_mailbox() {
     }
 }
 
+#[test]
+fn a_from_line_with_no_message_after_it_is_read() {
+    let from = "From sender@example.com Mon Jan  1 00:00:00 2024\n";
+    let att = attachment(300);
+    for text in ["From CI", "From CI\n", "From here on\nit is plain text\n"] {
+        let (lines, parts) = lines_of(&text.as_bytes(), CAP, true);
+        assert!(parts.is_empty(), "{text:?}: {parts:?}");
+        assert_eq!(lines.len(), 1, "{text:?}");
+        assert_eq!(lines[0].1, text.as_bytes(), "{text:?}");
+        let mbox = format!("{text}\n{from}{}", message(&att)).into_bytes();
+        let (got, end) = walk(&mbox, CAP);
+        end.unwrap_or_else(|e| panic!("{text:?} in a mailbox: {e}"));
+        assert_eq!(find(&got, "mbox-1/email-part-5").1, att, "{text:?}");
+    }
+}
+
 /// Cut through the attachment, a message gives the part of it that is there,
 /// and no error: what is missing is not in the file.
 #[test]
