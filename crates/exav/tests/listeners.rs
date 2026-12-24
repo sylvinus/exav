@@ -1728,19 +1728,17 @@ fn a_retired_worker_is_stopped_after_its_grace() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stop_while_the_pool_is_forked_takes_every_worker_down() {
+    use std::os::unix::process::CommandExt;
+
     let sigs = sig_dir();
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let one_cpu: String = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
-        .unwrap()
-        .trim()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
+    let one_cpu = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(libc::sched_getcpu() as usize, &mut set);
+        set
+    };
     for _ in 0..10 {
-        let mut cmd = Command::new("taskset");
-        cmd.args(["-c", &one_cpu]).arg(exav_bin()).args([
+        let mut cmd = Command::new(exav_bin());
+        cmd.args([
             "--workers",
             "32",
             "--listen",
@@ -1748,6 +1746,14 @@ fn a_stop_while_the_pool_is_forked_takes_every_worker_down() {
             "--sig-dir",
             sigs.path().to_str().unwrap(),
         ]);
+        unsafe {
+            cmd.pre_exec(move || {
+                match libc::sched_setaffinity(0, std::mem::size_of_val(&one_cpu), &one_cpu) {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            });
+        }
         let mut server = Server::spawn(cmd, TempDir::new().unwrap());
         let pid = server.child.id();
         let children = format!("/proc/{pid}/task/{pid}/children");
