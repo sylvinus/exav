@@ -1725,6 +1725,48 @@ fn a_retired_worker_is_stopped_after_its_grace() {
     assert!(rest.is_empty(), "{rest:?}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_while_the_pool_is_forked_takes_every_worker_down() {
+    use std::os::unix::process::CommandExt;
+
+    let sigs = sig_dir();
+    let one_cpu = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(libc::sched_getcpu() as usize, &mut set);
+        set
+    };
+    for _ in 0..10 {
+        let mut cmd = Command::new(exav_bin());
+        cmd.args([
+            "--workers",
+            "32",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ]);
+        unsafe {
+            cmd.pre_exec(move || {
+                match libc::sched_setaffinity(0, std::mem::size_of_val(&one_cpu), &one_cpu) {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            });
+        }
+        let mut server = Server::spawn(cmd, TempDir::new().unwrap());
+        let pid = server.child.id();
+        let children = format!("/proc/{pid}/task/{pid}/children");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while std::fs::read_to_string(&children).unwrap().is_empty() {
+            server.still_waiting(deadline, "no worker was forked");
+        }
+        let clamd = server.clamd();
+        server.terminate();
+        wait_until_closed(clamd, "clamd");
+    }
+}
+
 /// A worker stopped in the middle of a job answers it, as one stopped by its
 /// time limit does: a connection closed with no reply reads as clean to some
 /// clients.
