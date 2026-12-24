@@ -1755,6 +1755,23 @@ fn child_signals() {
     unsafe { install_restarting_handler(libc::SIGHUP, on_sighup_child) };
 }
 
+#[cfg(unix)]
+unsafe fn fork_child() -> io::Result<libc::pid_t> {
+    unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all);
+        libc::sigprocmask(libc::SIG_SETMASK, &all, &mut before);
+        let pid = libc::fork();
+        let failed = io::Error::last_os_error();
+        if pid == 0 {
+            child_signals();
+        }
+        libc::sigprocmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+        if pid < 0 { Err(failed) } else { Ok(pid) }
+    }
+}
+
 /// Wakes the supervisor so a worker exit is reaped at once. Async-signal-safe:
 /// [`wake`].
 #[cfg(unix)]
@@ -3179,12 +3196,9 @@ fn spawn_side(
     // which does not say whether that is still the process that forked it.
     let supervisor = std::process::id() as libc::pid_t;
     // SAFETY: as in `spawn_worker`.
-    let pid = unsafe { libc::fork() };
-    match pid {
-        -1 => Err(io::Error::last_os_error()),
+    match unsafe { fork_child() }? {
         0 => {
             let retire = r#gen.enter();
-            child_signals();
             // After the resets above, so the SIGTERM it arranges is the default
             // disposition; a handler inherited from the supervisor would
             // otherwise decide what parent death means here.
@@ -3258,14 +3272,11 @@ impl Updater {
         // A fork that fails is tried again no sooner than one that dies.
         self.since = Instant::now();
         // SAFETY: as in `spawn_worker`.
-        let pid = unsafe { libc::fork() };
-        match pid {
-            -1 => Err(io::Error::last_os_error()),
+        match unsafe { fork_child() }? {
             0 => {
                 if let Some(g) = r#gen {
                     g.enter();
                 }
-                child_signals();
                 die_with_parent(supervisor);
                 self.check.clone().poll(&|| {
                     // SAFETY: `kill` has no memory precondition.
@@ -3353,9 +3364,7 @@ fn spawn_worker(
     // in the child of a process that has one thread. The supervisor starts
     // none: `--auto-update`'s periodic check is a child of its own
     // ([`Updater`]).
-    let pid = unsafe { libc::fork() };
-    match pid {
-        -1 => Err(io::Error::last_os_error()),
+    match unsafe { fork_child() }? {
         0 => worker_main(listeners, db, opts, cfg, supervisor, r#gen.enter()), // never returns
         n => Ok(n),
     }
@@ -3401,15 +3410,8 @@ fn worker_main(
         // Report an allocation failure to the client instead of dying silently.
         install_handler(libc::SIGABRT, on_sigabrt);
     }
-    // Replace the handlers inherited from the supervisor, so its flag-setting
-    // handlers don't fire here.
-    child_signals();
     // SAFETY: `on_sigterm` is async-signal-safe, as its doc says.
     unsafe { install_handler(libc::SIGTERM, on_sigterm) };
-    // Only now, with SIGTERM handled here: arranged before, parent death would
-    // run the handler this worker inherited from the supervisor, which only
-    // sets a flag, and the worker would go on to block in `accept()` exactly
-    // as if nothing had been arranged at all.
     die_with_parent(supervisor);
     let arm = || {
         IN_JOB.store(true, std::sync::atomic::Ordering::Relaxed);
