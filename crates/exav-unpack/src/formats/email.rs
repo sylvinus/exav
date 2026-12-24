@@ -571,13 +571,16 @@ pub(super) fn extract_email_with(
     budget: &mut Budget,
     visit: Sink,
 ) -> crate::Extracted {
-    fn parse(bytes: &[u8]) -> Result<Message<'_>, LimitHit> {
-        MessageParser::default()
-            .parse(bytes)
-            .ok_or_else(|| LimitHit::corrupt("email: parse failed".to_string()))
+    fn parse(bytes: &[u8]) -> Parsed<'_> {
+        let headless = || Message {
+            raw_message: bytes.into(),
+            ..Message::default()
+        };
+        let message = MessageParser::default().parse(bytes);
+        Parsed(Some(message.unwrap_or_else(headless)))
     }
     let depth = budget.limits.max_recursion as usize;
-    let first = Parsed(Some(parse(file)?));
+    let first = parse(file);
     // A fold next to the `=` of a boundary hides it from the parser: read the
     // message again with the fold removed, if it was a multipart the parser
     // could not take apart.
@@ -593,7 +596,7 @@ pub(super) fn extract_email_with(
     let (data, first) = match &unfolded {
         Some(u) => {
             drop(first);
-            (u.bytes.as_slice(), Parsed(Some(parse(&u.bytes)?)))
+            (u.bytes.as_slice(), parse(&u.bytes))
         }
         None => (file, first),
     };
@@ -604,7 +607,7 @@ pub(super) fn extract_email_with(
     } else {
         completed = [data, closings.as_slice()].concat();
         drop(first);
-        Parsed(Some(parse(&completed)?))
+        parse(&completed)
     };
     type Held<'a> = (
         String,
