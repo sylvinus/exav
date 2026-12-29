@@ -341,6 +341,16 @@ fn rtf_characters_in_every_encoding() {
     assert!(d.contains("При"), "{d}");
 }
 
+// 元数据里的 Unicode 备选文本不能进入正文，正文仍应选择 Unicode 分支。
+#[test]
+fn rtf_unicode_alternatives_stay_in_their_destination() {
+    let d = rtf(
+        r"{\rtf1{\info{\upr{\author Writer}{\*\ud{\author Writer}}}}{\upr{fallback}{\*\ud Title}}\par}",
+    );
+    assert!(!d.contains("Writer") && !d.contains("fallback"), "{d}");
+    assert!(d.contains(">Title</w:t>"), "{d}");
+}
+
 #[test]
 fn rtf_tables_lists_sections_and_notes() {
     let d = run(
