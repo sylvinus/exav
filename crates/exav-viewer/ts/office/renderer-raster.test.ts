@@ -80,9 +80,21 @@ vi.mock("@silurus/ooxml/pptx", () => ({
 }));
 let sheetNames = ["Quote", "Notes"];
 let current = 0;
+const workbookClosed = vi.fn();
 let corner: { x: number; y: number } | null = { x: 50, y: 22 };
 vi.mock("@silurus/ooxml/xlsx", () => ({
+  XlsxWorkbook: {
+    // 模拟首张和中间各有一张隐藏表的工作簿。
+    async load(data: ArrayBuffer, options: Options) {
+      loads.push({ data, options });
+      return { sheetNames, isHidden: (index: number) => index === 0 || index === 2, destroy: workbookClosed };
+    },
+  },
   XlsxSheetViewer: class {
+    // 借用工作簿时，第一张表也需要显式打开。
+    static fromWorkbook(canvas: HTMLElement, _book: unknown, options: Options) {
+      return new this(canvas, options);
+    }
     sheetNames = sheetNames;
     get sheetIndex() {
       return current;
@@ -99,7 +111,10 @@ vi.mock("@silurus/ooxml/xlsx", () => ({
     getCellViewportRect() {
       return corner && { ...corner, width: 100, height: 20 };
     }
-    async goToSheet() {}
+    async goToSheet(index: number) {
+      current = index;
+      (viewers.at(-1)!.options.onSheetChange as (i: number) => void)(index);
+    }
     destroy() {}
   },
 }));
@@ -109,6 +124,8 @@ beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   exported.grid = { header: { width: 50, height: 22 }, cols: 2, rows: 2, colEdge: (c) => (c - 1) * 100, rowEdge: (r) => (r - 1) * 20 };
   current = 0;
+  sheetNames = ["Quote", "Notes"];
+  workbookClosed.mockClear();
   corner = { x: 50, y: 22 };
   // A canvas of 300 x 200 CSS px in the viewer.
   Object.defineProperty(HTMLCanvasElement.prototype, "clientWidth", { configurable: true, get: () => 300 });
@@ -131,7 +148,7 @@ const open: { destroy(): void }[] = [];
 async function mount(plugin: ReturnType<typeof docx>, bytes = new Uint8Array([1, 2, 3])) {
   const host = document.createElement("div");
   document.body.append(host);
-  const ctx = { options: {}, source: { bytes: async () => bytes }, signal: new AbortController().signal, status: () => {} } as unknown as RenderContext<Record<string, never>>;
+  const ctx = { options: plugin.options, source: { bytes: async () => bytes }, signal: new AbortController().signal, status: () => {} } as unknown as RenderContext<Record<string, never>>;
   const renderer = await plugin.load();
   const mounted = await renderer.mount(host, ctx as never);
   open.push(mounted);
@@ -320,6 +337,32 @@ describe("a spreadsheet", () => {
     expect(mounted.controllers.sheets!.get().items).toHaveLength(3);
     expect(mounted.controllers.pictures!.get()).toEqual({ count: 3, space: "page" });
     sheetNames = ["Quote", "Notes"];
+  });
+
+  // 隐藏标签不能改变原表下标和图片页码，结束会话时一并释放工作簿。
+  it("skips hidden tabs without renumbering sheets or pictures", async () => {
+    sheetNames = ["Internal", "Quote", "Hidden", "Notes"];
+    const { mounted } = await mount(xlsx({ hiddenSheetMode: "skip" }));
+    const { sheets, pictures, viewport } = mounted.controllers;
+    expect(sheets!.get()).toEqual({ current: 1, items: [{ index: 1, name: "Quote" }, { index: 3, name: "Notes" }] });
+    expect(pictures!.get().count).toBe(4);
+    await sheets!.select(2);
+    expect(current).toBe(1);
+    await sheets!.select(3);
+    expect(sheets!.get().current).toBe(3);
+    viewport!.subscribe(() => {});
+    await vi.waitFor(() => expect(viewport!.get()?.page).toBe(4));
+    expect(loads).toHaveLength(1);
+    mounted.destroy();
+    expect(workbookClosed).toHaveBeenCalledOnce();
+  });
+
+  // 没有可见工作表时不回退到隐藏表，也不能留下已打开的工作簿。
+  it("releases a workbook with no visible sheets without showing a hidden one", async () => {
+    sheetNames = ["Hidden"];
+    await expect(mount(xlsx({ hiddenSheetMode: "skip" }))).rejects.toThrow("no visible sheets");
+    expect(viewers).toHaveLength(0);
+    expect(workbookClosed).toHaveBeenCalledOnce();
   });
 
   it("measures its viewport only once someone asks for it, then keeps it up to date", async () => {
