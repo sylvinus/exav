@@ -165,6 +165,29 @@ fn a_section_without_text_gives_its_headers_to_the_next() {
     assert_eq!(b.matches("<w:headerReference").count(), 1, "{b}");
 }
 
+// 仅带 sprmCSymbol 的占位符应保留指定的字体和字形，普通左括号仍是文本。
+#[test]
+fn symbol_operand_without_a_separate_special_flag() {
+    let p = Para {
+        text: b"(text) M(\r".to_vec(),
+        // sprmCSymbol on the last '(', font 0 (Arial in this fixture), U+03A9.
+        runs: vec![(8, 9, vec![0x09, 0x6A, 0, 0, 0xA9, 0x03])],
+        grpprl: vec![],
+    };
+    let c = convert(
+        &doc(&[p], &Options::default()),
+        Format::Doc,
+        &Limits::default(),
+    )
+    .unwrap();
+    let b = part(&c.docx, "word/document.xml");
+    assert!(b.contains(">(text) M</w:t>"), "{b}");
+    assert!(
+        b.contains(r#"<w:sym w:font="Arial" w:char="03A9"/>"#),
+        "{b}"
+    );
+}
+
 #[test]
 fn tracked_changes_are_drawn_as_marked_text() {
     let p = Para {

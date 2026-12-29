@@ -986,9 +986,9 @@ impl Reader<'_> {
                         items.push(RunItem::Drawing(Box::new(d)));
                     }
                 }
-                0x28 if span.aux.spec
-                    && let Some((ftc, ch)) = span.aux.symbol =>
-                {
+                // sprmCSymbol identifies the placeholder on its own. Some
+                // writers omit the separate sprmCFSpec flag.
+                0x28 if let Some((ftc, ch)) = span.aux.symbol => {
                     let font = self
                         .fonts
                         .get(usize::from(ftc))
