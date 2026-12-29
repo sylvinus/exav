@@ -581,14 +581,18 @@ pub fn xfrm(s: &OShape, in_group: bool) -> Option<Xfrm> {
         x = cx - w / 2;
         y = cy - h / 2;
     }
+    let flip_h = s.flags & F_FLIP_H != 0;
+    let flip_v = s.flags & F_FLIP_V != 0;
     Some(Xfrm {
         x,
         y,
         w: w.max(0),
         h: h.max(0),
-        rot,
-        flip_h: s.flags & F_FLIP_H != 0,
-        flip_v: s.flags & F_FLIP_V != 0,
+        // PPT flips after rotating, DrawingML before. Moving a single
+        // reflection across the rotation reverses its direction.
+        rot: if flip_h != flip_v { -rot } else { rot },
+        flip_h,
+        flip_v,
     })
 }
 
@@ -734,7 +738,7 @@ mod tests {
 
     #[test]
     fn rotated_anchor_is_swapped() {
-        let s = OShape {
+        let mut s = OShape {
             anchor: Some([0, 0, 576, 288]),
             props: Props(vec![Prop {
                 id: 4,
@@ -743,10 +747,20 @@ mod tests {
             }]),
             ..OShape::default()
         };
-        let x = xfrm(&s, false).unwrap();
-        assert_eq!((x.w, x.h), (457_200, 914_400));
-        assert_eq!((x.x, x.y), (228_600, -228_600));
-        assert_eq!(x.rot, 90.0);
+        for (flags, rotation) in [
+            (0, 90.0),
+            (F_FLIP_H, -90.0),
+            (F_FLIP_V, -90.0),
+            (F_FLIP_H | F_FLIP_V, 90.0),
+        ] {
+            s.flags = flags;
+            let x = xfrm(&s, false).unwrap();
+            assert_eq!((x.w, x.h), (457_200, 914_400));
+            assert_eq!((x.x, x.y), (228_600, -228_600));
+            assert_eq!(x.rot, rotation);
+            assert_eq!(x.flip_h, flags & F_FLIP_H != 0);
+            assert_eq!(x.flip_v, flags & F_FLIP_V != 0);
+        }
     }
 
     #[test]
