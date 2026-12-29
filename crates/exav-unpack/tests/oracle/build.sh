@@ -24,8 +24,9 @@ ZLIB_TAG="${ZLIB_TAG:-v1.3.1}"
 mkdir -p "$OUT"
 cd "$OUT"
 
-if [ ! -d lzfse-src ]; then
-  mkdir lzfse-src
+# A file, not the directory: CI's cache of target/ gives directories back empty.
+if [ ! -f lzfse-src/src/lzfse_decode.c ]; then
+  mkdir -p lzfse-src
   curl -fsSL "https://github.com/lzfse/lzfse/archive/$LZFSE_REV.tar.gz" |
     tar xz -C lzfse-src --strip-components 1
 fi

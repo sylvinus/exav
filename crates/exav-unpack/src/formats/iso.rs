@@ -78,25 +78,60 @@ pub(crate) fn walk(
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let mut source = crate::source::Reader::new(src);
-    let (members, mut seen, cut) = stream_offsets(&mut source, budget)?;
+    let StreamedTree {
+        members,
+        mut seen,
+        cut,
+        unreadable,
+    } = stream_offsets(&mut source, budget)?;
     if let Some(t) = crate::stream::stream_stored_ranges(src, budget, visit, members)? {
         return Ok(Some(t));
     }
     if let Some(hit) = cut {
         return Err(hit);
     }
-    crate::formats::udf::stream_udf(&mut source, budget, visit, &mut seen)
+    // A UDF tree may list what an ISO 9660 one that cannot be read names.
+    let mut udf_members = 0usize;
+    let t = crate::formats::udf::stream_udf(
+        &mut source,
+        budget,
+        &mut |meta, content, budget| {
+            udf_members = udf_members.saturating_add(1);
+            visit(meta, content, budget)
+        },
+        &mut seen,
+    )?;
+    if t.is_some() || !unreadable || udf_members > 0 {
+        return Ok(t);
+    }
+    crate::stream::stream_stored_ranges(
+        src,
+        budget,
+        visit,
+        vec![Region::Unwalked(
+            "<iso-tree>".to_string(),
+            "ISO 9660 directory tree that cannot be read; its files were not examined",
+        )],
+    )
 }
 
-/// The ISO 9660 regions, the sectors the files start at, and the member limit
-/// when the directories past it were left unread.
-type StreamedTree = (Vec<Region>, HashSet<(u64, u64)>, Option<LimitHit>);
+pub(crate) struct StreamedTree {
+    /// The ISO 9660 regions.
+    members: Vec<Region>,
+    /// The sectors the files start at.
+    seen: HashSet<(u64, u64)>,
+    /// The limit that left directories unread.
+    cut: Option<LimitHit>,
+    /// The image has volume descriptors and a tree of them that gives no
+    /// record: no root, or one outside the image, empty or not a directory.
+    unreadable: bool,
+}
 
 /// Walk the ISO 9660 directory tree(s) via targeted reads (directory records
 /// are small) and return each file as a region; file extents, the bulk of a
 /// disc image, are streamed by the caller. The buffer limit bounds each
-/// directory read. Each directory walked is a member of the budget, and its
-/// bytes are charged to the scan budget: directories may overlap on the image,
+/// directory read, and one cut by it is a limit. Each directory walked is a
+/// member of the budget, and its bytes are charged to the scan budget: directories may overlap on the image,
 /// so how many are read is no measure of its size. Both the primary and Joliet
 /// trees are walked; a file present in both (by extent and length) is emitted
 /// once. The extents emitted come back too, for the UDF walk that follows to
@@ -131,16 +166,31 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
     let mut seen_files: HashSet<(u64, u64)> = HashSet::new();
     let mut cut = None;
     if roots.is_empty() {
-        return Ok((out, seen_files, cut));
+        // A descriptor set that names no tree; an image without one has its
+        // files in UDF alone.
+        let unreadable = read_at(16 * SECTOR + 1, 5) == b"CD001";
+        return Ok(StreamedTree {
+            members: out,
+            seen: seen_files,
+            cut,
+            unreadable,
+        });
     }
+    let mut unreadable = false;
     // Each queued dir carries the Joliet flag of the tree it belongs to.
     // A directory is walked once per tree, however many records name it: a
     // record can point back at its own extent.
     let mut queued: HashSet<(bool, u64)> = roots.iter().map(|&(j, lba, _)| (j, lba)).collect();
     // Popped from the end: the Joliet roots, which `vd_roots` puts first, are
     // walked first, and a file in both trees takes its long name.
-    let mut dirs: Vec<(bool, u64, u64)> = roots.into_iter().rev().collect();
-    while let Some((joliet, lba, len)) = dirs.pop() {
+    // The last flag says the directory is the root of a tree.
+    let mut dirs: Vec<(bool, u64, u64, bool)> = roots
+        .into_iter()
+        .rev()
+        .map(|(joliet, lba, len)| (joliet, lba, len, true))
+        .collect();
+    while let Some((joliet, lba, len, root)) = dirs.pop() {
+        let mut records = 0usize;
         // A walk past the member limit ends, not quietly: the directories left
         // are not read. It ends while the files found before them still fit,
         // so that they are visited first.
@@ -151,6 +201,13 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
         budget.count_entry()?;
         let start = lba.saturating_mul(SECTOR);
         let avail = total_len.saturating_sub(start);
+        // What lies past the end of the image is in no byte of it; what the
+        // buffer limit cuts off is left unread.
+        if len.min(avail) > max_buffer && cut.is_none() {
+            cut = Some(LimitHit::new(format!(
+                "iso: a directory is over the {max_buffer}-byte buffer limit"
+            )));
+        }
         let read_len = len.min(avail).min(max_buffer) as usize;
         budget.charge_scan(read_len as u64)?;
         let dir = read_at(start, read_len);
@@ -180,6 +237,7 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
                 ));
                 break;
             }
+            records = records.saturating_add(1);
             let rec = &dir[p..p.saturating_add(rec_len)];
             let child_lba = le32(rec, 2);
             let child_len = le32(rec, 10);
@@ -192,7 +250,7 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
             }
             if flags & 0x02 != 0 {
                 if queued.insert((joliet, child_lba)) {
-                    dirs.push((joliet, child_lba, child_len));
+                    dirs.push((joliet, child_lba, child_len, false));
                 }
             // A file is its extent and its length: two records at one start with
             // different lengths are two files, and the empty one must not take
@@ -210,6 +268,12 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
             }
             p = p.saturating_add(rec_len);
         }
+        unreadable |= root && records == 0;
     }
-    Ok((out, seen_files, cut))
+    Ok(StreamedTree {
+        members: out,
+        seen: seen_files,
+        cut,
+        unreadable,
+    })
 }

@@ -188,10 +188,10 @@ enum T {
     Op(String),
     Open,
     Close,
+    /// Between arguments, or the columns of an array constant.
     Sep,
     ArrOpen,
     ArrClose,
-    ArrCol,
     ArrRow,
     Space,
 }
@@ -369,7 +369,7 @@ impl Converter {
                     i += 1;
                 }
                 ';' => {
-                    out.push(if in_array(&out) { T::ArrCol } else { T::Sep });
+                    out.push(T::Sep);
                     i += 1;
                 }
                 '|' => {
@@ -505,6 +505,9 @@ impl Converter {
         let body = body.strip_prefix('=').unwrap_or(body);
         let toks = self.tokenize(body)?;
         let mut out = String::new();
+        // The last token that is not a space, and the place of the next.
+        let mut prev: Option<&T> = None;
+        let mut next = 0;
         for (k, t) in toks.iter().enumerate() {
             match t {
                 T::Ref(r) => out += r,
@@ -519,42 +522,40 @@ impl Converter {
                 T::Op(o) => out += o,
                 T::Open => out.push('('),
                 T::Close => out.push(')'),
-                T::Sep | T::ArrCol => out.push(','),
+                T::Sep => out.push(','),
                 T::ArrOpen => out.push('{'),
                 T::ArrClose => out.push('}'),
                 T::ArrRow => out.push(';'),
                 T::Space => {
                     // A space between two operands is an intersection in Excel's
                     // syntax: kept only there.
-                    let prev = toks[..k].iter().rev().find(|t| **t != T::Space);
-                    let next = toks[k + 1..].iter().find(|t| **t != T::Space);
+                    if next <= k {
+                        next = k + 1;
+                        while toks.get(next) == Some(&T::Space) {
+                            next += 1;
+                            #[cfg(test)]
+                            PASSED.with(|p| p.set(p.get() + 1));
+                        }
+                    }
                     if matches!(prev, Some(T::Ref(_) | T::Name(_)))
-                        && matches!(next, Some(T::Ref(_) | T::Name(_)))
+                        && matches!(toks.get(next), Some(T::Ref(_) | T::Name(_)))
                     {
                         out.push(' ');
                     }
                 }
+            }
+            if *t != T::Space {
+                prev = Some(t);
             }
         }
         Some(out)
     }
 }
 
-fn in_array(toks: &[T]) -> bool {
-    let mut depth = 0i32;
-    for t in toks.iter().rev() {
-        match t {
-            T::ArrClose => depth += 1,
-            T::ArrOpen => {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    false
+#[cfg(test)]
+thread_local! {
+    /// The tokens passed over after a space, for the test that counts them.
+    static PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn func_name(n: &str) -> String {
@@ -602,6 +603,17 @@ mod tests {
             "{compared} comparisons for {} documents",
             1 << 16
         );
+    }
+
+    /// What follows a run of spaces is looked for once.
+    #[test]
+    fn a_run_of_spaces_is_passed_over_once() {
+        let mut c = Converter::default();
+        assert_eq!(c.convert("of:=[.A1] [.B1] + 1").unwrap(), "A1 B1+1");
+        super::PASSED.with(|p| p.set(0));
+        let f = format!("of:=[.A1]{}+1", " ".repeat(60_000));
+        assert_eq!(c.convert(&f).unwrap(), "A1+1");
+        assert_eq!(super::PASSED.with(|p| p.get()), 59_999);
     }
 
     #[test]

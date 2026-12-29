@@ -271,6 +271,48 @@ fn a_text_longer_than_what_is_left_is_not_decoded() {
     assert_eq!(d.sets[0].items[0].value.len(), 4 << 20);
 }
 
+/// Properties that name one unit of very many elements read it again for each,
+/// as far as the size of the file allows. The answer then says it is cut.
+#[test]
+fn a_long_unit_named_by_many_properties_is_read_within_a_bound() {
+    let elements = vec!["#8"; 200_000].join(",");
+    let ids: Vec<String> = (100..4100).map(|i| format!("#{i}")).collect();
+    let singles: String = ids
+        .iter()
+        .map(|i| format!("{i}=IFCPROPERTYSINGLEVALUE('a',$,IFCREAL(1.),#60);\n"))
+        .collect();
+    let bytes = file(&format!(
+        "#20=IFCWALL('2wall',$,'Wall',$,$,$,$,$,.STANDARD.);\n\
+         #30=IFCPROPERTYSET('p1',$,'Pset',$,({}));\n\
+         #60=IFCDERIVEDUNIT(({elements}),.X.,$);\n{singles}\
+         #50=IFCRELDEFINESBYPROPERTIES('r2',$,$,$,(#20),#30);\n",
+        ids.join(",")
+    ));
+    let started = Instant::now();
+    let d = ask(bytes, 20);
+    assert!(d.truncated);
+    assert_eq!(d.name, "Wall");
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// A relation of many objects and many sets is kept as the file has it, not
+/// once for each object.
+#[test]
+fn a_relation_of_many_objects_and_sets_is_kept_once() {
+    let objects = (100_000..160_000).map(|i| format!("#{i}"));
+    let sets = (200_000..260_000).map(|i| format!("#{i}"));
+    let bytes = file(&format!(
+        "#20=IFCWALL('2wall',$,'Wall',$,$,$,$,$,.STANDARD.);\n\
+         #30=IFCPROPERTYSET('p1',$,'Pset',$,());\n\
+         #50=IFCRELDEFINESBYPROPERTIES('r2',$,$,$,({},#20,#20),({},#30));\n",
+        objects.collect::<Vec<_>>().join(","),
+        sets.collect::<Vec<_>>().join(",")
+    ));
+    let d = ask(bytes, 20);
+    assert_eq!(d.sets.len(), 1);
+    assert!(!d.truncated);
+}
+
 #[test]
 fn texts_are_decoded_and_not_interpreted() {
     let d = ask(

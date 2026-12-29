@@ -107,6 +107,91 @@ fn reported_by_default_and_clean_under_compat(what: &str, container: &[u8]) {
     );
 }
 
+/// A DICOM file in the deflated transfer syntax, its data set `data`, its
+/// preamble starting with `preamble`.
+fn deflated_dicom(preamble: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 128];
+    out[..preamble.len()].copy_from_slice(preamble);
+    out.extend_from_slice(b"DICM");
+    let uid = b"1.2.840.10008.1.2.1.99";
+    out.extend_from_slice(&[2, 0, 0x10, 0, b'U', b'I', uid.len() as u8, 0]);
+    out.extend_from_slice(uid);
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(data).unwrap();
+    out.extend(z.finish().unwrap());
+    out
+}
+
+#[test]
+fn a_deflated_dicom_data_set_is_read_under_any_preamble() {
+    opened_by_default_and_shut_under_compat("DICOM", &deflated_dicom(b"", PAYLOAD));
+    for (what, preamble) in [
+        ("zip", &b"PK\x03\x04"[..]),
+        ("pdf", &b"%PDF-1.7"[..]),
+        ("program", &b"MZ\x90\x00"[..]),
+        ("elf", &b"\x7fELF"[..]),
+    ] {
+        let file = deflated_dicom(preamble, PAYLOAD);
+        assert_eq!(
+            found(&file, &ScanOptions::default()).as_deref(),
+            Some("Exav.Test.Member"),
+            "{what} preamble"
+        );
+    }
+    // A program preamble with an archive appended is read as a self-extractor,
+    // and the data set is still read.
+    let mut sfx = deflated_dicom(b"MZ\x90\x00", PAYLOAD);
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("x", FileOptions::default().method(Method::Stored))
+        .unwrap();
+    zip.write_all(b"other").unwrap();
+    sfx.extend(zip.finish().unwrap().into_inner());
+    assert_eq!(
+        found(&sfx, &ScanOptions::default()).as_deref(),
+        Some("Exav.Test.Member"),
+        "self-extractor"
+    );
+}
+
+/// What is after the data set of a DICOM file whose preamble is a program is
+/// carved as it is after any program.
+#[test]
+fn an_executable_appended_to_a_program_dicom_file_is_carved() {
+    let pe = tiny_pe();
+    let mut file = deflated_dicom(b"MZ\x90\x00", b"nothing");
+    file.extend(pe);
+    // The signature is anchored at offset 0 of its own object.
+    assert_eq!(
+        found_with(&file, &pe[..0x80], &ScanOptions::default()).as_deref(),
+        Some("Exav.Test.Member")
+    );
+}
+
+/// The preamble of a DICOM file is scanned as the program it can be.
+#[test]
+fn a_program_preamble_is_still_scanned_as_a_program() {
+    let file = deflated_dicom(b"MZ\x90\x00PREAMBLESIG", b"nothing");
+    let mut b = Builder::new();
+    let line = format!("Exav.Test.Pe:1:0:{}\n", hex(b"MZ\x90\x00PREAMBLESIG"));
+    b.add_named_bytes("pe.ndb", line.as_bytes(), false);
+    let report = analyze(&b.build().unwrap(), &file[..], &ScanOptions::default());
+    assert!(
+        matches!(report.verdict, Verdict::Infected { .. }),
+        "{:?}",
+        report.verdict
+    );
+}
+
+#[test]
+fn a_damaged_deflated_dicom_data_set_is_not_clean() {
+    let noise: Vec<u8> = (0..4000u32).map(|i| (i * 7919 % 251) as u8).collect();
+    let file = deflated_dicom(b"", &noise);
+    for (what, cut) in [("cut short", file.len() - 100), ("header only", 162)] {
+        let got = verdict(&file[..cut], PAYLOAD, &ScanOptions::default());
+        assert_ne!(got, Verdict::Clean, "{what}");
+    }
+}
+
 /// A fixture of exav-unpack, masked fixtures included.
 fn fixture(rel: &str) -> Vec<u8> {
     let p = format!(
@@ -245,6 +330,8 @@ fn recognised_only_formats_are_reported_by_default_and_clean_under_compat() {
         &[&[0u8; 7][..], b"**ACE**", &[0u8; 16]].concat(),
     );
     reported_by_default_and_clean_under_compat("lrzip", b"LRZI\x00\x06rest of the stream");
+    reported_by_default_and_clean_under_compat("PST", b"!BDN\0\0\0\0SM\x17\x00\x13\x00\x01\x01");
+    reported_by_default_and_clean_under_compat("ZPAQ", b"zPQ\x02\x01rest of the block");
 }
 
 /// The member of `tree.py`'s `p1.bin`, which every filesystem fixture holds

@@ -852,7 +852,10 @@ pub(crate) fn emulated_unpack(
         format!("{label}-emulated-partial")
     };
     budget.commit(unpacked.data.len() as u64);
-    if crate::stream::emit_entry(Entry::new(name, unpacked.data), budget, visit)?.is_some() {
+    let relaid = relaid(data, &unpacked).map(std::sync::Arc::new);
+    let mut entry = Entry::new(name, unpacked.data);
+    entry.relaid = relaid;
+    if crate::stream::emit_entry(entry, budget, visit)?.is_some() {
         return Ok(Recovered::Halt);
     }
     ended(
@@ -861,6 +864,213 @@ pub(crate) fn emulated_unpack(
             complete: unpacked.reached_oep,
         },
     )
+}
+
+/// The unpacked program of `packed` as clamscan writes it, for the packers
+/// whose layout is known: MEW, Upack and Yoda's Crypter. Each is read from
+/// clamscan's output. Its hashes are of no use unless the stub reached the
+/// program, whose entry point is in the headers.
+#[cfg(feature = "pe-emu")]
+fn relaid(packed: &[u8], unpacked: &x86::Unpacked) -> Option<crate::Relaid> {
+    if !unpacked.reached_oep {
+        return None;
+    }
+    let pe = Pe::parse(packed)?;
+    let member_len = unpacked.data.len();
+    let relaid = match identify(&pe) {
+        Some(Packer::Mew) => {
+            let size = pe.headers.sections.first()?.virtual_size;
+            one_section(&pe, unpacked, size)
+        }
+        // A Upack file names itself in its DOS header, and holds the address
+        // of the end of the program at offset 0x1c0.
+        found
+            if found == Some(Packer::Upack) || packed.get(2..14) == Some(&b"KERNEL32.DLL"[..]) =>
+        {
+            let first = pe.headers.sections.first()?;
+            let base = pe.headers.optional.as_ref()?.image_base;
+            let start = u32::try_from(base)
+                .ok()?
+                .checked_add(first.virtual_address)?;
+            let size = u32_le(packed, 0x1c0)?.checked_sub(start)?;
+            one_section(&pe, unpacked, size)
+        }
+        _ => yoda_crypter(&pe, unpacked),
+    }?;
+    // It is made of the member's bytes and no larger, which bounds it by the
+    // limits the member is under.
+    let own: usize = relaid.own.iter().map(|(_, b)| b.len()).sum();
+    (relaid.len <= member_len && own <= relaid.len).then_some(relaid)
+}
+
+/// MEW and Upack: a header of fixed fields, and one section, the first of the
+/// packed file, `size` bytes long. The slots the stub bound are as the file
+/// loads them.
+#[cfg(feature = "pe-emu")]
+fn one_section(pe: &Pe, unpacked: &x86::Unpacked, size: u32) -> Option<crate::Relaid> {
+    const VA: u32 = 0x1000;
+    const RAW: usize = 0x200;
+    let first = pe.headers.sections.first()?;
+    if first.virtual_address != VA || size == 0 || size > first.virtual_size {
+        return None;
+    }
+    let end = VA.checked_add(size)?;
+    let size = size as usize;
+
+    let mut head = vec![0u8; RAW];
+    let stub = crate::relaid::clamav_dos_stub()?;
+    head[..stub.len()].copy_from_slice(&stub);
+    let pe_at = stub.len();
+    let opt = pe_at + 24;
+    let section = opt + 0xe0;
+    let mut set = |at: usize, bytes: &[u8]| head[at..at + bytes.len()].copy_from_slice(bytes);
+    set(pe_at, b"PE\0\0");
+    set(pe_at + 4, &0x14cu16.to_le_bytes());
+    set(pe_at + 6, &1u16.to_le_bytes());
+    set(pe_at + 8, b"CLAM");
+    set(pe_at + 20, &0xe0u16.to_le_bytes());
+    set(pe_at + 22, &0x8f83u16.to_le_bytes());
+    set(opt, &PE32.to_le_bytes());
+    for (at, value) in [
+        (4, 0x1000),
+        (8, 0x1000),
+        (16, unpacked.oep_rva),
+        (20, 0x1000),
+        (24, 0x1000),
+        (28, 0x40_0000),
+        (32, 0x1000),
+        (36, 0x200),
+        (40, 1),
+        (48, 0x000a_0003),
+        (56, end.checked_add(0xfff)? & !0xfff),
+        (60, RAW as u32),
+        (68, 2),
+        (72, 0x10_0000),
+        (76, 0x1000),
+        (80, 0x10_0000),
+        (84, 0x1000),
+        (92, 16),
+    ] {
+        set(opt + at, &u32::to_le_bytes(value));
+    }
+    set(section, b".clam01");
+    for (at, value) in [
+        (8, size as u32),
+        (12, VA),
+        (16, size as u32),
+        (20, RAW as u32),
+        (36, u32::MAX),
+    ] {
+        set(section + at, &u32::to_le_bytes(value));
+    }
+
+    let mut own: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (i, &(rva, bytes)) in unpacked.bound.iter().enumerate() {
+        if rva < VA || rva.checked_add(4).is_none_or(|e| e > end) {
+            continue;
+        }
+        if !in_a_table(unpacked, i) {
+            continue;
+        }
+        let at = RAW + (rva - VA) as usize;
+        match own.last_mut() {
+            Some((from, run)) if *from + run.len() == at => run.extend_from_slice(&bytes),
+            _ => own.push((at, bytes.to_vec())),
+        }
+    }
+    // The section ends in the zeros that fill the file to its alignment, which
+    // a reader of the headers counts as its raw data.
+    let len = (RAW + size).next_multiple_of(RAW);
+    Some(crate::Relaid {
+        len,
+        head,
+        copies: vec![(RAW, VA as usize, size)],
+        own,
+        sections: std::iter::once(RAW..len).collect(),
+    })
+}
+
+/// Whether bound slot `i` is one of an address table: another slot is beside
+/// it, or, for a table of one, zeros are on both sides. A dword of the program
+/// that happens to be the address of an export is neither.
+#[cfg(feature = "pe-emu")]
+fn in_a_table(unpacked: &x86::Unpacked, i: usize) -> bool {
+    let bound = &unpacked.bound;
+    let rva = bound[i].0;
+    let beside =
+        |other: Option<&(u32, [u8; 4])>, at: Option<u32>| other.is_some_and(|s| Some(s.0) == at);
+    let zero = |at: usize| u32_le(&unpacked.data, at) == Some(0);
+    beside(
+        i.checked_sub(1).and_then(|p| bound.get(p)),
+        rva.checked_sub(4),
+    ) || beside(bound.get(i + 1), rva.checked_add(4))
+        || (rva as usize >= 4 && zero(rva as usize - 4) && zero(rva as usize + 4))
+}
+
+/// Yoda's Crypter: the packed file's headers and raw layout without the last
+/// section, which is the stub's (`yC`), with the entry point of the program and
+/// no import directory. A section that holds the import tables is as the file
+/// has it, every other as the stub left it.
+#[cfg(feature = "pe-emu")]
+fn yoda_crypter(pe: &Pe, unpacked: &x86::Unpacked) -> Option<crate::Relaid> {
+    let (stub, kept) = pe.headers.sections.split_last()?;
+    let in_stub = pe
+        .entry_point
+        .checked_sub(stub.virtual_address)
+        .is_some_and(|at| at < stub.virtual_size.max(stub.raw_size));
+    let optional = pe.headers.optional.as_ref()?;
+    if !ieq(&stub.name, b"yC") || !in_stub || optional.magic != PE32 {
+        return None;
+    }
+    let soh = optional.size_of_headers as usize;
+    let mut head = pe.data.get(..soh)?.to_vec();
+    let coff = u32_le(pe.data, field::DOS_E_LFANEW)? as usize;
+    let opt = coff.checked_add(field::COFF_END)?;
+    let dir = opt.checked_add(field::OPT32_DIRECTORIES + 8 * field::DIRECTORY_IMPORT)?;
+    if dir.checked_add(8)? > soh {
+        return None;
+    }
+    let count = u16::try_from(kept.len()).ok()?;
+    head[coff + field::COFF_SECTIONS..][..2].copy_from_slice(&count.to_le_bytes());
+    head[opt + field::OPT_ENTRY..][..4].copy_from_slice(&unpacked.oep_rva.to_le_bytes());
+    head[opt + field::OPT_SIZE_OF_IMAGE..][..4]
+        .copy_from_slice(&stub.virtual_address.to_le_bytes());
+    head[dir..dir + 8].fill(0);
+
+    let mut relaid = crate::Relaid {
+        len: soh,
+        head,
+        copies: Vec::new(),
+        own: Vec::new(),
+        sections: Vec::new(),
+    };
+    for s in kept {
+        let (at, size) = (s.raw_pointer as usize, s.raw_size as usize);
+        if size == 0 {
+            continue;
+        }
+        let end = at.checked_add(size)?;
+        let raw = pe.data.get(at..end)?;
+        relaid.len = relaid.len.max(end);
+        let va = s.virtual_address;
+        let span = s.virtual_size.max(s.raw_size);
+        // Two bound slots side by side are an address table.
+        let tables = unpacked
+            .bound
+            .windows(2)
+            .any(|w| w[0].0.checked_add(4) == Some(w[1].0) && w[0].0 >= va && w[0].0 - va < span);
+        if tables {
+            relaid.own.push((at, raw.to_vec()));
+            // Sections may overlap: no more copies than a file holds.
+            if relaid.own.iter().map(|(_, b)| b.len()).sum::<usize>() > pe.data.len() {
+                return None;
+            }
+        } else {
+            relaid.copies.push((at, va as usize, size));
+        }
+        relaid.sections.push(at..end);
+    }
+    Some(relaid)
 }
 
 fn packer_name(p: Packer) -> &'static str {
@@ -1541,5 +1751,118 @@ pub(crate) mod tests {
         let _ = is_pepack(&d);
         let mut b = Budget::new(Limits::default());
         let _ = extract(Format::PePacked, &d, &mut b);
+    }
+
+    fn set_u32(d: &mut [u8], at: usize, v: u32) {
+        d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[cfg(feature = "pe-emu")]
+    fn unpacked(len: usize, oep_rva: u32, bound: Vec<(u32, [u8; 4])>) -> x86::Unpacked {
+        x86::Unpacked {
+            data: (0..len).map(|i| (i % 251) as u8).collect(),
+            oep_rva,
+            reached_oep: true,
+            bound,
+        }
+    }
+
+    const BUILT_OPT: usize = 0x80 + 24;
+    const BUILT_SECTIONS: usize = BUILT_OPT + 0xe0;
+
+    /// MEW and Upack: the header block clamscan writes (the bytes of one of its
+    /// files), one section, and the bytes of the file where the stub bound.
+    #[cfg(feature = "pe-emu")]
+    #[test]
+    fn a_one_section_program_is_laid_out_as_clamscan_writes_it() {
+        let header = "504500004c010100434c414d0000000000000000e000838f0b01000000100000\
+                      0010000000000000024000000010000000100000000040000010000000020000\
+                      010000000000000003000a000000000000400200000200000000000002000000\
+                      0000100000100000000010000010000000000000100000000000000000000000\
+                      0000000000000000000000000000000000000000000000000000000000000000\
+                      0000000000000000000000000000000000000000000000000000000000000000\
+                      0000000000000000000000000000000000000000000000000000000000000000\
+                      0000000000000000000000000000000000000000000000002e636c616d303100\
+                      00300200001000000030020000020000000000000000000000000000ffffffff";
+        let header: Vec<u8> = (0..header.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&header[i..i + 2], 16).unwrap())
+            .collect();
+
+        let mut packed = build_pe(&[b"MEW", b"x"], b"payload", 1);
+        set_u32(&mut packed, BUILT_SECTIONS + 8, 0x23000);
+        let bound = vec![
+            (0x1010, [0; 4]),
+            (0x1014, [1, 2, 3, 4]),
+            // Alone among code: a dword that looks like a slot and is none.
+            (0x1100, [5; 4]),
+            (0x30000, [9; 4]),
+        ];
+        let program = unpacked(0x25000, 0x4002, bound);
+        let relaid = relaid(&packed, &program).expect("laid out");
+        let file = relaid.build(&program.data);
+
+        assert_eq!(file.len(), 0x23200);
+        assert!(relaid.sections.iter().eq([&(0x200..0x23200)]));
+        assert_eq!(&file[..208], &crate::relaid::clamav_dos_stub().unwrap());
+        assert_eq!(&file[208..208 + header.len()], &header[..]);
+        assert!(file[208 + header.len()..0x200].iter().all(|&b| b == 0));
+        let mut section = program.data[0x1000..0x24000].to_vec();
+        section[0x10..0x14].fill(0);
+        section[0x14..0x18].copy_from_slice(&[1, 2, 3, 4]);
+        assert!(file[0x200..] == section[..]);
+
+        // A Upack file, told from its DOS header, says where its program ends.
+        let mut packed = build_pe(&[b"a", b"b"], b"payload", 1);
+        packed[2..14].copy_from_slice(b"KERNEL32.DLL");
+        set_u32(&mut packed, BUILT_OPT + 28, 0x40_0000);
+        set_u32(&mut packed, 0x1c0, 0x40_1000 + 0x765);
+        let program = unpacked(0x3000, 0x1002, Vec::new());
+        let relaid = super::relaid(&packed, &program).expect("laid out");
+        assert!(relaid.sections.iter().eq([&(0x200..0xa00)]));
+        assert_eq!(relaid.len, 0xa00);
+        // Not a program the run never reached.
+        let early = x86::Unpacked {
+            reached_oep: false,
+            ..program
+        };
+        assert!(super::relaid(&packed, &early).is_none());
+    }
+
+    /// Yoda's Crypter: the headers and raw layout of the packed file without
+    /// the stub's section, the import tables' section as the file has it.
+    #[cfg(feature = "pe-emu")]
+    #[test]
+    fn yodas_crypter_keeps_the_packed_layout() {
+        let mut packed = build_pe(&[b".text", b".rdata", b"yC"], b"", 0);
+        packed.resize(0xa00, 0);
+        set_u32(&mut packed, BUILT_OPT + 16, 0x3000);
+        set_u32(&mut packed, BUILT_OPT + 56, 0x4000);
+        set_u32(&mut packed, BUILT_OPT + 60, 0x400);
+        set_u32(&mut packed, BUILT_OPT + 92, 16);
+        set_u32(&mut packed, BUILT_OPT + 104, 0x3000);
+        set_u32(&mut packed, BUILT_OPT + 108, 0x8c);
+        for (i, at) in [0x400, 0x600, 0x800].into_iter().enumerate() {
+            set_u32(&mut packed, BUILT_SECTIONS + 40 * i + 16, 0x200);
+            set_u32(&mut packed, BUILT_SECTIONS + 40 * i + 20, at);
+            packed[at as usize..at as usize + 0x200].fill(0xc0 + i as u8);
+        }
+        // Two slots side by side are a table; one alone, in `.text`, is not.
+        let bound = vec![(0x1100, [0; 4]), (0x2010, [0; 4]), (0x2014, [0; 4])];
+        let program = unpacked(0x4000, 0x1234, bound);
+        let relaid = relaid(&packed, &program).expect("laid out");
+        let file = relaid.build(&program.data);
+
+        assert_eq!(relaid.sections, [0x400..0x600, 0x600..0x800]);
+        assert_eq!(file.len(), 0x800);
+        let mut head = packed[..0x400].to_vec();
+        head[0x80 + 6] = 2;
+        set_u32(&mut head, BUILT_OPT + 16, 0x1234);
+        set_u32(&mut head, BUILT_OPT + 56, 0x3000);
+        set_u32(&mut head, BUILT_OPT + 104, 0);
+        set_u32(&mut head, BUILT_OPT + 108, 0);
+        assert!(file[..0x400] == head[..]);
+        assert!(file[0x400..0x600] == program.data[0x1000..0x1200]);
+        assert!(file[0x600..] == packed[0x600..0x800]);
     }
 }

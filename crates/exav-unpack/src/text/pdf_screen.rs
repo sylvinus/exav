@@ -7,16 +7,12 @@
 //! and refuses a document in which one is past [`max_pixels`] or cannot be
 //! read.
 
-use std::collections::HashMap;
-
 use crate::Limits;
-use crate::formats::pdf::{
-    Cipher, Objects, apply_filters, filter_names, resolve_filter_references,
-};
-use crate::formats::pdf_parse::lex::Lexer;
-use crate::formats::pdf_parse::parse::parse_indirect_object_body;
-use crate::formats::pdf_parse::types::Primitive;
-use crate::formats::pdf_raster::Content;
+use crate::hayro::syntax::filter::Filter;
+use crate::hayro::syntax::object::dict::keys::{HEIGHT, WIDTH};
+use crate::hayro::syntax::object::{Dict, Object};
+use crate::hayro::syntax::walk::{Again, Headers, resume_after_object};
+use crate::hayro::syntax::xref::XRef;
 
 /// Most pixels an image of the document may declare: a share of
 /// `limits.max_buffer_bytes` (one pixel for two bytes of it, 1 << 27 at the
@@ -27,17 +23,12 @@ fn max_pixels(limits: &Limits) -> u64 {
 
 /// Whether every image of `data` is within [`max_pixels`], by what it
 /// declares. `limits.max_buffer_bytes` bounds what a stream decodes to before
-/// its image codec; the streams of an encrypted file are read as `cipher`
+/// its image codec; the streams of an encrypted file are read as `xref`
 /// decrypts them. A `/Filter`, `/DecodeParms`, `/Width` or `/Height` that is a
-/// reference is followed through the `Objects` the scan uses, and following them
-/// is held to `limits.max_extracted_bytes` in all: past it the document is
-/// refused. A document refused is `Err`, with why, naming the flag of the
-/// limit.
-pub(super) fn images_are_small(
-    data: &[u8],
-    limits: &Limits,
-    cipher: &Cipher,
-) -> Result<(), String> {
+/// reference is followed through the reader, and following them is held to
+/// `limits.max_extracted_bytes` in all: past it the document is refused. A
+/// document refused is `Err`, with why, naming the flag of the limit.
+pub(super) fn images_are_small(xref: &XRef, limits: &Limits) -> Result<(), String> {
     let max = max_pixels(limits);
     let pixels = || {
         format!(
@@ -46,31 +37,38 @@ pub(super) fn images_are_small(
         )
     };
     let cap = limits.max_buffer_bytes;
-    let decrypt = |what: Content, id: u32, r#gen: u32, bytes: &mut Vec<u8>| {
-        cipher.decrypt(what, id, r#gen, bytes);
-    };
-    let mut objects = Objects::new(data, &decrypt, cap);
-    objects.room = limits.max_extracted_bytes;
-    objects.entries = limits.max_members;
+    let counters = xref.counters();
+    counters.set_max_decoded(cap);
+    counters.set_room(limits.max_extracted_bytes);
+    counters.set_entries(limits.max_members);
     let mut followed = 0u64;
-    let mut lex = Lexer::new(data);
-    while let Some((id, r#gen, start)) = lex.find_next_obj() {
-        lex.set_pos(start);
-        let Some((obj, _)) = parse_indirect_object_body(&mut lex) else {
-            continue;
+    let mut pictures = 0u64;
+    // The objects the scanner reads, where it reads them: what an object that
+    // does not end where it says takes is not skipped (see `walk_objects`).
+    let data = xref.bytes();
+    let mut reached = 0;
+    let mut again = Again::new(data.len(), limits.max_extracted_bytes);
+    let mut search = Headers::new(data);
+    while let Some(header) = search.find(reached) {
+        let (parsed, end, _, ending) = xref.read_at(&header);
+        reached = match &parsed {
+            Some(object) => resume_after_object(data, &header, object, end, ending, &mut again),
+            None => {
+                again.take(end.saturating_sub(header.body));
+                header.body
+            }
         };
-        let (info, raw) = match obj {
-            Primitive::Stream { info, data } => (info, Some(data)),
-            Primitive::Dictionary(info) => (info, None),
+        // A picture could be in what is not read again.
+        if let Some(why) = again.refusal() {
+            return Err(why);
+        }
+        let (info, stream) = match &parsed {
+            Some(Object::Stream(stream)) => (stream.dict(), Some(stream)),
+            Some(Object::Dict(dict)) => (dict, None),
             _ => continue,
         };
-        let size = declared(&info, &mut objects);
-        let info = if raw.is_some() {
-            resolve_filter_references(info, &mut objects)
-        } else {
-            info
-        };
-        followed = followed.saturating_add(objects.take_parsed());
+        let size = declared(info);
+        followed = followed.saturating_add(counters.take_parsed());
         if followed > limits.max_extracted_bytes {
             return Err(
                 "the objects that the pictures of the PDF refer to come to more than \
@@ -81,29 +79,31 @@ pub(super) fn images_are_small(
         if size.is_some_and(|(w, h)| w.saturating_mul(h) > max) {
             return Err(pixels());
         }
-        let Some(mut raw) = raw else { continue };
-        let Some(codec) = filter_names(&info).into_iter().find_map(|f| codec(&f)) else {
+        let Some(stream) = stream else { continue };
+        let Some(codec) = stream
+            .chain()
+            .into_iter()
+            .find_map(|(filter, _)| filter.and_then(codec))
+        else {
             continue;
         };
-        cipher.decrypt_stream(&info, id, r#gen, &mut raw);
         // The data as the codec gets it, after the filters before it.
-        let decoded = match apply_filters(&raw, &info, cap) {
-            Ok(decoded) => decoded,
-            Err(hit) => {
-                return Err(format!(
-                    "a picture of the PDF has a stream that cannot be decoded to read its size \
-                     ({})",
-                    hit.reason
-                ));
-            }
-        };
+        let decoded = stream.decode_bounded(cap, false);
+        followed = followed.saturating_add(counters.take_parsed());
         if decoded.truncated {
             return Err(
                 "a picture of the PDF has a stream that decodes to more than --max-object-bytes"
                     .into(),
             );
         }
-        match header_dims(codec, &decoded.buf) {
+        pictures = pictures.saturating_add(decoded.data.len() as u64);
+        if pictures > limits.max_extracted_bytes {
+            return Err(
+                "the streams of the pictures of the PDF decode to more than --max-extracted-bytes"
+                    .into(),
+            );
+        }
+        match header_dims(codec, &decoded.data) {
             Some((w, h)) if w.saturating_mul(h) <= max => {}
             Some(_) => return Err(pixels()),
             None => {
@@ -121,24 +121,21 @@ enum Codec {
     Jbig2,
 }
 
-/// The image codec a filter name is, when it is one whose header is read.
-fn codec(filter: &str) -> Option<Codec> {
+/// The image codec a filter is, when it is one whose header is read.
+fn codec(filter: Filter) -> Option<Codec> {
     match filter {
-        "DCTDecode" | "DCT" => Some(Codec::Jpeg),
-        "JPXDecode" => Some(Codec::Jpx),
-        "JBIG2Decode" => Some(Codec::Jbig2),
+        Filter::DctDecode => Some(Codec::Jpeg),
+        Filter::JpxDecode => Some(Codec::Jpx),
+        Filter::Jbig2Decode => Some(Codec::Jbig2),
         _ => None,
     }
 }
 
 /// `/Width` and `/Height` of a dictionary, when it has both as integers or as
 /// references to them.
-fn declared(info: &HashMap<String, Primitive>, objects: &mut Objects<'_>) -> Option<(u64, u64)> {
-    let mut n = |k: &str| {
-        let (value, _) = objects.follow(info.get(k)?)?;
-        value.as_i64().map(|v| u64::try_from(v).unwrap_or(0))
-    };
-    Some((n("Width")?, n("Height")?))
+fn declared(info: &Dict<'_>) -> Option<(u64, u64)> {
+    let n = |k| info.get::<i64>(k).map(|v| u64::try_from(v).unwrap_or(0));
+    Some((n(WIDTH)?, n(HEIGHT)?))
 }
 
 fn header_dims(codec: Codec, d: &[u8]) -> Option<(u64, u64)> {
@@ -243,7 +240,7 @@ fn jbig2_dims(d: &[u8]) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::pdf::Cipher;
+    use crate::formats::pdf::{Cipher, Doc};
 
     /// A file with one image of `w` by `h` pixels, by its dictionary.
     fn image(w: u64, h: u64) -> Vec<u8> {
@@ -260,7 +257,22 @@ mod tests {
             max_buffer_bytes,
             ..Limits::default()
         };
-        images_are_small(data, &limits, &Cipher::Plain)
+        let doc = Doc::new(data, limits.max_members);
+        images_are_small(&doc.reading(&Cipher::Plain), &limits)
+    }
+
+    /// Thousands of objects inside one another refuse the document; a few do
+    /// not.
+    #[test]
+    fn objects_inside_one_another_are_screened_within_a_bound() {
+        let nested = |n: usize| {
+            let mut pdf: String = (1..=n).map(|i| format!("{i} 0 obj (")).collect();
+            pdf.push_str(&")".repeat(n));
+            screened(pdf.as_bytes(), crate::DEFAULT_MAX_BUFFER_BYTES)
+        };
+        assert_eq!(nested(20), Ok(()));
+        let why = nested(4000).unwrap_err();
+        assert!(why.ends_with("a share of --max-extracted-bytes"), "{why}");
     }
 
     /// One pixel for two bytes of the object limit, round down, and none when

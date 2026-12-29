@@ -12,6 +12,8 @@
 //! pairs to suppress false positives, and `.pdb` scopes the spoof check to a set
 //! of monitored brands.
 
+use std::collections::BTreeMap;
+
 /// Longest span one anchor is read over.
 const MAX_ANCHOR_SPAN: usize = 8192;
 
@@ -50,7 +52,11 @@ impl PhishingDb {
     /// `H:hostname` monitored brands; `.wdb` carries `M:realhost:disphost` literal
     /// pairs and `X:realregex:dispregex` regex pairs. Unknown/unparseable lines
     /// are skipped; a malformed `X:` regex is dropped, not fatal.
-    pub fn add_text(&mut self, ext: &str, text: &str) {
+    ///
+    /// Returns the `.pdb`/`.gdb` lines that are not `H:` ones, counted by kind:
+    /// the letters before the first `:`, empty for a line that has none there.
+    pub fn add_text(&mut self, ext: &str, text: &str) -> BTreeMap<String, usize> {
+        let mut skipped = BTreeMap::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -63,6 +69,13 @@ impl PhishingDb {
                         if !host.is_empty() {
                             self.protected.insert(registered(&host));
                         }
+                    } else {
+                        let kind = line
+                            .split_once(':')
+                            .map(|(kind, _)| kind)
+                            .filter(|k| k.bytes().all(|b| b.is_ascii_alphabetic()))
+                            .unwrap_or("");
+                        *skipped.entry(kind.to_string()).or_insert(0) += 1;
                     }
                 }
                 "wdb" => {
@@ -85,6 +98,7 @@ impl PhishingDb {
                 _ => {}
             }
         }
+        skipped
     }
 
     /// True if nothing was loaded.

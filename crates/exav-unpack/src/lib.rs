@@ -41,9 +41,33 @@
 //! crate-wide.
 #![forbid(unsafe_code)]
 
+// The PDF reader's `hayro/` modules and `zune_jpeg/` name `alloc` paths.
+#[cfg(any(feature = "pdf", feature = "jpeg"))]
+extern crate alloc;
+
 use std::io::Read;
 
 pub use source::ByteSource;
+
+/// The PDF reader, under the `pdf` and `text-pdf` features: parser, fonts and
+/// interpreter. Not a stable interface.
+#[cfg(feature = "pdf")]
+#[doc(hidden)]
+pub mod hayro;
+
+#[cfg(feature = "text-pdf")]
+pub mod pdf;
+
+/// The JPEG decoder, for the PDF reader and exav-render. Feature `jpeg`. Not a
+/// stable interface.
+#[cfg(feature = "jpeg")]
+#[doc(hidden)]
+pub mod jpeg;
+// As upstream wrote it.
+#[cfg(feature = "jpeg")]
+#[allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
+#[rustfmt::skip]
+mod zune_jpeg;
 
 pub(crate) mod formats;
 // Every name this pulls in is behind a format feature, so the glob imports
@@ -53,9 +77,23 @@ use formats::*;
 
 /// The bounds-checked little-endian cursor of the record readers.
 pub mod bytes;
+/// The content codings of HTTP, over the gzip, deflate and zstd readers.
+pub mod content_coding;
+/// The ASN.1 reader, also of exav-core's Authenticode check.
+#[doc(hidden)]
+pub mod der;
+/// DICOM files: the file meta group, the data element headers and the deflated
+/// transfer syntax. Feature `dicom` for the walk and the inflating.
+pub use formats::dicom;
+/// CMS `SignedData` envelopes (`.p7m`): the content they carry.
+#[cfg(feature = "p7m")]
+pub use formats::p7m;
 /// The one reader of ELF headers: the image's extent, the anchors of a
 /// signature, broken and stripped tables.
 pub mod elf;
+/// WOFF2 fonts into the sfnt they were made from, for drawing.
+#[cfg(feature = "woff2")]
+pub mod woff2;
 // What a build uses of it depends on the formats with a password it has.
 #[cfg(any(
     feature = "gzip",
@@ -74,7 +112,9 @@ pub mod elf;
     feature = "dmg",
     feature = "squashfs",
     feature = "cramfs",
-    feature = "erofs"
+    feature = "erofs",
+    feature = "dicom",
+    feature = "aimodel"
 ))]
 mod inflate;
 // Each item is read by a different mix of the `decrypt`, `sevenz`, `dmg` and
@@ -84,8 +124,15 @@ mod head_tail;
 /// the scanner's text view and the converters. Feature `html`.
 #[cfg(feature = "html")]
 pub mod html;
+/// ICC colour profiles, and the conversion to sRGB with them: for a PDF's
+/// colour spaces and the pictures exav-render shows. Feature `icc`.
+#[cfg(feature = "icc")]
+pub mod icc;
+pub mod jp2;
 #[allow(dead_code)]
 mod kdf;
+/// The values of the limit options, read one way by every exav command.
+pub mod limit_args;
 /// Counts of the work some readers do, for the tests that bound it. Feature
 /// `test-util`.
 #[cfg(feature = "test-util")]
@@ -114,13 +161,14 @@ mod pe_resource;
 pub mod profile;
 mod raster;
 pub use raster::{Predictor, Raster, RasterCodec, RasterSpace};
-mod scene;
-pub use scene::{Clip, Fill, FillRule, Gap, Picture, SOFT_MASK, Scene};
+mod relaid;
+pub use relaid::Relaid;
 pub mod source;
 pub mod span;
 pub mod spill;
 mod stream;
 mod text_kind;
+pub mod tmpfile;
 #[cfg(feature = "zip")]
 mod zip_dir;
 mod zip_end;
@@ -134,8 +182,9 @@ mod zip_keys;
 #[cfg(feature = "zip-write")]
 pub mod zip_write;
 pub use text_kind::{
-    FlatOffice, TextKind, field_name_len, flat_office, has_markup_assets, is_message,
-    looks_like_html, text_keeps, text_kind,
+    FlatOffice, HtmlSearch, TextKind, Utf16, Utf16Decoder, field_name_len, flat_office,
+    has_html_signature, has_markup_assets, is_markup_document, is_message, looks_like_html,
+    markup_at_start, text_keeps, text_kind, utf16_order,
 };
 /// The text a reader sees in HTML, Office and OpenDocument XML parts, and
 /// PDF. Feature `text`.
@@ -195,8 +244,8 @@ pub use formats::officeart;
 /// PowerPoint 2 to 4, whose files have no compound structure. Feature `ole`.
 #[cfg(feature = "ole")]
 pub use formats::old_ppt;
-/// The parts of a ZIP package (Office, OpenDocument, iWork) read by name.
-/// Feature `zip`.
+/// The parts of a ZIP package (Office, OpenDocument, iWork) read by name, or
+/// by their place in its directory. Feature `zip`.
 #[cfg(feature = "zip")]
 pub use formats::package;
 /// Camera RAW files: the family, and the preview pictures they carry, which
@@ -223,6 +272,9 @@ pub use formats::rtf;
 pub use formats::zip::{
     Directory, DirectoryLimit, DirectoryMember, TailDirectory, directory_in_tail,
 };
+/// A DOCX, XLSX or PPTX saved with a password. Features `ole` and `decrypt`.
+#[cfg(all(feature = "ole", feature = "decrypt"))]
+pub use formats::{PackageRefused, decrypt_package};
 #[allow(unused_imports)]
 pub(crate) use stream::Region;
 pub use stream::{Member, MemberMeta, Mtime, Visit, is_budget_overflow, walk};
@@ -439,6 +491,11 @@ pub struct Limits {
     /// globals it has read. A run that reaches it stops as incomplete. Default
     /// 256 MiB.
     pub max_bytecode_memory_bytes: u64,
+    /// Entries of one list of an office document that the converters read
+    /// for its text: the cells of a table row, the comments or drawings of a
+    /// sheet, the drawings of a slide. `None` follows the object limit from
+    /// 1,048,576; `u64::MAX` is no limit.
+    pub max_list_items: Option<u64>,
     /// Instructions one run of a bytecode signature may execute. A run that
     /// reaches it stops as incomplete and the scan ends `LimitsExceeded`
     /// unless something is found. Default 1,000,000,000.
@@ -496,7 +553,7 @@ pub struct Limits {
     /// Most base64 assets (`data:` URIs, inline images) decoded from one page
     /// of HTML or flat-XML Office, and most Script Encoder scripts decoded
     /// from one text; a further one is left out and the object is not fully
-    /// scanned. Default 16.
+    /// scanned. Default 256.
     pub max_page_assets: u64,
     /// Formats this scan will open, or `None` for every format compiled in.
     ///
@@ -513,6 +570,48 @@ pub struct Limits {
     /// Applies at every nesting level, not only the top: a permitted ZIP
     /// containing a refused RAR reports the RAR.
     pub allowed_formats: Option<std::collections::BTreeSet<Format>>,
+    /// Limits of one format, used in place of the ones above while a container
+    /// of that format is read (`--max-members 10000,ntfs=1000000`). A format
+    /// with no entry, a nested one included, has the ones above.
+    pub per_format: std::collections::BTreeMap<Format, FormatLimits>,
+}
+
+/// The limits a single format can have of its own ([`Limits::per_format`]).
+/// `None` is the general setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FormatLimits {
+    /// [`Limits::max_members`]. The members of a format with its own value are
+    /// counted apart, over the whole walk, and add nothing to the other count.
+    pub max_members: Option<u64>,
+    /// [`Limits::max_buffer_bytes`].
+    pub max_buffer_bytes: Option<u64>,
+    /// [`Limits::max_compression_ratio`].
+    pub max_compression_ratio: Option<u64>,
+}
+
+/// What [`Budget::enter`] changed, for [`Budget::leave`].
+pub(crate) struct Scope {
+    limits: FormatValues,
+    bucket: Option<Format>,
+}
+
+/// The values a [`FormatLimits`] replaces.
+#[derive(Clone, Copy)]
+struct FormatValues {
+    members: u64,
+    buffer: u64,
+    ratio: u64,
+}
+
+impl FormatValues {
+    fn of(l: &Limits) -> Self {
+        Self {
+            members: l.max_members,
+            buffer: l.max_buffer_bytes,
+            ratio: l.max_compression_ratio,
+        }
+    }
 }
 
 impl Limits {
@@ -542,6 +641,7 @@ impl Default for Limits {
             scanned_bytes_flag: "--max-matcher-bytes",
             max_hole_bytes: 10 * 1024 * 1024 * 1024,
             max_bytecode_memory_bytes: 256 * 1024 * 1024,
+            max_list_items: None,
             max_bytecode_steps: 1_000_000_000,
             max_kdf_rounds: kdf::DEFAULT_MAX_ROUNDS,
             max_page_links: DEFAULT_MAX_PAGE_LINKS,
@@ -554,11 +654,12 @@ impl Default for Limits {
             max_carved_archives: 32,
             max_base64_payloads: 8,
             max_base64_runs: 64,
-            max_page_assets: 16,
+            max_page_assets: 256,
             // Every format the build was compiled with. Narrowing this is a
             // deployment decision, and a default that narrowed it would hide
             // content from callers who never asked for that.
             allowed_formats: None,
+            per_format: Default::default(),
         }
     }
 }
@@ -608,6 +709,7 @@ pub(crate) struct Counted {
     total_out: u64,
     holes: u64,
     skipped: Option<LimitHit>,
+    parked: std::collections::BTreeMap<Option<Format>, u64>,
 }
 
 /// Mutable extraction budget, shared across the recursion.
@@ -622,6 +724,12 @@ pub struct Budget {
     // `reserve`/`commit` so the bomb-defense bounds can't be bypassed by a caller
     // writing them directly. Crate-private for that reason.
     pub(crate) files: u64,
+    /// The format whose own member count `files` is, `None` for the general one.
+    bucket: Option<Format>,
+    /// The member counts that are not `files` at the moment.
+    parked: std::collections::BTreeMap<Option<Format>, u64>,
+    /// `limits` outside any format's own.
+    general: FormatValues,
     pub(crate) total_out: u64,
     /// Cumulative bytes fed to the matching core (see [`Limits::max_scanned_bytes`]).
     pub(crate) scanned: Scanned,
@@ -689,8 +797,11 @@ impl Budget {
     pub fn new(limits: Limits) -> Self {
         Self {
             kdf: std::sync::Arc::new(kdf::Kdf::new(limits.max_kdf_rounds)),
+            general: FormatValues::of(&limits),
             limits,
             files: 0,
+            bucket: None,
+            parked: Default::default(),
             total_out: 0,
             scanned: Scanned::default(),
             holes: 0,
@@ -852,7 +963,58 @@ impl Budget {
             inline_images_read: self.inline_images_read,
             object_cache_bytes: self.object_cache_bytes,
             scanned: self.scanned.clone(),
+            bucket: self.bucket,
+            general: self.general,
             ..Budget::new(self.limits.clone())
+        }
+    }
+
+    /// Put the limits of `fmt`'s own in place, for the walk of a container of
+    /// that format. `None` where no format has any.
+    pub(crate) fn enter(&mut self, fmt: Format) -> Option<Scope> {
+        if self.limits.per_format.is_empty() {
+            return None;
+        }
+        let saved = Scope {
+            limits: FormatValues::of(&self.limits),
+            bucket: self.bucket,
+        };
+        let own = self
+            .limits
+            .per_format
+            .get(&fmt)
+            .copied()
+            .unwrap_or_default();
+        let general = self.general;
+        self.set_values(FormatValues {
+            members: own.max_members.unwrap_or(general.members),
+            buffer: own.max_buffer_bytes.unwrap_or(general.buffer),
+            ratio: own.max_compression_ratio.unwrap_or(general.ratio),
+        });
+        self.count_in(own.max_members.map(|_| fmt));
+        Some(saved)
+    }
+
+    /// Undo [`Self::enter`].
+    pub(crate) fn leave(&mut self, scope: Option<Scope>) {
+        if let Some(s) = scope {
+            self.set_values(s.limits);
+            self.count_in(s.bucket);
+        }
+    }
+
+    fn set_values(&mut self, v: FormatValues) {
+        self.limits.max_members = v.members;
+        self.limits.max_buffer_bytes = v.buffer;
+        self.limits.max_compression_ratio = v.ratio;
+    }
+
+    /// Make `files` the member count of `bucket`.
+    fn count_in(&mut self, bucket: Option<Format>) {
+        if bucket != self.bucket {
+            self.parked.insert(self.bucket, self.files);
+            self.files = self.parked.remove(&bucket).unwrap_or(0);
+            self.bucket = bucket;
         }
     }
 
@@ -869,6 +1031,7 @@ impl Budget {
             total_out: self.total_out,
             holes: self.holes,
             skipped: self.skipped.clone(),
+            parked: self.parked.clone(),
         }
     }
 
@@ -878,6 +1041,7 @@ impl Budget {
         self.total_out = then.total_out;
         self.holes = then.holes;
         self.skipped = then.skipped;
+        self.parked = then.parked;
     }
 
     /// Count one archive member toward the file-count budget. Called for
@@ -892,9 +1056,11 @@ impl Budget {
     /// would say once they are counted. Nothing is counted.
     pub(crate) fn entries_fit(&self, n: u64) -> Result<(), LimitHit> {
         if self.files.saturating_add(n) > self.limits.max_members {
+            let of = self.bucket.map_or("", Format::name);
+            let space = if of.is_empty() { "" } else { " " };
             return Err(LimitHit::of_kind(
                 LimitKind::MaxFiles,
-                format!("file count > {}", self.limits.max_members),
+                format!("{of}{space}file count > {}", self.limits.max_members),
             ));
         }
         Ok(())
@@ -1125,6 +1291,9 @@ pub struct LimitHit {
     /// `Heuristics.Limits.Exceeded.*` alerts) must not have to pattern-match
     /// prose, which drifts the moment a message is reworded.
     pub kind: LimitKind,
+    /// The first reason of the other sort met in the same container, if any: a
+    /// bound beside damage, or damage beside a bound.
+    pub also: Option<Box<LimitHit>>,
 }
 
 /// The budget that stopped a scan, named the way the signature format names it.
@@ -1158,25 +1327,34 @@ impl LimitHit {
         matches!(self.kind, LimitKind::Corrupt)
     }
 
+    /// `self`, with `other` as [`Self::also`] when that is of the other sort
+    /// and the first.
+    pub(crate) fn beside(mut self, other: Option<LimitHit>) -> Self {
+        if self.also.is_none() {
+            self.also = other
+                .filter(|o| o.is_corrupt() != self.is_corrupt())
+                .map(Box::new);
+        }
+        self
+    }
+
     /// A resource-budget stop → `LimitsExceeded`.
     fn new(reason: String) -> Self {
-        Self {
-            reason,
-            kind: LimitKind::MaxFileSize,
-        }
+        Self::of_kind(LimitKind::MaxFileSize, reason)
     }
 
     /// A resource-budget stop, naming which budget it was.
     fn of_kind(kind: LimitKind, reason: String) -> Self {
-        Self { reason, kind }
+        Self {
+            reason,
+            kind,
+            also: None,
+        }
     }
     /// An undecodable-content stop → `Unscannable`: malformed/truncated input, or
     /// a decoder panic contained at the extraction boundary.
     pub(crate) fn corrupt(reason: String) -> Self {
-        Self {
-            reason,
-            kind: LimitKind::Corrupt,
-        }
+        Self::of_kind(LimitKind::Corrupt, reason)
     }
 }
 
@@ -1248,10 +1426,14 @@ pub struct Entry {
     /// Whether the member is the lines of a message that none of its parts
     /// holds (see [`MemberMeta::unheld_lines`]).
     pub unheld_lines: bool,
+    /// See [`MemberMeta::same_member`].
+    pub same_member: bool,
     /// The bytes of `data` that are holes of a sparse file in a filesystem,
     /// zeros the volume never wrote: charged to [`Limits::max_hole_bytes`]
     /// instead of the scan budget, as those of a file read as it goes are.
     pub holes: u64,
+    /// See [`MemberMeta::relaid`].
+    pub relaid: Option<std::sync::Arc<Relaid>>,
 }
 
 impl Entry {
@@ -1380,6 +1562,11 @@ pub enum Format {
     Ext,
     /// lrzip stream: recognised so it is reported, not decoded.
     Lrzip,
+    /// Outlook data file (PST or OST): recognised so it is reported, not
+    /// opened.
+    Pst,
+    /// ZPAQ stream: recognised so it is reported, not decoded.
+    Zpaq,
     /// ZOO archive: LZD and LZH members decoded, CRC-16 checked.
     Zoo,
     /// AppleSingle / AppleDouble file: its data and resource forks.
@@ -1446,6 +1633,9 @@ pub enum Format {
     /// the objects its OLE2FRAMEs embed. A drawing of an older release is
     /// one unsupported entry. See [`dwg`] (feature `dwg`).
     Dwg,
+    /// CMS `SignedData` envelope with its content (`.p7m`, opaque-signed
+    /// S/MIME), DER, BER or base64. The signature is not checked.
+    P7m,
     /// exFAT filesystem, walked, so fragmented files come back whole.
     Exfat,
     /// SquashFS 4 image: walked, each block decompressed as it is read.
@@ -1467,6 +1657,22 @@ pub enum Format {
     /// Camera RAW file that is not a TIFF structure (CR3, CRW, RAF, X3F,
     /// MRW): every preview.
     Raw,
+    /// DICOM file in the deflated transfer syntax: its data set, inflated.
+    Dicom,
+    /// Electron `asar` archive: its files, stored as they are.
+    Asar,
+    /// VirtualBox VDI disk image, walked as the other virtual disks are.
+    Vdi,
+    /// Android sparse image, walked as the other virtual disks are.
+    AndroidSparse,
+    /// Content encrypted for a key exav does not have: PGP, rights-managed
+    /// mail, LUKS, BitLocker, Apple Encrypted Archive. Recognised so it is
+    /// reported. S/MIME is [`Format::P7m`]'s.
+    Encrypted,
+    /// Recognised so it is reported, not read: XFS, btrfs, LVM2, E01, lzop,
+    /// Apple Archive, UHARC, FreeArc, PyInstaller and .NET single-file
+    /// programs, signed or compressed PGP messages.
+    Unread,
 }
 
 impl Format {
@@ -1512,6 +1718,8 @@ impl Format {
         Format::CryptFf,
         Format::Ext,
         Format::Lrzip,
+        Format::Pst,
+        Format::Zpaq,
         Format::Zoo,
         Format::AppleSingle,
         Format::Fat,
@@ -1542,6 +1750,7 @@ impl Format {
         Format::Screnc,
         Format::Dxf,
         Format::Dwg,
+        Format::P7m,
         Format::Exfat,
         Format::Squashfs,
         Format::Cramfs,
@@ -1550,7 +1759,125 @@ impl Format {
         Format::Jpeg,
         Format::Tiff,
         Format::Raw,
+        Format::Dicom,
+        Format::Asar,
+        Format::Vdi,
+        Format::AndroidSparse,
+        Format::Encrypted,
+        Format::Unread,
     ];
+
+    /// The format's id in `formats/registry.json`, the name a per-format
+    /// setting takes.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Format::Zip => "zip",
+            Format::Gzip => "gzip",
+            Format::Tar => "tar",
+            Format::Bzip2 => "bzip2",
+            Format::Xz => "xz",
+            Format::Cab => "cab",
+            Format::Chm => "chm",
+            Format::Ole => "ole",
+            Format::Pdf => "pdf",
+            Format::Email => "email",
+            Format::SevenZip => "7z",
+            Format::Iso => "iso",
+            Format::Lha => "lha",
+            Format::Arj => "arj",
+            Format::Rar => "rar",
+            Format::Upx => "upx",
+            Format::Ar => "ar",
+            Format::Cpio => "cpio",
+            Format::Xar => "xar",
+            Format::Dmg => "dmg",
+            Format::Vhd => "vhd",
+            Format::Lzw => "compress",
+            Format::Qcow2 => "qcow2",
+            Format::Vmdk => "vmdk",
+            Format::Vhdx => "vhdx",
+            Format::Wim => "wim",
+            Format::Lz4 => "lz4",
+            Format::Arc => "arc",
+            Format::Ace => "ace",
+            Format::StuffIt => "stuffit",
+            Format::Alz => "alz",
+            Format::Egg => "egg",
+            Format::Hwp3 => "hwp3",
+            Format::IshieldMsi => "ishield-msi",
+            Format::IshieldCab => "ishield-cab",
+            Format::IshieldZ => "ishield-z",
+            Format::CryptFf => "cryptff",
+            Format::Ext => "ext",
+            Format::Lrzip => "lrzip",
+            Format::Pst => "pst",
+            Format::Zpaq => "zpaq",
+            Format::Zoo => "zoo",
+            Format::AppleSingle => "applesingle",
+            Format::Fat => "fat",
+            Format::Inno => "inno",
+            Format::Ntfs => "ntfs",
+            Format::Zstd => "zstd",
+            Format::Lzip => "lzip",
+            Format::Lzma => "lzma",
+            Format::Rpm => "rpm",
+            Format::Uuencode => "uuencode",
+            Format::Xdp => "xdp",
+            Format::Szdd => "szdd",
+            Format::Tnef => "tnef",
+            Format::Swf => "swf",
+            Format::Binhex => "binhex",
+            Format::Lnk => "lnk",
+            Format::Partition => "partition",
+            Format::Pyc => "pyc",
+            Format::Nsis => "nsis",
+            Format::Machofat => "machofat",
+            Format::Sfx => "sfx",
+            Format::Autoit => "autoit",
+            Format::OneNote => "onenote",
+            Format::Rtf => "rtf",
+            Format::PePacked => "pe-packed",
+            Format::JavaClass => "javaclass",
+            Format::AiModel => "aimodel",
+            Format::Screnc => "screnc",
+            Format::Dxf => "dxf",
+            Format::Dwg => "dwg",
+            Format::P7m => "p7m",
+            Format::Exfat => "exfat",
+            Format::Squashfs => "squashfs",
+            Format::Cramfs => "cramfs",
+            Format::Romfs => "romfs",
+            Format::Erofs => "erofs",
+            Format::Jpeg => "jpeg-pictures",
+            Format::Tiff => "tiff-pictures",
+            Format::Raw => "raw-pictures",
+            Format::Dicom => "dicom",
+            Format::Asar => "asar",
+            Format::Vdi => "vdi",
+            Format::AndroidSparse => "android-sparse",
+            Format::Encrypted => "encrypted",
+            Format::Unread => "unread",
+        }
+    }
+
+    /// The format with a reader of its own that [`Self::name`] calls `name`.
+    pub fn from_name(name: &str) -> Option<Format> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|f| !matches!(f, Format::Encrypted | Format::Unread))
+            .find(|f| f.name() == name)
+    }
+
+    /// The reader of a format the registry names that has none of its own.
+    pub fn read_as(name: &str) -> Option<Format> {
+        match name {
+            "zip-package" | "split-archive" | "comic-book" | "docx" | "xlsx" | "pptx" | "odt"
+            | "ods" | "odp" | "odg" | "keynote" | "numbers" | "pages" | "3mf" => Some(Format::Zip),
+            "doc" | "xls" | "ppt" | "publisher" => Some(Format::Ole),
+            _ => None,
+        }
+    }
 
     /// Whether this is a picture: a file that is read as any other file is,
     /// and whose own pictures are walked as members besides.
@@ -1610,6 +1937,8 @@ mod format_all_tests {
                 Format::IshieldCab => 60,
                 Format::Ext => 61,
                 Format::Lrzip => 62,
+                Format::Pst => 66,
+                Format::Zpaq => 67,
                 Format::Zoo => 63,
                 Format::AppleSingle => 64,
                 Format::IshieldZ => 65,
@@ -1637,8 +1966,9 @@ mod format_all_tests {
                 Format::JavaClass => 42,
                 Format::AiModel => 43,
                 Format::Screnc => 44,
-                Format::Dxf => 66,
-                Format::Dwg => 67,
+                Format::Dxf => 79,
+                Format::Dwg => 80,
+                Format::P7m => 81,
                 Format::Lzma => 68,
                 Format::Rpm => 69,
                 Format::Exfat => 70,
@@ -1649,6 +1979,12 @@ mod format_all_tests {
                 Format::Jpeg => 75,
                 Format::Tiff => 76,
                 Format::Raw => 77,
+                Format::Dicom => 78,
+                Format::Asar => 82,
+                Format::Vdi => 83,
+                Format::AndroidSparse => 84,
+                Format::Encrypted => 85,
+                Format::Unread => 86,
             }
         }
         let mut seen: Vec<u8> = Format::ALL.iter().map(|f| tag(*f)).collect();
@@ -1656,7 +1992,7 @@ mod format_all_tests {
         seen.dedup();
         assert_eq!(
             seen.len(),
-            77,
+            86,
             "Format::ALL is missing a variant (or lists one twice)"
         );
     }
@@ -1678,22 +2014,55 @@ fn is_bzip2_magic(data: &[u8]) -> bool {
             || data[4..10] == [0x17, 0x72, 0x45, 0x38, 0x50, 0x90])
 }
 
-/// A second format the object also is, when its first bytes were claimed by
-/// `first`, for the formats that leave their own start free: an ISO 9660 image
-/// keeps its first 32 KiB for the system area, and an ext volume its first
-/// kilobyte for boot code, so either can start with an archive's magic and be
-/// mounted all the same.
-pub fn also_reads_as(src: &dyn ByteSource, first: Format) -> Option<Format> {
+/// The other formats the object also is, when it was read as `first`, for the
+/// formats that leave their own start free: an ISO 9660 or UDF image keeps its
+/// first 32 KiB for the system area, an ext volume its first kilobyte and a
+/// partitioned disk its first sector for boot code, so each can start as
+/// something else and be mounted all the same. A UDIF image is found by its
+/// trailer.
+pub fn also_reads_as(src: &dyn ByteSource, first: Format) -> Vec<Format> {
+    let mut out = Vec::new();
+    if first != Format::Pdf && ends_as_pdf(src) {
+        out.push(Format::Pdf);
+    }
     #[cfg(feature = "iso")]
-    if first != Format::Iso && src.window(32769, 5).starts_with(b"CD001") {
-        return Some(Format::Iso);
+    if first != Format::Iso
+        && (src.window(32769, 5).starts_with(b"CD001")
+            || formats::udf::has_udf(&src.window(0, formats::udf::RECOGNITION_END)))
+    {
+        out.push(Format::Iso);
+    }
+    #[cfg(feature = "dmg")]
+    if first != Format::Dmg && formats::dmg::ends_in_koly(src.len(), |at, n| src.window(at, n)) {
+        out.push(Format::Dmg);
     }
     #[cfg(feature = "ext")]
     if first != Format::Ext && formats::ext::is_volume(src) {
-        return Some(Format::Ext);
+        out.push(Format::Ext);
+    }
+    // A message is read as one whatever is deep in it, so a disk whose boot
+    // code reads as a mail header is read here.
+    #[cfg(feature = "partition")]
+    if first == Format::Email {
+        let head = src.window(0, DETECT_HEAD);
+        let probe = Probe {
+            head: &head,
+            len: src.len(),
+            rest: Some(Rest::Source(src)),
+            partial: false,
+            reached: std::cell::Cell::new(false),
+        };
+        if is_partition(&probe) {
+            out.push(Format::Partition);
+        }
+    }
+    // The preamble of a DICOM file is free for another format's header.
+    #[cfg(feature = "dicom")]
+    if first != Format::Dicom && formats::dicom::is_deflated(src) {
+        out.push(Format::Dicom);
     }
     let _ = (src, first);
-    None
+    out
 }
 
 /// Whether `data` is a PDF: `%PDF-` and a version digit within its first
@@ -1708,6 +2077,47 @@ fn pdf_header_near_start(data: &[u8]) -> bool {
     let head = &data[..data.len().min(1024)];
     memchr::memmem::find_iter(head, b"%PDF-")
         .any(|at| head.get(at + 5).is_some_and(u8::is_ascii_digit))
+}
+
+/// Whether the object is a PDF with no `%PDF` in its first kilobyte, told by
+/// how it ends: `startxref`, an offset inside the object and `%%EOF`, after
+/// the `>>` of a trailer or the `endobj` of a cross-reference stream. The
+/// readers that open one find its objects.
+///
+/// [`detect`] does not say so: this adds a reading to whatever the start of
+/// the object says it is.
+pub fn ends_as_pdf(src: &dyn ByteSource) -> bool {
+    let len = src.len();
+    let from = len.saturating_sub(1024);
+    let tail = src.window(from, len - from);
+    let trim = |mut t: &[u8]| {
+        while let [rest @ .., b] = t {
+            if !(b.is_ascii_whitespace() || *b == 0) {
+                break;
+            }
+            t = rest;
+        }
+        t.len()
+    };
+    let before_eof = tail[..trim(&tail)]
+        .strip_suffix(b"%%EOF")
+        .map(|t| &t[..trim(t)]);
+    let Some(t) = before_eof else {
+        return false;
+    };
+    let digits = t.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+    let (t, number) = t.split_at(t.len() - digits);
+    let offset = std::str::from_utf8(number)
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok());
+    if !offset.is_some_and(|at| at < len as u64) || !t.last().is_some_and(u8::is_ascii_whitespace) {
+        return false;
+    }
+    let Some(t) = t[..trim(t)].strip_suffix(b"startxref") else {
+        return false;
+    };
+    let t = &t[..trim(t)];
+    (t.ends_with(b">>") || t.ends_with(b"endobj")) && !pdf_header_near_start(&src.window(0, 1024))
 }
 
 /// Whether `data` begins with a real CAB (Microsoft Cabinet) header: `MSCF`
@@ -1869,17 +2279,41 @@ fn starts_archive_magic(d: &[u8]) -> bool {
         || d.starts_with(b"7z\xBC\xAF\x27\x1C")
         || d.starts_with(b"Rar!\x1a\x07")
         || d.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00])
+        || d.starts_with(b"MSCF\0\0")
+        || (d.len() >= 6 && d.starts_with(b"BZh") && (b'1'..=b'9').contains(&d[3]) && d[4..6] == *b"1A")
+        || d.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        || d.starts_with(&[0x4C, 0, 0, 0, 0x01, 0x14])
+        || d.starts_with(b"%PDF-")
+        // The system area of a disc image (ISO 9660, UDF), which
+        // `is_archive_payload` confirms by the descriptor at 32 KiB.
+        || d.starts_with(&[0; 6])
 }
 
-/// Whether a fully-decoded blob is an archive worth scanning as one: a magic of
-/// [`starts_archive_magic`], and for a ZIP a directory that holds together, so
-/// four bytes of coincidence are not enough.
+/// Whether a fully-decoded blob is an archive or a document worth scanning as
+/// one: a magic of [`starts_archive_magic`] and what confirms it, where the
+/// magic is short: for a ZIP a directory that holds together, for a disc image
+/// its descriptor.
 #[cfg(feature = "base64scan")]
 fn is_archive_payload(d: &[u8]) -> bool {
     if d.len() < 22 || !starts_archive_magic(d) {
         return false;
     }
-    !d.starts_with(b"PK\x03\x04") || zip_directory_is_consistent(d)
+    if d.starts_with(b"PK\x03\x04") {
+        zip_directory_is_consistent(d)
+    } else if d.starts_with(b"BZh") {
+        is_bzip2_magic(d)
+    } else if d.starts_with(b"MSCF") {
+        is_cab_magic(d)
+    } else if d.starts_with(b"L") {
+        // The whole header size and class identifier of a shell link.
+        d.starts_with(b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xC0\0\0\0\0\0\0F")
+    } else if d.starts_with(b"%PDF-") {
+        d[5].is_ascii_digit()
+    } else if d.starts_with(&[0; 6]) {
+        matches!(crate::bytes::at(d, 32769, 5), Some(b"CD001" | b"BEA01"))
+    } else {
+        true
+    }
 }
 
 /// Whether a fully-decoded blob is a real, re-scannable executable: one of
@@ -1897,9 +2331,9 @@ fn is_executable_payload(d: &[u8]) -> bool {
     true
 }
 
-/// Decode base64 assets embedded in a markup buffer (`data:` URIs in HTML and
+/// Decode the payloads embedded in a markup buffer (`data:` URIs in HTML and
 /// base64 element bodies in flat-XML Office documents), returning each decoded
-/// payload.
+/// payload, one of each.
 ///
 /// This is the inline-attachment channel of a document that has no archive to
 /// unpack. A phishing page carries the brand logo it impersonates as a `data:`
@@ -1910,10 +2344,11 @@ fn is_executable_payload(d: &[u8]) -> bool {
 /// `Container:` precisely so they fire on the document and not on the same image
 /// standing alone, which they can only do if the image is pulled out of it.
 ///
-/// A run is decoded only when its first bytes are a real asset magic (image,
-/// executable, OLE2), so ordinary base64-looking text costs a 6-byte decode and
-/// nothing more. Bounded by `cap` per payload and by
-/// [`Limits::max_page_assets`] on how many return.
+/// Every `;base64,` run and every percent-encoded `data:` URI is decoded. An
+/// element body only when its first bytes are a real asset magic (image,
+/// executable, OLE2, archive), so ordinary base64-looking text costs a 6-byte
+/// decode and nothing more (see [`payload_scan::MarkupScan`]). Bounded by
+/// `cap` per payload and by [`Limits::max_page_assets`] on how many return.
 #[cfg(feature = "base64scan")]
 pub fn markup_embedded_payloads(src: &dyn ByteSource, cap: u64) -> Vec<Vec<u8>> {
     markup_embedded_payloads_capped(src, cap, Limits::default().max_page_assets).0
@@ -2049,6 +2484,20 @@ pub(crate) fn after_image<'w>(
     len: usize,
     searched: usize,
 ) -> Option<(usize, std::borrow::Cow<'w, [u8]>)> {
+    let end = pe_image_end(window)?;
+    if end >= len || end.saturating_add(AFTER_IMAGE) <= searched {
+        return None;
+    }
+    Some((end, window(end, AFTER_IMAGE)))
+}
+
+/// Where the image of the PE `window` shows ends: the end of its last
+/// section's data.
+#[cfg_attr(
+    not(any(feature = "autoit", feature = "nsis", feature = "sfx")),
+    allow(dead_code)
+)]
+pub(crate) fn pe_image_end(window: &exav_pe_emu::pe::Window) -> Option<usize> {
     let headers = exav_pe_emu::pe::Pe::read(window)?;
     // An executable with no optional header has no image to speak of.
     headers.optional.as_ref()?;
@@ -2057,11 +2506,7 @@ pub(crate) fn after_image<'w>(
         .iter()
         .map(|s| u64::from(s.raw_pointer) + u64::from(s.raw_size))
         .max()?;
-    let end = usize::try_from(end).ok()?;
-    if end >= len || end.saturating_add(AFTER_IMAGE) <= searched {
-        return None;
-    }
-    Some((end, window(end, AFTER_IMAGE)))
+    usize::try_from(end).ok()
 }
 
 /// The image of the PE in `src` held in memory, when it is at most `limit`
@@ -2094,6 +2539,17 @@ pub enum Settled {
 }
 
 impl<'a> Probe<'a> {
+    /// The object `src`, whose start `head` holds.
+    pub(crate) fn of(src: &'a dyn ByteSource, head: &'a [u8]) -> Self {
+        Probe {
+            head,
+            len: src.len(),
+            rest: (head.len() < src.len()).then_some(Rest::Source(src)),
+            partial: false,
+            reached: std::cell::Cell::new(false),
+        }
+    }
+
     /// An object held in memory.
     pub(crate) fn whole(data: &'a [u8]) -> Self {
         Probe {
@@ -2171,6 +2627,14 @@ pub(crate) const DETECT_HEAD: usize = 4 * 1024 * 1024 + 1024;
 /// its start that its structure names: never all of it, held in memory or not.
 pub fn detect(src: &dyn ByteSource) -> Option<Format> {
     detect_read(src, false).0
+}
+
+/// [`detect`], for a consumer that names a file by its format: a message with a
+/// magic deep in it ([`is_found_deep`]) is a message, as the walk reads it.
+pub fn detect_named(src: &dyn ByteSource) -> Option<Format> {
+    let format = detect(src)?;
+    let message = is_found_deep(format) && is_message(&src.window(0, DETECT_HEAD));
+    Some(if message { Format::Email } else { format })
 }
 
 /// [`detect`], and whether the start of the object holds a UPX pack header
@@ -2322,47 +2786,94 @@ pub fn archive_len(src: &dyn ByteSource) -> Option<u64> {
 }
 
 /// [`archive_len`] of the archives that start at several offsets of one
-/// object, the ZIPs among them found by one pass over it forward, run only as
-/// far as the answers asked for need.
-pub struct ArchiveLens<'a> {
-    src: &'a dyn ByteSource,
+/// object, and which ZIPs among them hold nothing, from one pass forward that
+/// the search for the archives drives, window by window.
+///
+/// The caller [`add`](Self::add)s each ZIP it may ask about, asks
+/// [`header`](Self::header) of every ZIP local header signature, and gives
+/// each window to [`records`](Self::records). Every method takes the same `src`.
+/// Without the `zip` feature no archive holds nothing.
+#[derive(Default)]
+pub struct ArchiveLens {
     #[cfg(feature = "zip")]
-    zips: formats::zip::EndFinder<'a>,
+    zips: formats::zip::EndFinder,
 }
 
-impl<'a> ArchiveLens<'a> {
-    /// `starts` are the offsets of `src` that [`len_of`](Self::len_of) will be asked about.
-    #[cfg_attr(not(feature = "zip"), allow(unused_variables))]
-    pub fn new(src: &'a dyn ByteSource, starts: &[u64]) -> Self {
-        ArchiveLens {
-            src,
-            #[cfg(feature = "zip")]
-            zips: formats::zip::EndFinder::new(src, starts),
-        }
+#[cfg_attr(not(feature = "zip"), allow(unused_variables))]
+impl ArchiveLens {
+    /// A ZIP, whose local header's signature is at `start`, above the ones
+    /// added before. Add it before the window holding its end record.
+    pub fn add(&mut self, start: u64) {
+        #[cfg(feature = "zip")]
+        self.zips.add(start);
     }
 
-    /// What [`archive_len`] gives for the archive of `src` that starts at `start`.
-    pub fn len_of(&mut self, start: u64) -> Option<u64> {
+    /// Whether the ZIP local header's signature at `p` in the window `w`, which
+    /// starts at `at`, is a header the ZIP reader's salvage takes.
+    pub fn header(&mut self, src: &dyn ByteSource, at: usize, w: &[u8], p: usize) -> bool {
+        #[cfg(feature = "zip")]
+        return self.zips.header(src, at, w, p);
+        #[cfg(not(feature = "zip"))]
+        true
+    }
+
+    /// Whether the ZIP reader's salvage takes the header at `start` as the
+    /// first of an archive there and it has a readable name, whatever
+    /// [`Self::header`] said of it.
+    pub fn starts_member(&self, src: &dyn ByteSource, start: u64) -> bool {
+        #[cfg(feature = "zip")]
+        return formats::zip::EndFinder::starts_member(src, start);
+        #[cfg(not(feature = "zip"))]
+        true
+    }
+
+    /// Look for end records that start in the first `owned` bytes of `w`, which
+    /// starts at `at`. Each window starts where the one before stopped owning.
+    pub fn records(&mut self, src: &dyn ByteSource, at: usize, w: &[u8], owned: usize) {
+        #[cfg(feature = "zip")]
+        self.zips.records(src, at, w, owned);
+    }
+
+    /// What [`archive_len`] gives for the archive of `src` that starts at
+    /// `start`, reading further than the windows given where the answer needs.
+    pub fn len_of(&mut self, src: &dyn ByteSource, start: u64) -> Option<u64> {
         let at = usize::try_from(start).ok()?;
-        let rest = source::Sub::new(self.src, at, usize::MAX);
+        let rest = source::Sub::new(src, at, usize::MAX);
         match detect_archive_start(&rest)? {
             #[cfg(feature = "zip")]
-            Format::Zip => self.zips.end_of(start),
+            Format::Zip => self.zips.end_of(src, start),
             _ => archive_len(&rest),
         }
     }
 
-    /// Whether the archive of `src` at `start` holds nothing its reader would
-    /// read: a ZIP's magic met by chance in other bytes, with no directory and
-    /// no local header after it that the reader takes.
-    #[cfg(feature = "zip")]
-    pub fn holds_nothing(&mut self, start: u64) -> bool {
-        self.zips.holds_nothing(start)
+    /// Whether the ZIP added at `start` holds nothing its reader would read: a
+    /// magic met by chance in other bytes, with no directory and no local header
+    /// after it that the reader takes. Ask once every window was given.
+    pub fn holds_nothing(&mut self, src: &dyn ByteSource, start: u64) -> bool {
+        #[cfg(feature = "zip")]
+        return self.zips.holds_nothing(src, start);
+        #[cfg(not(feature = "zip"))]
+        false
     }
 
-    /// Without the `zip` feature no archive is said to hold nothing.
-    #[cfg(not(feature = "zip"))]
-    pub fn holds_nothing(&mut self, _start: u64) -> bool {
+    /// A ZIP the caller keeps no place for, above those added.
+    pub fn drop_start(&mut self, start: u64) {
+        #[cfg(feature = "zip")]
+        self.zips.drop_start(start);
+    }
+
+    /// The caller counted the dropped ZIPs.
+    pub fn forget_dropped(&mut self) {
+        #[cfg(feature = "zip")]
+        self.zips.forget_dropped();
+    }
+
+    /// Whether a dropped ZIP may hold something, no header the salvage takes
+    /// having followed the first of them.
+    pub fn dropped_holds(&self, src: &dyn ByteSource) -> bool {
+        #[cfg(feature = "zip")]
+        return self.zips.dropped_holds(src);
+        #[cfg(not(feature = "zip"))]
         false
     }
 }
@@ -2504,7 +3015,75 @@ fn is_rar_magic(data: &[u8]) -> bool {
     data.starts_with(b"Rar!\x1a\x07\x00") || data.starts_with(b"Rar!\x1a\x07\x01\x00")
 }
 
+/// What [`detect`] makes of an object: the format its start says it is, else
+/// the one a magic deep in it says ([`deep_format`]). A format that wins over
+/// a deep magic leaves it to be read too ([`also_reads_as`]); else a few bytes
+/// pasted far into a file would take it from its own reader.
 fn detect_probe(p: &Probe) -> Option<Format> {
+    let start = start_format(p);
+    if start.is_some_and(|fmt| !yields_to_deep(fmt, p.head)) {
+        return start;
+    }
+    deep_format(p).or(start)
+}
+
+/// An ISO 9660 or UDF image, told by its descriptors from 32 KiB on, or a disk
+/// image, told by its trailer or a volume header.
+fn deep_format(p: &Probe) -> Option<Format> {
+    let data = p.head;
+    if data.len() >= 32774 && &data[32769..32774] == b"CD001" {
+        return Some(Format::Iso);
+    }
+    // A UDF-only image has no ISO 9660 descriptor at all. Windows and macOS
+    // still mount it, so it must not fall through as an unknown blob. Handled by
+    // the same extractor, which walks whichever filesystems are present.
+    #[cfg(feature = "iso")]
+    if formats::udf::has_udf(data) {
+        return Some(Format::Iso);
+    }
+    #[cfg(feature = "dmg")]
+    if is_dmg(p) {
+        return Some(Format::Dmg);
+    }
+    formats::reported::btrfs(p).map(|t| t.format)
+}
+
+/// Whether `fmt`, which [`start_format`] gave for `data`, gives way to a deep
+/// magic: it is told by a few bytes another format holds by chance, or by a
+/// string or an end record the object does not start with. An executable is
+/// what its start says.
+fn yields_to_deep(fmt: Format, data: &[u8]) -> bool {
+    // An image made bootable starts with a partition table and boot code, and
+    // can end with an archive.
+    if fmt == Format::Partition || (fmt == Format::Zip && !data.starts_with(b"PK")) {
+        return true;
+    }
+    if data.starts_with(b"MZ") || data.starts_with(b"\x7fELF") {
+        return false;
+    }
+    match fmt {
+        Format::Ext | Format::Lha => true,
+        #[cfg(feature = "screnc")]
+        Format::Screnc => !data.starts_with(formats::SCRENC_MARKER),
+        #[cfg(feature = "autoit")]
+        Format::Autoit => !formats::autoit_marker_first(data),
+        #[cfg(feature = "xdp")]
+        Format::Xdp => !formats::root_is_xdp(data),
+        _ => false,
+    }
+}
+
+/// Whether `format` is one [`detect`] tells by a magic deep in an object, or by
+/// a few bytes there, so that a message is read as a message first.
+pub fn is_found_deep(format: Format) -> bool {
+    matches!(
+        format,
+        Format::Iso | Format::Dmg | Format::Partition | Format::Ext
+    )
+}
+
+/// The format the start of the object says, or one of the weaker rules.
+fn start_format(p: &Probe) -> Option<Format> {
     // The magic of an archive at the start of the object. A bzip2 or xz one is
     // a disk image when the object ends in a UDIF trailer, which is read from
     // the end.
@@ -2535,16 +3114,6 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     }
     if is_rar_magic(data) {
         return Some(Format::Rar);
-    }
-    if data.len() >= 32774 && &data[32769..32774] == b"CD001" {
-        return Some(Format::Iso);
-    }
-    // A UDF-only image has no ISO 9660 descriptor at all. Windows and macOS
-    // still mount it, so it must not fall through as an unknown blob. Handled by
-    // the same extractor, which walks whichever filesystems are present.
-    #[cfg(feature = "iso")]
-    if formats::udf::has_udf(data) {
-        return Some(Format::Iso);
     }
     if data.starts_with(b"xar!") {
         return Some(Format::Xar);
@@ -2584,6 +3153,16 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     if formats::sniff::is_in(p, Format::Lrzip) {
         return Some(Format::Lrzip);
     }
+    if formats::sniff::is_in(p, Format::Pst) {
+        return Some(Format::Pst);
+    }
+    if formats::sniff::is_in(p, Format::Zpaq) {
+        return Some(Format::Zpaq);
+    }
+    // Before the filesystem checks: a BitLocker volume has a boot sector.
+    if let Some(told) = formats::reported::at_start(p) {
+        return Some(told.format);
+    }
     if formats::sniff::is_in(p, Format::Zoo) {
         return Some(Format::Zoo);
     }
@@ -2621,10 +3200,6 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     if formats::arc::is_arc_in(p) {
         return Some(Format::Arc);
     }
-    #[cfg(feature = "dmg")]
-    if is_dmg(p) {
-        return Some(Format::Dmg);
-    }
     if formats::sniff::is_in(p, Format::Vhd) {
         return Some(Format::Vhd);
     }
@@ -2639,6 +3214,18 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     }
     if formats::sniff::is_in(p, Format::Vhdx) {
         return Some(Format::Vhdx);
+    }
+    #[cfg(feature = "diskimage")]
+    if formats::vdi::is_vdi(data) {
+        return Some(Format::Vdi);
+    }
+    #[cfg(feature = "diskimage")]
+    if formats::android_sparse::is_android_sparse(data) {
+        return Some(Format::AndroidSparse);
+    }
+    #[cfg(feature = "asar")]
+    if formats::asar::is_asar(data) {
+        return Some(Format::Asar);
     }
     if data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) || formats::sniff::zstd_after_skippable(data) {
         return Some(Format::Zstd);
@@ -2678,6 +3265,11 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     #[cfg(feature = "tnef")]
     if data.starts_with(&[0x78, 0x9F, 0x3E, 0x22]) {
         return Some(Format::Tnef);
+    }
+    // A CMS envelope with its content: DER from the first byte, or base64.
+    #[cfg(feature = "p7m")]
+    if formats::p7m::is_envelope(p.head) {
+        return Some(Format::P7m);
     }
     // SWF: CWS = zlib-compressed, ZWS = LZMA-compressed. FWS is already
     // uncompressed, so it is not registered as an extractable container.
@@ -2785,6 +3377,11 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     if formats::sniff::is_in(p, Format::Inno) {
         return Some(Format::Inno);
     }
+    // A program that carries files exav cannot read, before the generic carve,
+    // which would take a part of them for its payload and say nothing of the rest.
+    if let Some(told) = formats::reported::bundle(p) {
+        return Some(told.format);
+    }
     // Self-extracting archive (PE/ELF stub + appended archive). After NSIS (more
     // specific) and only when a bare archive isn't at offset 0.
     #[cfg(feature = "sfx")]
@@ -2821,6 +3418,12 @@ fn detect_probe(p: &Probe) -> Option<Format> {
     #[cfg(feature = "screnc")]
     if looks_like_screnc(p) {
         return Some(Format::Screnc);
+    }
+    // A DICOM file whose data set is deflated. Its preamble is free, so
+    // whatever the start says above comes first; [`also_reads_as`] reads the
+    // data set then.
+    if formats::sniff::is_in(p, Format::Dicom) {
+        return Some(Format::Dicom);
     }
     // Pictures last: they have a signature at the start, and any format that
     // can hold one in its data (a PDF with a JPEG's header before its own) is
@@ -3186,10 +3789,12 @@ mod detect_source_tests {
             (far(b"begin 644 x\n", b"\n endx\n", b""), None, true),
             (far(b"", b"conectix", &[0; 504]), Some(Format::Vhd), true),
             (
-                far(b"", b"koly", &[0; 508]),
+                far(b"", &koly, &[0; 500]),
                 Some(Format::Dmg),
                 cfg!(feature = "dmg"),
             ),
+            // The word alone, where a trailer would be.
+            (far(b"", b"koly", &[0; 508]), None, true),
             // A UDIF image opening with its first bzip2 or xz run: the
             // trailer outranks the magic, which alone stays a bare stream.
             (
@@ -3341,9 +3946,12 @@ pub(crate) fn dispatch_extract(
         #[cfg(feature = "hwp3")]
         Format::Hwp3 => formats::hwp3::extract_hwp3(data, budget, visit),
         // Recognised, not opened; all share one reporting path.
-        Format::IshieldMsi | Format::Lrzip => {
-            formats::reported::extract_reported(fmt, data, budget, visit)
-        }
+        Format::IshieldMsi
+        | Format::Lrzip
+        | Format::Pst
+        | Format::Zpaq
+        | Format::Encrypted
+        | Format::Unread => formats::reported::extract_reported(fmt, data, budget, visit),
         #[cfg(feature = "zoo")]
         Format::Zoo => formats::zoo::extract_zoo(data, budget, visit),
         #[cfg(feature = "ishieldz")]
@@ -3351,7 +3959,7 @@ pub(crate) fn dispatch_extract(
         #[cfg(feature = "stuffit")]
         Format::StuffIt => formats::stuffit::extract_stuffit(data, budget, visit),
         #[cfg(feature = "uuencode")]
-        Format::Uuencode => extract_uuencode(data, budget, visit),
+        Format::Uuencode => extract_uuencode(&mut &data[..], budget, visit),
         #[cfg(feature = "xdp")]
         Format::Xdp => extract_xdp(data, budget, visit),
         // KWAJ; SZDD itself is decoded as it is read.
@@ -3487,8 +4095,10 @@ pub fn read_entry(
         raster: meta.raster.clone(),
         object_stream: meta.object_stream,
         unheld_lines: meta.unheld_lines,
+        same_member: meta.same_member,
         // The walk that handed the member over has charged them.
         holes: 0,
+        relaid: meta.relaid.clone(),
     };
     if let Some(content) = content {
         match content.hold(meta, budget) {
@@ -4102,10 +4712,106 @@ mod markup_payload_tests {
         // Same bytes, but not introduced by a `data:` URI or an element body.
         let loose = format!("some text {asset} more text");
         assert!(markup_embedded_payloads(&loose.as_bytes(), 1 << 20).is_empty());
-        // Introduced, but decodes to nothing that is an asset.
+        // An element body that decodes to nothing that is an asset.
         let junk = "A".repeat(400);
-        let page = format!("<img src=\"data:text/plain;base64,{junk}\">");
+        let page = format!("<p>{junk}</p>");
         assert!(markup_embedded_payloads(&page.as_bytes(), 1 << 20).is_empty());
+        // Introduced by no `data:` URI and with no `%XX`: the page has it.
+        let page = "<a href=\"data:text/plain,hello world\">x</a> and data: 1,%41";
+        assert!(markup_embedded_payloads(&page.as_bytes(), 1 << 20).is_empty());
+    }
+
+    /// A bare run that starts as a cabinet, a bzip2 or zstd stream, a shell
+    /// link, a PDF or a disc image is decoded; a run of `A` without a disc
+    /// image's descriptor at 32 KiB is not one.
+    #[test]
+    fn a_bare_run_of_each_kind_is_decoded() {
+        let pad = |start: &[u8]| {
+            let mut v = start.to_vec();
+            v.resize(1200, 7);
+            v
+        };
+        let mut disc = vec![0u8; 34816];
+        disc[32768..32775].copy_from_slice(b"\x01CD001\x01");
+        let payloads = [
+            pad(b"MSCF\0\0\0\0"),
+            pad(b"BZh91AY&SY"),
+            pad(&[0x28, 0xB5, 0x2F, 0xFD]),
+            pad(b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xC0\0\0\0\0\0\0F"),
+            pad(b"%PDF-1.7\n"),
+            disc,
+        ];
+        for payload in payloads {
+            let script = format!("a = \"{}\";\n", b64(&payload));
+            let got = base64_payloads(&script.as_bytes(), 1 << 20);
+            assert!(got == [payload.clone()], "{:?}", &payload[..6]);
+        }
+        // Zeros alone, or a shell link's magic with another identifier.
+        for payload in [vec![0u8; 40000], pad(b"L\0\0\0\x01\x14\x02\0\x99")] {
+            let script = format!("a = \"{}\";\n", b64(&payload));
+            assert!(base64_payloads(&script.as_bytes(), 1 << 20).is_empty());
+        }
+    }
+
+    /// Of the runs of `A` larger than a payload may be, only a disc image is
+    /// said to be left out.
+    #[test]
+    fn a_run_of_zeros_past_the_cap_is_not_a_payload_left_out() {
+        let mut disc = vec![0u8; 34816];
+        disc[32768..32775].copy_from_slice(b"\x01CD001\x01");
+        for (payload, left_out) in [
+            (vec![0u8; 3000], false),
+            (vec![0u8; 40000], false),
+            (disc, true),
+        ] {
+            let script = format!("a = \"{}\";\n", b64(&payload));
+            let mut scan = crate::payload_scan::Base64Scan::new(512, 8, 8);
+            scan.feed(script.as_bytes());
+            assert_eq!(scan.finish(), (vec![], left_out), "{}", payload.len());
+        }
+    }
+
+    /// A string handed to `atob` is decoded at any length, as a run is: the
+    /// window between the call and its string is no matter.
+    #[test]
+    fn a_short_atob_string_is_decoded() {
+        let mut payload = b"%PDF-1.7\n".to_vec();
+        payload.resize(120, 7);
+        let encoded = b64(&payload);
+        for call in ["atob(\"", "window.atob ( '", "atob(\n  `"] {
+            let script = format!("var a = {call}{encoded}\");\n");
+            let got = base64_payloads(&script.as_bytes(), 1 << 20);
+            assert!(got == [payload.clone()], "{call:?}");
+            // Fed in two windows, cut inside the call.
+            let mut scan = crate::payload_scan::Base64Scan::new(1 << 20, 8, 8);
+            let cut = script.find('(').unwrap();
+            scan.feed(&script.as_bytes()[..cut]);
+            scan.feed(&script.as_bytes()[cut..]);
+            assert!(scan.finish().0 == [payload.clone()], "{call:?}, cut");
+        }
+        for other in ["btoa(\"", "atob(x + \"", "\""] {
+            let script = format!("var a = {other}{encoded}\");\n");
+            let got = base64_payloads(&script.as_bytes(), 1 << 20);
+            assert!(got.is_empty(), "{other:?}");
+        }
+    }
+
+    /// A `data:` URI says what it is: it is decoded whatever it holds, in
+    /// base64 or percent-encoded, and the same one twice is given once.
+    #[test]
+    fn every_data_uri_is_decoded() {
+        let page = format!(
+            "<a href=\"data:text/html;charset=utf-8;BASE64,{0}\">1</a>\
+             <a href='data:;base64,{0}'>2</a>\
+             <iframe src=\"data:text/html,%3Cscript%3Ealert(1)%3C/script%3E\"></iframe>\
+             <style>b {{ background: url(data:image/svg+xml,%3csvg%3e) }}</style>\
+             <a href=\"data:application/x;base64,{1}\">3</a>",
+            b64(b"<p>hi</p>"),
+            b64(b"MZ"),
+        );
+        let got = markup_embedded_payloads(&page.as_bytes(), 1 << 20);
+        let want: [&[u8]; 4] = [b"<p>hi</p>", b"<script>alert(1)</script>", b"<svg>", b"MZ"];
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -4240,6 +4946,81 @@ mod tests {
             b.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn a_format_has_its_own_limits_while_it_is_read() {
+        let tar = tar_of(&[("a", b"1"), ("b", b"2"), ("c", b"3")]);
+        let zipped = gz(b"inner");
+        let mut limits = Limits {
+            max_members: 2,
+            max_buffer_bytes: 1 << 20,
+            max_compression_ratio: 50,
+            ..Default::default()
+        };
+        let err = |limits: &Limits| {
+            let mut b = Budget::new(limits.clone());
+            let walked = walk(
+                Format::Tar,
+                &tar.as_slice(),
+                &mut b,
+                &mut |_, _, _| None::<()>,
+            );
+            walked.err().map(|e| e.to_string())
+        };
+        assert!(err(&limits).unwrap().contains("file count > 2"));
+        limits
+            .per_format
+            .entry(Format::Tar)
+            .or_default()
+            .max_members = Some(3);
+        assert_eq!(err(&limits), None);
+        let own = limits.per_format.get_mut(&Format::Tar).unwrap();
+        own.max_buffer_bytes = Some(4096);
+        own.max_compression_ratio = Some(7);
+
+        // Inside the tar, a gzip has the general values and counts on the
+        // general count; the tar has its own again when it is done.
+        let values = |b: &Budget| {
+            let l = b.limits();
+            (l.max_members, l.max_buffer_bytes, l.max_compression_ratio)
+        };
+        let general = (2, 1 << 20, 50);
+        let mut b = Budget::new(limits.clone());
+        b.count_entry().unwrap();
+        let mut nested = 0;
+        let walked = walk(Format::Tar, &tar.as_slice(), &mut b, &mut |_, _, b| {
+            assert_eq!(values(b), (3, 4096, 7));
+            if nested == 0 {
+                walk(Format::Gzip, &zipped.as_slice(), b, &mut |_, _, b| {
+                    assert_eq!(values(b), general);
+                    nested += 1;
+                    None::<()>
+                })
+                .unwrap();
+                assert_eq!(values(b), (3, 4096, 7));
+            }
+            None::<()>
+        });
+        walked.unwrap();
+        assert_eq!(nested, 1);
+        assert_eq!(values(&b), general);
+        // One before the walk and the gzip's: the tar's three are not in it.
+        assert_eq!(b.files, 2);
+        // The tar's count goes on in the next tar.
+        let again = walk(
+            Format::Tar,
+            &tar.as_slice(),
+            &mut b,
+            &mut |_, _, _| None::<()>,
+        );
+        assert!(
+            again
+                .unwrap_err()
+                .to_string()
+                .contains("tar file count > 3")
+        );
+        assert_eq!((b.files, values(&b)), (2, general));
     }
 
     #[test]
@@ -4858,10 +5639,11 @@ mod tests {
         assert_eq!(count(u64::MAX, 2), (1, true));
         assert_eq!(count(u64::MAX, 1), (0, true));
 
-        let png = [&b"\x89PNG\r\n\x1a\n"[..], &[7u8; 120]].concat();
+        let png = |byte| [&b"\x89PNG\r\n\x1a\n"[..], &[byte; 120]].concat();
         let page = format!(
-            "<img src=\"data:image/png;base64,{0}\"><img src=\"data:image/png;base64,{0}\">",
-            b64(&png)
+            "<img src=\"data:image/png;base64,{}\"><img src=\"data:image/png;base64,{}\">",
+            b64(&png(7)),
+            b64(&png(8))
         );
         let assets = |most| {
             let (got, capped) = markup_embedded_payloads_capped(&page.as_bytes(), u64::MAX, most);

@@ -29,7 +29,7 @@ early is different: the missing tail is absent, not hidden. Skipping the
 to prevent.
 
 **It opens containers most extractors decline.** Virtual disks (VHD, VHDX, QCOW2,
-VMDK) are reconstructed to the guest disk, and the filesystems inside them (NTFS
+VMDK, VDI) are reconstructed to the guest disk, and the filesystems inside them (NTFS
 through an MFT walk, FAT and exFAT through the cluster chain, ext2/3/4, HFS+, APFS) are
 walked for files with their paths; SquashFS, cramfs, romfs and EROFS images, UDF,
 WIM and Unix `compress` are handled natively. See
@@ -107,11 +107,10 @@ a caller need not read the words of the reason. `Budget::set_rasters(true)`
 has a PDF's images described as pixels in `MemberMeta::raster` (width, height,
 bits, color space, `/Decode`, predictor, or the CCITT or JBIG2 codec still on
 the bytes): data only, for a consumer that reads them, such as exav-render's
-QR search. With the `text-pdf` feature, `text::extract_drawn` also hands each
-page's drawing to the caller, from the interpretation that makes the text: a
-`Scene` of filled shapes flattened to polygons in device space (the page as
-a person sees it), each with its grey, fill rule and clip, the pictures drawn
-inline in the content, and what is not whole (`Gap`). `Budget::set_inline_images_read(true)`
+QR search. With the `text-pdf` feature, `text::extract_pdf` also hands each
+page to the caller's own drawing device, from the interpretation that makes the
+text: `PdfPages` is told the file is open, `PdfDraw` gives a device for a page
+and is told what of it was not read (`PageLacks`). `Budget::set_inline_images_read(true)`
 says that the consumer reads those pictures, so that the walk does not report
 a content stream that holds one as holding a picture that is not read.
 
@@ -142,8 +141,10 @@ the bit codes, `Dwg` the sections (the classes, the object map and the raw
 header variables, which are left to the reader), and `Dwg::object` any object
 the map holds, with its extended data and common entity data. As a container, a
 DWG's members are its preview images and the object each OLE2FRAME embeds
-(`ole2frame-<handle>.ole`). A drawing whose objects cannot be read, or one
-before R13 (`pre_r13_version`), is reported as not fully examined, as one
+(`ole2frame-<handle>.ole`). A drawing whose objects cannot be read is reported
+as not fully examined. A drawing before R13 (`pre_r13_version`) is walked by
+`dwg::pre_r13` from AutoCAD 2.1 on: its members are the names of the drawings it
+links to (`dwg-metadata`), and `dwg-damaged` when it is; an older one is one
 unsupported `dwg-<version ID>` entry.
 
 ## Features
@@ -173,22 +174,40 @@ rar · arj · arc · ace · lha · iso · ole · pdf · email · dmg · vhd · d
 fat · exfat · ext · ntfs · squashfs · cramfs · romfs · erofs · wim · upx · inno · nsis · ar · cpio · xar · uuencode · xdp · szdd
 tnef · swf · binhex · lnk · partition · pyc · autoit · onenote · rtf
 machofat · sfx · stuffit · alz · egg · hwp3 · zoo · ishieldz · ishieldcab · ishieldmsi · applesingle · pepack
-javaclass · aimodel · screnc · base64scan · dxf · dwg · pictures · pe-emu
+javaclass · aimodel · screnc · base64scan · dxf · dwg · pictures · dicom · p7m · asar · pe-emu
 ```
 
 Not formats, and not in `all-formats`: `text` (the `exav_unpack::text` module,
 the text a reader sees in HTML and in the XML parts of Office and OpenDocument
-files: html5gum's tokenizer and quick-xml) and `text-pdf` (PDF's, through
-hayro, see [exav-render](/subprojects/exav-render/#text)).
+files: html5gum's tokenizer and quick-xml), `text-pdf` (PDF's, through
+hayro, see [exav-render](/subprojects/exav-render/#text), and the
+`exav_unpack::pdf` module, which reads a PDF's links, outline, layers, notes,
+form fields and structure as data), `brotli` (the `br` coding of
+`exav_unpack::content_coding`; `pdf` turns it on) and `woff2` (a reader of WOFF2
+fonts).
+
+Others are parts that the features above and exav's other crates build on:
+
+| Feature | What it does |
+|---|---|
+| `html`, `xml` | The `html` and `xml` modules: a page or a document as tokens, or as a bounded tree for XML |
+| `icc` | The `icc` module: ICC colour profiles |
+| `jpeg` | The JPEG decoder of a PDF's pictures and of exav-render |
+| `offcrypto` | The `offcrypto` module: Excel workbooks saved with a password. `decrypt` turns it on |
+| `zip-write` | The `zip_write` module, which writes ZIP files |
+| `pdf-cmaps` | The predefined character maps of Chinese, Japanese and Korean fonts, to draw a PDF |
+| `pdf-fonts-handed` | The substitutes of the 14 standard PDF fonts are given at run time instead of built in |
 
 A ZIP member compressed with bzip2, LZMA, zstd or XZ also needs that codec's
 feature (`bzip2`, `lzip`, `zstd`, `xz`); PPMd needs only `zip`. `diskimage`
-covers the virtual disks that need reconstruction (VHDX, QCOW2, VMDK); `vhd` is
+covers the virtual disks that need reconstruction (VHDX, QCOW2, VMDK, VDI and
+Android sparse images); `vhd` is
 separate because the older format needs no decompressor. `pepack` is static
 unpacking; `pe-emu` runs the stub, so it is its own switch (and turns `pepack`
 on). `ishieldz` is InstallShield's `.z` archive, `ishieldcab` its `ISc(`
 cabinet and `ishieldmsi` its setup executables (the MSI and the files beside
-it). `ace` and `stuffit` only recognise their format and report it.
+it). `p7m` is the signed and compressed CMS envelopes, and `dicom` the deflated
+data set of a DICOM file. `ace` and `stuffit` only recognise their format and report it.
 [Supported formats](/unpack/formats/) says what each covers.
 
 Every name is forwarded through `exav-core` to the `exav` scanner, so each can

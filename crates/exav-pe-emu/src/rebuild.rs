@@ -9,6 +9,8 @@
 //! written as a new section: a descriptor for each library, with the lookup
 //! table and the names that go with it, and the address tables where they are.
 
+use std::collections::HashSet;
+
 use crate::image::PeImage;
 use crate::pe::imports::{self, Function};
 use crate::pe::{Pe, Reading, RvaMap, field};
@@ -88,6 +90,47 @@ fn address_tables(image: &[u8], dir: (u32, u32)) -> Vec<u32> {
     tables
 }
 
+/// The slots of `image`, a PE32 dumped in memory layout, that hold an address
+/// `export_at` knows, `in_range` being the addresses there are: `(rva, address)`,
+/// in order of rva.
+pub(crate) fn bound_slots(
+    image: &[u8],
+    export_at: &dyn Fn(u32) -> Option<(String, String)>,
+    in_range: (u32, u32),
+) -> Vec<(u32, u32)> {
+    let Some(pe) = PeImage::parse(image) else {
+        return Vec::new();
+    };
+    let mut slots: Vec<(u32, u32)> = Vec::new();
+    let mut sections: Vec<_> = pe.sections.iter().collect();
+    sections.sort_by_key(|s| s.vaddr);
+    // Sections may overlap: where the reading of the ones before ended, for
+    // each remainder of the address by 4, so that no slot is read twice.
+    let mut read_to = [0usize; 4];
+    for s in sections {
+        let start = s.vaddr as usize;
+        let end = start
+            .saturating_add(s.vsize.max(s.raw_size) as usize)
+            .min(image.len());
+        let done = &mut read_to[start % 4];
+        let mut rva = start.max(*done);
+        *done = rva.max(end - end.saturating_sub(start) % 4);
+        while rva + 4 <= end {
+            if let Some(value) = le32(image, rva)
+                && value >= in_range.0
+                && value < in_range.1
+                && export_at(value).is_some()
+            {
+                slots.push((rva as u32, value));
+            }
+            rva += 4;
+        }
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
 /// Write the import table of `image`, a PE32 dumped in memory layout (each
 /// section at its address), from the slots that hold an address `export_at`
 /// knows, `in_range` being the addresses there are. Done when the table the
@@ -112,30 +155,13 @@ pub(crate) fn imports(
     }
     let sections = pe.sections.len();
 
-    // The slots that hold an address of an export.
-    let mut slots: Vec<(u32, u32)> = Vec::new();
-    for s in &pe.sections {
-        let end = (s.vaddr as usize)
-            .saturating_add(s.vsize.max(s.raw_size) as usize)
-            .min(image.len());
-        let mut rva = s.vaddr as usize;
-        while rva + 4 <= end {
-            if let Some(value) = le32(image, rva)
-                && value >= in_range.0
-                && value < in_range.1
-                && export_at(value).is_some()
-            {
-                slots.push((rva as u32, value));
-            }
-            rva += 4;
-        }
-    }
-    slots.sort_unstable();
-    slots.dedup();
+    let slots = bound_slots(image, export_at, in_range);
 
     // Runs of slots, a library for each export of another one.
-    let known = address_tables(image, pe.import_dir);
+    let known: HashSet<u32> = address_tables(image, pe.import_dir).into_iter().collect();
     let mut libraries: Vec<Library> = Vec::new();
+    // The least the image grows to: a lookup entry and a name for each slot.
+    let mut least = image.len();
     let mut run_start = 0;
     while run_start < slots.len() {
         let mut run_end = run_start + 1;
@@ -151,6 +177,13 @@ pub(crate) fn imports(
             let Some((library, name)) = export_at(value) else {
                 continue;
             };
+            least = least.saturating_add(4);
+            if !name.starts_with('#') {
+                least = least.saturating_add(name.len() + 3);
+            }
+            if least > cap {
+                return false;
+            }
             match libraries.last_mut() {
                 Some(last)
                     if last.name == library && last.at + 4 * last.names.len() as u32 == at =>
@@ -403,6 +436,33 @@ mod tests {
         assert_eq!(pe.sections.len(), 2);
     }
 
+    /// Slots under several sections are read once, and none is missed.
+    #[test]
+    fn slots_under_sections_that_overlap_are_read_once() {
+        let mut image = dump(&[]);
+        image[0x1000..].fill(0);
+        for at in (0x1000..0x2000).step_by(4) {
+            put32(&mut image, at, KERNEL);
+        }
+        let one = bound_slots(&image, &export_at, RANGE);
+        assert_eq!(one.len(), 0x400);
+        image[0x86..0x88].copy_from_slice(&40u16.to_le_bytes());
+        for i in 0..40usize {
+            let section = 0x98 + 0xe0 + 40 * i;
+            // The last ones start further, one of them between two slots.
+            let start = [0x1000, 0x1100, 0x1202][i.saturating_sub(37)];
+            put32(&mut image, section + field::SECTION_VIRTUAL_SIZE, 0x1000);
+            put32(&mut image, section + field::SECTION_VIRTUAL_ADDRESS, start);
+        }
+        let reads = std::cell::Cell::new(0);
+        let counted = |addr| {
+            reads.set(reads.get() + 1);
+            export_at(addr)
+        };
+        assert_eq!(bound_slots(&image, &counted, RANGE), one);
+        assert_eq!(reads.get(), one.len());
+    }
+
     /// A table that reads is left as it is, and so is an image with nothing
     /// that stands for an export.
     #[test]
@@ -429,5 +489,22 @@ mod tests {
         let before = small.clone();
         assert!(!imports(&mut small, &export_at, RANGE, 0x2000));
         assert_eq!(small, before);
+    }
+
+    /// The names of a dump full of addresses are not gathered past what fits.
+    #[test]
+    fn names_that_do_not_fit_are_not_gathered() {
+        let mut image = dump(&[]);
+        for at in (0x1000..0x2000).step_by(4) {
+            put32(&mut image, at, KERNEL);
+        }
+        let reads = std::cell::Cell::new(0);
+        let counted = |addr| {
+            reads.set(reads.get() + 1);
+            export_at(addr)
+        };
+        assert!(!imports(&mut image, &counted, RANGE, 0x2000 + 90));
+        // Once to find each slot, then the five that fit and one more.
+        assert_eq!(reads.get(), 0x400 + 6);
     }
 }

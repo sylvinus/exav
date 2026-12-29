@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""A DWG of a release before R13, which exav does not read: the scanner and
-the viewer must say so rather than call it clean or not a drawing.
+"""A DWG of a release before R13: the renderer reads it, and the scanner,
+which extracts no objects from it, must say so rather than call it clean.
 
     ODAFC=/path/to/odafc.sh python3 make.py
 

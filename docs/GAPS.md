@@ -24,8 +24,8 @@ them:
 Partly recovered, on the same corpus: Eronana (6 of 12 whole images, none
 reaches the program's start: a write fault), Amber (a .NET packer whose native
 stub runs the program from memory it allocated, so the image comes back as an
-allocation member), MEW and RLPack (a whole image on every sample, but the
-program's start is not recognised).
+allocation member), RLPack (a whole image on every sample, but the program's
+start is not recognised).
 
 **The TELock rotate-flag fix.** TELock's stack-resident routine used to decode
 to `EB FE` (a jump to itself) because a 1-bit `rol`/`ror`/`rcl`/`rcr` set the

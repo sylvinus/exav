@@ -3,9 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import { BUILTIN_ORDER } from "../core/formats.js";
 import { MAX_HIGHLIGHT_TEXT, MAX_HIGHLIGHTS } from "../core/highlights.js";
 import { MAX_PICTURE_EDGE, MAX_PICTURE_PIXELS } from "../core/pictures.js";
+import type { OfficeViewOptions } from "../office/exav/options.js";
 import {
+  BYTES_PER_WORK,
   capsOf,
   checkBytes,
+  checkSnapshot,
+  WORK_PER_MESSAGE,
   checkCommand,
   checkFieldLimits,
   checkFrameLimits,
@@ -108,6 +112,31 @@ describe("an IFC selection from the frame", () => {
     expect(checkOptions({ ifc: { maxPropertyBytes: "4096" } })).toEqual({ ifc: {} });
     expect(checkOptions({ ifc: { maxPropertyBytes: 0 } })).toEqual({ ifc: { maxPropertyBytes: 0 } });
   });
+
+  it("takes the PDF engine to the frame, by its two names alone", () => {
+    // Typed so that an option added to `docx()` and the others has to be named here.
+    const office: Required<OfficeViewOptions> = {
+      fonts: { url: "/fonts/", timeoutMs: 5 },
+      minZoom: 0.5,
+      maxZoom: 3,
+      drag: "select",
+      prerenderMargin: "50%",
+      pageMaxPixels: 1,
+      detailMaxPixels: 2,
+      outlineMaxDepth: 3,
+      outlineMaxEntries: 4,
+      maxFindHits: 5,
+      maxExtractedBytes: 6,
+      maxArchiveEntries: 7,
+      maxPartBytes: 8,
+      maxPages: 9,
+      maxSheetCells: 0,
+      timeoutMs: 11,
+    };
+    expect(checkOptions({ office })).toEqual({ office });
+    expect(checkOptions({ office: { ...Object.fromEntries(Object.keys(office).map((k) => [k, "x"])), converter: 1 } })).toEqual({ office: {} });
+    expect([checkOptions({ pdf: { drag: "select" } })!.pdf!.drag, checkOptions({ pdf: { drag: "throw" } })!.pdf!.drag]).toEqual(["select", undefined]);
+  });
 });
 
 describe("a status from the frame", () => {
@@ -122,6 +151,54 @@ describe("a status from the frame", () => {
   it("is refused with a step that is none of the viewer's, or a progress out of range", () => {
     expect(status({ phase: "loading", step: "mining" })).toBeNull();
     expect(status({ phase: "loading", step: "file", progress: 2 })).toBeNull();
+  });
+  it("says a password is asked for, never with what gives it", () => {
+    expect(status({ phase: "password", wrong: true, reply: "x" })).toEqual({ type: "status", session: 0, status: { phase: "password", wrong: true } });
+    expect(status({ phase: "password", wrong: "yes" })).toBeNull();
+  });
+  it("keeps a page's label and whether a find is still reading", () => {
+    const state = (key: string, value: unknown) => checkFrameMessage({ type: "state", session: 0, key, value });
+    expect(state("pages", { unit: "page", current: 1, total: 2, label: "iv" })).toMatchObject({ value: { label: "iv" } });
+    expect(state("pages", { unit: "page", current: 1, total: 2, label: 4 })).toBeNull();
+    expect(state("find", { query: "a", count: 0, current: -1, capped: false, searching: true })).toMatchObject({ value: { searching: true } });
+  });
+});
+
+describe("the notes from a frame", () => {
+  const state = (value: unknown) => checkFrameMessage({ type: "state", session: 0, key: "notes", value });
+  const note = { id: "1.0", page: 1, type: "Text", author: "A", date: "", text: "a\nb", area: { x: 0, y: 0, width: 0.5, height: 0.5 }, replies: [{ author: "B", date: "", text: "r" }] };
+  const notes = (items: unknown[]) => ({ items, open: null, reading: false, capped: false });
+
+  it("are refused unless each field is what it says, and within the limits", () => {
+    expect(state(notes([note]))).toMatchObject({ value: { items: [note] } });
+    const bad = [
+      { ...note, page: 0 },
+      { ...note, text: "x".repeat(MAX_TEXT + 1) },
+      { ...note, area: { x: -1, y: 0, width: 1, height: 1 } },
+      { ...note, replies: [{ author: "B", date: "", text: 3 }] },
+      { ...note, type: "a b" },
+    ];
+    for (const n of bad) expect(state(notes([n])), JSON.stringify(n).slice(0, 200)).toBeNull();
+    expect(state(notes(Array.from({ length: MAX_ITEMS + 1 }, () => note)))).toBeNull();
+    // The replies of all the notes count together.
+    const half = { ...note, replies: Array.from({ length: MAX_ITEMS / 2 + 1 }, () => note.replies[0]) };
+    expect(state(notes([half]))).not.toBeNull();
+    expect(state(notes([half, half]))).toBeNull();
+  });
+
+  it("carry no character that hides another, and no field of their own", () => {
+    const out = state(notes([{ ...note, author: "A\u202E", text: "t\u202E", href: "x" }])) as unknown as { value: { items: Record<string, unknown>[] } };
+    expect(out.value.items[0]).toMatchObject({ author: "A\uFFFD", text: "t\uFFFD" });
+    expect(out.value.items[0]).not.toHaveProperty("href");
+  });
+
+  it("are cut by the frame to what the host takes, and say so", () => {
+    const long = "x".repeat(MAX_TEXT + 100);
+    const fitted = fitSnapshot("notes", { items: [{ ...note, text: long, type: "Text" }], open: null, reading: false, capped: false } as never);
+    expect(state(fitted)).not.toBeNull();
+    const many = fitSnapshot("notes", { items: Array.from({ length: MAX_ITEMS + 5 }, () => note), open: null, reading: false, capped: false } as never) as unknown as { capped: boolean };
+    expect(many.capped).toBe(true);
+    expect(state(many)).not.toBeNull();
   });
 });
 
@@ -142,10 +219,10 @@ describe("frame messages", () => {
       type: "controllers",
       session: 0,
       values: { selection: { name: "Wall", category: "IFCWALL", extra: "x" }, info: { triangles: 30 } },
-      statics: { pages: { goTo: true, step: false, more: 1 } },
+      statics: { pages: { goTo: true, label: true, step: false, more: 1 } },
       sneaky: true,
     });
-    expect(m).toEqual({ type: "controllers", session: 0, values: { selection: { name: "Wall", category: "IFCWALL" }, info: { triangles: 30 } }, statics: { pages: { goTo: true, step: false } } });
+    expect(m).toEqual({ type: "controllers", session: 0, values: { selection: { name: "Wall", category: "IFCWALL" }, info: { triangles: 30 } }, statics: { pages: { goTo: true, label: true, step: false } } });
     // A selection's storey is text too.
     const s = (storey: unknown) => checkFrameMessage({ type: "controllers", session: 0, values: { selection: { name: "Wall", category: "IFCWALL", storey } }, statics: {} });
     expect(s("Level 1")).toMatchObject({ values: { selection: { name: "Wall", category: "IFCWALL", storey: "Level 1" } } });
@@ -154,6 +231,15 @@ describe("frame messages", () => {
 
   it("are refused when a list is longer, or a string, than the limits", () => {
     const items = (n: number, name = "a") => Array.from({ length: n }, (_, i) => ({ id: String(i), name, color: "#000", visible: true }));
+    // A PDF's layers have no colour, and levels, locks and headings; its pictures the pages' paper.
+    const state = (key: string, value: unknown) => checkFrameMessage({ type: "state", session: 0, key, value });
+    const item = { id: "1.0", name: "Walls", color: "", visible: true, level: 2, locked: true, heading: true };
+    expect(state("layers", { kind: "layers", items: [item] })).toMatchObject({ value: { items: [item] } });
+    expect(state("layers", { kind: "layers", items: [{ ...item, level: "2" }] })).toBeNull();
+    const pictures = { count: 1, space: "page", paper: [[612, 792]] };
+    expect(state("pictures", pictures)).toMatchObject({ value: pictures });
+    expect(state("pictures", { ...pictures, paper: [["1pt}body{", 792]] })).toBeNull();
+    expect(state("pictures", { ...pictures, paper: [] })).toBeNull();
     const layers = (list: unknown[]) => ({ type: "state", session: 0, key: "layers", value: { kind: "layers", items: list } });
     expect(checkFrameMessage(layers(items(3)))).not.toBeNull();
     expect(checkFrameMessage(layers(items(MAX_ITEMS + 1)))).toBeNull();
@@ -640,6 +726,60 @@ describe("what the frame takes from the host", () => {
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emoji)).toBe(false);
   });
 
+  it("keeps the controls of a document of more pages than a list may have items", () => {
+    const pictures = { count: 100_001, space: "page", paper: Array.from({ length: 100_001 }, () => [612, 792] as const) } as const;
+    const message = (p: unknown) => checkFrameMessage({ type: "controllers", session: 0, values: { pictures: p, zoom: { scale: 1, min: 0, max: 4 } }, statics: {} });
+    expect(message(pictures)).toBeNull();
+    expect(message(fitSnapshot("pictures", pictures))).toMatchObject({ values: { pictures: { count: 100_000, space: "page" }, zoom: { scale: 1 } } });
+    const two = { count: 2, space: "page", paper: [[612, 792], [792, 612]] } as const;
+    expect(fitSnapshot("pictures", two as never)).toEqual(two);
+  });
+
+  it("keeps the controls of a document with a very large page, a very long page label or a very deep outline", () => {
+    const message = (v: Record<string, unknown>) => checkFrameMessage({ type: "controllers", session: 0, values: { ...v, zoom: { scale: 1, min: 0, max: 4 } }, statics: {} });
+    const cases = [
+      ["pictures", { count: 2, space: "page", paper: [[612, 792], [14_400 * 1000, 792]] }, { count: 2, space: "page" }],
+      ["pages", { unit: "page", current: 1, total: 2, label: "A".repeat(MAX_TEXT + 1) }, { unit: "page", current: 1, total: 2, label: `${"A".repeat(MAX_TEXT - 1)}…` }],
+      ["outline", [{ title: "t", page: 1, depth: 65, offset: null }], [{ title: "t", page: 1, depth: 64, offset: null }]],
+    ] as const;
+    for (const [key, value, fitted] of cases) {
+      expect(message({ [key]: value }), key).toBeNull();
+      expect(message({ [key]: fitSnapshot(key, value as never) }), key).toMatchObject({ values: { [key]: fitted, zoom: { scale: 1 } } });
+    }
+    expect(fitSnapshot("pages", null)).toBeNull();
+  });
+
+  it("takes a tab's colour and that its sheet is hidden, a slide's notes, and printed pages of another number", () => {
+    const state = (key: string, value: unknown) => {
+      const m = checkFrameMessage({ type: "state", session: 0, key, value });
+      return m?.type === "state" ? m.value : null;
+    };
+    const tabs = { items: [{ index: 0, name: "A", hidden: true, color: "#12abEF" }, { index: 1, name: "B" }], current: 1 };
+    expect(state("sheets", tabs)).toEqual(tabs);
+    expect(state("sheets", { items: [{ index: 0, name: "A", color: "red;background:url(x)" }], current: 0 })).toBeNull();
+    expect(state("pages", { unit: "slide", current: 1, total: 2, notes: "a\nb\u202e" })).toEqual({ unit: "slide", current: 1, total: 2, notes: "a\nb\u{fffd}" });
+    expect(state("pages", { unit: "slide", current: 1, total: 2, notes: "x".repeat(32_768) })).toBeNull();
+    expect((fitSnapshot("pages", { unit: "slide", current: 1, total: 2, notes: "x".repeat(40_000) }) as { notes: string }).notes.length).toBe(32_767);
+    const printed = { count: 1, space: "page", printed: [[595, 842], [842, 595]] };
+    expect(state("pictures", printed)).toEqual(printed);
+    expect(state("pictures", { ...printed, printed: [[595, "842pt}"]] })).toBeNull();
+    expect(state("pictures", { ...printed, paper: printed.printed })).toBeNull();
+  });
+
+  it("takes what the selected cell holds, its lines kept, cut to what a cell may hold", () => {
+    const state = (selected: unknown) => {
+      const m = checkFrameMessage({ type: "state", session: 0, key: "sheets", value: { items: [], current: 0, selected } });
+      return m?.type === "state" ? (m.value as Snapshots["sheets"]).selected : null;
+    };
+    expect(state({ range: "B2", text: "a\nb\u202ec", formula: "A1&\"\u202e\"", copies: true, more: 1 })).toEqual({ range: "B2", text: "a\nb\u{fffd}c", formula: "A1&\"\u{fffd}\"", copies: true });
+    const long = { range: "B2", text: "x".repeat(40_000), formula: "y".repeat(40_000), copies: false };
+    expect(state(long)).toBeNull();
+    const fitted = fitSnapshot("sheets", { items: [], current: 0, selected: long }).selected!;
+    expect([fitted.text.length, fitted.formula!.length]).toEqual([32_767, 32_767]);
+    expect(state(fitted)).toEqual(fitted);
+    for (const bad of [{ range: "B2", text: "a" }, { range: "B".repeat(22), text: "a", copies: true }, { range: "B2", text: 1, copies: true }, { range: "B2", text: "a", formula: 1, copies: true }]) expect(state(bad)).toBeNull();
+  });
+
   it("takes a document's names the frame fits to its limits, where the same names unfitted drop the message", () => {
     const long = "n".repeat(MAX_TEXT + 500);
     const values = {
@@ -666,6 +806,8 @@ describe("what the frame takes from the host", () => {
     expect(checkFrameMessage({ type: "read", id: 5, offset: 10, length: 20 })).toBeNull();
     expect(checkFrameMessage({ type: "read", id: 5, generation: -1, offset: 10, length: 20 })).toBeNull();
     expect(checkFrameMessage({ type: "replaced", call: 3, ok: true })).toEqual({ type: "replaced", call: 3, ok: true });
+    expect(checkFrameMessage({ type: "replaced", call: 3, ok: true, kept: true })).toEqual({ type: "replaced", call: 3, ok: true, kept: true });
+    expect(checkFrameMessage({ type: "replaced", call: 3, ok: true, kept: 1 })).toBeNull();
     expect(checkFrameMessage({ type: "replaced", call: 3, ok: "yes" })).toBeNull();
     expect(checkFrameMessage({ type: "replaced", ok: true })).toBeNull();
   });
@@ -989,13 +1131,73 @@ describe("the weight of a message", () => {
     expect(scan(sparse)).toMatchObject({ bytes: 8, items: 1 });
   });
 
-  it("stops at the limit of bytes or of objects it is given, and says which", () => {
+  it("is a cost for the message, 1 for each object and 1 for each BYTES_PER_WORK bytes, counted no further than the budget", () => {
     const list = Array.from({ length: 100 }, () => ({}));
-    expect(scan(list, 0, 50)).toMatchObject({ over: "items" });
-    expect(scan(list, 0, 101)).toMatchObject({ over: null, items: 101 });
-    expect(scan(list, 8 + 100 * 8 - 1, 0)).toMatchObject({ over: "bytes" });
-    expect(scan(list, 8 + 100 * 8, 0)).toMatchObject({ over: null });
-    // Not a walk of the rest once it is past.
-    expect(scan(Array.from({ length: 100 }, () => Array.from({ length: 1000 }, () => [])), 0, 5).items).toBe(6);
+    const work = WORK_PER_MESSAGE + 101 + (8 + 100 * 8) / BYTES_PER_WORK;
+    expect(scan(list)).toMatchObject({ work, items: 101, over: false });
+    expect(scan(list, work)).toMatchObject({ over: false });
+    expect(scan(list, work - 0.001)).toMatchObject({ over: true });
+    const deep = Array.from({ length: 100 }, () => Array.from({ length: 1000 }, () => []));
+    expect(scan(deep, WORK_PER_MESSAGE + 5).items).toBe(5);
+  });
+
+  it("names an object the protocol never sends, and takes plain objects, arrays, Maps, Sets, buffers and Blobs", () => {
+    class ImageData {}
+    for (const bad of [new ImageData(), new Date(), new Error("x"), /x/, new String("x")]) expect(scan({ a: [bad] }).foreign).not.toBeNull();
+    expect(scan({ a: [Object.create(null), new Map(), new Set(), new ArrayBuffer(1), new Uint8Array(1), new Blob(["x"])] }).foreign).toBeNull();
+  });
+
+  it("goes on past the budget, and past an object it refuses, to find what is to close", () => {
+    class Closable {
+      close() {}
+    }
+    vi.stubGlobal("ImageBitmap", Closable);
+    try {
+      const [deep, hung, last] = [new Closable(), new Closable(), new Closable()];
+      const foreign = Object.assign(new Date(), { hung });
+      // The walk takes the last key first: the budget is spent on `many`, before `deep` is reached.
+      const scanned = scan({ deep: [[deep]], foreign: [foreign], many: [...Array.from({ length: 100 }, () => ({})), last] }, WORK_PER_MESSAGE + 3);
+      expect(scanned.over).toBe(true);
+      expect(new Set(scanned.closable)).toEqual(new Set([deep, hung, last]));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("cuts an archive's member list and names to the limits, and says how many there are", () => {
+    const member = (index: number) => ({ index, name: "abcdefgh", uncompressedSize: 1, encrypted: false });
+    const archive = { members: [member(0), member(1), member(2)], opening: null, opened: null, refused: null };
+    expect(fitSnapshot("archive", archive)).toEqual(archive);
+    useCaps(capsOf(fieldLimits(checkFrameLimits({ maxListItems: 2, maxPathChars: 4 }))));
+    try {
+      const fitted = fitSnapshot("archive", { ...archive, opened: { member: member(0), name: "abcdefgh", format: null, session: 1 } });
+      expect(fitted.members.map((m) => m.name)).toEqual(["abc…", "abc…"]);
+      expect(fitted.total).toBe(3);
+      expect([fitted.opened!.name, fitted.opened!.member.name]).toEqual(["abc…", "abc…"]);
+      expect(checkSnapshot("archive", fitted)).toMatchObject({ total: 3 });
+      // Fewer than the members listed is no total.
+      expect(checkSnapshot("archive", { ...fitted, total: 1 })).toBeUndefined();
+    } finally {
+      useCaps(capsOf(DEFAULT_FRAME_LIMITS));
+    }
+  });
+
+  it("raises the highest page number taken with maxListItems, and does not lower it", () => {
+    const page = MAX_ITEMS + 1;
+    const viewport = (n: number) => ({ type: "state", session: 0, key: "viewport", value: { space: "page", page: n, region: { x: 0, y: 0, width: 1, height: 1 } } });
+    const highlight = (n: number) => ({ id: "a", page: n, text: "t" });
+    expect(checkFrameMessage(viewport(page))).toBeNull();
+    const raised = capsOf(fieldLimits(checkFrameLimits({ maxListItems: page })));
+    expect(checkFrameMessage(viewport(page), raised)).not.toBeNull();
+    expect(checkFrameMessage(viewport(page + 1), raised)).toBeNull();
+    expect(checkFrameMessage(viewport(MAX_ITEMS), capsOf(fieldLimits(checkFrameLimits({ maxListItems: 2 }))))).not.toBeNull();
+    useCaps(raised);
+    try {
+      expect(fitSnapshot("pictures", { count: page, space: "page" }).count).toBe(page);
+      expect(checkSnapshot("pictures", { count: page, space: "page" })).toMatchObject({ count: page });
+      expect(checkHighlights([highlight(page)])).toHaveLength(1);
+    } finally {
+      useCaps(capsOf(DEFAULT_FRAME_LIMITS));
+    }
   });
 });

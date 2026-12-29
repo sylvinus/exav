@@ -50,6 +50,9 @@ fn stdout_closed(e: &std::io::Error) -> ! {
 }
 
 use chrono::{Local, LocalResult, TimeZone};
+use exav_unpack::limit_args::{
+    FormatSetting, PerFormat, parse_count_per_format, parse_size, parse_size_per_format,
+};
 use exav_unpack::source::{BlockCache, open_source};
 #[cfg(not(target_family = "wasm"))]
 use exav_unpack::spill::DirSpill;
@@ -98,19 +101,24 @@ exav-unpack only:
                      stop past SIZE bytes of holes in all, the unwritten
                      stretches of the sparse files of a disk image, which do
                      not count in --max-extracted-bytes (default 64G)
-  --max-object-bytes SIZE|off
+  --max-object-bytes SIZE|off[,FORMAT=SIZE]
                      largest member or container held in memory whole (1G);
                      --max-memory is the older name. With -r, a member that is
                      decoded as it is read is held whole, whatever this is,
                      when it ends or fails within 4 MiB + 1 KiB: the start
                      that is read to tell what it is
-  --max-members N|off
+  --max-members N|off[,FORMAT=N]
                      stop past N members (default 1000000)
-  --max-compression-ratio N|off
+  --max-compression-ratio N|off[,FORMAT=N]
                      leave out a member that decodes to more than N times its
                      size, once it is past --max-object-bytes (default 1000);
                      the other members are still read, and the run ends with
                      the limit
+                     These three take a value per format, in force while a
+                     container of it is read: 10000,ntfs=1000000. FORMAT is a
+                     format read as a container: zip, 7z, ntfs, ole and so on
+                     (a .docx is a zip). The members of a format with its own
+                     --max-members are counted apart
   --max-unpack-depth N
                      deepest nesting -r opens (default 16); 0 opens no
                      archive, and -r takes the one named as one file
@@ -183,6 +191,9 @@ struct Opts {
     /// `-r`: the archives inside the archive are opened too.
     recursive: bool,
     limits: Limits,
+    /// What the limits that take a value per format were set to; applied to
+    /// `limits` once every option is read.
+    per_format: Vec<(FormatSetting, PerFormat)>,
     /// The block cache of the archive: what it holds, and what it reads at a
     /// time.
     cache_bytes: u64,
@@ -330,6 +341,7 @@ fn parse_with(args: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Resu
         volumes: Vec::new(),
         recursive: false,
         limits,
+        per_format: Vec::new(),
         cache_bytes: CACHE_BYTES,
         cache_block: CACHE_BLOCK,
         spill_dir: Some(std::env::temp_dir()),
@@ -478,44 +490,16 @@ fn parse_with(args: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Resu
         return Ok(Parsed::Usage(status::BAD_OPTIONS));
     };
     o.archive = archive;
+    for (setting, values) in &o.per_format {
+        values.apply(*setting, &mut o.limits);
+    }
     Ok(Parsed::Run(Box::new(o)))
 }
 
-/// `n`, `nK`, `nM`, `nG` or `nT`, in bytes.
-fn size(s: &str) -> Result<u64, String> {
-    let bad = || format!("`{s}` is not a size");
-    let (digits, shift) = match s.char_indices().last() {
-        Some((i, c)) if c.is_ascii_alphabetic() => {
-            let shift = match c.to_ascii_uppercase() {
-                'K' => 10,
-                'M' => 20,
-                'G' => 30,
-                'T' => 40,
-                _ => return Err(bad()),
-            };
-            (&s[..i], shift)
-        }
-        _ => (s, 0),
-    };
-    let n: u64 = digits.parse().map_err(|_| bad())?;
-    n.checked_mul(1 << shift).ok_or_else(bad)
-}
-
-/// [`size`], or `off`, which is 0, as the scanner's size options take it.
-fn cache_size(s: &str) -> Result<u64, String> {
-    match s.trim().eq_ignore_ascii_case("off") {
-        true => Ok(0),
-        false => size(s.trim()),
-    }
-}
-
-/// [`size`], or `off`, which is no limit (the largest number).
+/// A size, or `off` or 0, which is no limit (the largest number): as in exav,
+/// a limit every object is over is none.
 fn size_or_off(s: &str) -> Result<u64, String> {
-    match s.trim().eq_ignore_ascii_case("off") {
-        true => Ok(u64::MAX),
-        // As in exav: a limit every object is over is none.
-        false => size(s.trim()).map(|n| if n == 0 { u64::MAX } else { n }),
-    }
+    parse_size(s).map(|n| if n == 0 { u64::MAX } else { n })
 }
 
 /// The spill directory `--spill-dir` names, `None` for `off`.
@@ -531,16 +515,29 @@ fn spill_dir(value: &OsStr) -> Option<PathBuf> {
 /// and its variable take the same values.
 fn set_limit(o: &mut Opts, name: &str, value: &str, shown: &str) -> Result<(), String> {
     let at = |e: String| format!("{shown}: {e}");
-    let number = |what: &str| -> Result<u64, String> {
-        match value.trim().eq_ignore_ascii_case("off") {
-            true => Ok(u64::MAX),
-            false => match value.trim().parse() {
-                Ok(0) => Ok(u64::MAX),
-                Ok(n) => Ok(n),
-                Err(_) => Err(format!("{shown} takes a number{what}")),
-            },
-        }
+    let mut per_format = |setting, values: Result<PerFormat, String>| -> Result<(), String> {
+        let values = values.map_err(at)?;
+        // The last one given wins, the command line over the variable.
+        o.per_format.retain(|(s, _)| *s != setting);
+        o.per_format.push((setting, values));
+        Ok(())
     };
+    let text = value.trim();
+    match name {
+        "max-object-bytes" => {
+            return per_format(FormatSetting::ObjectBytes, parse_size_per_format(text));
+        }
+        "max-members" => {
+            return per_format(FormatSetting::Members, parse_count_per_format(text));
+        }
+        "max-compression-ratio" => {
+            return per_format(
+                FormatSetting::CompressionRatio,
+                parse_count_per_format(text),
+            );
+        }
+        _ => {}
+    }
     match name {
         "max-extracted-bytes" => {
             let n = size_or_off(value).map_err(at)?;
@@ -548,7 +545,6 @@ fn set_limit(o: &mut Opts, name: &str, value: &str, shown: &str) -> Result<(), S
             o.limits.max_scanned_bytes = n;
         }
         "max-hole-bytes" => o.limits.max_hole_bytes = size_or_off(value).map_err(at)?,
-        "max-object-bytes" => o.limits.max_buffer_bytes = size_or_off(value).map_err(at)?,
         // No `off`: every level of nesting costs stack.
         "max-unpack-depth" => {
             o.limits.max_recursion = value
@@ -556,10 +552,8 @@ fn set_limit(o: &mut Opts, name: &str, value: &str, shown: &str) -> Result<(), S
                 .parse()
                 .map_err(|_| format!("{shown} takes a number"))?
         }
-        "max-members" => o.limits.max_members = number(" or `off`")?,
-        "max-compression-ratio" => o.limits.max_compression_ratio = number(" or `off`")?,
-        "object-cache-bytes" => o.cache_bytes = cache_size(value).map_err(at)?,
-        "object-cache-block-bytes" => o.cache_block = cache_size(value).map_err(at)?,
+        "object-cache-bytes" => o.cache_bytes = parse_size(value).map_err(at)?,
+        "object-cache-block-bytes" => o.cache_block = parse_size(value).map_err(at)?,
         // `off` and 0 are no ceiling, as exav-grep has it.
         "max-total-spill-bytes" => {
             o.max_spill = match size_or_off(value).map_err(at)? {
@@ -1224,6 +1218,13 @@ impl<'a> Archive<'a> {
                         eprintln!("  error:  {}", shown_text(&e));
                         self.raise(status::ERROR);
                     }
+                }
+                Ok(())
+            }
+            // No file is made of a name: an empty one would pass for it.
+            _ if meta.elsewhere => {
+                if messages {
+                    println!("   skipping: {name:<22}  kept outside the archive");
                 }
                 Ok(())
             }
@@ -2419,6 +2420,36 @@ mod tests {
                 .unwrap_or_default();
             assert!(e.contains(var), "{var}: {e}");
         }
+    }
+
+    #[test]
+    fn a_format_has_limits_of_its_own() {
+        use exav_unpack::Format;
+        let o = parsed_in(
+            &[
+                ("EXAV_MAX_MEMBERS", "5,ntfs=9"),
+                ("EXAV_MAX_OBJECT_BYTES", "1M,zip=2M"),
+            ],
+            &[
+                "--max-members",
+                "70,zip=off",
+                "--max-compression-ratio=300,compress=7",
+                "a.zip",
+            ],
+        )
+        .unwrap();
+        let l = &o.limits;
+        assert_eq!(l.max_members, 70);
+        assert_eq!(l.max_compression_ratio, 300);
+        assert_eq!(l.max_buffer_bytes, 1 << 20);
+        let own = |f| l.per_format.get(&f).copied().unwrap_or_default();
+        assert_eq!(own(Format::Zip).max_members, Some(u64::MAX));
+        assert_eq!(own(Format::Zip).max_buffer_bytes, Some(2 << 20));
+        assert_eq!(own(Format::Lzw).max_compression_ratio, Some(7));
+        // The command line replaces the variable's whole value.
+        assert_eq!(own(Format::Ntfs).max_members, None);
+        let e = parsed(&["--max-members", "docx=1", "a.zip"]).err().unwrap();
+        assert!(e.contains("--max-members: `docx` is read as zip"), "{e}");
     }
 
     /// The command line wins over the environment, whichever name it uses.

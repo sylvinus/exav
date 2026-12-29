@@ -2,7 +2,7 @@
 // License: MIT OR Apache-2.0
 // Original author: Mike Krüger (mkrueger)
 // Adapted for exav-unpack: removed multi-volume, volume providers, and
-// external crate error types; integrated with delharc for LH6 decompression.
+// external crate error types; LH6 decompression by `formats::lzh`.
 
 #[macro_use]
 mod macros;

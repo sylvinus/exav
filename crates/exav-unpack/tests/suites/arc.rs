@@ -196,6 +196,22 @@ fn a_code_past_the_next_free_one_is_refused() {
     assert!(e[0].unsupported.is_some());
 }
 
+/// Each member that fails to decode is charged to the scan.
+#[test]
+fn members_that_fail_to_decode_are_charged() {
+    let one = squashed(&[65, 258, 65, 258], 50_000);
+    let one = &one[..one.len() - 2];
+    let run = |n: usize| {
+        let mut limits = Limits::default();
+        limits.max_scanned_bytes = 1_000_000;
+        let arc = [&one.repeat(n)[..], &[0x1A, 0]].concat();
+        let mut b = Budget::new(limits);
+        exav_unpack::extract(Format::Arc, &arc, &mut b).map(|e| e.len())
+    };
+    assert_eq!(run(5).unwrap(), 5);
+    assert!(!run(50).unwrap_err().is_corrupt());
+}
+
 #[test]
 fn a_truncated_archive_yields_what_it_can_without_panicking() {
     let full = fixture("sample.arc");

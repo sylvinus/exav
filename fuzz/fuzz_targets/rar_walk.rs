@@ -5,6 +5,7 @@
 //! from memory and through a block cache of 512-byte blocks, reading members
 //! a few bytes at a time: the two must find the same members with the same
 //! bytes and end the same way.
+use exav_fuzz_support::alloc::bounded;
 use exav_unpack::source::BlockCache;
 use exav_unpack::{Budget, ByteSource, Format, Limits, Member, walk};
 use libfuzzer_sys::fuzz_target;
@@ -46,7 +47,13 @@ fn members(src: &dyn ByteSource, step: usize) -> (Vec<Seen>, Result<(), String>)
     (seen, r.map(|_| ()).map_err(|e| e.reason))
 }
 
-fuzz_target!(|data: &[u8]| {
+/// The buffer limit is 1 MiB and the dictionary no larger; the input is held
+/// twice and a member walked twice.
+const HELD: usize = 64 << 20;
+
+fuzz_target!(|data: &[u8]| bounded(HELD, || run(data)));
+
+fn run(data: &[u8]) {
     let step = 1 + data.first().map_or(0, |&b| b as usize % 13);
     let (mem, mem_end) = members(&data, 4096);
     let Ok(cache) = BlockCache::with_sizes(Cursor::new(data.to_vec()), 512, 4096) else {
@@ -55,4 +62,4 @@ fuzz_target!(|data: &[u8]| {
     let (cached, cached_end) = members(&cache, step);
     assert_eq!(mem, cached, "memory and block cache disagree");
     assert_eq!(mem_end, cached_end);
-});
+}

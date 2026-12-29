@@ -394,7 +394,7 @@ mod embedded_text {
                 run: 1,
                 mark: Mark::Text {
                     text: "GAS".to_string(),
-                    face: super::super::font::Face::Stroke,
+                    face: super::super::font::Face::Stroke(Default::default()),
                 },
                 height: 2.54,
                 offset: [-2.54, -1.27],
@@ -486,7 +486,7 @@ mod tests {
             run: 1,
             mark: Mark::Text {
                 text: "X".to_string(),
-                face: super::super::font::Face::Stroke,
+                face: super::super::font::Face::Stroke(Default::default()),
             },
             height: 1.0,
             offset: [0.0, 0.0],

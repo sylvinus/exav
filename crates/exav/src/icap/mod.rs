@@ -32,6 +32,22 @@
 //! as the rest of the CLI. That precedence is the argument parser's, applied
 //! uniformly; nothing here decides it.
 //!
+//! ## Content encodings
+//!
+//! A body whose HTTP message has a `Content-Encoding`, or a `Transfer-Encoding`
+//! other than `chunked`, is scanned as it came and decoded. `gzip`, `x-gzip`,
+//! `deflate` (zlib or bare deflate), `br` and `zstd` are decoded, several in
+//! turn. Any other coding is not, and the object is `UNSCANNABLE`, as is one
+//! that does not decode to its end, or a `206` that holds only part of a coded
+//! representation. Decoding stops at `--max-extracted-bytes`,
+//! `--max-input-bytes`, `--max-compression-ratio` (past `--max-object-bytes`)
+//! and `--max-unpack-depth` codings, with `LIMITS-EXCEEDED`.
+//!
+//! ## Web forms
+//!
+//! The content of a `multipart/form-data` request is scanned with each of its
+//! files as a member of it ([`exav_core::ScanOptions::form_boundary`]).
+//!
 //! ## Verdict mapping
 //!
 //! | [`Verdict`](exav_core::Verdict) | ICAP response | headers |
@@ -111,8 +127,8 @@ use std::time::Duration;
 use exav_core::ScanOptions;
 
 use crate::Cli;
+use crate::chunked;
 
-mod chunked;
 mod config;
 mod response;
 mod scans;
@@ -189,11 +205,10 @@ pub fn config_for(
             .unwrap_or(d.max_connections),
         // `?queue-secs=`: how long a request waits for a scan worker; `off`
         // waits as long as it takes.
-        queue: match endpoint.as_ref().and_then(|e| e.queue_secs) {
-            Some(0) => None,
-            Some(n) => Some(Duration::from_secs(n)),
-            None => d.queue,
-        },
+        queue: endpoint
+            .as_ref()
+            .and_then(|e| e.queue_secs)
+            .map_or(d.queue, |n| crate::endpoint::queue_limit(Some(n))),
         options_ttl: endpoint
             .as_ref()
             .and_then(|e| e.options_ttl_secs)
@@ -233,6 +248,19 @@ pub fn config_for(
             .and_then(|e| e.infection_header)
             .unwrap_or(d.infection_header),
         partial_as: cli.partial_as.unwrap_or(d.partial_as),
+        limits: format!(
+            "{:?}",
+            (
+                cli.max_scan_time,
+                cli.max_scan_memory,
+                cli.spill_threshold,
+                cli.max_spill_bytes,
+                cli.max_total_spill_bytes,
+                cli.spill_dir
+                    .as_ref()
+                    .is_some_and(|d| d.as_os_str() == "off"),
+            )
+        ),
     })
 }
 
@@ -279,8 +307,17 @@ pub fn spawn(server: Server, db: Arc<SharedDb>, opts: Arc<ScanOptions>) {
     announce(&server);
     let handle: Arc<dyn Signatures> = db;
     std::thread::spawn(move || {
-        if let Err(e) = server.run(handle, Arc::new(InProcess), opts, &|_| true) {
-            eprintln!("exav: icap: listener stopped: {e}");
+        #[cfg(unix)]
+        let wait = |l: &std::net::TcpListener| {
+            crate::daemon::await_new_work(std::os::fd::AsRawFd::as_raw_fd(l), -1)
+        };
+        #[cfg(not(unix))]
+        let wait = |_: &std::net::TcpListener| true;
+        match server.run(handle, Arc::new(InProcess), opts, &wait) {
+            // A stop: the process is ended by the thread that waits for it.
+            Ok(()) if crate::daemon::stopping() => return,
+            Ok(()) => {}
+            Err(e) => eprintln!("exav: icap: listener stopped: {e}"),
         }
         // The listener is the whole job. Without it the process is a supervisor
         // watching for signature changes nobody will ever scan with, and an
@@ -319,12 +356,18 @@ pub fn forked_child(server: Server) -> crate::daemon::SideListener {
             };
             announce(&server);
             let handle: Arc<dyn Signatures> = Arc::new(FixedDb::from_arc(db));
+            // Stopped by the supervisor, each request not yet answered gets a
+            // 503.
+            if let Err(e) = crate::daemon::stop::answer_on_stop() {
+                eprintln!("exav: icap: listener stopped: {e}");
+                std::process::exit(2);
+            }
             let scans: Arc<dyn Scans> = Arc::new(Pooled::new(pool, server.config().queue));
             // Shared with the other generation's child during a reload, so
             // both wait for readiness instead of blocking in accept.
             let wait = |l: &std::net::TcpListener| {
                 use std::os::fd::AsRawFd;
-                crate::daemon::await_connection(l.as_raw_fd(), retire)
+                crate::daemon::await_new_work(l.as_raw_fd(), retire)
             };
             if let Err(e) = server.set_nonblocking() {
                 eprintln!("exav: icap: listener stopped: {e}");

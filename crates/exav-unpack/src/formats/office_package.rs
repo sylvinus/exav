@@ -93,6 +93,48 @@ pub fn package_kinds_walked(src: &dyn ByteSource) -> Vec<&'static str> {
     package_kinds(&names)
 }
 
+/// The member that lists an OpenDocument package's members.
+pub(crate) const ODF_MANIFEST: &str = "META-INF/manifest.xml";
+
+/// Why a member an OpenDocument manifest says is encrypted is not read.
+pub(crate) const ODF_ENCRYPTED: &str = "encrypted OpenDocument member";
+
+/// The member names [`ODF_MANIFEST`] gives `manifest:encryption-data` for
+/// (OpenDocument part 2): those are stored encrypted.
+pub(crate) fn odf_encrypted(manifest: &[u8]) -> std::collections::HashSet<String> {
+    use quick_xml::events::Event;
+    let mut reader = crate::xml::reader(manifest);
+    let mut found = std::collections::HashSet::new();
+    let mut path = None;
+    loop {
+        let (e, open) = match reader.read_event() {
+            Ok(Event::Start(e)) => (e, true),
+            Ok(Event::Empty(e)) => (e, false),
+            // A damaged manifest is read as far as it goes.
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => continue,
+        };
+        match e.local_name().as_ref() {
+            "file-entry" => {
+                let full_path = e
+                    .attributes()
+                    .with_checks(false)
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "full-path")
+                    .and_then(|a| {
+                        a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .ok()
+                            .map(|v| v.into_owned())
+                    });
+                path = full_path.filter(|_| open);
+            }
+            "encryption-data" => found.extend(path.take()),
+            _ => {}
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

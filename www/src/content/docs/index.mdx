@@ -27,15 +27,18 @@ import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 exav is a set of tools for files you did not write and should not trust: an
 attachment, an upload, a download. They are built on the same parsers,
 written in safe Rust, and each bounds the work a hostile file can cause.
-Each tool is usable on its own.
+Each tool is usable on its own. Together they are one engine that scans,
+opens and draws files, the same on the server and in the browser, safe with
+files from strangers.
 
 <CardGrid>
   <Card title="Malware scanning" icon="magnifier">
-    A ClamAV-compatible scanner, daemon and ICAP server that never reports a
-    file clean unless it fully scanned it.
+    A ClamAV-compatible scanner, daemon, ICAP server and HTTP API that never
+    reports a file clean unless it fully scanned it. The daemon can also send
+    back a [thumbnail](/scanner/guides/daemon/#thumbnails) of the file.
 
     ```sh
-    cargo install exav
+    cargo install exav --locked
     ```
 
     [Start here](/scanner/getting-started/introduction/) or read the
@@ -46,15 +49,16 @@ Each tool is usable on its own.
     a command, a Rust crate, and `@exav/unpack-wasm` for browsers and Node.
 
     ```sh
-    cargo install exav-unpack
+    cargo install exav-unpack --locked
     ```
 
     [Start here](/unpack/)
   </Card>
   <Card title="File viewer" icon="document">
     `@exav/viewer` shows PDF, images, DWG and DXF, Office documents (the old
-    formats too), IFC, STL, OBJ, PLY, glTF and 3MF models, media and archives in
-    the browser, and can open each file in a sandboxed frame of its own.
+    formats too), IFC, STEP, STL, OBJ, PLY, glTF and 3MF models, electronic
+    invoices, media and archives in the browser, and can open each file in a
+    sandboxed frame of its own. Office documents are drawn by exav's own engine.
 
     ```sh
     npm install @exav/viewer

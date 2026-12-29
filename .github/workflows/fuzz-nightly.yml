@@ -11,7 +11,7 @@ on:
     inputs:
       total:
         description: "Seconds of fuzzing, split across the targets"
-        default: "10800"
+        default: "18000"
 
 permissions:
   contents: read
@@ -61,23 +61,34 @@ jobs:
           workspaces: |
             . -> target
             fuzz -> target
+          # A night that finds something fails.
+          cache-on-failure: true
       # The corpora of earlier nights: each one starts where the last stopped.
-      - uses: actions/cache@v4
+      # Restored and saved apart, as actions/cache saves nothing after a failure.
+      - uses: actions/cache/restore@v4
         with:
           path: tmp/data
-          key: fuzz-nightly-${{ github.run_id }}
+          key: fuzz-nightly-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-nightly-
       - name: cargo-fuzz campaign
         run: |
           cargo install cargo-fuzz --locked
           # A hosted runner has the memory the campaign script's defaults
           # hold back for a small VM.
-          CARGO_BUILD_JOBS=2 CODEGEN_UNITS=16 TOTAL="${{ inputs.total || 10800 }}" scripts/fuzz-campaign.sh
+          CARGO_BUILD_JOBS=2 CODEGEN_UNITS=16 WORKERS=3 TOTAL="${{ inputs.total || 18000 }}" scripts/fuzz-campaign.sh
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: tmp/data
+          key: fuzz-nightly-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: fuzz-artifacts
-          path: fuzz/artifacts
+          path: |
+            fuzz/artifacts
+            tmp/data/findings.tsv
+            tmp/data/fuzzlogs/*.log
           if-no-files-found: ignore
       # Fork mode keeps going after a crash, so the job's status says nothing:
       # a crash, a hang or an out-of-memory is a file here (a `slow-unit` is

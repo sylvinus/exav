@@ -3,7 +3,9 @@
 
 use super::props::{ChpAux, Ctx, PapAux, apply_chp_list, apply_pap_list};
 use crate::formats::office::common::bytes::{Cur, u16_at, u32_at};
+use crate::formats::office::common::key::Key;
 use crate::formats::office::docs::model::*;
+use std::collections::HashMap;
 
 /// The ST_NumberFormat of an MSONFC ([MS-OSHARED] 2.2.1.3).
 pub fn number_format(nfc: u8) -> &'static str {
@@ -209,7 +211,7 @@ pub fn read(
         // The level definitions follow the list definitions, past the size
         // the file's pair gives.
         let d = tbl.get(lst.0..).unwrap_or(&[]);
-        let n = usize::from(u16_at(d, 0)).min(4096);
+        let n = usize::from(u16_at(d, 0));
         let mut p = 2 + 28 * n;
         for i in 0..n {
             let b = match d.get(2 + 28 * i..2 + 28 * i + 28) {
@@ -243,19 +245,20 @@ pub fn read(
         let d = tbl
             .get(lfo.0..lfo.0.saturating_add(lfo.1).min(tbl.len()))
             .unwrap_or(&[]);
-        let n = (u32_at(d, 0) as usize).min(8192);
+        // Their data follows them all; a paragraph names one by 16 bits.
+        let n = (u32_at(d, 0) as usize).min(d.len() / 16);
         let mut p = 4 + 16 * n;
-        for i in 0..n {
+        let mut defined: HashMap<Key<i32>, u32> = HashMap::new();
+        for (i, id) in lsids.iter().enumerate() {
+            defined.entry(Key::new(*id)).or_insert(i as u32);
+        }
+        for i in 0..n.min(1 << 16) {
             let Some(b) = d.get(4 + 16 * i..4 + 16 * i + 16) else {
                 break;
             };
             let lsid = u32_at(b, 0) as i32;
             let clfolvl = usize::from(b[12]);
-            let abstract_id = lsids
-                .iter()
-                .position(|l| *l == lsid)
-                .map(|x| x as u32)
-                .unwrap_or(0);
+            let abstract_id = defined.get(&Key::new(lsid)).copied().unwrap_or(0);
             p += 4;
             let mut overrides = vec![];
             for _ in 0..clfolvl {

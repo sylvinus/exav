@@ -272,7 +272,8 @@ fn tables_become_sheets() {
 #[test]
 fn the_text_of_the_tables() {
     let wb = read(&document()).unwrap();
-    let t = crate::formats::office::sheets::text::of(&wb, 1000, 4096);
+    let out = crate::formats::office::text::Out::new(1000);
+    let t = crate::formats::office::sheets::text::of(&wb, out);
     // The formula's cached value, not its source.
     assert_eq!(
         t.text,
@@ -369,6 +370,34 @@ fn merges_are_compared_within_the_budget() {
     assert_eq!(merges(&mut tight), 2);
 }
 
+/// Lines drawn over the same cells count each time, and one past the last
+/// row a number holds draws nothing.
+#[test]
+fn lines_are_drawn_within_the_budget() {
+    let stroke = |w: f32| {
+        let black = W::default().uint(1, 1).float(3, 0.0);
+        W::default().msg(1, black).float(2, w)
+    };
+    let run = |w: f32| W::default().uint(1, 0).uint(2, 3).msg(3, stroke(w));
+    let bottom = W::default().uint(1, 0).msg(2, run(1.0)).msg(2, run(3.0));
+    let far = W::default().uint(1, u64::from(u32::MAX)).msg(2, run(1.0));
+    let sidecar = W::default().reference(7, 2).reference(7, 3);
+    let store = super::iwa::Store::of(&[(1, 9, sidecar), (2, 9, bottom), (3, 9, far)]);
+    let model = W::default().reference(49, 1);
+    let d = super::formula::TableDims {
+        rows: 1,
+        cols: 3,
+        ..Default::default()
+    };
+    let style = |budget: &mut Budget| {
+        let lines = super::table::strokes(&store, super::proto::Msg(&model.0), &d, budget);
+        lines.unwrap()[&(0, 2)][2].clone().unwrap().style
+    };
+    let mut tight = Budget::new(Limits::default()).with_max_swept(5);
+    assert_eq!(style(&mut tight), Some("thin"));
+    assert_eq!(style(&mut Budget::new(Limits::default())), Some("thick"));
+}
+
 /// The calculation engine's merges of a table are as many as the other
 /// sources read, and charged to the memory limit.
 #[test]
@@ -400,9 +429,10 @@ fn the_calculation_engines_merges_are_bounded() {
         (3, 4008, deps(40_000)),
     ]);
     let by_uuid = [(4 << 96 | 3 << 64 | 2 << 32 | 1, 0)].into_iter().collect();
-    let mut budget = Budget::new(Limits::default());
+    let mut budget = Budget::new(Limits::default().with_max_items(1 << 16));
     let merges = super::merge_owners(&store, &by_uuid, &mut budget).unwrap();
     assert_eq!(merges[&0].len(), 1 << 16);
+    assert_eq!(budget.left_out(), Some("merged cells past the first 65536"));
     assert_eq!(budget.used(), 16 << 16);
     let mut small = Budget::new(Limits::default().with_max_memory(1000));
     assert!(super::merge_owners(&store, &by_uuid, &mut small).is_err());

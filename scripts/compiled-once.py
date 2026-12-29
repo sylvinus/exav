@@ -85,6 +85,13 @@ ALLOWED = {
     "exav_render::formats::cad::dwg::entities::push": (
         "one per entity struct, each filling a different type"
     ),
+    "<exav_unpack::hayro::syntax::object::dict::Dict>::get": (
+        "the reader of a value, one per type of object it is read as; the search "
+        "for the key is in `offset`, compiled once"
+    ),
+    "<exav_core::yara::parser::parser::Alt>::alt": (
+        "one per alternative of the YARA grammar, with its rule inlined into it"
+    ),
 }
 
 

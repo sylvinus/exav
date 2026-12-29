@@ -2,7 +2,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::formats::cab_parse::ReadLe;
 
-use crate::formats::cab_parse::ctype::{CompressionType, Decompressor};
+use crate::formats::cab_parse::cabinet::FolderMeta;
+use crate::formats::cab_parse::ctype::Decompressor;
 
 /// A cab folder decoded as a **forward-only `Read`**: CFDATA blocks are read and
 /// decompressed one at a time — the LZX/MSZIP decompressor retains only its
@@ -13,6 +14,9 @@ pub(crate) struct FolderReader<'a, R: Read + Seek> {
     reader: &'a mut R,
     decompressor: Decompressor,
     blocks_left: u16,
+    data_reserve: u8,
+    /// How many bytes of the cabinet its blocks took so far.
+    packed: u64,
     out: Vec<u8>,
     out_pos: usize,
     /// The error that ended the last block short, raised once what the block
@@ -21,22 +25,25 @@ pub(crate) struct FolderReader<'a, R: Read + Seek> {
 }
 
 impl<'a, R: Read + Seek> FolderReader<'a, R> {
-    pub(crate) fn new(
-        reader: &'a mut R,
-        first_data_offset: u32,
-        num_data_blocks: u16,
-        compression_type: CompressionType,
-    ) -> io::Result<Self> {
-        let decompressor = compression_type.into_decompressor()?;
-        reader.seek(SeekFrom::Start(first_data_offset as u64))?;
+    pub(crate) fn new(reader: &'a mut R, folder: &FolderMeta) -> io::Result<Self> {
+        let decompressor = folder.compression_type.into_decompressor()?;
+        reader.seek(SeekFrom::Start(folder.first_data_offset as u64))?;
         Ok(Self {
             reader,
             decompressor,
-            blocks_left: num_data_blocks,
+            blocks_left: folder.num_data_blocks,
+            data_reserve: folder.data_reserve,
+            packed: 0,
             out: Vec::new(),
             out_pos: 0,
             pending: None,
         })
+    }
+
+    /// How many bytes of the cabinet were read, and how many of what the last
+    /// block decoded to were not.
+    pub(crate) fn work(&self) -> (u64, u64) {
+        (self.packed, (self.out.len() - self.out_pos) as u64)
     }
 
     /// Decompress the next CFDATA block into `out`. Returns `false` at the last
@@ -54,6 +61,10 @@ impl<'a, R: Read + Seek> FolderReader<'a, R> {
         let _checksum = self.reader.read_u32_le()?;
         let compressed_size = self.reader.read_u16_le()? as usize;
         let uncompressed_size = self.reader.read_u16_le()? as usize;
+        let mut reserve = [0u8; u8::MAX as usize];
+        let reserve = &mut reserve[..usize::from(self.data_reserve)];
+        self.reader.read_exact(reserve)?;
+        self.packed += (8 + reserve.len() + compressed_size) as u64;
         let mut compressed = Vec::new();
         (&mut *self.reader)
             .take(compressed_size as u64)

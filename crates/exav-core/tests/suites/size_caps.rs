@@ -530,16 +530,16 @@ fn a_pdf_value_nested_past_the_reader_depth_is_not_reported_clean() {
     };
     let db = Scanner::builtin();
     let verdict = |levels| analyze(&db, &pdf(levels), &ScanOptions::default()).verdict;
-    for levels in [5, 40] {
+    for levels in [5, 100, 500] {
         assert!(
             matches!(verdict(levels), Verdict::Clean),
             "{levels} levels: {:?}",
             verdict(levels)
         );
     }
-    let want = "PDF object 7: a value nested past 64 levels is not read";
-    match verdict(100) {
+    let want = "PDF object 7: a value nested past 512 levels is not read";
+    match verdict(600) {
         Verdict::Unscannable { reason } => assert!(reason.contains(want), "{reason}"),
-        other => panic!("100 levels: {other:?}"),
+        other => panic!("600 levels: {other:?}"),
     }
 }

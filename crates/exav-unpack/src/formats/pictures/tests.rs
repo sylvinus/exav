@@ -67,9 +67,16 @@ fn a_jpeg_stream_gives_its_frame_and_its_end() {
 }
 
 #[test]
+fn an_arithmetic_coded_jpeg_is_a_stream() {
+    for sof in [0xC9, 0xCA] {
+        assert!(parse(&stream(sof, 8, 8, 8, 3, &[])).is_some(), "{sof:#x}");
+    }
+}
+
+#[test]
 fn what_the_decoder_does_not_read_is_not_a_stream() {
-    // Lossless, hierarchical, arithmetic: other frame types than 0 to 2.
-    for sof in [0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCF] {
+    // Lossless and hierarchical frames.
+    for sof in [0xC3, 0xC5, 0xC6, 0xC7, 0xCB, 0xCD, 0xCF] {
         assert_eq!(parse(&stream(sof, 8, 8, 8, 3, &[])), None, "SOF {sof:#x}");
     }
     // 12-bit samples, an empty frame, two components, a frame that lies about
@@ -810,6 +817,94 @@ fn the_search_for_streams_is_charged_to_the_scan_budget() {
     );
     assert!(m.is_empty());
     assert!(end.unwrap().contains("scanned bytes"));
+}
+
+/// The entries of a multi-picture index can all name one picture: its data is
+/// charged each time it is gone through for its end.
+#[test]
+fn an_index_that_repeats_a_picture_is_charged_for_it() {
+    let first = stream(0xC0, 8, 8, 8, 1, &[]);
+    let read = |entries: usize| {
+        let mut index = b"MPF\0II*\0".to_vec();
+        index.extend_from_slice(&8u32.to_le_bytes());
+        index.extend_from_slice(&1u16.to_le_bytes());
+        index.extend_from_slice(&0xB002u16.to_le_bytes());
+        index.extend_from_slice(&7u16.to_le_bytes());
+        index.extend_from_slice(&(16 * entries as u32).to_le_bytes());
+        // Counted from the header after `MPF`: the table, then the picture.
+        let table_at = 26;
+        index.extend_from_slice(&(table_at as u32).to_le_bytes());
+        index.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..entries {
+            let mut entry = [0u32; 4];
+            entry[2] = (table_at + 16 * entries + first.len() - 2) as u32;
+            index.extend(entry.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        let mut d = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        d.extend_from_slice(&(2 + index.len() as u16).to_be_bytes());
+        d.extend_from_slice(&index);
+        d.extend_from_slice(&first[2..]);
+        d.extend_from_slice(&stream(0xC0, 8, 8, 8, 1, &[1; 5000]));
+        let limits = Limits {
+            max_scanned_bytes: 100_000,
+            ..Limits::default()
+        };
+        members_within(Format::Jpeg, &d, limits)
+    };
+    let (m, end) = read(3);
+    assert_eq!((m.len(), end), (1, None));
+    assert!(read(100).1.unwrap().contains("scanned bytes"));
+}
+
+/// The entries of an Exif directory can all be the same table, in every
+/// segment of a file: what is read of it is charged.
+#[test]
+fn the_tables_of_an_exif_segment_are_charged() {
+    let read = |entries: usize| {
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend(one_directory(&vec![(0x14A, 4, 1000, 8); entries], 0));
+        exif.resize(20_000, 0);
+        let mut d = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        d.extend_from_slice(&(2 + exif.len() as u16).to_be_bytes());
+        d.extend_from_slice(&exif);
+        d.extend_from_slice(&baseline(8, 8)[2..]);
+        let limits = Limits {
+            max_scanned_bytes: 200_000,
+            ..Limits::default()
+        };
+        members_within(Format::Jpeg, &d, limits)
+    };
+    assert_eq!(read(10).1, None);
+    assert!(read(1000).1.unwrap().contains("scanned bytes"));
+}
+
+/// The bytes of an entry of a type its tag cannot have are not read.
+#[test]
+fn a_table_of_the_wrong_type_is_not_read() {
+    struct Asked(Vec<u8>, std::cell::Cell<usize>);
+    impl ByteSource for Asked {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+            let w = self.0.window(off, len);
+            self.1.set(self.1.get().max(w.len()));
+            w
+        }
+        fn identity(&self) -> (usize, usize) {
+            self.0.identity()
+        }
+    }
+    // Strip offsets as longs, then as doubles.
+    for (typ, count, most) in [(4, 2000, 8000), (12, 1000, 100)] {
+        let mut d = one_directory(&[(0x111, typ, count, 100)], 0);
+        d.resize(10_000, 0);
+        let src = Asked(d, Default::default());
+        let (_, walk) = tiff::Walk::new(&src, 0, usize::MAX).unwrap();
+        assert!(walk.last().unwrap().chunks_lost);
+        assert!(src.1.get() <= most, "{typ}: {}", src.1.get());
+        assert!(typ != 4 || src.1.get() == most);
+    }
 }
 
 /// The boxes of an ISO base media file: `size`, `kind`, `body`.

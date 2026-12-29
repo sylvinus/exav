@@ -64,11 +64,14 @@ Each scanned file produces one JSON object on stdout, the `ScanReport` plus
 `file` (keys sorted), or `file` and `error` for a file that could not be read:
 
 ```json
-{"file":"a.exe","findings":[{"detail":"PE","label":"type"}],"verdict":"Clean"}
-{"file":"b.exe","findings":[{"detail":"PE","label":"type"}],"verdict":{"Infected":{"method":"Pattern","offset":4096,"signature":"Win.Trojan.Agent-1234"}}}
-{"file":"big.iso","findings":[{"detail":"ISO","label":"type"}],"verdict":{"LimitsExceeded":{"reason":"..."}}}
+{"also_partial":[],"file":"a.exe","findings":[{"detail":"PE","label":"type"}],"verdict":"Clean"}
+{"also_partial":[],"file":"b.exe","findings":[{"detail":"PE","label":"type"}],"verdict":{"Infected":{"method":"Pattern","offset":4096,"signature":"Win.Trojan.Agent-1234"}}}
+{"also_partial":[],"file":"big.iso","findings":[{"detail":"ISO","label":"type"}],"verdict":{"LimitsExceeded":{"reason":"..."}}}
 {"error":"No such file or directory (os error 44)","file":"gone.exe"}
 ```
+
+`also_partial` holds the other reasons, one verdict per category, when a file is
+partial for more than one.
 
 `Verdict` variants: `Clean`, `Infected`, `LimitsExceeded`, `Unscannable`,
 `PasswordProtected`.

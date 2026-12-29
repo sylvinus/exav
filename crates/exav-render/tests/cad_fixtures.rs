@@ -230,3 +230,20 @@ fn the_code_page_is_honoured_before_2007() {
         "Привет in cp1251"
     );
 }
+
+/// `rt/roundtrip.dwg` is an ezdxf MTEXT saved by the ODA File Converter as
+/// AutoCAD 2000, which writes the paragraph codes it cannot hold apart.
+#[test]
+fn newer_paragraph_codes_of_an_older_save_are_read() {
+    let bytes = common::fixture("rt/roundtrip.dwg").expect("fixture");
+    let d = exav_render::cad::read_dwg(&bytes).expect("a fixture reads");
+    let d: Value = serde_json::from_str(&exav_render::cad::to_json(&d)).expect("JSON");
+    let texts: Vec<&str> = d["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .flat_map(|b| b["entities"].as_array().into_iter().flatten())
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(texts, [r"\pxse0.6;AAAA\PBBBB\P\pse0.8;CCCC"]);
+}

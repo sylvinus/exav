@@ -1,6 +1,6 @@
 // The wasm modules this package builds, written once. Read by build-wasm.sh
-// (through the commands at the end), build.mjs, build-pdf-decoders.mjs,
-// check-wasm-imports.mjs and size-tables.mjs. A test (wasm-modules.test.mjs)
+// (through the commands at the end), build.mjs, check-wasm-imports.mjs and
+// size-tables.mjs. A test (wasm-modules.test.mjs)
 // checks the places that cannot read it: Cargo.toml's features, the engines
 // of the frame (ts/frame/engines.ts) and the imports of the workers.
 //
@@ -17,10 +17,9 @@
 // - imports: what it may import besides wasm-bindgen's plumbing (check-wasm-imports.mjs).
 // - why: what its code is, for that check's report.
 // - opens: what it opens, for the size table of the documentation.
-// - fallback: for the two pdf.js decoders, which ship embedded in a script.
 import { pathToFileURL } from "node:url";
 
-/** @type {readonly {feature: string, maxMemoryMiB: number, imports?: readonly string[], why: string, opens: string, fallback?: {file: string, replaces: string, opens: string}}[]} */
+/** @type {readonly {feature: string, maxMemoryMiB: number, imports?: readonly string[], why: string, opens: string}[]} */
 export const MODULES = [
   {
     feature: "image",
@@ -42,8 +41,8 @@ export const MODULES = [
     maxMemoryMiB: 3072,
     // `parseGltfWith` takes the names of a glTF's buffer files as an array of strings: wasm-bindgen reads each and drops the reference it made.
     imports: ["glue.__wbg___wbindgen_string_get", "glue.__wbindgen_object_drop_ref"],
-    why: "exav-render's IFC, STL and glTF meshes",
-    opens: "IFC, STL, OBJ, PLY, glTF",
+    why: "exav-render's IFC, STEP, STL and glTF meshes",
+    opens: "IFC, STEP, STL, OBJ, PLY, glTF",
   },
   {
     feature: "threemf",
@@ -58,6 +57,20 @@ export const MODULES = [
     maxMemoryMiB: 256,
     why: "exav-unpack's rule for reading a file as text, exav-render's Markdown reader and its JSON, XML and diff lines",
     opens: "Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs",
+  },
+  {
+    feature: "dicom",
+    // The file, its inflated data set (512 MiB by default), a decoded frame (512 MiB by default) and its RGBA.
+    maxMemoryMiB: 2048,
+    why: "exav-render's DICOM reader and its picture decoders",
+    opens: "DICOM files",
+  },
+  {
+    feature: "invoice",
+    // The file (32 MiB by default), its UTF-8 copy, the tree (512 MiB by default) and the page's JSON.
+    maxMemoryMiB: 1024,
+    why: "exav-render's reader of electronic invoices",
+    opens: "UBL, CII, ZUGFeRD 1.0 and FatturaPA invoices",
   },
   {
     feature: "sheets",
@@ -88,6 +101,25 @@ export const MODULES = [
     opens: "CSV, TSV, to XLSX",
   },
   {
+    feature: "office-docx",
+    // The file, its parts inflated (up to `maxExtractedBytes`), the laid-out document, its fonts and one picture.
+    maxMemoryMiB: 2048,
+    why: "exav-office's Word engine",
+    opens: "DOCX",
+  },
+  {
+    feature: "office-xlsx",
+    maxMemoryMiB: 2048,
+    why: "exav-office's spreadsheet engine",
+    opens: "XLSX",
+  },
+  {
+    feature: "office-pptx",
+    maxMemoryMiB: 2048,
+    why: "exav-office's presentation engine",
+    opens: "PPTX",
+  },
+  {
     feature: "sniff",
     // It gets the first 64 KiB of a file, or the end of one (its central directory mostly), and lists the members; and a compound file whole, its directory being anywhere in it: one that does not fit is not recognised and goes to the external converter.
     maxMemoryMiB: 256,
@@ -97,33 +129,24 @@ export const MODULES = [
     opens: "What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is",
   },
   {
-    feature: "pdf-jpx",
-    // One image of a PDF.
-    maxMemoryMiB: 1024,
-    why: "the JPEG 2000 decoder given to pdf.js",
-    opens: "",
-    fallback: { file: "openjpeg_nowasm_fallback.js", replaces: "OpenJPEG", opens: "JPEG 2000 images in PDFs (pdf.js's JPXDecode), the module in base64" },
-  },
-  {
-    feature: "pdf-jbig2",
-    maxMemoryMiB: 1024,
-    why: "the JBIG2 and CCITT decoder given to pdf.js",
-    opens: "",
-    fallback: { file: "jbig2_nowasm_fallback.js", replaces: "PDFium's JBIG2 and CCITT decoders", opens: "JBIG2 and CCITT fax images in PDFs, the module in base64" },
+    feature: "pdf",
+    // The file, the page's scene and its caches (512 MiB each by default), the decoder of one picture and the pixels of a tile: a page with large pictures has peaked at 1.4 GiB. The limits together can pass this cap: the module then traps, and its worker is replaced.
+    maxMemoryMiB: 2048,
+    // `performance.now`, for the time limit and the slices.
+    imports: ["glue.__wbg_now"],
+    why: "exav-render's PDF engine",
+    opens: "PDF",
   },
 ];
 
-/** The module's file name without its extension: `exav_viewer_pdf_jpx`. */
+/** The module's file name without its extension: `exav_viewer_office_docx`. */
 export const baseName = (m) => `exav_viewer_${m.feature.replaceAll("-", "_")}`;
-
-/** The modules published as .wasm files of their own, with their glue (the others are embedded in a script). */
-export const SHIPPED = MODULES.filter((m) => !m.fallback);
 
 /** The pages (64 KiB) a module may grow to. */
 export const maxPages = (m) => (m.maxMemoryMiB * 1024 * 1024) / 65536;
 
-/** The files of wasm/ a build makes: each module's glue and wasm, and the decoder fallbacks. */
-export const wasmFiles = () => [...SHIPPED.flatMap((m) => [`${baseName(m)}.js`, `${baseName(m)}_bg.wasm`]), ...MODULES.flatMap((m) => (m.fallback ? [m.fallback.file] : []))];
+/** The files of wasm/ a build makes: each module's glue and wasm. */
+export const wasmFiles = () => MODULES.flatMap((m) => [`${baseName(m)}.js`, `${baseName(m)}_bg.wasm`]);
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [command, feature] = process.argv.slice(2);

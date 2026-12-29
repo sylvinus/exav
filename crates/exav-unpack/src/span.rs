@@ -10,7 +10,7 @@
 //! all on one part, which any ZIP reader then reads as a single archive.
 
 use crate::source::ByteSource;
-use crate::zip_end::end_records;
+use crate::zip_end::{Zip64End, Zip64Locator, end_records};
 use std::borrow::Cow;
 
 #[cfg(feature = "rar")]
@@ -26,8 +26,6 @@ pub struct ZipSpan {
     patches: Vec<(u64, Vec<u8>)>,
 }
 
-const EOCD64: &[u8; 4] = b"PK\x06\x06";
-const LOCATOR64: &[u8; 4] = b"PK\x06\x07";
 const CDFH: &[u8; 4] = b"PK\x01\x02";
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -115,21 +113,22 @@ impl ZipSpan {
         let mut patches = Vec::new();
         // Zip64: a locator just before the end record points at the Zip64 end
         // record, whose fields replace the 16- and 32-bit ones.
-        let locator_at = eocd_at.checked_sub(20);
+        let locator_at = eocd_at.checked_sub(Zip64Locator::LEN as u64);
         let locator = locator_at
-            .map(|a| self.read(a, 20))
-            .filter(|l| l.starts_with(LOCATOR64));
+            .map(|a| self.read(a, Zip64Locator::LEN))
+            .filter(|l| l.starts_with(Zip64Locator::SIG));
         if let (Some(mut loc), Some(loc_at)) = (locator, locator_at) {
-            let disk = u64::from(u32_at(&loc, 4).ok_or("short Zip64 locator")?);
-            let at = self.absolute(disk, u64_at(&loc, 8).ok_or("short Zip64 locator")?)?;
-            let mut e64 = self.read(at, 56);
-            if !e64.starts_with(EOCD64) {
+            let found = Zip64Locator::parse(&loc).ok_or("short Zip64 locator")?;
+            let at = self.absolute(u64::from(found.disk), found.offset)?;
+            let mut e64 = self.read(at, Zip64End::LEN);
+            if !e64.starts_with(Zip64End::SIG) {
                 return Err("the Zip64 locator points at no Zip64 end record".to_string());
             }
-            cd_disk = u64::from(u32_at(&e64, 20).ok_or("short Zip64 end record")?);
-            entries = u64_at(&e64, 32).ok_or("short Zip64 end record")?;
-            cd_size = u64_at(&e64, 40).ok_or("short Zip64 end record")?;
-            cd_off = u64_at(&e64, 48).ok_or("short Zip64 end record")?;
+            let record = Zip64End::parse(&e64).ok_or("short Zip64 end record")?;
+            cd_disk = u64::from(record.directory_disk);
+            entries = record.entries;
+            cd_size = record.size;
+            cd_off = record.offset;
             let cd_at = self.absolute(cd_disk, cd_off)?;
             put(&mut e64, 16, &0u32.to_le_bytes());
             put(&mut e64, 20, &0u32.to_le_bytes());

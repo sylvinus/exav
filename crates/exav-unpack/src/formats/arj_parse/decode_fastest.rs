@@ -23,8 +23,9 @@ pub fn decode_val(r: &mut BitReader<&[u8], BigEndian>, from: u32, to: u32) -> Op
 
 const THRESHOLD: usize = 3;
 
-pub fn decode_fastest(data: &[u8], original_size: usize) -> Option<Vec<u8>> {
-    let mut res = Vec::with_capacity(crate::cap_prealloc(original_size));
+/// The member of `original_size` bytes that `data` is, in `res`. `None` where it
+/// fails, `res` being what decoded before.
+pub fn decode_fastest(data: &[u8], original_size: usize, res: &mut Vec<u8>) -> Option<()> {
     let mut r = BitReader::endian(data, BigEndian);
     while res.len() < original_size {
         let len = decode_val(&mut r, 0, 7)?;
@@ -48,5 +49,5 @@ pub fn decode_fastest(data: &[u8], original_size: usize) -> Option<Vec<u8>> {
             }
         }
     }
-    Some(res)
+    Some(())
 }

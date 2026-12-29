@@ -11,7 +11,7 @@ import { sniffInWorker } from "../test/sniff.js";
 import { sniffed } from "./app/sniff.js";
 import { createSandboxedViewer, HANDLER_FAILED, KEY_RATE, LINK_QUIET_MS, type SandboxConfig, type SandboxedViewer } from "./index.js";
 import { frameCsp, readPolicy, type FramePolicy } from "./policy.js";
-import { HELLO, MAX_DRAWS, PROTOCOL, READS, scan, TREE, type SniffMessage } from "./protocol.js";
+import { BYTES_PER_WORK, HELLO, MAX_DRAWS, PROTOCOL, READS, scan, TREE, type SniffMessage } from "./protocol.js";
 
 // The detection runs in this process (the page has it in a worker; jsdom has none).
 vi.mock("../core/sniff-engine.js", async () => {
@@ -470,80 +470,99 @@ describe("the limits on what the frame sends", () => {
     vi.spyOn(performance, "now").mockImplementation(() => clock);
   });
 
-  it("ends the session at a message of more bytes than maxMessageBytes, and takes one of as many", async () => {
-    const max = 1000;
-    const f = await mount({ maxMessageBytes: max });
-    const base = scan(padded("")).bytes;
-    await f.inject(padded("x".repeat(max - base)));
-    expect(f.session.status.get()).toEqual({ phase: "ready" });
-    await f.inject(padded("x".repeat(max - base + 1)));
-    failed(f, "maxMessageBytes");
-  });
-
-  it("counts a small view over a large buffer as the whole buffer", async () => {
-    const f = await mount({ maxMessageBytes: 1000 });
-    await f.inject(padded(new Uint8Array(new ArrayBuffer(100), 0, 1)));
-    expect(f.session.status.get()).toEqual({ phase: "ready" });
-    await f.inject(padded(new Uint8Array(new ArrayBuffer(2000), 0, 1)));
-    failed(f, "maxMessageBytes");
-  });
-
-  it("ends the session at a message of more objects than maxMessageItems, and takes one of as many", async () => {
-    const max = 50;
-    const f = await mount({ maxMessageItems: max });
-    const base = scan(padded([])).items;
-    await f.inject(padded(Array.from({ length: max - base }, () => ({}))));
-    expect(f.session.status.get()).toEqual({ phase: "ready" });
-    await f.inject(padded(Array.from({ length: max - base + 1 }, () => ({}))));
-    failed(f, "maxMessageItems");
-  });
-
-  it("ends the session at more messages than maxMessagesPerSecond in a second, and counts from the second before", async () => {
-    const f = await mount({ maxMessagesPerSecond: 5 });
-    clock = 10_000;
-    for (let i = 0; i < 5; i++) await f.inject({ type: "pong" });
-    // The first of them is more than a second old.
-    clock = 11_000;
-    for (let i = 0; i < 4; i++) await f.inject({ type: "pong" });
-    expect(f.iframe.isConnected).toBe(true);
-    await f.inject({ type: "pong" });
-    expect(f.iframe.isConnected).toBe(true);
-    await f.inject({ type: "pong" });
-    failed(f, "maxMessagesPerSecond");
-  });
-
-  it("ends the session at more objects than maxItemsPerSecond in the messages of a second, and counts from the second before", async () => {
-    const f = await mount({ maxItemsPerSecond: 10 });
-    const each = scan(padded([{}, {}])).items;
-    expect(each).toBe(5);
+  it("ends the session at more work than maxWorkPerSecond in the messages of a second, and counts from the second before", async () => {
+    const one = scan(padded([{}, {}])).work;
+    const f = await mount({ maxWorkPerSecond: Math.ceil(2 * one) });
     clock = 10_000;
     await f.inject(padded([{}, {}]));
     await f.inject(padded([{}, {}]));
     expect(f.iframe.isConnected).toBe(true);
+    // The first ones are more than a second old.
     clock = 11_000;
     await f.inject(padded([{}, {}]));
     await f.inject(padded([{}, {}]));
     expect(f.iframe.isConnected).toBe(true);
-    await f.inject(padded([{}]));
-    failed(f, "maxItemsPerSecond");
+    await f.inject(padded([{}, {}]));
+    failed(f, "maxWorkPerSecond");
   });
 
-  it("takes no more than a limit that is 0, and by default the largest message and the fastest panning a file sends", async () => {
-    const off = await mount({ maxMessageBytes: 0, maxMessageItems: 0, maxMessagesPerSecond: 0, maxItemsPerSecond: 0 });
-    for (let i = 0; i < 3000; i++) await off.inject(padded([{}]));
-    await off.inject(padded("x".repeat(40 * 1024 * 1024)));
-    expect(off.iframe.isConnected).toBe(true);
-    // An archive of 100,000 members with names of 80 characters, and 300 small messages in a second.
+  it("costs a message by its bytes too, a small view over a large buffer as the whole buffer", async () => {
+    const base = scan(padded("")).work;
+    const f = await mount({ maxWorkPerSecond: Math.ceil(base) + 10 });
+    // Past the second of the messages of the mount.
+    clock = 2_000;
+    await f.inject(padded("x".repeat((Math.ceil(base) + 10 - base) * BYTES_PER_WORK)));
+    expect(f.session.status.get()).toEqual({ phase: "ready" });
+    clock = 5_000;
+    await f.inject(padded(new Uint8Array(new ArrayBuffer(20_000), 0, 1)));
+    failed(f, "maxWorkPerSecond");
+  });
+
+  it("refuses an object the protocol never sends, and closes what came with it", async () => {
+    class ImageData {
+      get [Symbol.toStringTag]() {
+        return "ImageData";
+      }
+    }
+    class Closable {
+      closed = false;
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("ImageBitmap", Closable);
     const f = await mount();
+    const bitmap = new Closable();
+    await f.inject({ type: "pong", bitmap: [bitmap], extra: new ImageData() });
+    expect(bitmap.closed).toBe(true);
+    failed(f, "ImageData");
+  });
+
+  it("closes what is deep in a message past the budget", async () => {
+    class Closable {
+      closed = false;
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("ImageBitmap", Closable);
+    const f = await mount({ maxWorkPerSecond: 1000 });
+    const bitmap = new Closable();
+    await f.inject({ type: "pong", deep: [[bitmap]], many: Array.from({ length: 1000 }, () => ({})) });
+    expect(bitmap.closed).toBe(true);
+    failed(f, "maxWorkPerSecond");
+  });
+
+  it("by default cuts a flood of small messages at 2,000 in a second, and of objects at 500,000", async () => {
+    const f = await mount();
+    clock = 10_000;
+    for (let i = 0; i < 1990; i++) await f.inject({ type: "pong" });
+    expect(f.iframe.isConnected).toBe(true);
+    for (let i = 0; i < 11; i++) await f.inject({ type: "pong" });
+    failed(f, "maxWorkPerSecond");
+    const g = await mount();
+    await g.inject(padded(Array.from({ length: 500_000 }, () => ({}))));
+    failed(g, "maxWorkPerSecond");
+  });
+
+  it("takes anything with a budget of 0, and by default the opening of the largest archive the viewer takes and the fastest panning", async () => {
+    const off = await mount({ maxWorkPerSecond: 0 });
+    for (let i = 0; i < 3000; i++) await off.inject(padded([{}]));
+    await off.inject(padded("x".repeat(200 * 1024 * 1024)));
+    expect(off.iframe.isConnected).toBe(true);
+    // Opening a member sends the list three times in a second: here 100,000
+    // entries, the most one list may hold, with names of 80 characters.
+    const g = await mount();
     const members = Array.from({ length: 100_000 }, (_, index) => ({ index, name: `${index}`.padEnd(80, "n"), uncompressedSize: 1000, encrypted: false }));
-    await f.inject({ type: "controllers", session: 0, values: { archive: { members, opening: null, opened: null, refused: null } }, statics: {} });
-    expect(f.controllers().archive?.get().members).toHaveLength(100_000);
-    clock = 20_000;
-    await f.inject({ type: "controllers", session: 0, values: { zoom: { scale: 1, min: 0, max: 8 } }, statics: {} });
+    for (let i = 0; i < 3; i++) await g.inject({ type: "controllers", session: 0, values: { archive: { members, total: 100_001, opening: null, opened: null, refused: null } }, statics: {} });
+    expect(g.iframe.isConnected).toBe(true);
+    expect(g.controllers().archive?.get().members).toHaveLength(100_000);
+    expect(g.controllers().archive?.get().total).toBe(100_001);
+    // And 300 small messages in a second, as panning sends.
+    const f = await mount();
     for (let i = 0; i < 300; i++) await f.inject({ type: "state", session: 0, key: "zoom", value: { scale: 1 + i / 100, min: 0, max: 8 } });
     expect(f.iframe.isConnected).toBe(true);
-    expect(f.controllers().zoom?.get().scale).toBe(1 + 299 / 100);
-  });
+  }, 60_000);
 
   it("refuses a name or a list beyond maxTextChars and maxListItems, and takes one of as many", async () => {
     const f = await mount({ maxTextChars: 8, maxListItems: 2 });
@@ -571,10 +590,10 @@ describe("the limits on what the frame sends", () => {
 
   it("is refused a limit that is not a whole number of 0 or more", () => {
     for (const bad of [-1, 1.5, Number.NaN, Infinity]) {
-      expect(() => createSandboxedViewer({ url: "https://frame.test/", maxMessageBytes: bad })).toThrow(/maxMessageBytes/);
+      expect(() => createSandboxedViewer({ url: "https://frame.test/", maxWorkPerSecond: bad })).toThrow(/maxWorkPerSecond/);
       expect(() => createSandboxedViewer({ url: "https://frame.test/", maxTextChars: bad })).toThrow(/maxTextChars/);
     }
-    expect(() => createSandboxedViewer({ url: "https://frame.test/", maxMessageBytes: 0, maxTextChars: 0 })).not.toThrow();
+    expect(() => createSandboxedViewer({ url: "https://frame.test/", maxWorkPerSecond: 0, maxTextChars: 0 })).not.toThrow();
   });
 });
 
@@ -603,7 +622,7 @@ describe("the controllers the host gets", () => {
       type: "controllers",
       session: 0,
       values: { layers: LAYERS, layouts: { items: [{ id: "", name: "Model", isModel: true }], current: "" }, pages: { unit: "page", current: 1, total: 3 } },
-      statics: { pages: { goTo: true, step: false } },
+      statics: { pages: { goTo: true, label: false, step: false } },
     });
     const c = f.controllers();
     c.layers!.setVisible("WALLS", false);
@@ -958,6 +977,50 @@ describe("the viewport", () => {
   });
 });
 
+describe("the notes of the frame", () => {
+  const NOTE = { id: "1.0", page: 1, type: "Text", author: "A", date: "", text: "t", area: null, replies: [] };
+
+  it("are followed only while the host follows them, and opened by id", async () => {
+    const f = await mount({}, "report.pdf");
+    await f.send({ type: "controllers", session: 0, values: { notes: null }, statics: {} });
+    const notes = f.controllers().notes!;
+    const told = () => f.received.filter((m) => m.type === "watch" || m.type === "unwatch").map((m) => `${m.type} ${m.key}`);
+    expect(told()).toEqual([]);
+    const stop = notes.subscribe(() => {});
+    await until(() => expect(told()).toEqual(["watch notes"]));
+    expect(notes.get()).toEqual({ items: [], open: null, reading: false, capped: false });
+    await f.send({ type: "state", session: 0, key: "notes", value: { items: [NOTE], open: null, reading: false, capped: false } });
+    expect(notes.get().items).toEqual([NOTE]);
+    notes.open("1.0");
+    await until(() => expect(f.received.find((m) => m.type === "command")).toMatchObject({ target: "notes", action: "open", args: ["1.0"] }));
+    stop();
+    await until(() => expect(told()).toEqual(["watch notes", "unwatch notes"]));
+  });
+
+  it("wait to be asked for where the frame says so, and are asked for with read", async () => {
+    const f = await mount({}, "report.pdf");
+    await f.send({ type: "controllers", session: 0, values: { notes: null }, statics: {} });
+    const notes = f.controllers().notes!;
+    notes.subscribe(() => {});
+    await f.send({ type: "state", session: 0, key: "notes", value: { items: [], open: null, reading: false, capped: false, ask: true } });
+    expect(notes.get()).toMatchObject({ ask: true });
+    notes.read();
+    await until(() => expect(f.received.find((m) => m.type === "command")).toMatchObject({ target: "notes", action: "read" }));
+    await f.send({ type: "state", session: 0, key: "notes", value: { items: [], open: null, reading: true, capped: false, asked: true } });
+    expect(notes.get()).toMatchObject({ reading: true, asked: true });
+  });
+});
+
+describe("the find's key from the frame", () => {
+  it("reaches the frame element as Ctrl+F", async () => {
+    const f = await mount();
+    const seen: [string, boolean, boolean][] = [];
+    f.iframe.addEventListener("keydown", (e) => seen.push([e.key, e.ctrlKey, e.metaKey]));
+    await f.send({ type: "findkey" });
+    expect(seen).toEqual([["f", true, false]]);
+  });
+});
+
 describe("keys from the frame", () => {
   const pressed = (f: Frame) => {
     const keys: string[] = [];
@@ -1019,7 +1082,68 @@ describe("the theme", () => {
   });
 });
 
+describe("a file the frame hands over to save", () => {
+  it("is downloaded under the safe name the page asked about, after a click, unless the host turned saving off", async () => {
+    const saved: string[] = [];
+    URL.createObjectURL = () => "blob:saved";
+    URL.revokeObjectURL = () => {};
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push(this.download);
+    });
+    const user = { isActive: false };
+    Object.defineProperty(navigator, "userActivation", { configurable: true, value: user });
+    const save = { type: "save", name: "../../a\u202Eb.csv", data: new ArrayBuffer(3) } as const;
+    try {
+      let answer: (yes: boolean) => void = () => {};
+      const confirmSave = vi.fn((_name: string, _bytes: number, _file: ViewerFile) => new Promise<boolean>((resolve) => (answer = resolve)));
+      const f = await mount({ confirmSave, linkQuietMs: 0 });
+      await f.send(save);
+      await quiet();
+      expect(confirmSave).not.toHaveBeenCalled();
+      user.isActive = true;
+      await f.send(save);
+      await until(() => expect(confirmSave).toHaveBeenCalledTimes(1));
+      expect(confirmSave.mock.calls[0]!.slice(0, 2)).toEqual(["a_b.csv", 3]);
+      // One question at a time, and nothing saved before the answer.
+      await f.send(save);
+      await quiet();
+      expect(confirmSave).toHaveBeenCalledTimes(1);
+      expect(saved).toEqual([]);
+      answer(false);
+      await quiet();
+      expect(saved).toEqual([]);
+      await f.send(save);
+      await until(() => expect(confirmSave).toHaveBeenCalledTimes(2));
+      answer(true);
+      // Under the name that was shown.
+      await until(() => expect(saved).toEqual(["a_b.csv"]));
+      const off = await mount({ confirmSave, options: { invoice: { save: false } } });
+      await off.send(save);
+      await quiet();
+      expect(confirmSave).toHaveBeenCalledTimes(2);
+      expect(saved).toHaveLength(1);
+    } finally {
+      delete (navigator as { userActivation?: unknown }).userActivation;
+      delete (URL as { createObjectURL?: unknown }).createObjectURL;
+      delete (URL as { revokeObjectURL?: unknown }).revokeObjectURL;
+    }
+  });
+});
+
 describe("links", () => {
+  it("are asked about in the viewer's language when the host has no question of its own", async () => {
+    const asked = vi.spyOn(window, "confirm").mockReturnValue(false);
+    Object.defineProperty(navigator, "userActivation", { configurable: true, value: { isActive: true } });
+    try {
+      const f = await mount({ options: { locale: "fr" } });
+      await f.send({ type: "link", url: "https://example.com/a" });
+      await until(() => expect(asked).toHaveBeenCalledWith("Le document renvoie vers https://example.com/a. L'ouvrir dans un nouvel onglet ?"));
+    } finally {
+      asked.mockRestore();
+      delete (navigator as { userActivation?: unknown }).userActivation;
+    }
+  });
+
   it("open, after the host's question, only when absolute http(s), one question at a time", async () => {
     let answer: (yes: boolean) => void = () => {};
     const confirmLink = vi.fn((_url: string) => new Promise<boolean>((resolve) => (answer = resolve)));
@@ -1379,6 +1503,21 @@ describe("a file read by ranges", () => {
     await until(() => expect(second.reads.map((r) => r.offset)).toEqual([size, size]));
     expect(first.reads.every((r) => r.signal.aborted === false)).toBe(true);
   });
+
+  it("still answers the reads of a document kept because the next one could not be shown", async () => {
+    const size = 100 * 1024 * 1024;
+    const first = heldRanges(size);
+    const f = await mount({}, "big.pdf", true, { ranges: first.ranges });
+    const replacing = f.session.replace({ id: "f1", name: "broken.pdf", source: { ranges: heldRanges(size).ranges } });
+    const [message] = await f.got("replace");
+    await f.send({ type: "replaced", call: message.call, ok: true, kept: true });
+    expect(await replacing).toBe(true);
+    expect(f.session.file.name).toBe("big.pdf");
+    await f.send({ type: "read", id: 1, generation: 0, offset: size - 5, length: 5 });
+    await f.send({ type: "read", id: 2, generation: 1, offset: 0, length: 1 });
+    await until(() => expect(first.reads.map((r) => r.offset)).toEqual([size - 5]));
+    await until(() => expect(answer(f, 2)).toEqual({ type: "bytes", id: 2, error: "refused" }));
+  });
 });
 
 describe("highlights in the frame", () => {
@@ -1507,6 +1646,56 @@ describe("replacing the document in the frame", () => {
     expect(await f.session.replace({ id: "f1", name: "plan.dwg", source: failing })).toBe(true);
     expect(f.session.status.get()).toMatchObject({ phase: "error", error: { code: "drawing" } });
     expect(replacements(f)).toHaveLength(0);
+    // The next one that is shown takes the error away.
+    const good = f.session.replace(next());
+    const [message] = await f.got("replace");
+    await f.send({ type: "replaced", call: message.call, ok: true });
+    expect(await good).toBe(true);
+    expect(f.session.status.get().phase).toBe("ready");
+  });
+
+  it("is not shown as an error when a newer one was asked for before its bytes failed", async () => {
+    const f = await mount();
+    let failRead: (e: Error) => void = () => {};
+    const slow: FileSource = { resolve: () => new Promise((_, reject) => (failRead = reject)) };
+    const old = f.session.replace({ id: "f1", name: "plan.dwg", source: slow });
+    const newer = f.session.replace(next());
+    const phases: string[] = [];
+    f.session.status.subscribe((s) => phases.push(s.phase));
+    failRead(new Error("offline"));
+    expect(await old).toBe(true);
+    expect(phases).not.toContain("error");
+    const [message] = await f.got("replace");
+    await f.send({ type: "replaced", call: message.call, ok: true });
+    expect(await newer).toBe(true);
+  });
+
+  it("supersedes one that waits for its password in the frame", async () => {
+    const f = await mount({}, "a.pdf");
+    const locked = f.session.replace(next("locked.pdf", [1]));
+    await f.got("replace");
+    const open = f.session.replace(next("open.pdf", [2]));
+    await quiet();
+    expect(replacements(f)).toHaveLength(1);
+    await f.send({ type: "status", session: 0, status: { phase: "password" } });
+    await f.got("replace", 2);
+    await f.send({ type: "replaced", call: replacements(f)[0].call, ok: true, kept: true });
+    expect(await locked).toBe(true);
+    expect(f.session.file.name).toBe("a.pdf");
+    await f.send({ type: "replaced", call: replacements(f)[1].call, ok: true });
+    expect(await open).toBe(true);
+    expect(f.session.file.name).toBe("open.pdf");
+  });
+
+  it("gives the address of a next document as long as maxUrlChars lets the first one's be", async () => {
+    const origins = { media: ["https://media.test"] };
+    vi.stubGlobal("fetch", async () => new Response(new Uint8Array(4)));
+    const viewer = createSandboxedViewer({ url: "https://frame.test/index.html", delivery: { images: "url" }, origins, maxUrlChars: 5000 });
+    const long = (name: string) => `https://media.test/${name}?sig=${"s".repeat(3000)}`;
+    const f = await mountWith(viewer, "a.png", true, { url: long("a.png") }, readPolicy(frameCsp(undefined, origins)));
+    void f.session.replace({ id: "f1", name: "b.png", source: { url: long("b.png") } });
+    await f.got("replace");
+    expect(replacements(f)[0]).toMatchObject({ source: { kind: "url", url: long("b.png") } });
   });
 });
 

@@ -4,7 +4,7 @@
 //! file members, decompresses the LZ-compressed ones, and compares the output's
 //! CRC-32 (IEEE) against the CRC stored in the RAR5 file header.
 //!
-//! Run with: `cargo run -q -p exav-unpack --features rar5-crc-check --example rar5_check`
+//! Run with: `cargo run -q -p exav-unpack --example rar5_check`
 
 use std::fs;
 use std::path::Path;

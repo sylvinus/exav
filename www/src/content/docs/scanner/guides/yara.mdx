@@ -34,7 +34,7 @@ drops every other default feature too; see
 
 ## The native engine
 
-exav uses YARA-X's parser crate
+exav uses a copy of YARA-X's parser
 ([`yara-x-parser`](https://github.com/VirusTotal/yara-x)) and replaces its WASM
 back end with a native tree-walking evaluator:
 
@@ -64,13 +64,19 @@ are never set and those conditions never match.
 wrongly: the `macho`, `dex`, `cuckoo`, `androguard` and other modules; `include`;
 `floatN()` reads; a bare regular expression used as a condition; and a few
 fields of the implemented modules (`pe.rich_signature`, `pe.version_info`,
-resources, `pe.signatures`, `dotnet.classes`).
+resources, `pe.signatures`).
 
 <Aside type="tip" title="Rejections are visible">
-exav compiles per rule, so one unsupported rule cannot drop a whole feed. Every
-rejection is recorded (name and reason), and a warning with the count and the
-first few is printed when the rules are compiled (at load, or at `--build-db`).
+exav compiles per rule, so one unsupported or misspelt rule cannot drop a whole
+feed. Every rejection is printed with its name, line and reason when the rules
+are compiled (at load, or at `--build-db`), and so is every rule that names a
+rejected one.
 </Aside>
+
+`yara` and `yr` refuse a file with a syntax error in it; exav keeps the other
+rules (as `yr compile --ignore-invalid-rules` does). It drops the whole file, and
+says so, when the bad rule is `global` or when the file cannot be cut into rules
+around the error, as with a comment left open or text outside any rule.
 
 ## Limits
 

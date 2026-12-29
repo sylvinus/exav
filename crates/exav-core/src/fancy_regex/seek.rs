@@ -20,9 +20,15 @@
 
 //! Seek pre-filter: build a simplified approximation of a pattern used to
 //! skip to plausible match positions before handing off to the backtracking VM.
+//!
+//! Every quantifier in the approximation is emitted lazily because we only care about
+//! the start and being lazy doesn't change the result.
+//!
+//! The approximation is built as an [`Expr`], normalized/combined, then stringified.
 
-use alloc::format;
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(not(true))]
@@ -32,20 +38,68 @@ use std::collections::HashMap as Map;
 
 use crate::fancy_regex::analyze::Info;
 use crate::fancy_regex::compile::MAX_SUBROUTINE_RECURSION_DEPTH;
-use crate::fancy_regex::{write_quantifier, Absent, Assertion, Expr};
+use crate::fancy_regex::{Absent, Assertion, Expr};
 
-/// Returns `true` if the expression tree contains a `StartText` or `EndText` assertion anywhere.
+/// Cap on the number of nodes in the seek-pattern expression tree. Inlining a
+/// backref/subroutine substitutes the referenced group's body, and when that body
+/// transitively references the same group (e.g. `(\s+((\3|\4|\5)))?` where `\4`/`\5`
+/// point at ancestors of the backref) the substitution branches at every level and,
+/// bounded only by the recursion depth, can expand exponentially. Once the tree is
+/// already this large, further inlining stops and a permissive placeholder is emitted
+/// instead: the seek pattern only narrows candidate start positions and never decides
+/// matches, so a less-selective approximation stays correct.
+pub(crate) const MAX_SEEK_PATTERN_NODES: usize = 1024;
+
+/// Build a lazy permissive size placeholder — `(?s:.)*?`, `(?s:.)+?`, or `(?s:.){N,}?`.
 ///
-/// This is used to decide whether it is safe to inline a group body when approximating a backref:
-/// text-anchor assertions in an inlined body would be evaluated at the wrong string position and
-/// could cause false negatives (missing valid match positions).
+/// Used when a hard node cannot be represented in the seek pattern but has a known minimum
+/// size.  The placeholder is an over-approximation that avoids false negatives: it admits any
+/// run of characters of at least `min_size` length.
+pub(crate) fn min_size_placeholder(min_size: usize) -> Expr {
+    Expr::Repeat {
+        child: Box::new(Expr::Any {
+            newline: true,
+            crlf: false,
+        }),
+        lo: min_size,
+        hi: usize::MAX,
+        greedy: false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SeekBuildState {
+    nodes: usize,
+}
+
+impl SeekBuildState {
+    fn new() -> Self {
+        SeekBuildState { nodes: 0 }
+    }
+
+    fn over_budget(&self) -> bool {
+        self.nodes >= MAX_SEEK_PATTERN_NODES
+    }
+
+    fn bump(&mut self) {
+        self.nodes = self.nodes.saturating_add(1);
+    }
+}
+
+/// Options controlling which assertions are dropped when building a seek pattern.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SeekOptions {
+    /// Drop positional anchors (`^`, `$`, `\Z`) from the inlined body.
+    pub(crate) drop_positional_anchors: bool,
+    /// Drop word-boundary assertions (`\b`, `\B`, half boundaries) from the inlined body.
+    pub(crate) drop_word_boundaries: bool,
+}
+
+/// Returns `true` if the expression tree contains a positional anchor that depends on
+/// absolute string position, which must not be evaluated at the wrong position when
+/// inlining a group body for a backref/subroutine approximation.
 pub(crate) fn expr_contains_positional_anchor(expr: &Expr) -> bool {
     match expr {
-        // StartText (^), EndText ($), StartLine ((?m)^), EndLine ((?m)$) are positional anchors
-        // that depend on absolute position in the string.  When a group containing such anchors
-        // is inlined for a backref approximation, the anchors would be evaluated at the wrong
-        // position (the backref position rather than the original capture position), potentially
-        // producing false negatives.
         Expr::Assertion(
             Assertion::StartText
             | Assertion::EndText
@@ -58,91 +112,85 @@ pub(crate) fn expr_contains_positional_anchor(expr: &Expr) -> bool {
     }
 }
 
-/// Cap on the seek-pattern buffer length. Inlining a backref/subroutine
-/// substitutes the referenced group's body, and when that body transitively
-/// references the same group (e.g. `(\s+((\3|\4|\5)))?` where `\4`/`\5` point
-/// at ancestors of the backref) the substitution branches at every level and,
-/// bounded only by the recursion depth, expands the buffer exponentially — so
-/// a short pattern can produce a multi-megabyte seek string. Once the buffer
-/// is already this large, further inlining stops and a permissive placeholder
-/// is emitted instead: the seek pattern only narrows candidate start positions
-/// and never decides matches, so a less-selective approximation stays correct.
-pub(crate) const MAX_SEEK_PATTERN_LEN: usize = 4096;
-
-/// Emit a permissive size placeholder — `(?s:.)+` or `(?s:.){N,}` — into `buf`.
+/// Build the seek-pattern approximation for `info` as an [`Expr`], then normalize/combine it.
 ///
-/// Used when a hard node cannot be represented in the seek pattern but has a known minimum
-/// size.  The placeholder is an over-approximation that avoids false negatives: it admits any
-/// run of characters of at least `min_size` length.
-pub(crate) fn emit_min_size_placeholder(buf: &mut String, min_size: usize, precedence: u8) {
-    if min_size == 0 {
-        return; // zero width: safe to drop without emitting anything
-    }
-    if precedence > 2 {
-        buf.push_str("(?:");
-    }
-    buf.push_str("(?s:.)");
-    match min_size {
-        1 => buf.push('+'),
-        n => {
-            buf.push('{');
-            crate::fancy_regex::push_usize(buf, n);
-            buf.push_str(",}");
-        }
-    }
-    if precedence > 2 {
-        buf.push(')');
-    }
-}
-
-/// Write the seek-pattern approximation for `info` into `buf`.
-///
-/// Easy subtrees without capture groups are serialised verbatim via [`Expr::to_str`].
-/// Hard nodes are handled as follows:
+/// Easy subtrees without capture groups are cloned verbatim unless they contain assertions that
+/// must be stripped. Hard nodes are approximated so the result is safe to use as a prefilter
+/// (it may admit extra positions, but must not reject positions where a match is possible):
 /// - `Backref` / `SubroutineCall`: inline the referenced group's body (up to
-///   `MAX_SUBROUTINE_RECURSION_DEPTH`). For backrefs, positional anchors (`^`, `$`, `\b`) etc.
-///   are dropped from the inlined body because backreferences only capture text, not positions.
-///   If inlining is not possible, a permissive `(?s:.){min_size,}` placeholder is emitted
-///   instead of silently dropping, to maintain correctness.
+///   [`MAX_SUBROUTINE_RECURSION_DEPTH`]). For backrefs, positional anchors are dropped from the
+///   inlined body because a backref matches captured text, not a position. If inlining is not
+///   possible, emit a permissive `(?s:.){min_size,}?` placeholder.
 /// - `LookAround`, `KeepOut`, `ContinueFromPreviousMatchEnd`, `BacktrackingControlVerb`,
-///   `BackrefExistsCondition`, `Absent`: dropped (emit nothing — safe over-approximation,
-///   their `min_size` is 0).
-/// - `AtomicGroup`: keep the contents, discard the atomicity wrapper.
-/// - `Group`: keep the contents, discard the capture group wrapper.
-/// - `Conditional`: emit the union of the true and false branches.
-/// - `GeneralNewline`: replaced with an explicit alternation.
-/// - `Assertion`: anchors and word-boundary assertions are emitted; half-boundaries are
-///   dropped (over-approximation — `\b` would be too restrictive).
+///   `BackrefExistsCondition`: dropped (zero-width).
+/// - `Absent`: repeater approximated as `(?s:.*?)`, expression by its `exp` branch.
+/// - `AtomicGroup` / `Group`: keep contents, discard the wrapper.
+/// - `Conditional`: union of `(condition + true_branch)` and `false_branch`.
+/// - `GeneralNewline`: explicit alternation accepted by regex-automata.
+/// - `Assertion`: kept unless dropped while inlining (`drop_word_boundaries`, or positional
+///   anchors for backref inlining); `\Z` keeps its trailing-newline consumption.
+///
+/// `drop_word_boundaries` must be set when the seek pattern feeds a reverse DFA searching a
+/// Unicode haystack — regex-automata cannot evaluate word boundaries in reverse on Unicode input.
+/// It is left `false` for forward seeks.
 pub(crate) fn build_seek_pattern<'a>(
     info: &Info<'a>,
     group_info_map: &Map<usize, &'a Info<'a>>,
     depth: usize,
-    buf: &mut String,
-    precedence: u8,
-) {
+    drop_word_boundaries: bool,
+) -> Expr {
     let mut inlined_groups = Vec::new();
-    build_seek_pattern_impl(
+    let mut state = SeekBuildState::new();
+    let expr = build_seek_pattern_impl(
         info,
         group_info_map,
         depth,
-        buf,
-        precedence,
-        false,
         &mut inlined_groups,
+        SeekOptions {
+            drop_positional_anchors: false,
+            drop_word_boundaries,
+        },
+        &mut state,
     );
+    normalize_seek_expr(expr)
 }
 
-pub(crate) fn build_seek_pattern_impl<'a>(
+/// Convenience: build and stringify the seek-pattern approximation.
+pub(crate) fn build_seek_pattern_string<'a>(
+    info: &Info<'a>,
+    group_info_map: &Map<usize, &'a Info<'a>>,
+    drop_word_boundaries: bool,
+) -> String {
+    seek_expr_to_string(&build_seek_pattern(
+        info,
+        group_info_map,
+        0,
+        drop_word_boundaries,
+    ))
+}
+
+/// Stringify a (normalized) seek approximation [`Expr`].
+pub(crate) fn seek_expr_to_string(expr: &Expr) -> String {
+    let mut buf = String::new();
+    expr.to_str(&mut buf, 0);
+    buf
+}
+
+fn build_seek_pattern_impl<'a>(
     info: &Info<'a>,
     group_info_map: &Map<usize, &'a Info<'a>>,
     depth: usize,
-    buf: &mut String,
-    precedence: u8,
-    drop_positional_anchors: bool,
     inlined_groups: &mut Vec<usize>,
-) {
+    opts: SeekOptions,
+    state: &mut SeekBuildState,
+) -> Expr {
+    if state.over_budget() {
+        return min_size_placeholder(info.min_size);
+    }
+    state.bump();
+
     // Drop positional anchors at this node when requested (used when inlining for a backref).
-    if drop_positional_anchors {
+    if opts.drop_positional_anchors {
         if let Expr::Assertion(
             Assertion::StartText
             | Assertion::EndText
@@ -151,362 +199,419 @@ pub(crate) fn build_seek_pattern_impl<'a>(
             | Assertion::EndLine { .. },
         ) = info.expr
         {
-            return;
+            return Expr::Empty;
         }
-        // \Z is an odd one out, although it is a zero-width assertion, for the purposes of seeking
-        // it still needs to consume the newlines
+        // \Z is an odd one out: zero-width assertion, but for seeking it still needs to
+        // consume trailing newlines.
         if let Expr::Assertion(Assertion::EndTextIgnoreTrailingNewlines { crlf }) = info.expr {
-            if *crlf {
-                buf.push_str(r"[\r\n]*");
+            return if *crlf {
+                Expr::Delegate {
+                    inner: String::from(r"[\r\n]*"),
+                    casei: false,
+                }
             } else {
-                buf.push_str(r"\n*");
-            }
-            return;
+                Expr::Delegate {
+                    inner: String::from(r"\n*"),
+                    casei: false,
+                }
+            };
         }
     }
 
     let has_capture_groups = info.start_group() != info.end_group();
     if !info.hard && !has_capture_groups {
-        // Easy subtree — use to_str directly when no positional-anchor dropping is needed,
-        // or when the subtree contains no positional anchors (so dropping is a no-op).
-        if !drop_positional_anchors || !expr_contains_positional_anchor(info.expr) {
-            info.expr.to_str(buf, precedence);
-            return;
+        // Easy subtrees without capture groups can be cloned verbatim unless assertions must be
+        // stripped while inlining (word boundaries for reverse Unicode seeks, or positional
+        // anchors for backref bodies). Each scan is short-circuited by its option flag.
+        let needs_assertion_strip = (opts.drop_word_boundaries
+            && info.expr.has_descendant_or_self(|expr| {
+                matches!(
+                    expr,
+                    Expr::Assertion(
+                        Assertion::WordBoundary
+                            | Assertion::NotWordBoundary
+                            | Assertion::LeftWordBoundary
+                            | Assertion::RightWordBoundary
+                            | Assertion::LeftWordHalfBoundary
+                            | Assertion::RightWordHalfBoundary
+                    )
+                )
+            }))
+            || (opts.drop_positional_anchors && expr_contains_positional_anchor(info.expr));
+        if !needs_assertion_strip {
+            return clone_expr(info.expr);
         }
-        // The easy subtree contains positional anchors that need to be stripped.
-        // Fall through to the match below, which recurses via build_seek_pattern_impl.
+        // Fall through to recurse and strip assertions as needed.
     }
 
     match info.expr {
-        Expr::Empty | Expr::DefineGroup { .. } => {}
-        Expr::Assertion(assertion) => {
-            // Emit all assertion types, approximating half-word-boundaries with \b.
-            // Note: easy positional assertions (StartText, EndText, StartLine, EndLine) are
-            // handled by the to_str early return above (drop_positional_anchors=false) or by
-            // the early drop at the top of this function (drop_positional_anchors=true).
-            // Only hard assertions reach this arm.
-            match assertion {
-                Assertion::EndTextIgnoreTrailingNewlines { crlf: false } => buf.push_str(r"\n*$"),
-                Assertion::EndTextIgnoreTrailingNewlines { crlf: true } => {
-                    buf.push_str(r"[\r\n]*$")
+        Expr::Empty | Expr::DefineGroup { .. } => Expr::Empty,
+        Expr::Assertion(assertion) => match assertion {
+            Assertion::EndTextIgnoreTrailingNewlines { crlf: false } => Expr::Delegate {
+                inner: String::from(r"\n*$"),
+                casei: false,
+            },
+            Assertion::EndTextIgnoreTrailingNewlines { crlf: true } => Expr::Delegate {
+                inner: String::from(r"[\r\n]*$"),
+                casei: false,
+            },
+            Assertion::WordBoundary
+            | Assertion::NotWordBoundary
+            | Assertion::LeftWordBoundary
+            | Assertion::RightWordBoundary
+            | Assertion::LeftWordHalfBoundary
+            | Assertion::RightWordHalfBoundary => {
+                // The VM verifies boundaries omitted from a reverse seek DFA, which would
+                // otherwise quit on non-ASCII input.
+                if opts.drop_word_boundaries {
+                    Expr::Empty
+                } else {
+                    Expr::Assertion(*assertion)
                 }
-                Assertion::WordBoundary => buf.push_str(r"\b"),
-                Assertion::NotWordBoundary => buf.push_str(r"\B"),
-                // Full word boundaries: \< and \> — overapproximate with \b.
-                Assertion::LeftWordBoundary | Assertion::RightWordBoundary => buf.push_str(r"\b"),
-                // Half-boundaries (\b{start-half}, \b{end-half}) can match in positions where
-                // \b does not (e.g. before punctuation), so \b would be an under-approximation.
-                // Drop them (emit nothing) which is a safe over-approximation.
-                Assertion::LeftWordHalfBoundary | Assertion::RightWordHalfBoundary => {}
-                // Easy positional anchors — handled by early return / early drop above.
-                // They can only reach here when drop_positional_anchors=false and the subtree
-                // is easy (handled by to_str) but the Group/Concat parent fell through to match.
-                // Emit them faithfully.
-                Assertion::StartText => buf.push('^'),
-                Assertion::EndText => buf.push('$'),
-                Assertion::StartLine { crlf: false }
-                | Assertion::StartLineOniguruma { crlf: false } => buf.push_str("(?m:^)"),
-                Assertion::StartLine { crlf: true }
-                | Assertion::StartLineOniguruma { crlf: true } => buf.push_str("(?Rm:^)"),
-                Assertion::EndLine { crlf: false } => buf.push_str("(?m:$)"),
-                Assertion::EndLine { crlf: true } => buf.push_str("(?Rm:$)"),
             }
-        }
+            Assertion::StartText
+            | Assertion::EndText
+            | Assertion::StartLine { .. }
+            | Assertion::StartLineOniguruma { .. }
+            | Assertion::EndLine { .. } => Expr::Assertion(*assertion),
+        },
         Expr::Concat(_) => {
-            if precedence > 1 {
-                buf.push_str("(?:");
-            }
-            for child in &info.children {
-                build_seek_pattern_impl(
-                    child,
-                    group_info_map,
-                    depth,
-                    buf,
-                    2,
-                    drop_positional_anchors,
-                    inlined_groups,
-                );
-            }
-            if precedence > 1 {
-                buf.push(')');
-            }
+            let parts: Vec<Expr> = info
+                .children
+                .iter()
+                .map(|c| {
+                    build_seek_pattern_impl(c, group_info_map, depth, inlined_groups, opts, state)
+                })
+                .collect();
+            seq(parts)
         }
         Expr::Alt(_) => {
-            if precedence > 0 {
-                buf.push_str("(?:");
-            }
-            let mut first = true;
-            for child in &info.children {
-                if !first {
-                    buf.push('|');
-                }
-                build_seek_pattern_impl(
-                    child,
-                    group_info_map,
-                    depth,
-                    buf,
-                    1,
-                    drop_positional_anchors,
-                    inlined_groups,
-                );
-                first = false;
-            }
-            if precedence > 0 {
-                buf.push(')');
-            }
+            let alts: Vec<Expr> = info
+                .children
+                .iter()
+                .map(|c| {
+                    build_seek_pattern_impl(c, group_info_map, depth, inlined_groups, opts, state)
+                })
+                .collect();
+            alt(alts)
         }
         Expr::Group(_) => {
             // Drop the capture group wrapper; keep the contents.
-            if !info.children.is_empty() {
+            if info.children.is_empty() {
+                Expr::Empty
+            } else {
                 build_seek_pattern_impl(
                     &info.children[0],
                     group_info_map,
                     depth,
-                    buf,
-                    precedence,
-                    drop_positional_anchors,
                     inlined_groups,
-                );
+                    opts,
+                    state,
+                )
             }
         }
-        Expr::Repeat { lo, hi, greedy, .. } => {
-            if precedence > 2 {
-                buf.push_str("(?:");
-            }
-            if !info.children.is_empty() {
+        Expr::Repeat { lo, hi, .. } => {
+            let child = if info.children.is_empty() {
+                Expr::Empty
+            } else {
                 build_seek_pattern_impl(
                     &info.children[0],
                     group_info_map,
                     depth,
-                    buf,
-                    3,
-                    drop_positional_anchors,
                     inlined_groups,
-                );
-            }
-            write_quantifier(buf, *lo, *hi, *greedy);
-            if precedence > 2 {
-                buf.push(')');
-            }
+                    opts,
+                    state,
+                )
+            };
+            repeat(child, *lo, *hi, false)
         }
         Expr::Backref { group, casei }
         | Expr::BackrefWithRelativeRecursionLevel { group, casei, .. } => {
-            // Inline the body of the referenced capture group, wrapping with (?i:...) when
-            // the backref is case-insensitive so the approximation remains correct.
-            //
-            // Positional anchors are dropped from the inlined body: a backref matches the
-            // captured text, not a position, so anchors from the group definition do not hold
-            // at the backref's position.
-            //
-            // For BackrefWithRelativeRecursionLevel, the relative_level is ignored here:
-            // for seeking purposes, the group body is the same regardless of recursion level.
-            //
-            // If inlining is not possible (depth limit, group not in map, or recursive cycle), emit a permissive
-            // placeholder so that no match positions are incorrectly skipped.
-            if depth < MAX_SUBROUTINE_RECURSION_DEPTH && buf.len() < MAX_SEEK_PATTERN_LEN {
+            // Inline the referenced group body; drop positional anchors because a backref matches
+            // captured text, not a position. Relative recursion level is irrelevant for seeking.
+            if depth < MAX_SUBROUTINE_RECURSION_DEPTH && !state.over_budget() {
                 if let Some(group_info) = group_info_map.get(group) {
                     if inlined_groups.contains(group) {
-                        emit_min_size_placeholder(buf, group_info.min_size, precedence);
-                        return;
+                        return min_size_placeholder(group_info.min_size);
                     }
                     if !group_info.children.is_empty() {
                         let child = &group_info.children[0];
                         inlined_groups.push(*group);
-                        if *casei {
-                            let mut inner = String::new();
-                            build_seek_pattern_impl(
-                                child,
-                                group_info_map,
-                                depth + 1,
-                                &mut inner,
-                                // Precedence 0 (alternation) so content inside (?i:...) is unambiguous.
-                                0,
-                                true,
-                                inlined_groups,
-                            );
-                            inlined_groups.pop();
-                            if !inner.is_empty() {
-                                buf.push_str("(?i:");
-                                buf.push_str(&inner);
-                                buf.push(')');
-                            }
-                        } else {
-                            build_seek_pattern_impl(
-                                child,
-                                group_info_map,
-                                depth + 1,
-                                buf,
-                                precedence,
-                                true,
-                                inlined_groups,
-                            );
-                            inlined_groups.pop();
-                        }
-                        return;
+                        let inner = build_seek_pattern_impl(
+                            child,
+                            group_info_map,
+                            depth + 1,
+                            inlined_groups,
+                            SeekOptions {
+                                drop_positional_anchors: true,
+                                drop_word_boundaries: opts.drop_word_boundaries,
+                            },
+                            state,
+                        );
+                        inlined_groups.pop();
+                        return if *casei { wrap_casei(inner) } else { inner };
                     }
-                    // Empty group (no children): min_size=0, nothing to emit.
-                    return;
+                    return Expr::Empty;
                 }
             }
-            // Could not inline (depth limit or group not found): emit a permissive placeholder
-            // so we don't falsely skip positions where the backref's target could have matched.
-            emit_min_size_placeholder(buf, info.min_size, precedence);
+            min_size_placeholder(info.min_size)
         }
         Expr::SubroutineCall(target_group) => {
-            // Inline the body of the target group, honouring the recursion depth limit.
-            if depth < MAX_SUBROUTINE_RECURSION_DEPTH && buf.len() < MAX_SEEK_PATTERN_LEN {
+            if depth < MAX_SUBROUTINE_RECURSION_DEPTH && !state.over_budget() {
                 if let Some(group_info) = group_info_map.get(target_group) {
+                    if inlined_groups.contains(target_group) {
+                        let placeholder_min = usize::from(group_info.min_size > 0);
+                        return min_size_placeholder(placeholder_min);
+                    }
                     if !group_info.children.is_empty() {
-                        build_seek_pattern_impl(
+                        inlined_groups.push(*target_group);
+                        let inner = build_seek_pattern_impl(
                             &group_info.children[0],
                             group_info_map,
                             depth + 1,
-                            buf,
-                            precedence,
-                            drop_positional_anchors,
                             inlined_groups,
+                            opts,
+                            state,
                         );
-                        return;
+                        inlined_groups.pop();
+                        return inner;
                     }
-                    return;
+                    return Expr::Empty;
                 }
             }
-            emit_min_size_placeholder(buf, info.min_size, precedence);
+            min_size_placeholder(info.min_size)
         }
-        // LookAround is zero-width — drop it.
-        Expr::LookAround(_, _) => {}
+        Expr::LookAround(_, _) => Expr::Empty,
         Expr::AtomicGroup(_) => {
-            // Keep the contents; atomicity is invisible to the seek approximation.
-            if !info.children.is_empty() {
+            if info.children.is_empty() {
+                Expr::Empty
+            } else {
                 build_seek_pattern_impl(
                     &info.children[0],
                     group_info_map,
                     depth,
-                    buf,
-                    precedence,
-                    drop_positional_anchors,
                     inlined_groups,
-                );
+                    opts,
+                    state,
+                )
             }
         }
         Expr::GeneralNewline { unicode } => {
-            // Replace \R with an explicit alternation accepted by regex-automata.
             if *unicode {
-                buf.push_str(r"(?:\r\n|[\n\x0B\x0C\r\x85\u{2028}\u{2029}])");
+                Expr::Delegate {
+                    inner: String::from(r"(?:\r\n|[\n\x0B\x0C\r\x85\u{2028}\u{2029}])"),
+                    casei: false,
+                }
             } else {
-                buf.push_str(r"(?:\r\n|[\n\x0B\x0C\r])");
+                Expr::Delegate {
+                    inner: String::from(r"(?:\r\n|[\n\x0B\x0C\r])"),
+                    casei: false,
+                }
             }
         }
         Expr::Conditional { .. } => {
-            // Emit the union of (condition + true_branch) and (false_branch).
-            //
-            // Including the condition prefix in the true alternative ensures that consuming
-            // conditions (e.g. `(?(a)b|c)` where `a` is matched and consumed) are
-            // over-approximated correctly.  For zero-width conditions (e.g. backref-exists
-            // checks) the condition emits nothing and the result degenerates to
-            // `true_branch | false_branch`, preserving the original behaviour.
-            let mut cond_pat = String::new();
-            let mut true_pat = String::new();
-            let mut false_pat = String::new();
-            if !info.children.is_empty() {
+            // Include the condition so consuming conditions stay over-approximated; zero-width
+            // conditions become empty and the union degenerates to truth|false.
+            let cond = if !info.children.is_empty() {
                 build_seek_pattern_impl(
                     &info.children[0],
                     group_info_map,
                     depth,
-                    &mut cond_pat,
-                    2,
-                    drop_positional_anchors,
                     inlined_groups,
-                );
-            }
-            if info.children.len() >= 2 {
+                    opts,
+                    state,
+                )
+            } else {
+                Expr::Empty
+            };
+            let truth = if info.children.len() >= 2 {
                 build_seek_pattern_impl(
                     &info.children[1],
                     group_info_map,
                     depth,
-                    &mut true_pat,
-                    2,
-                    drop_positional_anchors,
                     inlined_groups,
-                );
-            }
-            if info.children.len() >= 3 {
+                    opts,
+                    state,
+                )
+            } else {
+                Expr::Empty
+            };
+            let false_branch = if info.children.len() >= 3 {
                 build_seek_pattern_impl(
                     &info.children[2],
                     group_info_map,
                     depth,
-                    &mut false_pat,
-                    1,
-                    drop_positional_anchors,
                     inlined_groups,
-                );
-            }
-            // Build the "condition then true-branch" alternative.
-            let cond_true = if cond_pat.is_empty() {
-                true_pat.clone()
-            } else if true_pat.is_empty() {
-                cond_pat.clone()
+                    opts,
+                    state,
+                )
             } else {
-                format!("(?:{}{})", cond_pat, true_pat)
+                Expr::Empty
             };
-            match (cond_true.is_empty(), false_pat.is_empty()) {
-                (true, true) => {}
-                (true, false) => buf.push_str(&false_pat),
-                (false, true) => buf.push_str(&cond_true),
-                (false, false) => {
-                    if precedence > 0 {
-                        buf.push_str("(?:");
-                    }
-                    buf.push_str(&cond_true);
-                    buf.push('|');
-                    buf.push_str(&false_pat);
-                    if precedence > 0 {
-                        buf.push(')');
-                    }
-                }
-            }
+            let cond_true = if is_empty(&cond) {
+                truth
+            } else if is_empty(&truth) {
+                cond
+            } else {
+                seq(vec![cond, truth])
+            };
+            alt(vec![cond_true, false_branch])
         }
-        // Absent repeater `(?~expr)` matches any content not containing `expr`.
-        // Approximate with `(?s:.*)` (any characters, including newline) since the repeater
-        // can consume an arbitrary number of characters.
-        Expr::Absent(Absent::Repeater(_)) => buf.push_str("(?s:.*)"),
-        // Absent expression `(?~|absent|exp)` matches `exp` subject to the absent constraint.
-        // Approximate by seeking only for `exp`, dropping the constraint — this is a safe
-        // over-approximation since any position where `exp` matches (ignoring the constraint)
-        // is a superset of positions where the full expression matches.
-        Expr::Absent(crate::fancy_regex::Absent::Expression { .. }) => {
+        Expr::Absent(Absent::Repeater(_)) => Expr::Delegate {
+            inner: String::from("(?s:.*?)"),
+            casei: false,
+        },
+        Expr::Absent(Absent::Expression { .. }) => {
             if info.children.len() >= 2 {
                 build_seek_pattern_impl(
                     &info.children[1],
                     group_info_map,
                     depth,
-                    buf,
-                    precedence,
-                    drop_positional_anchors,
                     inlined_groups,
-                );
+                    opts,
+                    state,
+                )
+            } else {
+                Expr::Empty
             }
         }
-        // Zero-width / control nodes — drop them (all have min_size = 0).
         Expr::KeepOut
         | Expr::ContinueFromPreviousMatchEnd
         | Expr::BacktrackingControlVerb(_)
         | Expr::BackrefExistsCondition { .. }
-        | Expr::Absent(_) => {}
-        // Approximate since we don't want to have to deal with ascii vs unicode handling here
-        Expr::LiteralBytes { bytes } => buf.push_str(&format!("(?s:.{{0,{}}}?)", bytes.len())),
-        // Easy leaf nodes (Literal, Any, Delegate) are always handled by the easy no-captures
-        // early return above and never reach here. Listed explicitly so that adding a new
-        // Expr variant produces a compile error until the seek-pattern case is handled.
-        Expr::Literal { .. } | Expr::Any { .. } | Expr::Delegate { .. } => {
-            info.expr.to_str(buf, precedence)
-        }
-        // These variants cause a compile error during analysis and are therefore unreachable
-        // after a successful `analyze()` call.
+        | Expr::Absent(_) => Expr::Empty,
+        // Approximate: avoid ascii/unicode-specific handling while staying permissive.
+        Expr::LiteralBytes { bytes } => Expr::Delegate {
+            inner: alloc::format!("(?s:.{{0,{}}}?)", bytes.len()),
+            casei: false,
+        },
+        Expr::Literal { .. } | Expr::Any { .. } | Expr::Delegate { .. } => clone_expr(info.expr),
         Expr::AstNode(..) => {
             unreachable!("unexpected expr variant after analysis")
         }
     }
+}
+
+// ---------- normalization / combination ----------
+
+/// Normalize and combine a seek-pattern [`Expr`]:
+/// flatten concats/alts, drop empties, and merge adjacent compatible repeats/delegates/literals.
+pub(crate) fn normalize_seek_expr(expr: Expr) -> Expr {
+    match expr {
+        Expr::Concat(children) => {
+            let mut flat = Vec::with_capacity(children.len());
+            for c in children {
+                flatten_concat(normalize_seek_expr(c), &mut flat);
+            }
+            merge_seq_runs(&mut flat);
+            seq(flat)
+        }
+        Expr::Alt(children) => {
+            let mut flat = Vec::with_capacity(children.len());
+            for c in children {
+                flatten_alt(normalize_seek_expr(c), &mut flat);
+            }
+            alt(flat)
+        }
+        Expr::Repeat {
+            child,
+            lo,
+            hi,
+            greedy,
+        } => {
+            let child = normalize_seek_expr(*child);
+            if is_empty(&child) {
+                Expr::Empty
+            } else {
+                repeat(child, lo, hi, greedy)
+            }
+        }
+        other => other,
+    }
+}
+
+fn flatten_concat(expr: Expr, out: &mut Vec<Expr>) {
+    match expr {
+        Expr::Empty => {}
+        Expr::Concat(children) => {
+            for c in children {
+                flatten_concat(c, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn flatten_alt(expr: Expr, out: &mut Vec<Expr>) {
+    match expr {
+        Expr::Alt(children) => {
+            for c in children {
+                flatten_alt(c, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn seq(mut parts: Vec<Expr>) -> Expr {
+    parts.retain(|p| !is_empty(p));
+    match parts.len() {
+        0 => Expr::Empty,
+        1 => parts.pop().unwrap(),
+        _ => Expr::Concat(parts),
+    }
+}
+
+fn alt(mut parts: Vec<Expr>) -> Expr {
+    match parts.len() {
+        0 => Expr::Empty,
+        1 => parts.pop().unwrap(),
+        _ => Expr::Alt(parts),
+    }
+}
+
+fn repeat(child: Expr, lo: usize, hi: usize, greedy: bool) -> Expr {
+    // Seek only needs plausible start positions, but preserve greediness for faithful string forms.
+    Expr::Repeat {
+        child: Box::new(child),
+        lo,
+        hi,
+        greedy,
+    }
+}
+
+fn is_empty(e: &Expr) -> bool {
+    matches!(e, Expr::Empty)
+}
+
+fn wrap_casei(inner: Expr) -> Expr {
+    if is_empty(&inner) {
+        return Expr::Empty;
+    }
+    // If it's a simple literal, mark casei; otherwise use a non-capturing-style group via
+    // serializing through a delegate wrapper of (?i:...).
+    match inner {
+        Expr::Literal { val, .. } => Expr::Literal { val, casei: true },
+        other => {
+            let mut s = String::new();
+            other.to_str(&mut s, 0);
+            Expr::Delegate {
+                inner: alloc::format!("(?i:{})", s),
+                casei: false,
+            }
+        }
+    }
+}
+
+fn clone_expr(e: &Expr) -> Expr {
+    // Expr:Clone
+    e.clone()
+}
+
+/// Merge adjacent sequence elements with identical atoms and compatible repeat bounds.
+/// This lets inlined backref bodies combine with their source, e.g. `\w+`·`\w+` -> `\w{2,}`.
+fn merge_seq_runs(parts: &mut Vec<Expr>) {
+    crate::fancy_regex::optimize::merge_adjacent_seek_repeat_runs(parts);
 }
 
 /// Returns `true` if `pattern` contains at least one character that provides useful filtering
@@ -524,9 +629,10 @@ pub fn seek_pattern_is_useful(pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fancy_regex::alloc::string::ToString;
     use crate::fancy_regex::analyze::{analyze, AnalyzeContext};
     use crate::fancy_regex::compile::populate_group_info_map;
-    use crate::fancy_regex::optimize;
+    use crate::fancy_regex::optimize::{optimize, OptimizeOptions};
     use crate::fancy_regex::ExprTree;
     use crate::fancy_regex::Regex;
 
@@ -542,9 +648,8 @@ mod tests {
         get_seek_pattern_for_tree(&mut tree)
     }
 
-    // Build the seek pattern for the given ExprTree
     fn get_seek_pattern_for_tree(tree: &mut ExprTree) -> String {
-        let requires_capture_group_fixup = optimize(tree);
+        let requires_capture_group_fixup = optimize(tree, OptimizeOptions::default());
 
         let info = analyze(
             &tree,
@@ -557,19 +662,31 @@ mod tests {
 
         let mut group_info_map = Map::new();
         populate_group_info_map(&mut group_info_map, &info);
-        let mut buf = String::new();
-        build_seek_pattern(&info, &group_info_map, 0, &mut buf, 0);
-        buf
+        build_seek_pattern_string(&info, &group_info_map, false)
+    }
+
+    #[test]
+    fn seek_pattern_conditionals_preserve_empty_alternatives() {
+        for (pattern, haystack) in [
+            (r"(a)?b(?(1)c)", "b"),
+            (r"(a)?b(?(1)c|)", "b"),
+            (r"(a)?b(?(1)|c)", "ab"),
+        ] {
+            let seek_pattern = get_seek_pattern(pattern);
+            assert!(
+                regex::Regex::new(&seek_pattern).unwrap().is_match(haystack),
+                "{pattern:?} produced {seek_pattern:?}, excluding {haystack:?}"
+            );
+        }
     }
 
     #[test]
     fn seek_pattern_backref_no_anchor() {
-        // Simple backref with no positional anchors: group body is inlined verbatim.
-        // The `(?:...)` wrapping comes from Concat precedence handling when stripping groups.
-        assert_eq!(get_seek_pattern(r"(abc)\1"), "(?:abc)(?:abc)");
+        assert_eq!(get_seek_pattern(r"(abc)\1"), "abcabc");
+        // case-insensitive literal inlined as casei literal; combined
         assert_eq!(
             get_seek_pattern(r"(?i)(abc)\1"),
-            "(?:(?i:a)(?i:b)(?i:c))(?i:(?i:a)(?i:b)(?i:c))"
+            "(?i:a)(?i:b)(?i:c)(?i:(?i:a)(?i:b)(?i:c))"
         );
     }
 
@@ -577,21 +694,18 @@ mod tests {
     fn seek_pattern_backref_with_start_anchor() {
         // Backref to a group whose body starts with `^`: the anchor should be dropped from the
         // inlined backref position but kept at the group definition site.
-        // `(^a)\1` — seek = `(?:^a)` (group) + `(?:a)` (backref, anchor dropped)
-        assert_eq!(get_seek_pattern(r"(^a)\1"), "(?:^a)(?:a)");
+        assert_eq!(get_seek_pattern(r"(^a)\1"), "^aa");
     }
 
     #[test]
     fn seek_pattern_backref_with_start_anchor_variable_length() {
-        // The group has a start anchor plus a variable-length content.
-        // Anchor is dropped when inlining for the backref.
-        assert_eq!(get_seek_pattern(r"(^a+)\1"), "(?:^a+)(?:a+)");
+        assert_eq!(get_seek_pattern(r"(^a+)\1"), "^a{2,}");
     }
 
     #[test]
     fn seek_pattern_backref_with_end_anchor() {
         // Backref to a group ending with `$`: the anchor is dropped in the inline position.
-        assert_eq!(get_seek_pattern(r"(a$)\1"), "(?:a$)(?:a)");
+        assert_eq!(get_seek_pattern(r"(a$)\1"), "a$a");
     }
 
     #[test]
@@ -603,15 +717,13 @@ mod tests {
 
     #[test]
     fn seek_pattern_lookahead_dropped() {
-        // Lookahead is zero-width and is dropped; only the literal is kept.
+        // Lookahead is zero-width and is dropped; only the literal outside the lookahead is kept.
         assert_eq!(get_seek_pattern(r"(?=foo)bar"), "bar");
     }
 
     #[test]
     fn seek_pattern_casei_literal_backref_with_anchor() {
-        // Group contains a case-insensitive literal and a start anchor.
-        // The anchor is dropped during backref inlining; the casei literal emits (?i:...).
-        assert_eq!(get_seek_pattern(r"(?i:(^a))\1"), "(?:^(?i:a))(?:(?i:a))");
+        assert_eq!(get_seek_pattern(r"(?i:(^a))\1"), "^(?i:a)(?i:a)");
     }
 
     #[test]
@@ -620,25 +732,27 @@ mod tests {
         assert_eq!(get_seek_pattern(r"abc"), "abc");
         assert_eq!(get_seek_pattern(r"a|b"), "a|b");
         assert_eq!(get_seek_pattern(r"a+b*c?"), "a+b*c?");
+        assert_eq!(get_seek_pattern(r"\ba+b*c?\b"), r"\ba+b*c?\b");
+        assert_eq!(
+            get_seek_pattern(r"\b{start-half}foo\b{end-half}"),
+            r"\b{start-half}foo\b{end-half}"
+        );
     }
 
     #[test]
     fn seek_pattern_easy_expr_with_capture_group_strips_group_wrapper() {
         // Easy expressions with capture groups drop the capture group wrappings.
         assert_eq!(get_seek_pattern(r"(abc)"), "abc");
-        assert_eq!(
-            get_seek_pattern(r"(abc(def))(?<named>ghi)"),
-            "(?:abc(?:def))(?:ghi)"
-        );
+        assert_eq!(get_seek_pattern(r"(abc(def))(?<named>ghi)"), "abcdefghi");
     }
 
     #[test]
     fn seek_pattern_optimized_easy_expr_strips_group_wrapper() {
         // Optimized patterns lose the capture group wrappings
-        assert_eq!(get_seek_pattern(r"(?=abc)"), "(?:abc)");
+        assert_eq!(get_seek_pattern(r"(?=abc)"), "abc");
         assert_eq!(
             get_seek_pattern(r"(h)(e)(l)(l)(o)\s*(?=world)"),
-            r"(?:hello\s*)(?:world)"
+            r"hello\s*world"
         );
     }
 
@@ -665,15 +779,14 @@ mod tests {
     fn seek_pattern_backref_with_end_text_ignore_trailing_newlines() {
         // Backref to a group that ends with \Z: \Z is a positional anchor and should be
         // dropped when inlining the group body for the backref.
-        // `(a\Z)\1` — seek = `(?:a\n*$)` (group) + `(?:a\n*)` (backref, \Z anchor dropped, newline matching kept)
-        assert_eq!(get_seek_pattern(r"(a\Z)\1"), r"(?:a\n*$)(?:a\n*)");
+        assert_eq!(get_seek_pattern(r"(a\Z)\1"), r"a\n*$a\n*");
     }
 
     #[test]
     fn seek_pattern_subroutine_call_inlined() {
         assert_eq!(
             get_seek_pattern(r"([A-Z][a-z0-9]*)::\g<1>"),
-            r"(?:[A-Z][a-z0-9]*)::(?:[A-Z][a-z0-9]*)"
+            r"[A-Z][a-z0-9]*::[A-Z][a-z0-9]*"
         );
     }
 
@@ -681,7 +794,7 @@ mod tests {
     fn seek_pattern_subroutine_call_inlined_and_anchors_are_preserved() {
         assert_eq!(
             get_seek_pattern(r"((?m:^)[A-Z][a-z0-9]*)\n\g<1>"),
-            "(?:(?m:^)[A-Z][a-z0-9]*)\\n(?:(?m:^)[A-Z][a-z0-9]*)"
+            "(?m:^)[A-Z][a-z0-9]*\\n(?m:^)[A-Z][a-z0-9]*"
         );
     }
 
@@ -694,14 +807,65 @@ mod tests {
         // Together these help to keep the seek pattern small (and, therefore, compilation
         // fast) rather than producing a multi-megabyte string which would likely not help
         // to narrow candidate start positions much better anyway.
-        let seek = get_seek_pattern(r"(end)(\s+(function))?(\s+((\3|\4|\5)))?");
-        assert!(
-            seek.len() <= MAX_SEEK_PATTERN_LEN,
-            "seek pattern should stay bounded, got {} bytes",
-            seek.len()
-        );
         // Compiling it must succeed and stay well-formed.
+        let mut tree = Expr::parse_tree(r"(end)(\s+(function))?(\s+((\3|\4|\5)))?").unwrap();
+        let requires_capture_group_fixup = optimize(&mut tree, OptimizeOptions::default());
+        let info = analyze(
+            &tree,
+            AnalyzeContext {
+                explicit_capture_group_0: requires_capture_group_fixup,
+                ..AnalyzeContext::default()
+            },
+        )
+        .unwrap();
+        let mut group_info_map = Map::new();
+        populate_group_info_map(&mut group_info_map, &info);
+        let expr = build_seek_pattern(&info, &group_info_map, 0, false);
+        let seek = seek_expr_to_string(&expr);
+        // Bumps cap visited build steps at MAX_SEEK_PATTERN_NODES; unbumped
+        // placeholders/wrappers and normalization can add a small fixed overhead.
+        assert!(count_nodes(&expr) <= MAX_SEEK_PATTERN_NODES + MAX_SEEK_PATTERN_NODES / 64);
+        assert!(!seek.is_empty());
         Regex::new(r"(end)(\s+(function))?(\s+((\3|\4|\5)))?").unwrap();
+    }
+
+    fn count_nodes(e: &Expr) -> usize {
+        1 + e.children_iter().map(count_nodes).sum::<usize>()
+    }
+
+    #[test]
+    fn seek_recursive_subroutine_with_empty_base_preserves_leftmost_match() {
+        let pattern = r"(?<g>(?:a\g<g>)?)b";
+        let haystack = "aab";
+
+        let mut options_no_seek = crate::fancy_regex::RegexOptionsBuilder::new();
+        let expected = options_no_seek
+            .seek(false)
+            .build(pattern.to_string())
+            .unwrap()
+            .find(haystack)
+            .unwrap();
+
+        let mut options = crate::fancy_regex::RegexOptionsBuilder::new();
+        options.seek(true);
+        let actual = options
+            .build(pattern.to_string())
+            .unwrap()
+            .find(haystack)
+            .unwrap();
+
+        assert_eq!(
+            expected.map(|m| (m.start(), m.end())),
+            actual.map(|m| (m.start(), m.end()))
+        );
+        assert_eq!(expected.unwrap().start, 0);
+    }
+
+    #[test]
+    fn seek_pattern_recursive_subroutine_is_inlined_once() {
+        let pattern = r"(?<tuple>\((?:[^()]|\g<tuple>)+\))\s*(?!=[=>])(?==)";
+        let seek = get_seek_pattern(pattern);
+        assert_eq!(seek, r#"\((?:[^()]|\((?:[^()]|(?s:.)+?)+?\))+?\)\s*="#);
     }
 
     #[test]
@@ -720,5 +884,11 @@ mod tests {
             get_seek_pattern_with_flags(r"\xFF\xFF", 0),
             r"(?s:.{0,1}?)(?s:.{0,1}?)"
         );
+    }
+
+    #[test]
+    fn seek_pattern_backref_delegate_combines() {
+        // \w+ inlined twice becomes \w{2,}
+        assert_eq!(get_seek_pattern(r"(\w+)\1"), r"\w{2,}");
     }
 }

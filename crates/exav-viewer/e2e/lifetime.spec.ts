@@ -63,8 +63,7 @@ test("walking through drawings and models leaves one context and no stray worker
   await pick(page, "plan.dwg", "house.stl", "plan.dxf", "house.ifc", "landscape.tif", "report.pdf");
   await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
 
-  // One round first: each engine's lasting pieces (pdf.js's worker, which
-  // every PDF shares) are then in place.
+  // One round first: each engine's lasting pieces are then in place.
   for (const b of ROUND) await show(page, b);
   await show(page, /report\.pdf/);
   const after1 = await page.evaluate(() => window.live());
@@ -103,7 +102,8 @@ test("an IFC model reads in one engine, stopped once the model is shown, and kee
   // One engine more than for an STL was made: the one that read the file, and
   // the one that holds it. Only the second is left.
   expect((await built()) - ifc).toBe(forAnStl + 1);
-  expect((await page.evaluate(() => window.live())).workers).toBe(before.workers + 1);
+  // The PDF's worker ended with its document.
+  expect((await page.evaluate(() => window.live())).workers).toBe(before.workers);
 
   // The next file replaces it: the engine, with the file it keeps, is stopped.
   await show(page, /house\.stl/);

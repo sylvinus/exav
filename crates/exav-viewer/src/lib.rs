@@ -1,16 +1,17 @@
-//! The WebAssembly half of `@exav/viewer`. Built twelve times (see
+//! The WebAssembly half of `@exav/viewer`. Built once a feature (see
 //! `Cargo.toml`): with `image`, exav-render's raster decoders; with `dwg`,
-//! its DWG and DXF engine; with `model`, its IFC, STL, OBJ, PLY and glTF
-//! meshes; with `threemf`, its 3MF meshes;
+//! its DWG and DXF engine; with `model`, its IFC, STEP, STL, OBJ, PLY and
+//! glTF meshes; with `threemf`, its 3MF meshes;
 //! with `text`, its Markdown reader and JSON, XML and diff lines, and
-//! exav-unpack's rule for how a file is read as text; with `sheets`, its
+//! exav-unpack's rule for how a file is read as text; with `invoice`, its
+//! reader of electronic invoices; with `dicom`, its DICOM reader; with `sheets`, its
 //! XLS, ODS and Numbers to XLSX converter; with `slides`,
 //! its PPT, ODP, Keynote, ODG and VSDX to PPTX converter; with `docs`,
 //! its DOC, ODT, RTF, Word 2003 XML and Pages to DOCX converter; with
-//! `sniff`, exav's detection of what a file is from its first bytes, and
-//! exav-unpack's reader of a ZIP's central directory; with
-//! `pdf-jpx` and `pdf-jbig2`, the image
-//! decoders pdf.js loads in place of its C and C++ ones. Each runs in a
+//! `table`, its CSV to XLSX converter; with `sniff`, exav's detection of what a file is from its first bytes, and
+//! exav-unpack's reader of a ZIP's central directory; with `pdf`, exav-render's
+//! PDF pages, text and outline; with `office-docx`,
+//! `office-pptx` and `office-xlsx`, exav-office's pages and sheets. Each runs in a
 //! worker, and only finished pixels, vertex buffers or lists cross back to
 //! the page.
 
@@ -18,7 +19,7 @@
 
 #[cfg(feature = "image")]
 mod image {
-    use exav_render::image::{Error, Format, decode_any};
+    use exav_render::image::{Error, Format, decode_any, raw};
     use wasm_bindgen::prelude::*;
 
     /// A decoded image, as RGBA8.
@@ -27,10 +28,25 @@ mod image {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        small_preview: bool,
+        uncorrected: bool,
     }
 
     #[wasm_bindgen]
     impl DecodedImage {
+        /// A camera RAW file shown by a preview far smaller than the photo.
+        #[wasm_bindgen(getter, js_name = smallPreview)]
+        pub fn small_preview(&self) -> bool {
+            self.small_preview
+        }
+
+        /// A camera RAW file developed without a lens or sensor correction
+        /// that the file says is mandatory.
+        #[wasm_bindgen(getter)]
+        pub fn uncorrected(&self) -> bool {
+            self.uncorrected
+        }
+
         #[wasm_bindgen(getter)]
         pub fn width(&self) -> u32 {
             self.width
@@ -62,7 +78,16 @@ mod image {
         // Saturating: Infinity is no limit but the module's memory, NaN and
         // anything not positive refuse every image.
         let max = max_bytes as u64;
-        let p = decode_any(bytes, max).map_err(|e| {
+        // A camera RAW file says whether its picture is only a thumbnail, or
+        // lacks a correction.
+        let decoded = match raw::may_be(bytes).then(|| raw::preview(bytes, max)) {
+            Some(Ok((p, info))) => Ok((p, info.thumbnail, info.uncorrected)),
+            None | Some(Err(Error::Unsupported)) => {
+                decode_any(bytes, max).map(|p| (p, false, false))
+            }
+            Some(Err(e)) => Err(e),
+        };
+        let (p, small_preview, uncorrected) = decoded.map_err(|e| {
             JsError::new(match e {
                 Error::Unsupported => "unsupported",
                 Error::TooLarge => "too-large",
@@ -79,6 +104,8 @@ mod image {
             width: p.width,
             height: p.height,
             rgba: p.to_rgba8(),
+            small_preview,
+            uncorrected,
         })
     }
 }
@@ -267,39 +294,43 @@ mod dwg {
         exav_render::cad::preview(bytes).map(Preview)
     }
 
-    /// The version ID of a DWG of a release the engine does not read (R12
-    /// and older: `AC1009`, `AC2.10`...), from its first bytes.
+    /// The version ID of a DWG of a release the engine does not read
+    /// (`AC1.x`, before release 2.1), from its first bytes.
     #[wasm_bindgen(js_name = unsupportedDrawingVersion)]
     pub fn unsupported_drawing_version(bytes: &[u8]) -> Option<String> {
-        exav_render::cad::pre_r13_version(bytes).map(str::to_string)
+        exav_render::cad::unsupported_dwg_version(bytes).map(str::to_string)
     }
 
     /// How far each character of `text` advances in a face, in cap heights,
     /// as the tessellator measures (no kerning): the search's boxes. `face` is
-    /// a text record's face byte, or 255 for the stroke font; any other
-    /// answers nothing.
+    /// a text record's face byte; a byte of no face answers nothing.
     #[wasm_bindgen(js_name = faceAdvances)]
     pub fn face_advances(face: u8, text: &str) -> Vec<f32> {
-        let face = match face {
-            255 => dwg::Face::Stroke,
-            b if b < dwg::FACE_COUNT => dwg::Face::TrueType(dwg::TrueTypeFace {
-                family: match b / 4 {
+        let stroke = dwg::ShapeFont::ALL
+            .into_iter()
+            .map(dwg::Face::Stroke)
+            .find(|f| f.to_byte() == face);
+        let outline = (face < dwg::FACE_COUNT).then(|| {
+            dwg::Face::TrueType(dwg::TrueTypeFace {
+                family: match face / 4 {
                     0 => dwg::Family::Sans,
                     1 => dwg::Family::Serif,
                     _ => dwg::Family::Mono,
                 },
-                bold: b & 2 != 0,
-                italic: b & 1 != 0,
-            }),
-            _ => return Vec::new(),
+                bold: face & 2 != 0,
+                italic: face & 1 != 0,
+            })
+        });
+        let Some(face) = stroke.or(outline) else {
+            return Vec::new();
         };
         let metrics = dwg::Metrics::for_face(face);
         text.chars().map(|c| metrics.advance(c) as f32).collect()
     }
 
     /// Parse a DWG or a DXF, told apart by its first bytes. A DWG whose
-    /// compressed sections expand past `max_decompressed_bytes` is refused,
-    /// and so is a drawing of more than `max_entities` entities.
+    /// compressed sections expand past `max_decompressed_bytes` is refused;
+    /// the entities past `max_entities` are left out.
     #[wasm_bindgen(js_name = parseDrawing)]
     pub fn parse_drawing(
         bytes: &[u8],
@@ -327,6 +358,7 @@ mod dwg {
 // `feature = "model"`.
 #[cfg(any(feature = "model", feature = "threemf"))]
 mod model {
+    use crate::json::{number, string};
     use exav_render::mesh::Scene;
     use wasm_bindgen::prelude::*;
 
@@ -560,27 +592,6 @@ mod model {
         }
     }
 
-    fn string(out: &mut String, s: &str) {
-        out.push('"');
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-    }
-
-    fn number(out: &mut String, v: f64) {
-        if v.is_finite() {
-            out.push_str(&format!("{v}"));
-        } else {
-            out.push_str("null");
-        }
-    }
-
     /// A map as `{image, coord, wrapS, wrapT, nearest, transform}`, or null.
     fn map(out: &mut String, m: &Option<exav_render::mesh::Map>) {
         use exav_render::mesh::Wrap;
@@ -618,8 +629,11 @@ mod model {
     }
 
     /// A material as `{alpha, cutoff, opacity, unlit, doubleSided, emissive,
-    /// metallic, roughness, base, emissiveMap, normal, normalScale,
-    /// occlusion, occlusionStrength, metalRough}`: the colours linear.
+    /// pbr, metallic, roughness, base, emissiveMap, normal, normalScale,
+    /// occlusion, occlusionStrength, metalRough, specGloss: {specular,
+    /// glossiness, map} | null, ior: number | null, specular: {factor, color,
+    /// map, colorMap} | null, clearcoat: {factor, roughness, map,
+    /// roughnessMap, normal, normalScale} | null}`: the colours linear.
     fn material(out: &mut String, m: &exav_render::mesh::Material) {
         use exav_render::mesh::AlphaMode;
         let (alpha, cutoff) = match m.alpha {
@@ -641,7 +655,7 @@ mod model {
             }
             number(out, f64::from(*v));
         }
-        out.push_str("],\"metallic\":");
+        out.push_str(&format!("],\"pbr\":{},\"metallic\":", m.pbr));
         number(out, f64::from(m.metallic));
         out.push_str(",\"roughness\":");
         number(out, f64::from(m.roughness));
@@ -659,7 +673,71 @@ mod model {
         number(out, f64::from(m.occlusion_strength));
         out.push_str(",\"metalRough\":");
         map(out, &m.metal_rough);
+        out.push_str(",\"specGloss\":");
+        match &m.spec_gloss {
+            Some(s) => {
+                out.push_str("{\"specular\":");
+                numbers(out, &s.specular);
+                out.push_str(",\"glossiness\":");
+                number(out, f64::from(s.glossiness));
+                out.push_str(",\"map\":");
+                map(out, &s.map);
+                out.push('}');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"ior\":");
+        match m.ior {
+            Some(ior) => number(out, f64::from(ior)),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"specular\":");
+        match &m.specular {
+            Some(s) => {
+                out.push_str("{\"factor\":");
+                number(out, f64::from(s.factor));
+                out.push_str(",\"color\":");
+                numbers(out, &s.color);
+                out.push_str(",\"map\":");
+                map(out, &s.map);
+                out.push_str(",\"colorMap\":");
+                map(out, &s.color_map);
+                out.push('}');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"clearcoat\":");
+        match &m.clearcoat {
+            Some(c) => {
+                out.push_str("{\"factor\":");
+                number(out, f64::from(c.factor));
+                out.push_str(",\"roughness\":");
+                number(out, f64::from(c.roughness));
+                out.push_str(",\"map\":");
+                map(out, &c.map);
+                out.push_str(",\"roughnessMap\":");
+                map(out, &c.roughness_map);
+                out.push_str(",\"normal\":");
+                map(out, &c.normal);
+                out.push_str(",\"normalScale\":");
+                number(out, f64::from(c.normal_scale));
+                out.push('}');
+            }
+            None => out.push_str("null"),
+        }
         out.push('}');
+    }
+
+    /// Numbers as an array.
+    fn numbers(out: &mut String, v: &[f32]) {
+        out.push('[');
+        for (k, v) in v.iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            number(out, f64::from(*v));
+        }
+        out.push(']');
     }
 
     /// A box as `[min x, y, z, max x, y, z]`, or null.
@@ -859,16 +937,19 @@ mod model {
             o.push_str(&format!(":{v}"));
         }
         o.push_str(&format!(
-            "}},\"invalid\":{},\"booleansSkipped\":{},\"truncated\":{},\"damaged\":{},\"libraries\":{},\"textures\":{{\"unreadable\":{},\"scaled\":{},\"overBytes\":{},\"overCount\":{}}}}}}}",
+            "}},\"invalid\":{},\"booleansSkipped\":{},\"truncated\":{},\"inexactFaces\":{},\"damaged\":{},\"libraries\":{},\"textures\":{{\"unreadable\":{},\"ktx2\":{},\"scaled\":{},\"overBytes\":{},\"overCount\":{}}},\"simplified\":{}}}}}",
             w.invalid,
             w.booleans_skipped,
             w.truncated,
+            w.inexact_faces,
             w.damaged,
             w.libraries_missing,
             w.textures_unreadable,
+            w.textures_ktx2,
             w.textures_scaled,
             w.textures_over_bytes,
-            w.textures_over_count
+            w.textures_over_count,
+            w.materials_simplified
         ));
         if keep {
             // What the figures need: the points, the triangles, the box and
@@ -923,6 +1004,20 @@ mod model {
             max_triangles: budget(max_triangles),
         };
         exav_render::ifc::read(bytes, &limits)
+            .map(|scene| pack(scene, false))
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Reads a STEP part or assembly within `max_triangles` and `max_parts`
+    /// occurrences (0: no limit).
+    #[cfg(feature = "model")]
+    #[wasm_bindgen(js_name = parseStep)]
+    pub fn parse_step(bytes: &[u8], max_triangles: f64, max_parts: f64) -> Result<Model, JsError> {
+        let limits = exav_render::step::Limits {
+            max_triangles: budget(max_triangles),
+            max_parts: bound(max_parts).min(usize::MAX as u64) as usize,
+        };
+        exav_render::step::read(bytes, &limits)
             .map(|scene| pack(scene, false))
             .map_err(|e| JsError::new(&e.to_string()))
     }
@@ -1132,6 +1227,49 @@ mod model {
     }
 }
 
+/// The values of the JSON the modules answer with.
+#[cfg(any(
+    feature = "model",
+    feature = "threemf",
+    feature = "pdf",
+    feature = "office-docx",
+    feature = "office-pptx",
+    feature = "office-xlsx"
+))]
+mod json {
+    pub(crate) fn string(out: &mut String, s: &str) {
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    #[cfg(any(feature = "model", feature = "threemf", feature = "pdf"))]
+    pub(crate) fn number(out: &mut String, v: f64) {
+        if v.is_finite() {
+            out.push_str(&format!("{v}"));
+        } else {
+            out.push_str("null");
+        }
+    }
+}
+
+#[cfg(feature = "pdf")]
+mod pdf;
+
+#[cfg(any(
+    feature = "office-docx",
+    feature = "office-pptx",
+    feature = "office-xlsx"
+))]
+mod office;
+
 #[cfg(feature = "sheets")]
 mod sheets;
 
@@ -1146,6 +1284,127 @@ mod table;
 
 #[cfg(feature = "sniff")]
 mod sniff;
+
+#[cfg(feature = "dicom")]
+mod dicom {
+    use exav_render::dicom::{Dicom, Frame, Limits, Why};
+    use wasm_bindgen::prelude::*;
+
+    /// A read DICOM file and the frame of it decoded last, so that a change
+    /// of window decodes nothing again.
+    #[wasm_bindgen]
+    pub struct DicomFile {
+        file: Dicom,
+        frame: Option<(usize, Frame)>,
+    }
+
+    /// Red, green, blue and alpha of a frame, and the window applied to it.
+    #[wasm_bindgen]
+    pub struct DicomPicture {
+        pub width: u32,
+        pub height: u32,
+        #[wasm_bindgen(getter_with_clone)]
+        pub rgba: Vec<u8>,
+        /// Absent for a colour frame.
+        pub center: Option<f64>,
+        pub window: Option<f64>,
+        /// The data of the frame ends early.
+        pub cut: bool,
+    }
+
+    /// The error a page takes its message by: the code, then what it is about.
+    fn error(why: Why) -> JsError {
+        JsError::new(&format!("{}:{}", why.code(), why.detail()))
+    }
+
+    /// Read the elements of a file. The limits are the reader's `Limits`,
+    /// 0 for none.
+    #[wasm_bindgen(js_name = openDicom)]
+    pub fn open(
+        bytes: Vec<u8>,
+        max_inflated: f64,
+        max_frame_bytes: f64,
+        max_elements: f64,
+        max_tags: f64,
+    ) -> Result<DicomFile, JsError> {
+        // A negative or a NaN becomes 0.
+        let limits = Limits {
+            max_inflated: max_inflated as u64,
+            max_frame_bytes: max_frame_bytes as u64,
+            max_elements: max_elements as usize,
+            max_tags: max_tags as usize,
+        };
+        Dicom::open(bytes, limits)
+            .map(|file| DicomFile { file, frame: None })
+            .map_err(error)
+    }
+
+    #[wasm_bindgen]
+    impl DicomFile {
+        /// `Dicom::info_json`.
+        pub fn info(&self) -> String {
+            self.file.info_json()
+        }
+
+        /// The bytes of the encapsulated document.
+        pub fn document(&self) -> Option<Vec<u8>> {
+            self.file.document().map(|(_, bytes)| bytes.to_vec())
+        }
+
+        /// Frame `index` through the window, or through the file's own when
+        /// either number is absent.
+        pub fn render(
+            &mut self,
+            index: usize,
+            center: Option<f64>,
+            window: Option<f64>,
+        ) -> Result<DicomPicture, JsError> {
+            if self.frame.as_ref().is_none_or(|(i, _)| *i != index) {
+                self.frame = None;
+                self.frame = Some((index, self.file.frame(index).map_err(error)?));
+            }
+            let Some((_, frame)) = &self.frame else {
+                return Err(error(Why::NoPicture));
+            };
+            let picture = self.file.render(frame, index, center.zip(window));
+            Ok(DicomPicture {
+                width: picture.width,
+                height: picture.height,
+                rgba: picture.rgba,
+                center: picture.window.map(|w| w.0),
+                window: picture.window.map(|w| w.1),
+                cut: picture.cut,
+            })
+        }
+    }
+}
+
+#[cfg(feature = "invoice")]
+mod invoice {
+    use exav_render::invoice::{Limits, read, signed_content};
+    use wasm_bindgen::prelude::*;
+
+    /// The XML inside a signed envelope (`.p7m`), undefined for another file.
+    #[wasm_bindgen(js_name = invoiceContent)]
+    pub fn invoice_content(bytes: &[u8]) -> Option<Vec<u8>> {
+        signed_content(bytes).map(std::borrow::Cow::into_owned)
+    }
+
+    /// The JSON of an invoice's page (`Invoice::to_json`). `max_bytes` and
+    /// `max_memory` are the reader's `Limits`, 0 for none. Throws "too large",
+    /// "not an invoice" or why the XML does not parse.
+    #[wasm_bindgen(js_name = parseInvoice)]
+    pub fn parse_invoice(bytes: &[u8], max_bytes: f64, max_memory: f64) -> Result<String, JsError> {
+        let bound = |n: f64| if n > 0.0 { n as u64 } else { 0 };
+        let limits = Limits {
+            max_bytes: bound(max_bytes),
+            max_memory: bound(max_memory),
+        };
+        read(bytes, &limits)
+            .map(|i| i.to_json())
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+}
 
 #[cfg(feature = "text")]
 mod text {
@@ -1242,89 +1501,5 @@ mod text {
     #[wasm_bindgen(js_name = parseMarkdown)]
     pub fn parse_markdown(source: &str) -> String {
         exav_render::markdown::parse(source).to_json()
-    }
-}
-
-/// Most bytes a pdf.js image decode may take in the module.
-#[cfg(any(feature = "pdf-jpx", feature = "pdf-jbig2"))]
-const PDF_IMAGE_MAX: u64 = 1 << 30;
-
-/// The functions `openjpeg_nowasm_fallback.js` puts behind pdf.js's
-/// `_jp2_decode`.
-#[cfg(feature = "pdf-jpx")]
-mod pdf_jpx {
-    use exav_render::pdf_image::{JpxParams, decode_jpx};
-    use wasm_bindgen::prelude::*;
-
-    /// The pixels pdf.js reads, or `undefined` where its decoder gives none.
-    /// Throws the message pdf.js reports. `pad_components` is the argument
-    /// pdf.js 6.5 adds: false from 6.4.
-    #[wasm_bindgen(js_name = decodeJpx)]
-    pub fn decode(
-        bytes: &[u8],
-        num_components: u32,
-        indexed: bool,
-        smask_in_data: bool,
-        reduce_power: u32,
-        pad_components: bool,
-    ) -> Result<Option<Vec<u8>>, JsError> {
-        let params = JpxParams {
-            num_components,
-            indexed,
-            smask_in_data,
-            reduce_power,
-            pad_components,
-        };
-        decode_jpx(bytes, params, super::PDF_IMAGE_MAX)
-            .map(|image| image.map(|i| i.data))
-            .map_err(|e| JsError::new(e.message()))
-    }
-}
-
-/// The functions `jbig2_nowasm_fallback.js` puts behind pdf.js's
-/// `_jbig2_decode` and `_ccitt_decode`.
-#[cfg(feature = "pdf-jbig2")]
-mod pdf_jbig2 {
-    use exav_render::pdf_image::{CcittParams, decode_ccitt, decode_jbig2};
-    use wasm_bindgen::prelude::*;
-
-    /// Rows of 1-bit pixels, 1 for white. Empty `globals` is none.
-    #[wasm_bindgen(js_name = decodeJbig2)]
-    pub fn jbig2(
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        globals: &[u8],
-    ) -> Result<Vec<u8>, JsError> {
-        let globals = (!globals.is_empty()).then_some(globals);
-        decode_jbig2(bytes, width, height, globals, super::PDF_IMAGE_MAX)
-            .map_err(|e| JsError::new(e.message()))
-    }
-
-    /// Rows of 1-bit pixels, as `/BlackIs1` has them.
-    #[wasm_bindgen(js_name = decodeCcitt)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn ccitt(
-        bytes: &[u8],
-        width: u32,
-        height: u32,
-        k: i32,
-        end_of_line: bool,
-        encoded_byte_align: bool,
-        black_is_1: bool,
-        columns: u32,
-        rows: u32,
-    ) -> Result<Vec<u8>, JsError> {
-        let params = CcittParams {
-            width,
-            height,
-            k,
-            end_of_line,
-            encoded_byte_align,
-            black_is_1,
-            columns,
-            rows,
-        };
-        decode_ccitt(bytes, params, super::PDF_IMAGE_MAX).map_err(|e| JsError::new(e.message()))
     }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 
-import { BUILTIN_ORDER, type FileTree, type Session, type ViewerFile } from "@exav/viewer";
+import { BUILTIN_ORDER, builtinLanguage, LANGUAGES, type FileTree, type Language, type Session, type ViewerFile } from "@exav/viewer";
 import { allPlugins } from "@exav/viewer/all";
 import {
   coreldraw,
@@ -23,10 +23,11 @@ import {
   xls,
   zonerdraw,
 } from "@exav/viewer/office";
-import { ViewerBody, ViewerProvider } from "@exav/viewer/react";
+import { useViewer, ViewerBody, ViewerDialog, ViewerProvider } from "@exav/viewer/react";
 import { SandboxedViewerProvider } from "@exav/viewer/react/sandbox";
 
 import { ExportImage } from "./ExportImage.js";
+import { FONT_OPTIONS } from "./font-options.js";
 import { credit, GROUPS, type Example, type Sample } from "./showcase.js";
 
 type Locale = "en" | "fr";
@@ -102,7 +103,7 @@ const TEXT = {
     docs: "Documentation",
     licences: "Licences",
     upload: "Drop files here, or click to choose",
-    formats: "PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STL, OBJ, PLY, glTF and 3MF models, video, audio and archives. Or pick a sample on the left.",
+    formats: "PDF, images, DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STEP, STL, OBJ, PLY, glTF and 3MF models, DICOM, electronic invoices, video, audio and archives. Or pick a sample on the left.",
   },
   fr: {
     tagline: "Des fichiers affichés dans le navigateur. Rien de ce que vous ouvrez ici ne quitte votre appareil.",
@@ -113,7 +114,7 @@ const TEXT = {
     docs: "Documentation",
     licences: "Licences",
     upload: "Déposez des fichiers ici, ou cliquez pour les choisir",
-    formats: "PDF, images, plans DWG et DXF, Word, Excel, PowerPoint, CSV, texte, Markdown, JSON et XML, maquettes IFC, STL, OBJ, PLY, glTF et 3MF, vidéo, audio et archives. Ou choisissez un exemple à gauche.",
+    formats: "PDF, images, plans DWG et DXF, Word, Excel, PowerPoint, CSV, texte, Markdown, JSON et XML, maquettes IFC, STEP, STL, OBJ, PLY, glTF et 3MF, DICOM, factures électroniques, vidéo, audio et archives. Ou choisissez un exemple à gauche.",
   },
 } satisfies Record<Locale, Record<string, string>>;
 
@@ -126,6 +127,8 @@ const BASE = import.meta.env.BASE_URL;
  */
 const QUERY = new URLSearchParams(location.search);
 const IN_PAGE = QUERY.get("mode") === "page";
+/** `?dialog`: the files chosen are shown in a `ViewerDialog` (the browser tests). */
+const DIALOG = QUERY.has("dialog");
 
 /** Where the demo is deployed (vite.config.ts): the frame may show media and fetch from it. */
 declare const __DEMO_ORIGIN__: string;
@@ -176,7 +179,7 @@ const TEXT_OPTIONS = {
 
 const SANDBOX = {
   url: `${BASE}frame/index.html`,
-  options: { conversion: CONVERTER, cad: INPUT, ifc: INPUT, model: INPUT, image: WHEEL_OPTION, text: TEXT_OPTIONS },
+  options: { pdf: FONT_OPTIONS, office: FONT_OPTIONS,conversion: CONVERTER, cad: INPUT, ifc: INPUT, model: INPUT, image: WHEEL_OPTION, text: TEXT_OPTIONS },
   origins: { media: [__DEMO_ORIGIN__], connect: [__DEMO_ORIGIN__] },
   delivery: DELIVERY,
   formats: BUILTIN_ORDER,
@@ -184,6 +187,8 @@ const SANDBOX = {
   ...(QUERY.get("sniffBytes") ? { sniffBytes: Number(QUERY.get("sniffBytes")) } : {}),
   // `?frameTimeoutMs=600`: how long the frame may go without answering a ping (the browser tests).
   ...(QUERY.get("frameTimeoutMs") ? { frameTimeoutMs: Number(QUERY.get("frameTimeoutMs")) } : {}),
+  // `?maxListItems=1`: the most items of one list, the frame cutting its archive list to it (the browser tests).
+  ...(QUERY.get("maxListItems") ? { maxListItems: Number(QUERY.get("maxListItems")) } : {}),
 };
 
 /** `?url=<address>`: a file by its address, opened first. */
@@ -219,23 +224,36 @@ const MODEL = {
   ...(QUERY.get("rasterSupersample") ? { rasterSupersample: Number(QUERY.get("rasterSupersample")) } : {}),
 };
 
+/** `window.exavPrefetch`, the viewer's `prefetch` (the browser tests). */
+function PrefetchOut() {
+  const viewer = useViewer();
+  useEffect(() => {
+    (window as { exavPrefetch?: typeof viewer.prefetch }).exavPrefetch = viewer.prefetch;
+  }, [viewer]);
+  return null;
+}
+
 /** The engines in the page (`?mode=page`), or each file in a sandboxed frame, the default. */
-function Provider({ plugins, locale, children }: { plugins: ReturnType<typeof allPlugins>; locale: Locale; children: ReactNode }) {
+function Provider({ plugins, locale, children }: { plugins: ReturnType<typeof allPlugins>; locale: Language; children: ReactNode }) {
   return IN_PAGE ? (
     <ViewerProvider plugins={plugins} assetBase={`${BASE}exav-viewer/`} locale={locale}>
+      <PrefetchOut />
       {children}
     </ViewerProvider>
   ) : (
     <SandboxedViewerProvider sandbox={SANDBOX} locale={locale}>
+      <PrefetchOut />
       {children}
     </SandboxedViewerProvider>
   );
 }
 
-function initialLocale(): Locale {
-  const asked = new URLSearchParams(location.search).get("lang");
-  if (asked === "en" || asked === "fr") return asked;
-  return navigator.language.toLowerCase().startsWith("fr") ? "fr" : "en";
+const initialLocale = (): Language => builtinLanguage(new URLSearchParams(location.search).get("lang") ?? navigator.language);
+
+/** A language's name in itself. */
+function nameOf(language: Language): string {
+  const name = new Intl.DisplayNames([language], { type: "language" }).of(language) ?? language;
+  return name[0]!.toLocaleUpperCase(language) + name.slice(1);
 }
 
 /** Hands the viewer's session to the page around it, and takes it back when the file goes. */
@@ -248,7 +266,9 @@ function SessionOut({ session, onSession }: { session: Session | null; onSession
 }
 
 export function App() {
-  const [locale, setLocale] = useState<Locale>(initialLocale);
+  // The viewer's; the words of this page around it are in English or French.
+  const [language, setLanguage] = useState<Language>(initialLocale);
+  const locale: Locale = language === "fr" ? "fr" : "en";
   const [own, setOwn] = useState<Item[]>([]);
   // Nothing open until a file is chosen, unless the address names one.
   const [selected, setSelected] = useState<string | null>(() => (LINKED ? "linked" : QUERY.get("file")));
@@ -263,7 +283,7 @@ export function App() {
   // One plugin list for the page: `ViewerProvider` starts a viewer per list.
   const plugins = useMemo(
     () => [
-      ...allPlugins({ cad: CAD, ifc: MODEL, model: MODEL, image: WHEEL_OPTION, text: TEXT_OPTIONS }),
+      ...allPlugins({ pdf: FONT_OPTIONS, office: FONT_OPTIONS,cad: CAD, ifc: MODEL, model: MODEL, image: WHEEL_OPTION, text: TEXT_OPTIONS }),
       ...[rtf(CONVERTER), doc(CONVERTER), odt(CONVERTER), pages(CONVERTER), ppt(CONVERTER), odp(CONVERTER), keynote(CONVERTER), xls(CONVERTER), ods(CONVERTER), numbers(CONVERTER)],
       ...[odg(CONVERTER), visio(CONVERTER), coreldraw(CONVERTER), publisher(CONVERTER), pagemaker(CONVERTER), freehand(CONVERTER), quarkxpress(CONVERTER), zonerdraw(CONVERTER), wpg(CONVERTER)],
     ],
@@ -353,7 +373,7 @@ export function App() {
   );
 
   return (
-    <Provider plugins={plugins} locale={locale}>
+    <Provider plugins={plugins} locale={language}>
       <div
         className="demo"
         onDragOver={(e) => {
@@ -375,9 +395,12 @@ export function App() {
             <a href="https://exav.org/viewer/">{t.docs}</a>
             <a href="https://github.com/sylvinus/exav/tree/main/crates/exav-viewer">GitHub</a>
             <a href={`${BASE}licenses/README.txt`}>{t.licences}</a>
-            <select aria-label="Language" value={locale} onChange={(e) => setLocale(e.target.value as Locale)}>
-              <option value="en">English</option>
-              <option value="fr">Français</option>
+            <select aria-label="Language" value={language} onChange={(e) => setLanguage(e.target.value as Language)}>
+              {LANGUAGES.map((l) => (
+                <option key={l} value={l} lang={l}>
+                  {nameOf(l)}
+                </option>
+              ))}
             </select>
           </nav>
         </header>
@@ -429,7 +452,9 @@ export function App() {
           })}
         </aside>
         <main className="demo-main">
-          {current ? (
+          {DIALOG ? (
+            <ViewerDialog items={own.map((i) => ({ ...i, title: i.name ?? i.id }))} index={current ? own.indexOf(current) : null} onIndexChange={(i) => setSelected(i === null ? null : own[i]!.id)} />
+          ) : current ? (
             <>
               <div className="demo-bar">
                 <div className="demo-title">

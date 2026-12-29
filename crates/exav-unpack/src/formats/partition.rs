@@ -192,7 +192,11 @@ pub(crate) fn walk(
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let mut source = crate::source::Reader::new(src);
-    let regions = stream_offsets(&mut source, budget.limits())?;
+    let mut regions = stream_offsets(&mut source, budget.limits())?;
+    // An entry that is the whole disk is the container itself. One too large
+    // to hold is kept: a filesystem there is walked in place.
+    let (all, cap) = (src.len() as u64, budget.limits().max_buffer_bytes);
+    regions.retain(|r| !matches!(r, Region::Member(_, 0, len) if *len == all && *len <= cap));
     super::volumes::walk_regions(
         &mut source,
         regions,
@@ -687,6 +691,21 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_that_is_the_whole_disk_is_no_member() {
+        let mut img = build_mbr();
+        let sectors = (img.len() / SECTOR) as u32;
+        // A second entry, from sector 0 to the end. The first is what makes
+        // the table one: an MBR with no partition past sector 0 is not read.
+        let e = 0x1CE;
+        img[e + 4] = 0x83;
+        img[e + 12..e + 16].copy_from_slice(&sectors.to_le_bytes());
+        let mut budget = Budget::new(Limits::default());
+        let entries = extract(Format::Partition, &img, &mut budget).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["mbr-part-1"]);
+    }
+
+    #[test]
     fn apm_partition_extracted() {
         // Block0 `ER`; one map entry at sector 1 (mapEntries=1) covering sector 2.
         let mut img = vec![0u8; 3 * SECTOR];
@@ -785,6 +804,7 @@ mod tests {
             match r {
                 Region::Member(name, off, len) => parts.push((name, off / 512, len / 512)),
                 Region::Unwalked(_, why) => reports.push(why),
+                Region::Elsewhere(name) => panic!("{name}: a partition table lists no such file"),
             }
         }
         (parts, reports)

@@ -87,7 +87,8 @@ class of signatures, not only a parser. And magic bytes are not enough either:
   `Uint32Array(0x..)`.
 - **Text detection has to be generous about high bytes.** Bytes `0x80..=0xff`
   count as text (the gate is on NUL and a density of control bytes); otherwise
-  non-English text types as binary and loses its `Target:7` coverage.
+  non-English text types as binary and loses its `Target:7` coverage. NUL
+  bytes before or after a text are padding, and set aside.
 - **The same container is several types.** `.docx`, `.xlsx`, `.apk` and `.jar`
   are all ZIPs. exav reads a bounded prefix and classifies by member name
   (`[Content_Types].xml` plus `word/document.xml`, `xl/workbook.xml` or
@@ -196,8 +197,9 @@ Two more places encryption is a signal:
 - `--partial-as password-protected=found` reports any encrypted member as a
   detection, `Heuristics.Encrypted.Zip` / `.RAR` / `.7Zip` / `.PDF` / `.OLE2`,
   or `.Archive` for other formats: decrypted or not, and when the encryption
-  flag is set over plain content, as APK packers set it on every member. Only a
-  member exav could not decrypt is `PASSWORD-PROTECTED`. For a ZIP member the
+  flag is set over plain content, as APK packers set it on every member. A member
+  no password opens is `PASSWORD-PROTECTED`, also when its stored bytes read as
+  plain content, which are then scanned. For a ZIP member the
   alert reads the local header, as ClamAV's does: bit 0 set and bit 13 (headers
   masked) clear, whatever the central directory says.
 - "infected" is the standard password for sharing samples, so exav tries it,
@@ -338,8 +340,9 @@ Other content that must be decoded before any signature can see it:
   `/J#61vaScript`, `/Ope#6eAction`. The gratuitous escape is the signal. The check
   fires only when the decoded name is on a sensitive list (`JavaScript`,
   `OpenAction`, `Launch`, `EmbeddedFile`, …), because an incidental escape like
-  `/C#31` is common in benign PDFs. PDF parsing ignores the xref table and scans
-  for `N G obj`, since a broken xref is normal in malicious PDFs.
+  `/C#31` is common in benign PDFs. The objects to scan are found by their
+  `N G obj` headers, not through the cross-reference table, since a broken
+  table is normal in malicious PDFs.
 - **Microsoft's Script Encoder** (`#@~^` … `^#~@`, in `.vbe`/`.jse` files or
   `<script language="VBScript.Encode">`) has no key: it is a fixed, published
   substitution driven by a 64-entry index sequence. "Encoded" means obfuscated,
@@ -396,7 +399,8 @@ stripper tracks `'`, `"` and backticks.
 Which signatures meet which rendering follows clamscan, probed one signature
 at a time: `Target:3` and `Target:7` signatures match only the HTML and text
 renderings, never raw bytes; an HTML file has the HTML rendering and a text file
-the text one, not the other, but the scripts of a page (its `script` elements,
+the text one, not the other (exav gives a text with an HTML tag further in
+both), but the scripts of a page (its `script` elements,
 lowercased and normalised as script) are matched by both; `Target:4` (mail)
 signatures match a mail's raw bytes. The exception is the [visible text](/scanner/reference/feature-flags/) of
 a document (the `visible-text` feature, off under `--clamav-compat`): the words
@@ -471,7 +475,9 @@ The `clamd` protocol itself has oddities:
   same length, or the signature is rejected.
 - **Archive member names reach your terminal.** A hostile archive can put ANSI
   escapes (or megabytes of text) in a member name that ends up in the scanner's
-  output, so names are stripped of control characters and capped at 200 bytes.
+  output, so control characters and the marks that reorder text are written as
+  codes (`\n`, `\x1b`, `\u{202e}`), and a name is cut at 200 characters. The
+  names of the files scanned are written the same way; `--json` has them exact.
 - **Decoder panics have to be a non-event.** Third-party decoders panic on crafted
   input instead of returning an error, so one `catch_unwind` boundary covers them
   all without patching each dependency

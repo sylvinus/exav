@@ -2,6 +2,9 @@
 //! literal a signature is found by, and the window of it the index looks up.
 
 use super::FOLD;
+use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// How many signature literals contain each short byte sequence, case-folded,
 /// counted over the set being built.
@@ -19,12 +22,30 @@ use super::FOLD;
 /// signature mentions is under-penalised. Both cost a worse anchor and nothing
 /// else: verification re-checks the whole pattern whatever triggered it, so the
 /// choice can never change a verdict.
-#[derive(Default)]
 pub(crate) struct GramStats {
     /// Gram (2-4 bytes, length-tagged) to the number of literals containing it.
     /// Grams in a single literal are absent: `log2(1)` is zero, the same score
     /// as "never seen", and they are most of the distinct grams of a full set.
-    counts: rustc_hash::FxHashMap<u64, u32>,
+    ///
+    /// Split by a hash of the gram, so that threads counting a large set seldom
+    /// wait on one another. A power of two of shards.
+    counts: Vec<Counts>,
+}
+
+type Counts = rustc_hash::FxHashMap<u64, u32>;
+
+/// Shards of a set counted on several threads.
+const SHARDS: usize = 64;
+/// Keys a thread holds for a shard before it takes that shard's lock.
+const BATCH: usize = 256;
+
+fn shard_of(key: u64, shards: usize) -> usize {
+    (key.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) as usize & (shards - 1)
+}
+
+/// The bit of the repeat filter a gram's key has.
+fn slot(k: u64) -> usize {
+    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SEEN_BITS.trailing_zeros())) as usize
 }
 
 /// Bits per presence filter. 2^28 bits is 32 MiB, ~8% occupancy against the
@@ -90,15 +111,14 @@ impl GramStats {
                     *counts.entry(k).or_insert(0) += 1;
                 }
             });
-            return GramStats { counts };
+            return GramStats {
+                counts: vec![counts],
+            };
         }
         let mut once = vec![0u64; SEEN_BITS / 64];
         let mut twice = vec![0u64; SEEN_BITS / 64];
         let mark = |bits: &mut [u64], i: usize| bits[i >> 6] |= 1 << (i & 63);
         let test = |bits: &[u64], i: usize| bits[i >> 6] >> (i & 63) & 1 == 1;
-        let slot = |k: u64| {
-            (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SEEN_BITS.trailing_zeros())) as usize
-        };
         // Pass 1: which grams appear in more than one literal.
         each(&mut |lit| {
             count_grams_of(lit, &mut buf);
@@ -122,7 +142,76 @@ impl GramStats {
                 }
             }
         });
-        GramStats { counts }
+        GramStats {
+            counts: vec![counts],
+        }
+    }
+
+    /// [`GramStats::build`] over the literals of `items` things, `each` giving
+    /// those of a range of them. A large set is counted on every processor;
+    /// the counts are the same whatever the order.
+    pub(crate) fn build_over(
+        items: usize,
+        each: impl Fn(Range<usize>, &mut dyn FnMut(&[u8])) + Sync,
+    ) -> Self {
+        let threads = super::threads();
+        if threads < 2 || items < FILTER_MIN_BODIES {
+            return Self::build(items, |f| each(0..items, f));
+        }
+        let zeroed = || {
+            (0..SEEN_BITS / 64)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+        };
+        let (once, twice) = (zeroed(), zeroed());
+        super::in_chunks(items, threads, |range| {
+            let mut buf = Vec::new();
+            each(range, &mut |lit| {
+                count_grams_of(lit, &mut buf);
+                for &k in &buf {
+                    let i = slot(k);
+                    let bit = 1 << (i & 63);
+                    if once[i >> 6].fetch_or(bit, Relaxed) & bit != 0 {
+                        twice[i >> 6].fetch_or(bit, Relaxed);
+                    }
+                }
+            });
+        });
+        drop(once);
+        let shards: Vec<Mutex<Counts>> = (0..SHARDS).map(|_| Mutex::default()).collect();
+        let add = |shard: usize, keys: &mut Vec<u64>| {
+            let mut counts = shards[shard].lock().unwrap_or_else(|p| p.into_inner());
+            for k in keys.drain(..) {
+                *counts.entry(k).or_insert(0) += 1;
+            }
+        };
+        super::in_chunks(items, threads, |range| {
+            let mut buf = Vec::new();
+            let mut pending: Vec<Vec<u64>> =
+                (0..SHARDS).map(|_| Vec::with_capacity(BATCH)).collect();
+            each(range, &mut |lit| {
+                count_grams_of(lit, &mut buf);
+                for &k in &buf {
+                    let i = slot(k);
+                    if twice[i >> 6].load(Relaxed) >> (i & 63) & 1 == 1 {
+                        let s = shard_of(k, SHARDS);
+                        pending[s].push(k);
+                        if pending[s].len() == BATCH {
+                            add(s, &mut pending[s]);
+                        }
+                    }
+                }
+            });
+            for (s, keys) in pending.iter_mut().enumerate() {
+                add(s, keys);
+            }
+        });
+        GramStats {
+            counts: shards
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
+                .collect(),
+        }
     }
 
     /// How many literals contain `lit`, bounded above: a literal occurs in at
@@ -134,7 +223,11 @@ impl GramStats {
             return 0;
         }
         lit.windows(lit.len().min(4))
-            .map(|g| self.counts.get(&gram_key(g)).copied().unwrap_or(0))
+            .map(|g| {
+                let k = gram_key(g);
+                let shard = &self.counts[shard_of(k, self.counts.len())];
+                shard.get(&k).copied().unwrap_or(0)
+            })
             .min()
             .unwrap_or(0)
     }

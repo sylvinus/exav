@@ -19,6 +19,7 @@
 //! search reads, which is what it is charged, does not depend on the prefilter.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 use regex_automata::hybrid::LazyStateID;
 use regex_automata::hybrid::dfa::{Cache, DFA};
@@ -76,6 +77,8 @@ impl Caches {
 thread_local! {
     /// How many times [`StreamRegex::read_forward`] ran on this thread.
     pub(crate) static READ_FORWARD_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes searches on this thread skipped by what [`Starts`] told.
+    pub(crate) static HINT_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A forward search that is handed the bytes after the ones it has taken.
@@ -94,13 +97,79 @@ struct Forward {
 
 /// How a search skips to where a match can begin.
 struct Skip {
-    /// Finds an occurrence of a literal every match begins with.
-    pre: Prefilter,
+    /// Finds an occurrence of a literal every match begins with, if there is
+    /// one. Without it a search skips only by the [`Starts`] it is given.
+    pre: Option<Prefilter>,
     /// One less than the longest literal: one that begins in this many of the
     /// last bytes of a window may end in the next.
     reach: usize,
     /// The start state does not depend on the byte before it.
     universal: bool,
+}
+
+/// Most stretches kept apart for one pattern. With thousands of patterns
+/// followed, this bounds what the hints take.
+pub(crate) const STARTS_KEPT: usize = 128;
+
+/// Join neighbouring stretches two by two, and say how many are left: at the
+/// front of `spans`. Each covers what the two did.
+pub(crate) fn join_pairs(spans: &mut [(usize, usize)]) -> usize {
+    let left = spans.len().div_ceil(2);
+    for i in 0..left {
+        let (mut lo, mut hi) = spans[2 * i];
+        if let Some(&(a, b)) = spans.get(2 * i + 1) {
+            (lo, hi) = (lo.min(a), hi.max(b));
+        }
+        spans[i] = (lo, hi);
+    }
+    left
+}
+
+/// Where matches can begin, as told by a search made for the caller: the
+/// stretches below `known`, and everywhere from `known` on. Past
+/// [`STARTS_KEPT`] they are joined, which only makes a search step more.
+#[derive(Default)]
+pub(crate) struct Starts {
+    /// `lo..=hi`, apart and in order.
+    spans: VecDeque<(usize, usize)>,
+    known: usize,
+}
+
+impl Starts {
+    /// A match can begin anywhere in `lo..=hi`.
+    fn add(&mut self, mut lo: usize, mut hi: usize) {
+        while let Some(&(a, b)) = self.spans.back()
+            && b.saturating_add(1) >= lo
+        {
+            (lo, hi) = (lo.min(a), hi.max(b));
+            self.spans.pop_back();
+        }
+        if self.spans.len() == STARTS_KEPT {
+            let left = join_pairs(self.spans.make_contiguous());
+            self.spans.truncate(left);
+        }
+        self.spans.push_back((lo, hi));
+    }
+
+    /// No search begins before `at` any more.
+    fn forget(&mut self, at: usize) {
+        while self.spans.front().is_some_and(|&(_, hi)| hi < at) {
+            self.spans.pop_front();
+        }
+    }
+
+    /// The first place at or after `at` where a match can begin, and the last
+    /// of the stretch it is in; `None` when `at` is past what is known.
+    fn next(&self, at: usize) -> Option<(usize, usize)> {
+        if at >= self.known {
+            return None;
+        }
+        let i = self.spans.partition_point(|&(_, hi)| hi < at);
+        Some(match self.spans.get(i) {
+            Some(&(lo, hi)) if lo < self.known => (lo.max(at), hi),
+            _ => (self.known, self.known),
+        })
+    }
 }
 
 pub(crate) struct StreamRegex {
@@ -111,7 +180,7 @@ pub(crate) struct StreamRegex {
     /// The most bytes a match can span, if the pattern has a longest.
     max_len: Option<usize>,
     /// The most bytes from the start of a match to a literal that it holds,
-    /// if the caller knows one ([`Self::with_lead`]).
+    /// if the caller knows one ([`Self::hinted`]).
     lead: Option<usize>,
     /// Where the forward search may skip, if the pattern begins with literals.
     skip: Option<Skip>,
@@ -140,6 +209,32 @@ impl StreamRegex {
         nfa_limit: Option<usize>,
         cache_bytes: usize,
     ) -> Option<Self> {
+        Self::build(hir, nfa_limit, cache_bytes, None, false)
+    }
+
+    /// [`Self::from_hir`], for a regex whose caller searches for literals that
+    /// every match holds: `lead`, if known, is the most bytes from the start
+    /// of a match to one of them. Where that bounds how far a match starts
+    /// from its literal ([`Self::reach`]), the caller may tell an
+    /// [`Enumerator`] where matches can begin ([`Enumerator::hint`]).
+    #[cfg_attr(not(feature = "yara"), allow(dead_code))]
+    pub(crate) fn hinted(
+        hir: &Hir,
+        nfa_limit: Option<usize>,
+        cache_bytes: usize,
+        lead: Option<usize>,
+    ) -> Option<Self> {
+        let known = lead.is_some() || hir.properties().maximum_len().is_some();
+        Self::build(hir, nfa_limit, cache_bytes, lead, known)
+    }
+
+    fn build(
+        hir: &Hir,
+        nfa_limit: Option<usize>,
+        cache_bytes: usize,
+        lead: Option<usize>,
+        hinted: bool,
+    ) -> Option<Self> {
         let nfa_config = thompson::Config::new()
             .utf8(false)
             .nfa_size_limit(nfa_limit)
@@ -157,9 +252,11 @@ impl StreamRegex {
         // A DFA that quits on non-ASCII bytes must see them, so it skips none.
         let skip = (!anchored && !nfa.look_set_any().contains_word_unicode())
             .then(|| Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, hir))
-            .flatten()
+            .filter(|pre| pre.is_some() || hinted)
             .map(|pre| Skip {
-                reach: pre.max_needle_len().saturating_sub(1),
+                reach: pre
+                    .as_ref()
+                    .map_or(0, |p| p.max_needle_len().saturating_sub(1)),
                 universal: nfa.look_set_prefix_any().is_empty(),
                 pre,
             });
@@ -197,18 +294,10 @@ impl StreamRegex {
             rev,
             anchored,
             max_len,
-            lead: None,
+            lead,
             skip,
             counting,
         })
-    }
-
-    /// This regex, told that every match holds a literal that begins no more
-    /// than `lead` bytes after the start of the match.
-    #[cfg_attr(not(feature = "yara"), allow(dead_code))]
-    pub(crate) fn with_lead(mut self, lead: Option<usize>) -> Self {
-        self.lead = lead;
-        self
     }
 
     /// The most bytes from the start of a match to a literal the caller
@@ -227,7 +316,13 @@ impl StreamRegex {
     /// match begins with, rather than stepping the bytes before it.
     #[cfg_attr(not(feature = "yara"), allow(dead_code))]
     pub(crate) fn skips(&self) -> bool {
-        self.skip.is_some()
+        self.skip.as_ref().is_some_and(|sk| sk.pre.is_some())
+    }
+
+    /// Whether a search can use what the caller knows of where matches begin.
+    #[cfg_attr(not(feature = "yara"), allow(dead_code))]
+    pub(crate) fn takes_hints(&self) -> bool {
+        self.skip.is_some() && self.reach().is_some()
     }
 
     /// Scratch space for searches with this regex, kept across searches.
@@ -390,7 +485,7 @@ impl StreamRegex {
             if w.is_empty() {
                 return Err(GaveUp);
             }
-            let taken = self.forward_take(cache, &mut f, &w, earliest);
+            let taken = self.forward_take(cache, &mut f, &w, earliest, None);
             *at = f.at;
             if let Some(end) = taken? {
                 return Ok(end);
@@ -428,16 +523,22 @@ impl StreamRegex {
         f: &mut Forward,
         w: &[u8],
         earliest: bool,
+        starts: Option<&Starts>,
     ) -> Result<Option<Option<usize>>, GaveUp> {
-        let skip = self.skip.as_ref().filter(|_| f.skip);
-        // Whether `w` may still hold the start of a literal.
+        let skip = self
+            .skip
+            .as_ref()
+            .filter(|sk| f.skip && (starts.is_some() || sk.pre.is_some()));
+        // Whether there may still be bytes of `w` to skip.
         let mut candidates = skip.is_some();
+        // Below this a match may begin anywhere: nothing to skip.
+        let mut quiet = 0;
         let mut i = 0;
         if let Some(sk) = skip
             && f.sid.is_start()
             && f.end.is_none()
         {
-            i = self.skip_ahead(cache, f, w, 0, sk, &mut candidates)?;
+            i = self.skip_ahead(cache, f, w, 0, sk, starts, (&mut candidates, &mut quiet))?;
         }
         while let Some(&b) = w.get(i) {
             f.sid = next(&self.fwd, cache, f.sid, b)?;
@@ -455,13 +556,15 @@ impl StreamRegex {
                 } else if f.sid.is_quit() {
                     return Err(GaveUp);
                 } else if candidates
+                    && f.at >= quiet
                     && f.end.is_none()
                     && let Some(sk) = skip
                 {
                     // Not while a match is pending, as `regex-automata`'s own
                     // searches do: the DFA may still be resolving which it reports.
                     f.at += 1;
-                    i = self.skip_ahead(cache, f, w, i, sk, &mut candidates)?;
+                    let found = (&mut candidates, &mut quiet);
+                    i = self.skip_ahead(cache, f, w, i, sk, starts, found)?;
                     continue;
                 }
             }
@@ -471,11 +574,15 @@ impl StreamRegex {
     }
 
     /// The search `f` is in a start state, about to take `w[from..]`: skip the
-    /// bytes before the next place a literal that every match begins with
+    /// bytes before the next place a match can begin, as `starts` tells it, or
+    /// else before the next place a literal that every match begins with
     /// occurs. Returns the index in `w` of the next byte to take. Clears
-    /// `candidates` when none of the literals occurs in `w[from..]` in full: the
-    /// bytes before the last `reach` are then skipped and those it leaves are
-    /// taken, since a literal may go on in the next bytes.
+    /// `candidates` when there is no more to skip: `at` is past what `starts`
+    /// knows, or none of the literals occurs in `w[from..]` in full, and then
+    /// the bytes before the last `reach` are skipped and those it leaves are
+    /// taken, since a literal may go on in the next bytes. Sets `quiet` to
+    /// where the stretch of possible beginnings ends.
+    #[allow(clippy::too_many_arguments)]
     fn skip_ahead(
         &self,
         cache: &mut Cache,
@@ -483,15 +590,33 @@ impl StreamRegex {
         w: &[u8],
         from: usize,
         sk: &Skip,
-        candidates: &mut bool,
+        starts: Option<&Starts>,
+        (candidates, quiet): (&mut bool, &mut usize),
     ) -> Result<usize, GaveUp> {
-        let to = match sk.pre.find(w, Span::from(from..w.len())) {
-            Some(found) => found.start,
-            None => {
-                *candidates = false;
-                w.len().saturating_sub(sk.reach).max(from)
-            }
+        let to = match (starts, &sk.pre) {
+            (Some(starts), _) => match starts.next(f.at) {
+                Some((next, last)) => {
+                    *quiet = last.saturating_add(1);
+                    from + (next - f.at).min(w.len() - from)
+                }
+                None => {
+                    *candidates = false;
+                    from
+                }
+            },
+            (None, Some(pre)) => match pre.find(w, Span::from(from..w.len())) {
+                Some(found) => found.start,
+                None => {
+                    *candidates = false;
+                    w.len().saturating_sub(sk.reach).max(from)
+                }
+            },
+            (None, None) => from,
         };
+        #[cfg(test)]
+        if starts.is_some() {
+            HINT_SKIPPED.with(|n| n.set(n.get() + (to - from)));
+        }
         if to > from {
             f.at += to - from;
             if !sk.universal {
@@ -579,6 +704,8 @@ pub(crate) struct Enumerator<'a> {
     /// bytes before where the enumeration began, which a search from the start
     /// of the object reads too.
     skipped: usize,
+    /// Where matches can begin, if the caller tells.
+    starts: Option<Starts>,
 }
 
 /// Where an enumeration begins: the offset, and the byte before it, which
@@ -616,7 +743,34 @@ impl<'a> Enumerator<'a> {
             caches,
             search,
             skipped: first,
+            starts: None,
         })
+    }
+
+    /// From here on the caller tells where matches can begin ([`Self::hint`],
+    /// [`Self::known_to`]), and the searches skip the rest. Nothing where the
+    /// regex cannot use it.
+    pub(crate) fn expect_hints(&mut self) {
+        self.starts = self.sr.takes_hints().then(Starts::default);
+    }
+
+    /// Every match holds one of some literals, and one was found at `at..=last`
+    /// (each place it starts at, or `slack` bytes past).
+    pub(crate) fn hint(&mut self, at: usize, last: usize, slack: usize) {
+        if let (Some(starts), Some(reach)) = (&mut self.starts, self.sr.reach()) {
+            starts.add(at.saturating_sub(reach.saturating_add(slack)), last);
+        }
+    }
+
+    /// Every such literal found before `end` has been told: one found later is
+    /// at `end` or past it, with `slack` as in [`Self::hint`].
+    pub(crate) fn known_to(&mut self, end: usize, last: bool, slack: usize) {
+        if let (Some(starts), Some(reach)) = (&mut self.starts, self.sr.reach()) {
+            starts.known = match last {
+                true => usize::MAX,
+                false => end.saturating_sub(reach.saturating_add(slack)),
+            };
+        }
     }
 
     /// The memory the searches' state tables take.
@@ -687,13 +841,19 @@ impl<'a> Enumerator<'a> {
                 if chunk.is_empty() {
                     return Err(GaveUp);
                 }
-                if let Some(end) = self
-                    .sr
-                    .forward_take(&mut self.caches.fwd, f, &chunk, false)?
-                {
+                if let Some(end) = self.sr.forward_take(
+                    &mut self.caches.fwd,
+                    f,
+                    &chunk,
+                    false,
+                    self.starts.as_ref(),
+                )? {
                     over = Some(end);
                     break;
                 }
+            }
+            if let Some(starts) = &mut self.starts {
+                starts.forget(f.start);
             }
             let (start, read, end) = match over {
                 Some(end) => (f.start, f.at - f.start, end),
@@ -748,6 +908,21 @@ mod tests {
     use super::*;
     use crate::byte_source::BlockCache;
     use std::io::Cursor;
+
+    #[test]
+    fn stretches_past_the_number_kept_are_joined_not_dropped() {
+        let mut s = Starts {
+            known: usize::MAX,
+            ..Default::default()
+        };
+        for i in 0..1000 {
+            s.add(i * 10, i * 10 + 1);
+            assert!(s.spans.len() <= STARTS_KEPT);
+        }
+        for at in (0..1000).flat_map(|i| [i * 10, i * 10 + 1]) {
+            assert_eq!(s.next(at).map(|(next, _)| next), Some(at));
+        }
+    }
 
     const PATTERNS: &[&str] = &[
         "abc",

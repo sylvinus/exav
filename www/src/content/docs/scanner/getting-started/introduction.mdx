@@ -6,7 +6,8 @@ description: What exav is, a memory-safe malware scanner written in Rust that re
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
 exav is a malware scanner written in Rust. It ships as one MIT-licensed binary
-with a scanning CLI, a resident daemon and an ICAP server. It loads the
+with a scanning CLI, a resident daemon, an ICAP server and an
+[HTTP API](/scanner/guides/http/). It loads the
 signature databases you already have (ClamAV's `.cvd`/`.cld`, `.ndb`/`.ldb`/
 `.hdb`/`.hsb`/`.mdb`/`.msb`/`.cdb`/`.imp`/`.cbc`, and YARA `.yar`/`.yara`) and
 speaks two wire protocols: `clamd`, so `clamdscan`, milters and existing tooling

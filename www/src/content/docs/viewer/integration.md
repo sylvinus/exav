@@ -15,74 +15,53 @@ drawing renderer uses. The code references each one with
 them hashed names and emits them with the rest of the build. A host does
 nothing for these. They are fetched when the first file of their format
 opens: the DWG module only when a drawing does, the spreadsheet converter
-only when an XLS, ODS or Numbers file does, and so on. The modules, as built
-from the current source:
+only when an XLS, ODS or Numbers file does, and so on. Word, Excel and
+PowerPoint files each load a module of exav's Office engine. The modules, as
+built from the current source:
 
 <!-- sizes:wasm -->
 | Module | Opens | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- |
-| `exav_viewer_image` | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW | 2,209,664 | 635,155 | 812,840 |
-| `exav_viewer_dwg` | DWG, DXF | 931,844 | 373,527 | 465,327 |
-| `exav_viewer_model` | IFC, STL, OBJ, PLY, glTF | 544,758 | 197,718 | 243,993 |
-| `exav_viewer_threemf` | 3MF | 266,518 | 116,123 | 132,928 |
-| `exav_viewer_text` | Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs | 218,797 | 79,534 | 96,541 |
-| `exav_viewer_sheets` | XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX | 1,315,721 | 504,368 | 620,685 |
-| `exav_viewer_slides` | PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX | 1,046,960 | 441,743 | 532,368 |
-| `exav_viewer_docs` | DOC, ODT, FODT, RTF, Pages, to DOCX | 1,112,036 | 434,884 | 533,156 |
-| `exav_viewer_table` | CSV, TSV, to XLSX | 237,869 | 100,385 | 115,209 |
-| `exav_viewer_sniff` | What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is | 165,266 | 78,466 | 87,978 |
-| `openjpeg_nowasm_fallback.js` | JPEG 2000 images in PDFs (pdf.js's JPXDecode), the module in base64 | 292,051 | 89,996 | 108,315 |
-| `jbig2_nowasm_fallback.js` | JBIG2 and CCITT fax images in PDFs, the module in base64 | 393,597 | 77,638 | 97,810 |
+| `exav_viewer_image` | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW | 2,666,686 | 797,056 | 1,019,824 |
+| `exav_viewer_dwg` | DWG, DXF | 994,368 | 395,010 | 493,473 |
+| `exav_viewer_model` | IFC, STEP, STL, OBJ, PLY, glTF | 681,012 | 243,109 | 303,052 |
+| `exav_viewer_threemf` | 3MF | 274,116 | 118,461 | 136,004 |
+| `exav_viewer_text` | Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs | 219,562 | 80,033 | 97,138 |
+| `exav_viewer_dicom` | DICOM files | 734,353 | 295,225 | 359,771 |
+| `exav_viewer_invoice` | UBL, CII, ZUGFeRD 1.0 and FatturaPA invoices | 303,711 | 149,651 | 188,047 |
+| `exav_viewer_sheets` | XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX | 1,326,182 | 508,167 | 624,023 |
+| `exav_viewer_slides` | PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX | 1,060,572 | 446,321 | 538,483 |
+| `exav_viewer_docs` | DOC, ODT, FODT, RTF, Pages, to DOCX | 1,123,820 | 439,931 | 539,414 |
+| `exav_viewer_table` | CSV, TSV, to XLSX | 239,298 | 100,782 | 115,671 |
+| `exav_viewer_office_docx` | DOCX | 9,775,488 | 2,910,536 | 4,025,172 |
+| `exav_viewer_office_xlsx` | XLSX | 4,675,916 | 1,549,736 | 2,024,762 |
+| `exav_viewer_office_pptx` | PPTX | 4,576,336 | 1,523,241 | 2,012,647 |
+| `exav_viewer_sniff` | What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is | 211,493 | 95,356 | 108,649 |
+| `exav_viewer_pdf` | PDF | 5,013,399 | 1,440,813 | 1,956,780 |
 <!-- /sizes:wasm -->
 
 Sizes are in bytes, of the files in the package's `wasm/`; a server that
-compresses sends about the brotli or gzip column. pdf.js's two replacement
-decoders are the two JavaScript fallbacks, each holding its module in
-base64. The table is written from the build (`npm run sizes`), not by hand.
+compresses sends about the brotli or gzip column. The table is written from
+the build (`npm run sizes`), not by hand.
 
 **JPEG XL** is in `exav_viewer_image` with the other decoders. Its decoder
 is about 0.8 MB of that module's 2 MB, and a page that opens a TIFF
 fetches it too.
 
-**The engines' runtime files**, which no import reaches: pdf.js's CMaps,
-standard fonts, ICC profiles and image decoders. They come from the host's own `node_modules`, so their
-versions are those of the libraries it bundles, and are copied into one
-directory, the viewer's `assetBase` (default `/exav-viewer/`), with a
-`manifest.json` saying where each is:
+**The predefined CMaps** of Chinese, Japanese and Korean PDFs are not in
+`exav_viewer_pdf`: they are `wasm/cmaps.brotli` (250,740 bytes, already
+compressed; its licence is `wasm/cmaps.LICENSE.txt`), which the engine
+fetches when a page names one. **The substitutes of the 14 standard fonts** are
+kept apart in the same way, one file for each: `wasm/Foxit*.pfb` (15 to 30 KB,
+licence `wasm/foxit.LICENSE.txt`). A bundler that follows `new URL` emits these
+with the package's other files, and the sandboxed frame has them in `fonts/`.
 
-```
-exav-viewer/
-  manifest.json
-  pdfjs/6.4.299/{cmaps,standard_fonts,iccs}/...
-  pdfjs/6.4.299/wasm-0bd79e32b1/...
-```
-
-Each directory is named after the version it came from, and the bytes'
-hash where a rebuilt package could keep its version: everything under
-`assetBase` but `manifest.json` can be cached forever.
-
-pdf.js's `wasm` directory holds its ICC engine (qcms, Rust) but not its
-JPEG 2000 and JBIG2 decoders, OpenJPEG (C) and PDFium's (C++). In their
-place are this package's, exav-render's decoders in WebAssembly, as
-`openjpeg_nowasm_fallback.js` and `jbig2_nowasm_fallback.js`: the modules
-pdf.js imports when its own `.wasm` does not load. Its `openjpeg.wasm` and
-`jbig2.wasm` are copied empty, so that they fail to compile at once (pdf.js
-warns once per decoder) rather than be requested and answered 404. The
-directory is named after this package's decoders too.
-
-The two modules are not copied as the package has them. pdf.js calls them
-with no argument up to 6.4, and from 6.5 with the imports of its Emscripten
-glue, whose names for the modules' exports change with each pdf.js build:
-the copy step writes the names of the host's own pdf.js into them, so that
-one package serves the whole peer range. Where pdf.js shows no such names,
-or loads the modules in a way this package does not know, the copy fails
-with a message that gives the pdf.js version and what was not found, rather
-than give pdf.js decoders it would drop every such image for. The modules
-of the package's own `wasm/` directory are not to be copied by hand: they
-answer pdf.js 6.5 and later only once the copy step has written the names.
-
-Only the engines installed are copied. A host without `pdfjs-dist` gets no
-`pdfjs/` directory.
+**The external converter's files**, which no import reaches, when a host
+names one ([The external converter](#the-external-converter)). They come from
+the host's own `node_modules` and are copied into the viewer's `assetBase`
+(default `/exav-viewer/`), under `converters/<name>/<version>/`, with a
+`manifest.json` saying where each is. Everything under `assetBase` but
+`manifest.json` can be cached forever.
 
 ## Peer dependencies
 
@@ -90,25 +69,17 @@ The engines the package does not write are peer dependencies, all optional:
 a host installs the ones for the formats it opens, and none for the
 sandboxed frame, which carries its own. What each adds, as the frame bundles
 it (minified, with the workers, wasm and runtime files it brings); a host's
-bundler gives about the same. The Office engines load per format, not
-together: Word, Excel and PowerPoint each load their own code and parser,
-and the [frame table](#a-frame-for-some-formats-only) has the totals per
-format. The table is written from the build (`npm run sizes`):
+bundler gives about the same. PDF, Word, Excel and PowerPoint need no peer:
+exav's engines ship in the package, and each format loads its own module. The
+table is written from the build (`npm run sizes`):
 
 <!-- sizes:peers -->
 | Peer | Range | Tested with | Needed for | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- | --- | --- |
-| `pdfjs-dist` | `>=6.4.299 <7` | 6.4.299 | PDF | 3,699,311 | 1,786,847 | 2,083,188 |
-| `@silurus/ooxml` | `>=0.87.0 <1` | 0.89.12 | Word, Excel, PowerPoint, CSV, and the formats converted to them: XLS, ODS, Numbers, PPT, ODP, Keynote, ODG, Visio, DOC, ODT, RTF, Pages | 15,980,360 | 4,089,191 | 5,320,834 |
-| `three` | `>=0.170.0 <1` | 0.186.1 | IFC, STL, OBJ, PLY, glTF, 3MF | 754,038 | 157,011 | 193,026 |
-| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.4 | Archives | 2,333,701 | 819,369 | 1,043,353 |
+| `three` | `>=0.170.0 <1` | 0.186.1 | IFC, STEP, STL, OBJ, PLY, glTF, 3MF | 754,038 | 157,011 | 193,026 |
+| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.4 | Archives | 2,759,039 | 967,760 | 1,243,948 |
 | `react`, `react-dom` | `^19.0.0` |  | The React components (`@exav/viewer/react`); the host's own React, not measured |  |  |  |
 <!-- /sizes:peers -->
-
-`pdfjs-dist` is tested with the oldest and the newest release of its range
-(the table lists the oldest), each installed beside the package as a host
-would, with the page of each image decoder compared with the one pdf.js
-draws with its own.
 
 ## Vite
 
@@ -121,10 +92,10 @@ export default { plugins: [exavViewer()] };
 
 The plugin:
 
-- copies the runtime files into the build under `exav-viewer/`, and serves
-  them from `node_modules` in development (a missing file there is a 404,
-  never the SPA's `index.html`);
-- keeps `@exav/viewer`, `@exav/unpack-wasm` and `@silurus/ooxml` out of
+- writes `manifest.json` into the build under `exav-viewer/`, with an external
+  converter's files, and serves them from `node_modules` in development (a
+  missing file there is a 404, never the SPA's `index.html`);
+- keeps `@exav/viewer` and `@exav/unpack-wasm` out of
   the dev pre-bundler, which would move their code away from the wasm
   beside it;
 - builds workers as ES modules.
@@ -146,9 +117,8 @@ npx exav-viewer-assets public/exav-viewer            # from the current project
 npx exav-viewer-assets dist/exav-viewer --root ../app
 ```
 
-Run it at build time, so the copy follows the engines' versions (pdf.js's
-image decoders are written for the installed pdf.js), and serve the
-directory at `assetBase`.
+Run it at build time, so the copy follows the external converter's version,
+and serve the directory at `assetBase`.
 
 The package's own files: webpack 5 follows `new URL("...", import.meta.url)`
 and `new Worker(new URL(...))` as they are, with no configuration (the
@@ -159,9 +129,10 @@ a plugin for it; workers must be bundled as ES modules.
 ## The sandboxed frame
 
 In the sandboxed mode ([Security](/viewer/security/)) the
-engines run in a page of their own, `dist/frame/app/` in the package,
-already built with every engine and its runtime files. The host serves that
-directory, with its headers, and points the viewer at its `index.html`:
+engines run in a page of their own, already built in the package. The Vite
+plugin, or the `exav-viewer-assets` command, puts it in one directory with
+every engine and its runtime files. The host serves that directory, with its
+headers, and points the viewer at its `index.html`:
 
 ```ts
 // vite.config.ts: published under `${base}exav-frame/`
@@ -186,9 +157,31 @@ frame with its headers; in production, the host's server sets them
 ([Serving the frame](/viewer/security/#serving-the-frame)),
 or the frame's meta tag carries the policy on a static host.
 
-The frame does not use `assetBase`, `@exav/viewer/vite`'s copy of the
-host's engines, or the host's peer dependencies: in this mode a host
-installs `@exav/viewer` and, for the default UI, React.
+The frame does not use `assetBase` or the host's peer dependencies: in this
+mode a host installs `@exav/viewer` and, for the default UI, React.
+
+### Copying the frame by hand
+
+The plugin and the command are the simplest way. Without them, copy the page,
+the engines and the fonts into one directory. The package holds the engines
+and the fonts once, for both modes:
+
+```bash
+viewer=node_modules/@exav/viewer
+frame=public/exav-frame
+
+mkdir -p $frame/fonts
+cp -R $viewer/dist/frame/app/. $frame/
+cp $viewer/wasm/*_bg.wasm $frame/
+cp $viewer/assets/fonts/*.woff2 $viewer/wasm/cmaps.brotli $viewer/wasm/Foxit*.pfb $frame/fonts/
+```
+
+Copy all of it again at each upgrade. Without the engines the page loads but
+files do not open, and the browser's console names the missing module.
+Without the fonts, files open with some of their text drawn in other fonts or
+as boxes; for a PDF or an Office document the console names the missing font.
+The page copied this way has no `frameOrigin`, which Safari needs: use the
+plugin or the command to support it.
 
 ### A frame for some formats only
 
@@ -229,23 +222,26 @@ they share, the Office viewers' common code above all):
 <!-- sizes:frame -->
 | A frame for | `formats` | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- |
-| The frame itself, in every one |  | 186,796 | 55,622 | 63,763 |
-| PDF | `pdf` | 4,771,685 | 2,099,365 | 2,453,615 |
-| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 2,586,138 | 777,884 | 974,190 |
-| DWG, DXF | `dwg` | 3,110,787 | 2,264,379 | 2,374,211 |
-| IFC | `ifc` | 1,715,857 | 509,448 | 612,445 |
-| STL, OBJ, PLY, glTF | `stl` | 1,716,683 | 510,076 | 613,028 |
-| 3MF | `3mf` | 1,433,080 | 427,368 | 500,749 |
-| Word | `docx` | 8,023,477 | 2,057,978 | 2,629,698 |
-| Excel, CSV | `xlsx` | 6,071,328 | 1,609,072 | 2,033,549 |
-| PowerPoint | `pptx` | 6,007,476 | 1,522,372 | 1,960,262 |
-| XLS, ODS, Numbers | `xls` | 7,396,296 | 2,116,843 | 2,658,020 |
-| PPT, ODP, Keynote, ODG, Visio | `ppt` | 7,063,872 | 1,967,547 | 2,496,460 |
-| DOC, ODT, RTF, Pages | `rtf` | 9,144,870 | 2,496,296 | 3,166,668 |
-| Markdown, text | `text` | 593,815 | 221,225 | 256,726 |
-| Archives | `archive` | 2,729,190 | 966,276 | 1,210,276 |
-| Video, audio | `video` | 359,906 | 136,395 | 154,315 |
-| Every format |  | 33,776,245 | 11,880,239 | 14,407,389 |
+| The frame itself, in every one |  | 1,891,186 | 347,370 | 393,180 |
+| PDF | `pdf` | 9,469,766 | 4,120,755 | 4,710,966 |
+| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 4,794,375 | 1,248,840 | 1,531,729 |
+| DWG, DXF | `dwg` | 5,442,703 | 3,070,109 | 3,242,533 |
+| IFC | `ifc` | 3,604,419 | 864,024 | 1,022,243 |
+| STEP | `step` | 3,605,505 | 864,630 | 1,022,946 |
+| STL, OBJ, PLY, glTF | `stl` | 3,607,468 | 865,159 | 1,023,350 |
+| 3MF | `3mf` | 3,194,788 | 739,361 | 855,036 |
+| Electronic invoices | `invoice` | 2,683,945 | 691,938 | 808,985 |
+| DICOM | `dicom` | 2,867,360 | 748,451 | 873,395 |
+| Word | `docx` | 14,258,568 | 5,601,619 | 6,791,623 |
+| Excel, CSV | `xlsx` | 9,395,276 | 4,341,093 | 4,906,359 |
+| PowerPoint | `pptx` | 9,058,988 | 4,214,276 | 4,779,023 |
+| XLS, ODS, Numbers | `xls` | 10,730,746 | 4,852,682 | 5,534,176 |
+| PPT, ODP, Keynote, ODG, Visio | `ppt` | 10,129,037 | 4,664,043 | 5,321,344 |
+| DOC, ODT, RTF, Pages | `rtf` | 15,391,786 | 6,044,989 | 7,334,858 |
+| Markdown, text | `text` | 2,345,651 | 530,562 | 607,671 |
+| Archives | `archive` | 4,911,378 | 1,424,669 | 1,762,546 |
+| Video, audio | `video` | 2,110,523 | 445,033 | 504,403 |
+| Every format |  | 42,028,973 | 14,932,564 | 18,772,113 |
 <!-- /sizes:frame -->
 
 The core is the page, its policy and the code that decides which engine
@@ -262,7 +258,7 @@ its `init`, and a `resolve` source is signed there) and the frame never
 fetches it:
 
 - a PDF or an archive is read by ranges: the host asks the server for the
-  parts the frame needs (pdf.js's pages on screen, a ZIP's central
+  parts the frame needs (a PDF's pages on screen, a ZIP's central
   directory and the members opened) and passes them over. A ZIP's
   directory is read by @exav/unpack-wasm's ZIP reader, which says which
   bytes of the end it needs and where the members' local headers are, so
@@ -302,7 +298,7 @@ requirement: any other address is an error. The frame's elements request it
 without CORS and, from an opaque origin, without cookies the browser would
 count on: use public or signed URLs.
 
-A PDF can also go by URL, fetched by pdf.js in the frame with range
+A PDF can also go by URL, fetched by the PDF engine in the frame with range
 requests: `delivery: { pdf: "url" }`, with its origin in `connectOrigins` /
 `--connect-origin` and `origins.connect`. The server answers CORS to any
 origin (`Access-Control-Allow-Origin: *`), allows the `Range` header and
@@ -326,8 +322,8 @@ flags after changing them.
 
 The frame draws the document and nothing else; the rest can be the host's
 own components, from a design system say, with no exav React code and no
-exav stylesheet in the page. `demo/headless.html` in the package is such a
-host, in plain DOM:
+exav stylesheet in the page. `crates/exav-viewer/demo/headless.html` in the
+repository is such a host, in plain DOM:
 
 ```ts
 import { builtinTranslate, printPictures } from "@exav/viewer";
@@ -395,9 +391,9 @@ import {
 const plugins = [docx(), xlsx(), pptx(), rtf(), doc(), odt(), pages(), ppt(), odp(), keynote(), xls(), ods(), numbers(), odg(), visio()];
 ```
 
-The converters are the package's own wasm modules ([above](#two-kinds-of-files)):
-a host installs `@silurus/ooxml`, which draws the result, and copies nothing
-else. Their options (`converter`, `externalConverter`, `timeoutMs`,
+The converters and the Office engine that draws their result are the package's
+own wasm modules ([above](#two-kinds-of-files)): a host installs and copies
+nothing else. Their options (`converter`, `externalConverter`, `timeoutMs`,
 `maxMemory`) are in [Core API](/viewer/api/#plugin-options). In the
 sandboxed frame, `sandbox.formats` must name them: `formats: BUILTIN_ORDER`
 (from `@exav/viewer`) lists every format.
@@ -554,9 +550,8 @@ handle {
 
 With a service worker that precaches the build (Workbox's `globPatterns`),
 the bundle is cached: every engine's code, workers, wasm and fonts.
-`assetBase` holds many small files (pdf.js's CMaps are around 170) that a
-precache list is better without; cache them as they are used, and warm them
-with `prefetch`:
+`assetBase` holds an external converter's files, which a precache list is
+better without; cache them as they are used, and warm them with `prefetch`:
 
 ```ts
 // workbox, in vite-plugin-pwa's `workbox` options
@@ -579,14 +574,26 @@ await viewer.prefetch(["pdf"]);
 What a precache list should keep out is what is large and used only when a
 file of its format is opened: the engines' workers and wasm (`*.worker-*.js`,
 `*_bg-*.wasm`, whose names keep a stable prefix after the bundler hashes
-them), `three`, the `@silurus/ooxml` engines and the CAD fonts (the wasm
-[sizes](#two-kinds-of-files) are above). The runtime cache above takes them
-when a file needs them.
+them), `three` and the CAD fonts (the wasm
+[sizes](#two-kinds-of-files) are above). They are in the bundle's directory,
+not in `assetBase`, so they need a runtime rule of their own:
 
-`prefetch` loads each format's code and fetches the assets its plugin
-lists, six at a time; for PDF, the CMaps, standard fonts, ICC profiles and
-decoders. It does each format once per page, and a format whose fetch
-failed is tried again on the next call.
+```ts
+// hashed names, in Vite's default `assetsDir`
+{ urlPattern: ({ url }) => url.pathname.startsWith("/assets/"), handler: "CacheFirst", options: { cacheName: "assets" } },
+```
+
+`prefetch` loads each format's code and fetches what its plugin needs, six
+at a time. For PDF: the engine's worker and module, the Latin and
+standard fonts and the CMaps.
+The `@exav/fonts` package is not fetched: precache it if files that need it
+(Calibri, Cambria, Chinese, Japanese, Korean, other scripts, symbols,
+mathematics, emoji) must open offline. Each format is done once per page, and one
+whose fetch failed is tried again on the next call.
+
+In the sandboxed mode a hidden frame does the fetching and the browser's HTTP
+cache keeps the files, so serve the frame under a path with the package's
+version and `max-age=31536000, immutable`. This is tested in Chromium.
 
 ## Content-Security-Policy
 
@@ -600,11 +607,11 @@ add. In the page, every format needs:
 ```
 default-src 'self';
 script-src 'self' 'wasm-unsafe-eval';
-style-src 'self' 'unsafe-inline';
+style-src 'self';
 img-src 'self' blob: data:;
 font-src 'self' blob: data:;
 media-src 'self' blob:;
-worker-src 'self' blob:;
+worker-src 'self';
 connect-src 'self' blob: data:;
 object-src 'none';
 base-uri 'self'
@@ -612,16 +619,10 @@ base-uri 'self'
 
 - `'wasm-unsafe-eval'` lets the page compile WebAssembly: the engines'
   modules run in its workers. It does not allow `eval`.
-- `worker-src blob:` and `style-src 'unsafe-inline'` are for the Office
-  engine only, which starts workers from blob URLs and writes `<style>`
-  elements; without it, `'self'` alone for both.
 - `blob:` in `img-src` and `media-src`: a file given as a `Blob` or bytes is
   shown from an object URL the session revokes when it ends.
 
-pdf.js is opened with `isEvalSupported: false`, so it never compiles a
-PDF's PostScript functions or fonts with `new Function`, and its scripting
-is never loaded: a document's JavaScript does not run. The Office plugin's
-`useGoogleFonts` must stay `false` (the default) under this policy.
+A PDF's JavaScript does not run: exav's engine has none.
 
 The demo is served with this policy, and its frame with the frame's; its
 browser tests run each file both ways and fail on any violation a page or
@@ -641,12 +642,12 @@ frame reports.
 previous one's workers and WebGL context. `type`, when the host knows it,
 is trusted over the extension; `path` (a storage key a user cannot rename)
 over `name` for the extension. A `url` source is fetched by the engines
-that stream (pdf.js, `<img>`, `<video>`) and read whole by the others.
+that stream (PDF, `<img>`, `<video>`) and read whole by the others.
 `init` passes headers or credentials to the fetch: a PDF or an image with
-`init` is then read whole rather than streamed, since pdf.js's and `<img>`'s
-own requests cannot carry it. `<video>` and `<audio>` cannot either: give
+`init` is then read whole rather than streamed, as the requests of the PDF
+engines and of `<img>` do not carry it. `<video>` and `<audio>` cannot either: give
 them a URL that needs no headers (a signed one, through `resolve`). A
-`ranges` source is read by pdf.js and the ZIP reader as they need it, and
+`ranges` source is read by the PDF engines and the ZIP reader as they need it, and
 whole by the other engines. A file whose bytes are not there yet has
 `source: null` and a `placeholder`.
 
@@ -656,8 +657,8 @@ a drawing's layout stops at eight million strokes and fill vertices
 (`maxPrimitives`; lower it for devices with little memory) and a DWG's
 compressed sections at 512 MiB expanded (`maxDecompressedBytes`) and the
 entities read at a million (`maxEntities`), archives
-stop at 512 MiB extracted, 20000 members and a ratio of 200 (the `archive()`
-options), a document's ZIP at 20000 entries (`maxArchiveEntries`), and a
+stop at 512 MiB extracted and 20000 members (the `archive()` options), a
+document's ZIP at 20000 entries (`maxArchiveEntries`), and a
 conversion at 120 seconds (`timeoutMs`) and 1 GiB of memory (`maxMemory`;
 exav-render's converters count it themselves, up to 1.5 GiB). exav's own
 decoders run in workers, and one that fails on a file is replaced for the

@@ -11,6 +11,10 @@ mod tests;
 
 use std::borrow::Cow;
 
+// The pre-R13 DWG reader gives these the sections of an R12 drawing.
+pub(super) use build::{build as build_drawing, number_table_entries};
+pub(super) use entities::r12_viewport;
+
 use exav_unpack::dxf::{Decoder, Parts, Record, Records, Stop, Tag, Value, looks_like_dxf};
 
 use super::model::*;
@@ -74,7 +78,7 @@ pub(crate) struct Ctx<'l> {
 }
 
 impl<'l> Ctx<'l> {
-    fn new(limits: &'l Limits) -> Ctx<'l> {
+    pub(super) fn new(limits: &'l Limits) -> Ctx<'l> {
         Ctx {
             limits,
             decoder: Decoder::GUESS,
@@ -115,7 +119,7 @@ impl<'l> Ctx<'l> {
     }
 
     /// [`Ctx::text`] with the carets left in, for a string read in chunks.
-    fn text_as_written(&mut self, tag: &Tag<'_>) -> String {
+    pub(super) fn text_as_written(&mut self, tag: &Tag<'_>) -> String {
         let bytes = match tag.value {
             Value::Text(_) | Value::Bytes(_) => tag.bytes(),
             // A binary file's number where a string belongs.
@@ -190,7 +194,7 @@ impl<'l> Ctx<'l> {
         false
     }
 
-    fn start_record(&mut self) {
+    pub(super) fn start_record(&mut self) {
         self.item_limit_hit = false;
     }
 }

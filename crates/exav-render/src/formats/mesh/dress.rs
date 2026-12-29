@@ -11,6 +11,8 @@ pub(crate) enum Copied {
     Image(Image),
     /// Usable, and the copies would pass the room.
     Over,
+    /// A KTX2 image, which is not read.
+    Ktx2,
     /// Not there, not a PNG, JPEG or WebP image, or with no size.
     Unreadable,
 }
@@ -28,7 +30,14 @@ pub(crate) struct Materials {
     pub unreadable: u32,
     /// Images not copied for want of room.
     pub over_bytes: u32,
+    /// KTX2 images, which are not read.
+    pub ktx2: u32,
+    /// Materials with an effect that is not drawn (glTF).
+    pub simplified: u32,
 }
+
+/// The first bytes of a KTX2 file.
+const KTX2_MAGIC: &[u8] = b"\xABKTX 20\xBB\r\n\x1A\n";
 
 impl Materials {
     /// A collection that copies at most `max_copy` bytes of images.
@@ -56,6 +65,9 @@ impl Materials {
     /// after that is checked, as views of one buffer may overlap. `keep`
     /// takes the result in.
     pub fn copy(&self, bytes: Option<&[u8]>) -> Copied {
+        if bytes.is_some_and(|b| b.starts_with(KTX2_MAGIC)) {
+            return Copied::Ktx2;
+        }
         let Some((kind, b)) = bytes
             .and_then(|b| Some((Kind::of(b)?, b)))
             .filter(|(kind, b)| {
@@ -88,6 +100,10 @@ impl Materials {
                 self.unreadable = self.unreadable.saturating_add(1);
                 None
             }
+            Copied::Ktx2 => {
+                self.ktx2 = self.ktx2.saturating_add(1);
+                None
+            }
         }
     }
 
@@ -105,6 +121,8 @@ impl Materials {
         scene.images = self.images;
         scene.warnings.textures_unreadable = self.unreadable;
         scene.warnings.textures_over_bytes = self.over_bytes;
+        scene.warnings.textures_ktx2 = self.ktx2;
+        scene.warnings.materials_simplified = self.simplified;
         fit(scene, limits);
     }
 }
@@ -112,9 +130,8 @@ impl Materials {
 /// The scene's images the limits allow, with each map pointing at them; a
 /// map whose image does not fit is dropped and counted in `warnings`.
 ///
-/// Images are taken in the order of the maps that need them (base colour,
-/// emission, normal, occlusion, metal and rough), then in the order the file
-/// has them. One whose header cannot be read, or says zero, is counted in
+/// Images are taken in the order of the maps that need them
+/// ([`Material::maps_mut`]), then in the order the file has them. One whose header cannot be read, or says zero, is counted in
 /// `textures_unreadable`.
 fn fit(scene: &mut Scene, limits: &TextureLimits) {
     let Scene {

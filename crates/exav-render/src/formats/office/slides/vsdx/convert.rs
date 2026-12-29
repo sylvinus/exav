@@ -8,12 +8,12 @@ use super::geom::{self, GPath, Seg};
 use super::resolve::Tree;
 use super::text;
 use crate::formats::office::common::image;
-use crate::formats::office::slides::cost::text_bytes;
+use crate::formats::office::slides::cost::geometry_bytes;
 use crate::formats::office::slides::error::{Error, Result};
 use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
 use crate::formats::office::slides::package::Zip;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const EMU_PER_INCH: f64 = 914_400.0;
 
@@ -113,8 +113,8 @@ pub struct Conv<'c, 'a, 'z> {
     pub budget: &'c mut Budget,
     pub zip: &'c mut Zip<'z>,
     pub media: &'c mut HashMap<String, Option<usize>>,
-    /// The layers of the page and whether they show, by index.
-    pub layers: &'c [(u32, bool)],
+    /// The indexes of the layers of the page that do not show.
+    pub hidden_layers: &'c HashSet<u32>,
     /// The names of the slides, for links to pages.
     pub slide_names: &'c [String],
     /// A picture past its limit, raised when the page is done.
@@ -149,11 +149,9 @@ impl Conv<'_, '_, '_> {
             }
             _ => vec![],
         };
-        members.iter().any(|m| {
-            self.layers
-                .iter()
-                .any(|(ix, shown)| i64::from(*ix) == *m && !shown)
-        })
+        members
+            .iter()
+            .any(|&m| u32::try_from(m).is_ok_and(|m| self.hidden_layers.contains(&m)))
     }
 
     fn picture(&mut self, path: &str) -> Option<usize> {
@@ -286,7 +284,7 @@ impl Conv<'_, '_, '_> {
                 .warn("shadows, glows, bevels, reflections and soft edges are not drawn");
         }
         let paths = geom::paths(t, n, xf.w, xf.h, MAX_SEGS)?;
-        let body = text::build(t, n, f.k);
+        let body = text::build(t, n, f.k, self.budget)?;
         let children: Vec<usize> = t.nodes[n].children.clone();
 
         // The shape's own geometry and text.
@@ -294,14 +292,12 @@ impl Conv<'_, '_, '_> {
             let mut sp = Sp::default();
             let mut separate: Option<(Xfrm, TextBody)> = None;
             if !paths.is_empty() {
-                let cmds: usize = paths.iter().map(|p| p.segs.len()).sum();
-                self.budget.alloc(cmds as u64 * 32)?;
                 sp.geom = Geometry::Custom(model_paths(&paths, own, ws, hs));
+                self.budget.alloc(geometry_bytes(&sp.geom))?;
                 sp.fill = format::fill(t, n);
                 sp.line = format::line(t, n);
             }
             if let Some(mut b) = body {
-                self.budget.alloc(text_bytes(&b))?;
                 match text_block(t, n, &xf, own, ws, hs) {
                     Block::Whole => sp.text = Some(b),
                     Block::Inside(r) => {
@@ -488,9 +484,9 @@ fn text_block(t: &Tree, n: usize, xf: &Xf, own: Frame, ws: f64, hs: f64) -> Bloc
     }
 }
 
-/// The layers of a page sheet: the index of each and whether it shows.
-pub fn layers(page_sheet: &super::sheet::Sheet) -> Vec<(u32, bool)> {
-    let mut out = vec![];
+/// The indexes of the layers of a page sheet that do not show.
+pub fn hidden_layers(page_sheet: &super::sheet::Sheet) -> HashSet<u32> {
+    let mut out = HashSet::new();
     for s in page_sheet.sections.iter().filter(|s| s.name == "Layer") {
         for (i, r) in s.rows.iter().enumerate() {
             let ix = r.ix.unwrap_or(i as u32);
@@ -500,7 +496,9 @@ pub fn layers(page_sheet: &super::sheet::Sheet) -> Vec<(u32, bool)> {
                 .and_then(|c| c.v.as_deref())
                 .and_then(super::formula::parse_number)
                 .is_none_or(|v| v != 0.0);
-            out.push((ix, shown));
+            if !shown {
+                out.insert(ix);
+            }
         }
     }
     out

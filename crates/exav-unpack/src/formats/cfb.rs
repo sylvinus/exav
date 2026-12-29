@@ -39,6 +39,9 @@ const MINI_CUTOFF: u64 = 4096;
 /// The longest a directory entry name is, in UTF-16 code units, terminator
 /// included.
 const NAME_UNITS: usize = 32;
+/// The most bytes held of the path of a directory entry: more than ten storages
+/// with the longest names.
+const MAX_PATH: usize = 1024;
 
 const STORAGE: u8 = 1;
 const STREAM: u8 = 2;
@@ -368,6 +371,27 @@ impl<'a> Compound<'a> {
         self.cut
     }
 
+    /// Whether a stream held in sectors of its own starts at byte `at` of the
+    /// file. The mini stream's small ones are not counted.
+    #[cfg(feature = "sfx")]
+    pub(crate) fn stream_starts_at(&self, at: usize) -> bool {
+        self.entries.iter().any(|e| {
+            e.kind == STREAM && e.size >= MINI_CUTOFF && self.sector_offset(e.start) == Some(at)
+        })
+    }
+
+    /// Where the file ends: after the last sector its FAT does not call free.
+    #[cfg(feature = "sfx")]
+    pub(crate) fn extent(&self) -> usize {
+        const FREESECT: u32 = 0xFFFF_FFFF;
+        let used = (0..self.fat_len)
+            .rev()
+            .find(|&i| self.fat_entry(i) != Some(FREESECT))
+            .map_or(0, |i| i + 1);
+        self.sector_offset(used as u32)
+            .map_or(self.data.len(), |end| end.min(self.data.len()))
+    }
+
     fn sector_count(&self) -> usize {
         (self.data.len() - 1) / self.sector_size
     }
@@ -528,7 +552,9 @@ impl<'a> Compound<'a> {
     /// The path of each entry, from the tree: a storage's child and that
     /// child's siblings are its members. The sibling order a strict reader
     /// insists on does not matter here. An entry the walk does not reach keeps
-    /// its bare name.
+    /// its bare name. Storages can be nested as deep as there are entries: a
+    /// path longer than [`MAX_PATH`] keeps its end, which has the stream's name
+    /// and its storage's.
     fn tree_paths(&self) -> Vec<String> {
         let n = self.entries.len();
         let mut paths: Vec<Option<String>> = vec![None; n];
@@ -545,7 +571,11 @@ impl<'a> Compound<'a> {
                 seen[m] = true;
                 let e = &self.entries[m];
                 members.extend([e.left, e.right]);
-                let path = format!("{base}/{}", e.name);
+                let mut path = format!("{base}/{}", e.name);
+                if let Some(cut) = path.len().checked_sub(MAX_PATH) {
+                    let cut = (cut..).find(|&i| path.is_char_boundary(i));
+                    path.drain(..cut.unwrap_or(0));
+                }
                 if e.kind == STORAGE {
                     storages.push((m, path.clone()));
                 }
@@ -961,6 +991,31 @@ mod tests {
         let short = c.read(big_at, u64::MAX);
         assert!(!short.truncated);
         assert!(short.data.len() < 20_000);
+    }
+
+    /// Storages nested to any depth: a long path keeps its end, by which a VBA
+    /// project is found.
+    #[test]
+    fn the_paths_of_nested_storages_are_bounded() {
+        let mut w = ::cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+        let mut path = String::new();
+        for _ in 0..300 {
+            path.push('/');
+            path.push_str(&"s".repeat(31));
+            w.create_storage(&path).unwrap();
+        }
+        path.push_str("/VBA");
+        w.create_storage(&path).unwrap();
+        path.push_str("/last");
+        std::io::Write::write_all(&mut w.create_stream(&path).unwrap(), b"x").unwrap();
+        w.flush().unwrap();
+        let bytes = w.into_inner().into_inner();
+        let c = Compound::open(&bytes).unwrap();
+        let longest = c.paths.iter().map(String::len).max();
+        assert_eq!(longest, Some(MAX_PATH));
+        let last = c.streams().next().unwrap().path;
+        assert!(last.ends_with("sss/VBA/last"), "{last}");
+        assert_eq!(c.stream(&["last"]).unwrap(), b"x");
     }
 
     /// Storages give their streams a path, and an entry no storage reaches

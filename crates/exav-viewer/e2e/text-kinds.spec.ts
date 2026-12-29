@@ -21,6 +21,8 @@ for (const mode of ["page", "sandbox"] as const) {
       await page.getByTestId("file-input").setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("some notes\n") });
       await expect(shown(page)).toContainText("some notes");
       for (const [name, mimeType] of [["data.json", "application/json"], ["run.py", "text/x-python"], ["a.log", "text/plain"]]) {
+        // Afresh, or the error of the file before is still there to be found.
+        await page.goto(`./?lang=en${query}`);
         await page.getByTestId("file-input").setInputFiles({ name: name!, mimeType, buffer: Buffer.from("{}\n") });
         await expect(page.locator(".demo-frame .exav-viewer-status-error"), name).toHaveCount(1);
         await expect(shown(page), name).toHaveCount(0);

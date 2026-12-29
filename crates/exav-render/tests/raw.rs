@@ -256,6 +256,8 @@ fn a_dng_shows_its_largest_preview() {
             jpeg: true,
             found: 2,
             developed: false,
+            thumbnail: false,
+            uncorrected: false,
         }
     );
     assert_quadrants(&p, AS_STORED, "preview-jpeg.dng");

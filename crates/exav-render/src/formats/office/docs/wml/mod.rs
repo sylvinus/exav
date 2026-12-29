@@ -261,6 +261,7 @@ impl Wml<'_> {
 
     fn body(&mut self, n: &Node, out: &mut Vec<Block>) -> Result<()> {
         if self.depth > 24 {
+            self.b.cut_deep("text boxes and tables", 24);
             return Ok(());
         }
         self.depth += 1;
@@ -401,6 +402,7 @@ impl Wml<'_> {
 
     fn inlines(&mut self, n: &Node, out: &mut Vec<Inline>) -> Result<()> {
         if self.depth > 48 {
+            self.b.cut_deep("runs of text", 48);
             return Ok(());
         }
         self.depth += 1;
@@ -481,7 +483,6 @@ impl Wml<'_> {
     fn annotation(&mut self, c: &Node, out: &mut Vec<Inline>) -> Result<()> {
         match c.attr("w:type") {
             Some("Word.Comment") => {
-                let id = self.doc.comments.len() as u32;
                 let author = c.attr("aml:author").unwrap_or("").to_string();
                 let initials: String = author
                     .split_whitespace()
@@ -494,6 +495,8 @@ impl Wml<'_> {
                     self.body(content, &mut blocks)?;
                     self.depth -= 2;
                 }
+                // After the comments inside this one took theirs.
+                let id = self.doc.comments.len() as u32;
                 self.doc.comments.push(Comment {
                     id,
                     author,
@@ -521,6 +524,23 @@ impl Wml<'_> {
         }
         Ok(())
     }
+}
+
+/// The size of a shape that says none.
+const INCH: (i64, i64) = (914_400, 914_400);
+
+/// The size in the `style` of a VML shape.
+fn size_of_shape(shape: &Node) -> Option<(i64, i64)> {
+    let style = shape.attr("style")?;
+    let dim = |k: &str| {
+        style
+            .split(';')
+            .filter_map(|p| p.split_once(':'))
+            .find(|(a, _)| a.trim() == k)
+            .and_then(|(_, v)| crate::formats::office::common::odf::emu(v.trim()))
+            .filter(|v| *v > 0)
+    };
+    Some((dim("width")?, dim("height")?))
 }
 
 /// The runs of a tracked change, the deleted or inserted text marked as such,
@@ -582,6 +602,7 @@ impl Wml<'_> {
                     }
                 }
                 "w:footnoteRef" => items.push(RunItem::NoteMark(false)),
+                "w:endnoteRef" => items.push(RunItem::NoteMark(true)),
                 "w:annotationRef" => {}
                 "w:instrText" => {
                     flush(&mut items, out);
@@ -597,8 +618,9 @@ impl Wml<'_> {
                         _ => FieldCharKind::End,
                     }));
                 }
-                "w:footnote" => {
-                    let id = self.doc.reserve_note(false);
+                note @ ("w:footnote" | "w:endnote") => {
+                    let end = note == "w:endnote";
+                    let id = self.doc.reserve_note(end);
                     let mut blocks = vec![];
                     if !self.in_note {
                         self.in_note = true;
@@ -608,11 +630,18 @@ impl Wml<'_> {
                         self.in_note = false;
                         r?;
                     }
-                    self.doc.set_note(false, id, blocks);
-                    items.push(RunItem::FootnoteRef(id));
+                    self.doc.set_note(end, id, blocks);
+                    items.push(if end {
+                        RunItem::EndnoteRef(id)
+                    } else {
+                        RunItem::FootnoteRef(id)
+                    });
                 }
                 "w:pict" => {
                     if let Some(d) = self.pict(c)? {
+                        items.push(RunItem::Drawing(Box::new(d)));
+                    }
+                    if let Some(d) = self.text_boxes(c)? {
                         items.push(RunItem::Drawing(Box::new(d)));
                     }
                 }
@@ -634,20 +663,8 @@ impl Wml<'_> {
         let Some(media) = self.media_of(src)? else {
             return Ok(None);
         };
-        let style = shape.attr("style").unwrap_or("");
-        let dim = |k: &str| {
-            style
-                .split(';')
-                .filter_map(|p| p.split_once(':'))
-                .find(|(a, _)| a.trim() == k)
-                .and_then(|(_, v)| crate::formats::office::common::odf::emu(v.trim()))
-        };
         let natural = image::natural_emu(&self.doc.media[media].data);
-        let (cx, cy) = match (dim("width"), dim("height"), natural) {
-            (Some(w), Some(h), _) if w > 0 && h > 0 => (w, h),
-            (_, _, Some(n)) => n,
-            _ => (914_400, 914_400),
-        };
+        let (cx, cy) = size_of_shape(shape).or(natural).unwrap_or(INCH);
         Ok(Some(Drawing {
             anchor: None,
             cx,
@@ -658,6 +675,41 @@ impl Wml<'_> {
                 media,
                 crop: Crop::default(),
             },
+        }))
+    }
+
+    /// The text of the text boxes of a `w:pict`, in one box of the size of the
+    /// first shape that has a size.
+    fn text_boxes(&mut self, n: &Node) -> Result<Option<Drawing>> {
+        let mut text = vec![];
+        let mut size = None;
+        let mut stack = vec![n];
+        self.depth += 1;
+        while let Some(x) = stack.pop() {
+            if x.name == "w:txbxContent" {
+                self.body(x, &mut text)?;
+                continue;
+            }
+            size = size.or_else(|| size_of_shape(x));
+            let at = stack.len();
+            stack.extend(x.nodes());
+            stack[at..].reverse();
+        }
+        self.depth -= 1;
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let (cx, cy) = size.unwrap_or(INCH);
+        Ok(Some(Drawing {
+            anchor: None,
+            cx,
+            cy,
+            name: "Text Box".into(),
+            descr: None,
+            kind: DrawingKind::Shape(Shape {
+                text,
+                ..Shape::default()
+            }),
         }))
     }
 

@@ -6,12 +6,13 @@
 //! JPEG XL DNG (52546) is not read.
 //! This product includes DNG technology under license by Adobe.
 
+use exav_unpack::jpeg::Rounding;
 use exav_unpack::raw::{Dir, Ifd, Scan, Val};
 
 use super::colour::{self, Dng, IDENTITY, M3};
-use super::develop::{Black, Mosaic, cell, fits, picture_size};
+use super::develop::{Black, Mosaic, Render, cell, fits, picture_size};
 use super::raster::{Order, row_bytes, unpack};
-use super::{Why, ljpeg};
+use super::{Why, ljpeg, opcodes, tone};
 use crate::image_codecs;
 
 const CFA: u32 = 32803;
@@ -29,6 +30,14 @@ mod tag {
     pub const LINEARIZATION: u16 = 50712;
     pub const BLACK_REPEAT_DIM: u16 = 50713;
     pub const BLACK_LEVEL: u16 = 50714;
+    pub const BLACK_DELTA_H: u16 = 50715;
+    pub const BLACK_DELTA_V: u16 = 50716;
+    pub const BASELINE_EXPOSURE: u16 = 50730;
+    pub const PROFILE_TONE_CURVE: u16 = 50940;
+    pub const OPCODE_LIST_1: u16 = 51008;
+    pub const OPCODE_LIST_2: u16 = 51009;
+    pub const OPCODE_LIST_3: u16 = 51022;
+    pub const BASELINE_EXPOSURE_OFFSET: u16 = 51109;
     pub const WHITE_LEVEL: u16 = 50717;
     pub const CROP_ORIGIN: u16 = 50719;
     pub const CROP_SIZE: u16 = 50720;
@@ -85,8 +94,8 @@ pub(super) fn lossy_tile(
     if !chunk[..end].ends_with(&[0xFF, 0xD9]) {
         return Err(Why::Damaged("lossy JPEG cut short"));
     }
-    let decoder =
-        image_codecs::jpeg::JpegDecoder::new(chunk).map_err(|_| Why::Damaged("lossy JPEG"))?;
+    let decoder = image_codecs::jpeg::JpegDecoder::new(chunk, Rounding::Libjpeg)
+        .map_err(|_| Why::Damaged("lossy JPEG"))?;
     let (w, h) = decoder.dimensions();
     if w as usize != width
         || (h as usize) < min_height
@@ -243,10 +252,13 @@ pub(super) fn raster(
             }
             Packing::Lossless => {
                 let frame = ljpeg::decode(chunk, room)?;
-                if frame.width * frame.comps != stride || frame.height < visible_h {
+                // The JPEG's lines need not be the tile's rows (DJI packs two
+                // to a line): the same number of samples is enough.
+                let same_rows = frame.width * frame.comps == stride && frame.height >= visible_h;
+                if !same_rows && frame.samples.len() != stride * rows {
                     return Err(Why::Damaged("lossless JPEG does not match its tile"));
                 }
-                if out.is_empty() && across * down == 1 && frame.height == h && cw == w {
+                if out.is_empty() && across * down == 1 && frame.samples.len() == total && cw == w {
                     out = frame.samples;
                     continue;
                 }
@@ -419,6 +431,24 @@ pub(super) fn mosaic(data: &[u8], scan: &Scan, limit: u64) -> Result<Mosaic, Why
         left + crop_right,
         top + crop_bottom,
     ];
+    let list = |t| get(t).map_or_else(Default::default, |v| opcodes::parse(&v.bytes));
+    let lists: [opcodes::List; 3] = [
+        list(tag::OPCODE_LIST_1),
+        list(tag::OPCODE_LIST_2),
+        list(tag::OPCODE_LIST_3),
+    ];
+    // What a TrimBounds keeps is not shown past.
+    for op in lists.iter().flat_map(|l| &l.ops) {
+        if let &opcodes::Op::Trim([t, l, b, r]) = op {
+            let at = |v: u32, from: usize| from.saturating_add(v as usize);
+            area = [
+                area[0].max(at(l, left)),
+                area[1].max(at(t, top)),
+                area[2].min(at(r, left)),
+                area[3].min(at(b, top)),
+            ];
+        }
+    }
     // A cell of the filter array starts where the pattern does.
     area = align(area, (left, top), &cfa, spp);
     let (out_w, out_h) = picture_size(spp, &cfa, area).ok_or(Why::Unsupported("picture size"))?;
@@ -436,7 +466,24 @@ pub(super) fn mosaic(data: &[u8], scan: &Scan, limit: u64) -> Result<Mosaic, Why
         spp,
         bits,
     };
-    let samples = raster(data, ifd, &raw, &shape, packing, chunk_samples.max(1))?;
+    let mut samples = raster(data, ifd, &raw, &shape, packing, chunk_samples.max(1))?;
+    let [first_list, second_list, third_list] = lists;
+    let bayer = spp == 1 && cfa.0 == 2 && cfa.1 == 2;
+    let mut missed = opcodes::apply(
+        &first_list,
+        &mut opcodes::Image {
+            data: &mut samples,
+            stride: width * spp,
+            width,
+            height,
+            planes: spp,
+            full: (width, height),
+            off: (0, 0),
+            step: 1,
+            unit: 1.0,
+            bayer,
+        },
+    );
 
     // Levels.
     let table = get(tag::LINEARIZATION)
@@ -462,7 +509,66 @@ pub(super) fn mosaic(data: &[u8], scan: &Scan, limit: u64) -> Result<Mosaic, Why
         Some(v) if !v.is_empty() => [v[0] as f32; 3],
         _ => [max_value; 3],
     };
-    let black = black_level(&get, spp);
+    let mut levels = Levels {
+        black: black_level(&get, spp),
+        white,
+        table,
+    };
+
+    // The second opcode list works on linear values, and the black level of a
+    // column or a row has nowhere else to go: make the samples of the active
+    // area linear now, 65535 being 1.
+    let delta = |t: u16, n: usize| {
+        get(t)
+            .and_then(|v| v.all_floats(n))
+            .filter(|v| v.len() == n)
+    };
+    let across = delta(tag::BLACK_DELTA_H, aw);
+    let down = delta(tag::BLACK_DELTA_V, ah);
+    if !second_list.ops.is_empty() || across.is_some() || down.is_some() {
+        linearize(
+            &mut samples,
+            width,
+            spp,
+            (left, top, aw, ah),
+            &levels,
+            (across.as_deref(), down.as_deref()),
+        );
+        levels = Levels {
+            black: Black::flat(0.0, spp),
+            white: [65535.0; 3],
+            table: None,
+        };
+        missed += opcodes::apply(
+            &second_list,
+            &mut opcodes::Image {
+                data: &mut samples[(top * width + left) * spp..],
+                stride: width * spp,
+                width: aw,
+                height: ah,
+                planes: spp,
+                full: (aw, ah),
+                off: (0, 0),
+                step: 1,
+                unit: 65535.0,
+                bayer,
+            },
+        );
+    } else {
+        missed += second_list.missed;
+    }
+
+    let number = |t: u16| get(t).and_then(|v| v.f(0)).filter(|v| v.is_finite());
+    let exposure = match (
+        number(tag::BASELINE_EXPOSURE),
+        number(tag::BASELINE_EXPOSURE_OFFSET),
+    ) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+    };
+    let curve = get(tag::PROFILE_TONE_CURVE)
+        .and_then(|v| v.all_floats(2 * tone::MAX_POINTS))
+        .and_then(|v| tone::curve(&v));
 
     let (balance, matrix) = colour::dng_chain(&colour_tags(&raw, &first))
         .map(|(w, m)| (w.map(|v| v as f32), m.map(|r| r.map(|v| v as f32))))
@@ -475,12 +581,57 @@ pub(super) fn mosaic(data: &[u8], scan: &Scan, limit: u64) -> Result<Mosaic, Why
         cfa,
         origin: (left, top),
         area,
-        black,
-        white,
-        table,
+        black: levels.black,
+        white: levels.white,
+        table: levels.table,
         balance: Some(balance),
         matrix,
+        render: Render {
+            after_demosaic: third_list,
+            active: (aw, ah),
+            exposure,
+            curve,
+            missed,
+        },
     })
+}
+
+/// What maps a stored sample to a linear one.
+struct Levels {
+    black: Black,
+    white: [f32; 3],
+    table: Option<Vec<u16>>,
+}
+
+/// The samples of the area `(left, top, width, height)` of a raster `stride`
+/// pixels wide made linear, 65535 being 1: the table, the black level with its
+/// column and row differences, the white level.
+fn linearize(
+    samples: &mut [u16],
+    stride: usize,
+    spp: usize,
+    (left, top, width, height): (usize, usize, usize, usize),
+    levels: &Levels,
+    (across, down): (Option<&[f64]>, Option<&[f64]>),
+) {
+    let black = &levels.black;
+    for y in 0..height {
+        let down = down.map_or(0.0, |d| d[y] as f32);
+        for x in 0..width {
+            let across = across.map_or(0.0, |d| d[x] as f32);
+            let at = ((top + y) * stride + left + x) * spp;
+            let repeat = ((y % black.rows) * black.cols + x % black.cols) * spp;
+            for (s, v) in samples[at..at + spp].iter_mut().enumerate() {
+                let linear = match &levels.table {
+                    Some(t) => f32::from(*t.get(usize::from(*v)).or(t.last()).unwrap_or(v)),
+                    None => f32::from(*v),
+                };
+                let zero = black.levels[repeat + s] + across + down;
+                let range = (levels.white[s.min(2)] - zero).max(1.0);
+                *v = (((linear - zero) / range).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            }
+        }
+    }
 }
 
 /// `area` moved in to start at a cell of the pattern.

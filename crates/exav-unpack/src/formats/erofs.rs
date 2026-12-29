@@ -38,8 +38,10 @@
 // plain one fails the build, so the next edit cannot add the unchecked kind.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
+use std::rc::Rc;
 
 use super::vol::{
     Attrs, DICT_OVER_LIMIT, Emit, Fill, Got, List, Next, OVER_LIMIT, Piece, Pieces, Plan, Step,
@@ -124,6 +126,10 @@ struct Erofs {
     /// dictionary the LZMA streams were made with (0: not said).
     big: bool,
     lzma_dict: u32,
+    /// The bytes read of physical clusters past what was given of them, and of
+    /// the indexes, not charged yet: a cluster can be read for a few bytes of a
+    /// file, by any number of files.
+    unused: Rc<Cell<u64>>,
 }
 
 /// An inode.
@@ -345,6 +351,7 @@ fn open(v: &mut Vol) -> Option<Erofs> {
         root: u64::from(le16(&b, 14)),
         big: incompat & BIG_PCLUSTER != 0,
         lzma_dict,
+        unused: Rc::default(),
     };
     // The root is a directory.
     let root = fs.inode(v, fs.root)?;
@@ -514,6 +521,11 @@ struct Run {
     src: Src,
 }
 
+/// Add `n` bytes to [`Erofs::unused`].
+fn charge(unused: &Cell<u64>, n: u64) {
+    unused.set(unused.get().saturating_add(n));
+}
+
 /// A compressed file, produced an extent at a time, each decoded as it is read.
 struct Zfile {
     bs: u64,
@@ -528,6 +540,8 @@ struct Zfile {
     ebase: u64,
     total: u64,
     lzma_dict: u32,
+    /// See [`Erofs::unused`].
+    unused: Rc<Cell<u64>>,
     tail: Option<Tail>,
     /// A window of the index, and where it starts.
     index: Vec<u8>,
@@ -578,6 +592,7 @@ impl Zfile {
             ebase: pos.checked_add(skip).ok_or(DAMAGED)?,
             total: ino.size.div_ceil(fs.bs),
             lzma_dict: fs.lzma_dict,
+            unused: Rc::clone(&fs.unused),
             tail: None,
             index: Vec::new(),
             index_at: 0,
@@ -605,6 +620,9 @@ impl Zfile {
                 return None;
             }
             self.index_at = off;
+            charge(&self.unused, want as u64);
+        } else {
+            charge(&self.unused, n as u64);
         }
         let from = crate::bytes::to_usize(off.saturating_sub(self.index_at));
         self.index.get(from..from.checked_add(n)?)
@@ -989,6 +1007,7 @@ impl Zfile {
                 if plen > v.max as u64 {
                     return None;
                 }
+                charge(&self.unused, plen);
                 let mut packed = v.at(pa, crate::bytes::to_usize(plen))?;
                 // The coded bytes end the physical cluster, with zeros before.
                 let lead = packed.iter().position(|&b| b != 0)?;
@@ -1097,6 +1116,7 @@ impl Fill for Zfile {
                     Err(_) => (0, CUT_CODED),
                 };
                 out.truncate(base.saturating_add(k));
+                self.unused.set(self.unused.get().saturating_sub(k as u64));
                 (k as u64, cut)
             }
         };
@@ -1167,14 +1187,11 @@ pub(crate) fn walk_volume(
         }
         let (list, intact) = fs.entries(&mut v, &dir, &mut left, limit);
         damaged |= !intact;
+        budget.charge_scan(fs.unused.take())?;
         let mut below = Vec::new();
         for (name, child) in list {
             budget.count_entry()?;
-            let path = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
+            let path = super::vol::join(&prefix, &name);
             let Some(inode) = fs.inode(&mut v, child) else {
                 damaged = true;
                 continue;
@@ -1197,6 +1214,7 @@ pub(crate) fn walk_volume(
                     })? {
                         return Ok(Some(r));
                     }
+                    budget.charge_scan(fs.unused.take())?;
                 }
                 // A link or a node holds no file's bytes.
                 _ => {}
@@ -1564,6 +1582,69 @@ mod tests {
         assert_eq!(e[0].0.data, want);
     }
 
+    /// Files that share one large cluster and hold little of it are charged for
+    /// each time it is read.
+    #[test]
+    fn a_large_cluster_read_for_a_short_file_is_charged_whole() {
+        use std::io::Write;
+        const BLOCKS: usize = 64;
+        let content = pat(2 * BS);
+        let mut w = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        w.write_all(&content).unwrap();
+        let packed = w.finish().unwrap();
+        // The coded bytes end the cluster.
+        let mut cluster = vec![0u8; BLOCKS * BS - packed.len()];
+        cluster.extend_from_slice(&packed);
+
+        let mut img = Img::new();
+        img.d[1024 + 80] = BIG_PCLUSTER as u8;
+        let at = img.blocks(&cluster);
+        let mut tail = vec![0u8; 16];
+        tail[4..6].copy_from_slice(&BIG_PCLUSTER_1.to_le_bytes());
+        tail[6] = DEFLATE;
+        tail.extend_from_slice(&u16::from(HEAD1).to_le_bytes());
+        tail.extend_from_slice(&[0, 0]);
+        tail.extend_from_slice(&at.to_le_bytes());
+        tail.extend_from_slice(&u16::from(NONHEAD).to_le_bytes());
+        tail.extend_from_slice(&[0, 0]);
+        tail.extend_from_slice(&(D0_CBLKCNT as u16 | BLOCKS as u16).to_le_bytes());
+        tail.extend_from_slice(&[0, 0]);
+        let names = ["a", "b", "c", "d"];
+        let size = content.len() as u32;
+        let files = names.map(|n| {
+            let nid = img.inode(COMPRESSED_FULL, 0o100644, size, 0, &tail);
+            (n, nid, 1)
+        });
+        let root = img.dir(&files);
+        let img = img.finish(root);
+        let unused = (names.len() * (BLOCKS - 2) * BS) as u64;
+        let run = |img: &[u8], max_scanned_bytes| {
+            let limits = Limits {
+                max_scanned_bytes,
+                ..Limits::default()
+            };
+            walked(img, limits)
+        };
+        // Each file also reads a window of its index, and entries of it again.
+        let index = (names.len() * INDEX_WINDOW) as u64;
+        let (got, end) = run(&img, unused + index + 1000);
+        end.unwrap();
+        assert!(got.len() == 4 && got.iter().all(|m| m.1 == content));
+        let (_, end) = run(&img, unused + index - 1);
+        assert!(!end.unwrap_err().is_corrupt());
+
+        // A cluster that does not decode is charged for all of it.
+        let mut bad = img.clone();
+        let coded = (at as usize + BLOCKS) * BS - packed.len();
+        bad[coded..coded + packed.len()].fill(0xFF);
+        let whole = (names.len() * BLOCKS * BS) as u64;
+        let (got, end) = run(&bad, whole + index + 1000);
+        end.unwrap();
+        assert!(got.len() == 4 && got.iter().all(|m| m.2.is_some()));
+        let (_, end) = run(&bad, whole + index - 1);
+        assert!(!end.unwrap_err().is_corrupt());
+    }
+
     const MIB: u64 = 1 << 20;
 
     /// The LZMA stream of 65 MiB of zeros as an extent stores it: the
@@ -1655,6 +1736,7 @@ mod tests {
             ebase: 0,
             total: 0,
             lzma_dict: 128 << 20,
+            unused: Rc::default(),
             tail: None,
             index: Vec::new(),
             index_at: 0,

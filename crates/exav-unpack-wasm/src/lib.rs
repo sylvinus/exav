@@ -347,7 +347,7 @@ impl Archive {
                  or a { read(offset, length), size } object",
             ));
         };
-        let fmt = exav_unpack::detect(bytes.source())
+        let fmt = exav_unpack::detect_named(bytes.source())
             .ok_or_else(|| JsValue::from_str("unrecognised archive format"))?;
         check_allowed(fmt, &limits)?;
         Ok(Archive {
@@ -399,9 +399,19 @@ impl Archive {
             return Err(e);
         }
         // A list cut short by a limit says so, rather than reading as the
-        // whole archive.
+        // whole archive. It has a member's fields, and the index after the last:
+        // `extract` of it meets the same limit.
         if let Err(hit) = walked {
-            out.push(&limit_marker_to_js(&hit.to_string())?);
+            let marker = limit_marker_to_js(&hit.to_string())?;
+            for (key, n) in [
+                ("index", index as f64),
+                ("compressedSize", 0.0),
+                ("uncompressedSize", -1.0),
+            ] {
+                Reflect::set(&marker, &key.into(), &JsValue::from_f64(n))?;
+            }
+            Reflect::set(&marker, &"synthetic".into(), &JsValue::FALSE)?;
+            out.push(&marker);
         }
         Ok(out)
     }
@@ -496,7 +506,7 @@ impl Archive {
 /// Detect the archive/container format from magic bytes.
 #[wasm_bindgen(js_name = "detectFormat")]
 pub fn detect_format(data: &[u8]) -> Option<String> {
-    exav_unpack::detect(&data).map(format_name)
+    exav_unpack::detect_named(&data).map(format_name)
 }
 
 /// A ZIP's central directory from the last bytes of a `size`-byte file, for

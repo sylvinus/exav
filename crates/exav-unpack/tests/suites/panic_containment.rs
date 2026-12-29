@@ -88,17 +88,11 @@ fn cab_lzxd_bitstream_oob_does_not_panic() {
     let _ = extract(Format::Cab, data, &mut budget);
 }
 
-/// Regression for fuzz-found crash (2026-07-01): a crafted LHA level-3 header
-/// with a `first_header_len` that overflows when added to `parser.len`
-/// (`delharc header/parser.rs:265`). Must not panic; caught by
-/// `catch_unwind`.
+/// Regression inputs found by fuzzing: crafted LHA level-3 headers whose first
+/// extended header length overflows a 32-bit sum. They must not panic.
 #[test]
 fn lha_delharc_overflow_does_not_panic() {
-    // Two crafted headers that both drive delharc 0.6.1 into the same
-    // `header/parser.rs:265` add-with-overflow (`parser.len as u32 +
-    // first_header_len`) under overflow-checks. `_min` is the smaller (49-byte)
-    // trigger, re-found by fuzzing 2026-07-02 and used for the upstream report
-    // (see fixtures/DELHARC_UPSTREAM_REPRO.md). Both must be caught, not panic.
+    // See fixtures/DELHARC_UPSTREAM_REPRO.md; `_min` is the 49-byte one.
     for data in [
         &include_bytes!("../fixtures/lha_delharc_overflow.lha")[..],
         &include_bytes!("../fixtures/lha_delharc_overflow_min.lha")[..],
@@ -108,9 +102,8 @@ fn lha_delharc_overflow_does_not_panic() {
     }
 }
 
-/// A 143-byte LHA header that declares a huge extended-header length. delharc
-/// bounds the read, so extraction must complete without a large allocation and
-/// without panic.
+/// A 143-byte LHA header that declares a huge extended-header length:
+/// extraction must end without a large allocation and without panic.
 #[test]
 fn lha_delharc_oom_is_bounded() {
     let data = include_bytes!("../fixtures/lha_delharc_oom.lha");

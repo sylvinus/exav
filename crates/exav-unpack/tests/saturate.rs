@@ -24,6 +24,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -280,13 +281,55 @@ fn one_case_traced() {
     eprintln!("held {} MiB in {:?}", o.resident >> 20, o.took);
 }
 
+/// Set in the processes the sweep is cut into: `i/n`, the share this one takes.
+const SHARD: &str = "EXAV_DEBUG_SATURATE_SHARD";
+
+/// The sweep runs in one process per core: what is held and asked for is
+/// counted process-wide, so walks in threads would count each other's.
 #[test]
 fn a_field_at_its_extreme_costs_nothing_like_what_it_says() {
+    if let Ok(share) = std::env::var(SHARD) {
+        let (i, n) = share.split_once('/').unwrap();
+        return sweep_share(i.parse().unwrap(), n.parse().unwrap());
+    }
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let exe = std::env::current_exe().unwrap();
+    // Each in a thread that drains its pipes, or one filling them would wait,
+    // and the wait be timed as its walk.
+    let shares: Vec<_> = (0..n)
+        .map(|i| {
+            let mut child = Command::new(&exe);
+            child
+                .args([
+                    "--exact",
+                    "a_field_at_its_extreme_costs_nothing_like_what_it_says",
+                    "--nocapture",
+                ])
+                .env(SHARD, format!("{i}/{n}"));
+            std::thread::spawn(move || child.output().unwrap())
+        })
+        .collect();
+    let mut failed = vec![];
+    for (i, share) in shares.into_iter().enumerate() {
+        let out = share.join().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        eprint!("{said}");
+        // A process that ran no test ends well too: it has to say it swept.
+        if !out.status.success() || !said.contains(&format!("share {i}/{n}:")) {
+            failed.push(format!("share {i}/{n}: {}", out.status));
+        }
+    }
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+}
+
+/// The fields `i`, `i + n`, `i + 2n`... of the corpus.
+fn sweep_share(i: usize, n: usize) {
     let corpus = corpus();
     assert!(corpus.len() > 50, "only {} fixtures", corpus.len());
     let (positions, values) = sweep();
     let mut findings: Vec<String> = vec![];
     let mut runs = 0u64;
+    let mut field = 0usize;
     for (name, data) in &corpus {
         let fmt = detect(data).unwrap();
         let allowed = RESIDENT_BASE + RESIDENT_PER_BYTE * data.len();
@@ -294,7 +337,8 @@ fn a_field_at_its_extreme_costs_nothing_like_what_it_says() {
         // value is the same bug.
         let mut seen: Vec<usize> = vec![];
         for &at in &positions {
-            if seen.contains(&at) {
+            field += 1;
+            if field % n != i || seen.contains(&at) {
                 continue;
             }
             for value in &values {
@@ -339,7 +383,7 @@ fn a_field_at_its_extreme_costs_nothing_like_what_it_says() {
         }
     }
     eprintln!(
-        "{} fixtures, {runs} walks, {} findings",
+        "share {i}/{n}: {} fixtures, {runs} walks, {} findings",
         corpus.len(),
         findings.len()
     );

@@ -6,6 +6,9 @@
 //! turns them grey as ClamAV or as Pillow does). [`Pixels::to_rgba8`] is the
 //! conversion a display wants.
 
+use std::time::Instant;
+
+use exav_unpack::jpeg::Rounding;
 use image::{DynamicImage, ImageBuffer, ImageFormat};
 
 use crate::image_codecs;
@@ -181,13 +184,17 @@ impl Format {
 pub enum Error {
     /// Not a format this build decodes.
     Unsupported,
-    /// A corrupt image, or one the decoders do not read. A decoder panicking
-    /// on a crafted file is this too.
+    /// A corrupt image, or one the decoders do not read.
     Undecodable,
+    /// A decoder panicked, caught: a fault in the decoder, not an answer about
+    /// the image.
+    Panicked,
     /// Decoding it takes more than the limit asked for.
     TooLarge,
     /// A camera RAW file that holds no preview a decoder reads (`raw`).
     NoPreview,
+    /// The deadline came while a decoder ran.
+    OutOfTime,
 }
 
 impl std::fmt::Display for Error {
@@ -195,8 +202,10 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Error::Unsupported => "not an image format this build decodes",
             Error::Undecodable => "undecodable image",
+            Error::Panicked => "the image decoder failed",
             Error::TooLarge => "image too large to decode within the limit",
             Error::NoPreview => "camera RAW file with no preview to show",
+            Error::OutOfTime => "the image took too long to decode",
         })
     }
 }
@@ -243,6 +252,19 @@ pub struct Pixels {
 }
 
 impl Pixels {
+    /// Whether every pixel is the same, or there is none.
+    fn is_flat(&self) -> bool {
+        fn flat<T: PartialEq>(samples: &[T], n: usize) -> bool {
+            samples.len() <= n || samples[n..] == samples[..samples.len() - n]
+        }
+        let n = self.channels.count();
+        match &self.samples {
+            Samples::U8(v) => flat(v, n),
+            Samples::U16(v) => flat(v, n),
+            Samples::F32(v) => flat(v, n),
+        }
+    }
+
     /// 8-bit RGBA, row-major, as the `image` crate converts: 16-bit samples
     /// scaled, floats clamped to `0..=1`.
     pub fn to_rgba8(&self) -> Vec<u8> {
@@ -325,29 +347,131 @@ impl Pixels {
     }
 }
 
-/// Decode `data` as `format`, within `max_alloc` bytes of pixels. A decoder panic is caught and reported
-/// [`Error::Undecodable`]. A truncated or damaged JPEG 2000 or JBIG2 file is
-/// refused (hayro's strict mode): this is what the scanner reads. The viewer
-/// shows what such a file holds ([`decode_any`]).
+/// Decode `data` as `format`, within `max_alloc` bytes of pixels, for a hash: the
+/// samples libclamav's decoders give, or where they refuse a picture, the picture
+/// as it is shown ([`decode_any`]), unless that is of one colour. A decoder panic is
+/// caught and reported [`Error::Panicked`].
 pub fn decode(data: &[u8], format: Format, max_alloc: u64) -> Result<Pixels, Error> {
-    decode_with(data, format, max_alloc, true)
+    let hashed = decode_as_hashed(data, format, max_alloc);
+    if !matches!(hashed, Err(Error::Undecodable | Error::Panicked)) {
+        return hashed;
+    }
+    let shown = if reads_as_shown(format) {
+        decode_with(data, format, max_alloc, How::SHOWN)
+    } else {
+        view(data, format, max_alloc, None)
+    };
+    match shown {
+        // A damaged file can give no more than the colour of missing data.
+        Ok(pixels) if !pixels.is_flat() => Ok(oriented(data, format, pixels)),
+        Err(Error::TooLarge) => Err(Error::TooLarge),
+        _ => hashed,
+    }
 }
 
-/// [`decode`], and with `strict` false a damaged JPEG 2000 or JBIG2 file is
-/// decoded as far as it goes.
-fn decode_with(data: &[u8], format: Format, max_alloc: u64, strict: bool) -> Result<Pixels, Error> {
-    #[cfg(not(any(feature = "jp2", feature = "jbig2")))]
-    let _ = strict;
+/// Whether `How::shown` changes what the decoder of a format gives; [`view`] has
+/// readers for the others.
+fn reads_as_shown(format: Format) -> bool {
+    match format {
+        Format::Jpeg => true,
+        #[cfg(feature = "jp2")]
+        Format::Jpeg2000 => true,
+        #[cfg(feature = "jbig2")]
+        Format::Jbig2 => true,
+        _ => false,
+    }
+}
+
+/// The readers of [`decode_any`] for what the hashing decoder of a format refuses
+/// or reads otherwise than the eye does. A CMYK `profile` is applied here.
+fn view(
+    data: &[u8],
+    format: Format,
+    max_alloc: u64,
+    profile: Option<&colour::Profile>,
+) -> Result<Pixels, Error> {
+    std::panic::catch_unwind(|| match format {
+        Format::Tiff => tiff_view::decode(data, max_alloc, profile),
+        Format::Gif => gif_view::decode(data, max_alloc),
+        Format::Bmp => bmp_view::decode_repaired(data, max_alloc),
+        #[cfg(feature = "ico")]
+        Format::Ico => ico_view::decode_largest(data, max_alloc),
+        #[cfg(feature = "dds")]
+        Format::Dds => dds_view::decode(data, max_alloc),
+        #[cfg(feature = "pnm")]
+        Format::Pnm => pnm_view::decode_uncommented(data, max_alloc),
+        _ => Err(Error::Undecodable),
+    })
+    .unwrap_or(Err(Error::Panicked))
+}
+
+/// Turns a TIFF as its Orientation tag asks.
+fn oriented(data: &[u8], format: Format, pixels: Pixels) -> Pixels {
+    if format == Format::Tiff {
+        tiff_view::oriented(data, pixels)
+    } else {
+        pixels
+    }
+}
+
+/// How a file is decoded: `shown` for JPEG, JPEG 2000 and JBIG2, the rest for
+/// the last two.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(any(feature = "jp2", feature = "jbig2")), allow(dead_code))]
+struct How {
+    /// A damaged file is refused, else it is decoded as far as it goes.
+    strict: bool,
+    /// When to give up: the size of the picture does not bound the time.
+    deadline: Option<Instant>,
+    /// The picture as it is seen ([`decode_any`]); else the samples the
+    /// decoder gives, which are what is hashed.
+    shown: bool,
+    /// The picture's own colour profile is applied. Never for a hash, which
+    /// is the same with and without the `icc` feature.
+    colour: bool,
+}
+
+impl How {
+    const STRICT: How = How {
+        strict: true,
+        deadline: None,
+        shown: false,
+        colour: false,
+    };
+    const SHOWN: How = How {
+        strict: false,
+        deadline: None,
+        shown: true,
+        colour: false,
+    };
+    const DISPLAY: How = How {
+        colour: true,
+        ..How::SHOWN
+    };
+}
+
+/// Whether there is a deadline and it came.
+#[cfg(any(feature = "jp2", feature = "jbig2"))]
+fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// The hashing decoder alone, for the readers of [`view`].
+fn decode_as_hashed(data: &[u8], format: Format, max_alloc: u64) -> Result<Pixels, Error> {
+    decode_with(data, format, max_alloc, How::STRICT)
+}
+
+fn decode_with(data: &[u8], format: Format, max_alloc: u64, how: How) -> Result<Pixels, Error> {
     std::panic::catch_unwind(|| match format {
         #[cfg(feature = "jp2")]
-        Format::Jpeg2000 => jp2::decode(data, max_alloc, strict),
+        Format::Jpeg2000 => jp2::decode(data, max_alloc, how),
         #[cfg(feature = "jbig2")]
-        Format::Jbig2 => jbig2::decode(data, max_alloc, strict),
+        Format::Jbig2 => jbig2::decode(data, max_alloc, how),
         #[cfg(feature = "jxl")]
-        Format::Jxl => jxl::decode(data, max_alloc),
-        _ => decode_dynamic(data, format, max_alloc).map(Pixels::from_dynamic),
+        Format::Jxl => jxl::decode(data, max_alloc, how.colour),
+        _ => decode_dynamic(data, format, max_alloc, how.shown).map(Pixels::from_dynamic),
     })
-    .unwrap_or(Err(Error::Undecodable))
+    .unwrap_or(Err(Error::Panicked))
 }
 
 /// Refuses a decode that needs more than `max_alloc` bytes, as the `image`
@@ -404,14 +528,46 @@ fn ycc_to_rgb(mut samples: Vec<u8>) -> Vec<u8> {
 /// where [`Format::detect`] and [`decode`] read a TIFF-structured one as the
 /// TIFF it also is. A truncated or damaged JPEG 2000 or JBIG2 file shows what
 /// it holds.
+///
+/// With the `icc` feature, a TIFF, BMP, JPEG 2000, JPEG XL or RAW preview that
+/// carries a colour profile, or names a colour space other than sRGB, comes
+/// converted to sRGB. A profile that is damaged or of another space than the
+/// file's samples is ignored. [`decode`] applies none.
 pub fn decode_any(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
-    decode_any_with(data, max_alloc, false)
+    decode_any_with(data, max_alloc, How::DISPLAY)
 }
 
 /// [`decode_any`] for the scanner (the QR reading): a truncated or damaged
-/// JPEG 2000 or JBIG2 file is refused, as by [`decode`].
-pub fn decode_any_strict(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
-    decode_any_with(data, max_alloc, true)
+/// JPEG 2000 or JBIG2 file is refused, and one still decoding
+/// at the deadline is [`Error::OutOfTime`].
+pub fn decode_any_strict(
+    data: &[u8],
+    max_alloc: u64,
+    deadline: Option<Instant>,
+) -> Result<Pixels, Error> {
+    let how = How {
+        strict: true,
+        deadline,
+        shown: true,
+        colour: false,
+    };
+    decode_any_with(data, max_alloc, how)
+}
+
+/// [`decode_any`], colour profile applied, refusing and giving up as
+/// [`decode_any_strict`] does.
+#[cfg(feature = "thumbnail")]
+pub(crate) fn decode_shown(
+    data: &[u8],
+    max_alloc: u64,
+    deadline: Option<Instant>,
+) -> Result<Pixels, Error> {
+    let how = How {
+        strict: true,
+        deadline,
+        ..How::DISPLAY
+    };
+    decode_any_with(data, max_alloc, how)
 }
 
 /// The readers [`decode_any`] tries on a file, told by its first bytes (64 are
@@ -460,7 +616,7 @@ pub fn reads(head: &[u8]) -> bool {
     r.raw || r.cursor || r.format.is_some() || r.targa
 }
 
-fn decode_any_with(data: &[u8], max_alloc: u64, strict: bool) -> Result<Pixels, Error> {
+fn decode_any_with(data: &[u8], max_alloc: u64, how: How) -> Result<Pixels, Error> {
     let readers = Readers::of(data);
     #[cfg(feature = "raw")]
     if readers.raw {
@@ -473,71 +629,77 @@ fn decode_any_with(data: &[u8], max_alloc: u64, strict: bool) -> Result<Pixels, 
     if readers.cursor
         && let Some(icon) = ico_view::cursor_as_icon(data)
     {
-        return decode_any_with(&icon, max_alloc, strict);
+        return decode_any_with(&icon, max_alloc, how);
     }
     let Some(format) = readers.format else {
         if !readers.targa {
             return Err(Error::Unsupported);
         }
         return std::panic::catch_unwind(|| tga_view::decode(data, max_alloc))
-            .unwrap_or(Err(Error::Undecodable));
+            .unwrap_or(Err(Error::Panicked));
     };
-    let pixels = viewed_pixels(data, format, max_alloc, strict)?;
-    Ok(if format == Format::Tiff {
-        tiff_view::oriented(data, pixels)
-    } else {
-        pixels
-    })
+    let pixels = viewed_pixels(data, format, max_alloc, how)?;
+    Ok(oriented(data, format, pixels))
 }
 
 /// What `decode_any` shows of a file of this format, before a TIFF's
 /// orientation is applied.
-fn viewed_pixels(
+fn viewed_pixels(data: &[u8], format: Format, max_alloc: u64, how: How) -> Result<Pixels, Error> {
+    // What the hashing decoder reads wrongly, or not as the eye would pick
+    // (the image of an icon file with most colour), for the eye only.
+    let first = std::panic::catch_unwind(|| match format {
+        Format::Tiff => tiff_view::reads_differently(data),
+        Format::Gif => true,
+        #[cfg(feature = "ico")]
+        Format::Ico => true,
+        #[cfg(feature = "dds")]
+        Format::Dds => dds_view::punches_through(data),
+        _ => false,
+    })
+    .unwrap_or(false);
+    let profile = if how.colour {
+        colour::profile(data, format)
+    } else {
+        None
+    };
+    let profile = profile.as_ref();
+    // The hashing decoder makes CMYK RGB by itself, without the profile.
+    let first = first || colour::is_cmyk(profile);
+    let seen = |pixels| colour::convert(pixels, profile);
+    if first && let Ok(pixels) = view(data, format, max_alloc, profile) {
+        return Ok(seen(pixels));
+    }
+    let decoded = decode_with(data, format, max_alloc, how);
+    // What the hashing decoder refuses.
+    if !first
+        && matches!(decoded, Err(Error::Undecodable | Error::Panicked))
+        && let Ok(pixels) = view(data, format, max_alloc, profile)
+    {
+        return Ok(seen(pixels));
+    }
+    decoded.map(seen)
+}
+
+fn decode_dynamic(
     data: &[u8],
     format: Format,
     max_alloc: u64,
-    strict: bool,
-) -> Result<Pixels, Error> {
-    // What the hashing decoder reads wrongly, or not as the eye would pick
-    // (the image of an icon file with most colour), for the eye only.
-    let viewed = std::panic::catch_unwind(|| match format {
-        Format::Tiff if tiff_view::reads_differently(data) => tiff_view::decode(data, max_alloc),
-        #[cfg(feature = "ico")]
-        Format::Ico => ico_view::decode_largest(data, max_alloc),
-        #[cfg(feature = "dds")]
-        Format::Dds if dds_view::punches_through(data) => dds_view::decode(data, max_alloc),
-        _ => Err(Error::Undecodable),
-    });
-    if let Ok(Ok(pixels)) = viewed {
-        return Ok(pixels);
-    }
-    let decoded = decode_with(data, format, max_alloc, strict);
-    // What the hashing decoder refuses, for the eye only.
-    if decoded == Err(Error::Undecodable) {
-        let viewed = std::panic::catch_unwind(|| match format {
-            Format::Tiff => tiff_view::decode(data, max_alloc),
-            Format::Bmp => bmp_view::decode_repaired(data, max_alloc),
-            #[cfg(feature = "dds")]
-            Format::Dds => dds_view::decode(data, max_alloc),
-            #[cfg(feature = "pnm")]
-            Format::Pnm => pnm_view::decode_uncommented(data, max_alloc),
-            _ => Err(Error::Undecodable),
-        });
-        if let Ok(Ok(pixels)) = viewed {
-            return Ok(pixels);
-        }
-    }
-    decoded
-}
-
-fn decode_dynamic(data: &[u8], format: Format, max_alloc: u64) -> Result<DynamicImage, Error> {
+    shown: bool,
+) -> Result<DynamicImage, Error> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(max_alloc);
     // JPEG and TIFF go through `image`'s own decoders, built without SIMD
     // (`image_codecs`); the rest through `image`.
     let decoded = match format {
         Format::Jpeg => {
-            image_codecs::jpeg::JpegDecoder::new(data).and_then(|d| image_codecs::decode(d, limits))
+            // The hashes in the databases are of the rounding the decoder had.
+            let rounding = if shown {
+                Rounding::Libjpeg
+            } else {
+                Rounding::Fingerprint
+            };
+            image_codecs::jpeg::JpegDecoder::new(data, rounding)
+                .and_then(|d| image_codecs::decode(d, limits))
         }
         Format::Tiff => image_codecs::tiff_image::TiffDecoder::new(std::io::Cursor::new(data))
             .and_then(|d| image_codecs::decode(d, limits)),
@@ -586,10 +748,12 @@ fn image_format(f: Format) -> Option<ImageFormat> {
 }
 
 mod bmp_view;
+mod colour;
 #[cfg(feature = "dds")]
 mod dds_view;
 #[cfg(feature = "qr")]
 pub mod frames;
+mod gif_view;
 #[cfg(feature = "qr")]
 mod header;
 #[cfg(feature = "ico")]
@@ -606,6 +770,8 @@ mod pnm_view;
 mod raster;
 #[cfg(feature = "raster")]
 pub use raster::from_raster;
+#[cfg(all(feature = "raster", feature = "qr"))]
+pub(crate) use raster::read_raster;
 #[cfg(feature = "raw")]
 pub mod raw;
 #[cfg(test)]

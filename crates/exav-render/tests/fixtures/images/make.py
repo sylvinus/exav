@@ -143,7 +143,11 @@ os.remove(tmp)
 
 # A baseline JPEG of one picture twice (libjpeg's cjpeg, Debian's
 # libjpeg-turbo-progs): with its three components in one scan, and with a scan
-# for each. zune-jpeg 0.5.8 draws the second flat.
+# for each. zune-jpeg 0.5.8 draws the second flat. Then with 2x2 luma, in one
+# scan and in three (0.5.15 misplaces the blocks of the three); with luma
+# sampled below chroma (0.5.15 gives wrong colours); and with a horizontal
+# factor of 3 (0.5.19 refuses it). With 2x2 luma also progressive, with restart
+# markers, and arithmetic coded.
 ppm = out("jpeg-source.ppm")
 jpeg_source = Image.new("RGB", (48, 40))
 for y in range(40):
@@ -153,9 +157,19 @@ jpeg_source.save(ppm)
 scans = out("jpeg-scans.txt")
 with open(scans, "w") as f:
     f.write("0: 0 63 0 0;\n1: 0 63 0 0;\n2: 0 63 0 0;\n")
-sampling = ["-quality", "85", "-sample", "1x1,1x1,1x1"]
-subprocess.run(["cjpeg", *sampling, "-outfile", out("sequential-interleaved.jpg"), ppm], check=True)
-subprocess.run(["cjpeg", *sampling, "-scans", scans, "-outfile", out("sequential-non-interleaved.jpg"), ppm], check=True)
+for name, sample, order in [
+    ("sequential-interleaved", "1x1,1x1,1x1", []),
+    ("sequential-non-interleaved", "1x1,1x1,1x1", ["-scans", scans]),
+    ("luma-2x2-interleaved", "2x2,1x1,1x1", []),
+    ("luma-2x2-non-interleaved", "2x2,1x1,1x1", ["-scans", scans]),
+    ("luma-below-chroma", "1x1,2x2,2x2", []),
+    ("luma-3x1", "3x1,1x1,1x1", []),
+    ("luma-2x2-progressive", "2x2,1x1,1x1", ["-progressive"]),
+    ("luma-2x2-restart", "2x2,1x1,1x1", ["-restart", "2B"]),
+    ("arithmetic", "2x2,1x1,1x1", ["-arithmetic"]),
+    ("arithmetic-progressive", "2x2,1x1,1x1", ["-arithmetic", "-progressive"]),
+]:
+    subprocess.run(["cjpeg", "-quality", "85", "-sample", sample, *order, "-outfile", out(f"{name}.jpg"), ppm], check=True)
 os.remove(ppm)
 os.remove(scans)
 

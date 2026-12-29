@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { ENGINES } from "../ts/frame/engines.ts";
-import { baseName, MODULES, SHIPPED, wasmFiles } from "./wasm-modules.mjs";
+import { baseName, MODULES, wasmFiles } from "./wasm-modules.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (...p) => fs.readFileSync(path.join(root, ...p), "utf8");
@@ -32,19 +32,14 @@ describe("the wasm modules", () => {
   it("are each opened by a worker of ts/, and by no other", () => {
     const imported = new Set();
     for (const file of sources()) for (const m of fs.readFileSync(file, "utf8").matchAll(/wasm\/(exav_viewer_[a-z0-9_]+)\.js"/g)) imported.add(m[1]);
-    expect([...imported].sort()).toEqual(SHIPPED.map(baseName).sort());
+    expect([...imported].sort()).toEqual(MODULES.map(baseName).sort());
   });
 
   it("are each in one engine of the frame", () => {
-    for (const m of SHIPPED) {
+    for (const m of MODULES) {
       const file = `${baseName(m)}_bg.wasm`;
       expect(Object.entries(ENGINES).filter(([, e]) => (e.files ?? []).includes(file)).map(([id]) => id), file).toHaveLength(1);
     }
-  });
-
-  it("are embedded in a script when they are pdf.js's decoders, and only then", () => {
-    for (const m of MODULES) expect(Boolean(m.fallback), m.feature).toBe(m.feature.startsWith("pdf-"));
-    expect(read("scripts", "build-wasm.sh")).toContain("pdf-*)");
   });
 
   it("name each file of wasm/ once", () => {
@@ -53,7 +48,7 @@ describe("the wasm modules", () => {
     // What is built here is what is listed.
     const dir = path.join(root, "wasm");
     if (!fs.existsSync(dir)) return;
-    const built = fs.readdirSync(dir).filter((f) => /^exav_viewer_.*\.(js|wasm)$|_nowasm_fallback\.js$/.test(f) && !/\.d\.ts$/.test(f));
+    const built = fs.readdirSync(dir).filter((f) => /^exav_viewer_.*\.(js|wasm)$/.test(f) && !/\.d\.ts$/.test(f));
     expect(built.sort()).toEqual(files.sort());
   });
 });

@@ -62,11 +62,13 @@ fn lined(kind: ChartKind) -> bool {
 fn series(k: usize, s: &ChartSeries, kind: ChartKind) -> String {
     let mut x = format!("<c:ser><c:idx val=\"{k}\"/><c:order val=\"{k}\"/>");
     if s.name.is_some() || s.name_ref.is_some() {
-        let _ = write!(
-            x,
-            "<c:tx>{}</c:tx>",
-            str_cache(&s.name_ref, &[s.name.clone().unwrap_or_default()])
-        );
+        let name = s.name.clone().unwrap_or_default();
+        // A name of its own is a plain value there, not a list of one.
+        let tx = match &s.name_ref {
+            Some(_) => str_cache(&s.name_ref, &[name]),
+            None => format!("<c:v>{}</c:v>", esc(&name)),
+        };
+        let _ = write!(x, "<c:tx>{tx}</c:tx>");
     }
     if lined(kind) {
         let ln = match (s.line, s.color) {
@@ -143,6 +145,12 @@ fn series(k: usize, s: &ChartSeries, kind: ChartKind) -> String {
 struct AxisIds {
     cat: u32,
     val: u32,
+    ser: u32,
+}
+
+/// Whether a group of `kind` has an axis of its series.
+fn has_series_axis(chart: &Chart, kind: ChartKind) -> bool {
+    kind == ChartKind::Surface || kind == ChartKind::Line && chart.three_d
 }
 
 fn axes(chart: &Chart, ids: &AxisIds, two_values: bool, secondary: bool) -> String {
@@ -193,7 +201,10 @@ fn axes(chart: &Chart, ids: &AxisIds, two_values: bool, secondary: bool) -> Stri
 /// One chart group (`c:barChart`, `c:lineChart`...) of `sers`.
 fn group(chart: &Chart, kind: ChartKind, sers: &str, ids: &AxisIds) -> (String, bool) {
     let d3 = chart.three_d;
-    let ax = format!("<c:axId val=\"{}\"/><c:axId val=\"{}\"/>", ids.cat, ids.val);
+    let mut ax = format!("<c:axId val=\"{}\"/><c:axId val=\"{}\"/>", ids.cat, ids.val);
+    if has_series_axis(chart, kind) {
+        let _ = write!(ax, "<c:axId val=\"{}\"/>", ids.ser);
+    }
     let vary = u8::from(chart.vary_colors);
     match kind {
         ChartKind::Pie => {
@@ -243,10 +254,7 @@ fn group(chart: &Chart, kind: ChartKind, sers: &str, ids: &AxisIds) -> (String, 
             )
         }
         ChartKind::Surface => (
-            format!(
-                "<c:surfaceChart><c:wireframe val=\"0\"/>{sers}{ax}<c:axId val=\"{}\"/></c:surfaceChart>",
-                ids.val + 1
-            ),
+            format!("<c:surfaceChart><c:wireframe val=\"0\"/>{sers}{ax}</c:surfaceChart>"),
             false,
         ),
         ChartKind::Stock => (
@@ -285,6 +293,8 @@ fn group(chart: &Chart, kind: ChartKind, sers: &str, ids: &AxisIds) -> (String, 
                 chart.grouping
             };
             let overlap = match chart.overlap {
+                // The bars of a 3-D chart have none.
+                _ if d3 => String::new(),
                 Some(o) => format!("<c:overlap val=\"{}\"/>", o.clamp(-100, 100)),
                 None if grouping == "stacked" || grouping == "percentStacked" => {
                     "<c:overlap val=\"100\"/>".into()
@@ -341,15 +351,24 @@ pub fn chart_xml(chart: &Chart) -> String {
     let mut axes_xml = String::new();
     let mut have_primary = false;
     let mut have_secondary = false;
+    let mut have_ser = [false; 2];
     for ((kind, secondary), idx) in &groups {
         let sers: String = idx
             .iter()
             .map(|&i| series(i, &chart.series[i], *kind))
             .collect();
         let ids = if *secondary {
-            AxisIds { cat: 3, val: 4 }
+            AxisIds {
+                cat: 3,
+                val: 4,
+                ser: 6,
+            }
         } else {
-            AxisIds { cat: 1, val: 2 }
+            AxisIds {
+                cat: 1,
+                val: 2,
+                ser: 5,
+            }
         };
         let (g, two_values) = group(chart, *kind, &sers, &ids);
         x.push_str(&g);
@@ -362,9 +381,14 @@ pub fn chart_xml(chart: &Chart) -> String {
         } else if !*secondary && !have_primary {
             have_primary = true;
             axes_xml.push_str(&axes(chart, &ids, two_values, false));
-            if *kind == ChartKind::Surface {
-                axes_xml.push_str("<c:serAx><c:axId val=\"3\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"2\"/></c:serAx>");
-            }
+        }
+        let have_ser = &mut have_ser[usize::from(*secondary)];
+        if has_series_axis(chart, *kind) && !std::mem::replace(have_ser, true) {
+            let _ = write!(
+                axes_xml,
+                "<c:serAx><c:axId val=\"{}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"{}\"/></c:serAx>",
+                ids.ser, ids.val
+            );
         }
     }
     x.push_str(&axes_xml);
@@ -384,4 +408,65 @@ pub fn chart_xml(chart: &Chart) -> String {
     }
     x.push_str("</c:chartSpace>");
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::office::sheets::model::Anchor;
+
+    fn chart(kind: ChartKind, three_d: bool) -> Chart {
+        let anchor = Anchor {
+            from: (0, 0, 0, 0),
+            to: (1, 1, 0, 0),
+        };
+        let mut c = Chart::new(anchor, kind);
+        c.three_d = three_d;
+        c.series.push(ChartSeries {
+            name: Some("Own".into()),
+            vals: vec![Some(1.0)],
+            ..ChartSeries::default()
+        });
+        c
+    }
+
+    #[test]
+    fn a_name_without_a_cell_is_a_value() {
+        let x = chart_xml(&chart(ChartKind::Bar, false));
+        assert!(x.contains("<c:tx><c:v>Own</c:v></c:tx>"), "{x}");
+    }
+
+    /// CT_Bar3DChart has no overlap, and CT_Line3DChart three axes.
+    #[test]
+    fn charts_in_depth_have_what_their_schema_asks() {
+        let mut c = chart(ChartKind::Bar, true);
+        c.overlap = Some(100);
+        assert!(!chart_xml(&c).contains("c:overlap"));
+        c.three_d = false;
+        assert!(chart_xml(&c).contains("<c:overlap val=\"100\"/>"));
+        for (kind, three_d) in [
+            (ChartKind::Line, true),
+            (ChartKind::Surface, false),
+            (ChartKind::Line, false),
+        ] {
+            let mut c = chart(kind, three_d);
+            // On both axes.
+            c.series.push(ChartSeries {
+                secondary: true,
+                ..c.series[0].clone()
+            });
+            let x = chart_xml(&c);
+            let ids = if kind == ChartKind::Line && !three_d {
+                vec![1, 2, 3, 4]
+            } else {
+                vec![1, 2, 3, 4, 5, 6]
+            };
+            // Each axis once where it is used, and once where it is defined.
+            for id in &ids {
+                let n = x.matches(&format!("<c:axId val=\"{id}\"/>")).count();
+                assert_eq!(n, 2, "axis {id}: {x}");
+            }
+            assert_eq!(x.matches("<c:axId ").count(), 2 * ids.len(), "{x}");
+        }
+    }
 }

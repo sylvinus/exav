@@ -2,6 +2,8 @@
 //! only thing it does. Numbers are `f64`; a duplicate key keeps its first
 //! value on lookup.
 
+use super::json_lex::{Kind, skip_space, token};
+
 /// Nesting deeper than this is refused: glTF's own never passes ten.
 const MAX_DEPTH: usize = 64;
 
@@ -10,7 +12,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_VALUES: usize = 2_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Value {
+pub(crate) enum Value {
     Null,
     Bool(bool),
     Num(f64),
@@ -71,7 +73,7 @@ impl Value {
     }
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<Value, &'static str> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Value, &'static str> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let mut p = Parser {
         b: bytes,
@@ -79,8 +81,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Value, &'static str> {
         values: 0,
     };
     let v = p.value(0)?;
-    p.space();
-    if p.at != p.b.len() {
+    if skip_space(p.b, p.at) != p.b.len() {
         return Err("data after the document");
     }
     Ok(v)
@@ -92,20 +93,21 @@ struct Parser<'a> {
     values: usize,
 }
 
-impl Parser<'_> {
-    fn space(&mut self) {
-        while matches!(self.b.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-        }
+impl<'a> Parser<'a> {
+    /// The next token and its bytes.
+    fn next(&mut self) -> Result<(Kind, &'a [u8]), &'static str> {
+        let start = skip_space(self.b, self.at);
+        let (kind, end) = token(self.b, start)?;
+        self.at = end;
+        Ok((kind, &self.b[start..end]))
     }
 
-    fn literal(&mut self, word: &[u8], v: Value) -> Result<Value, &'static str> {
-        if self.b[self.at..].starts_with(word) {
-            self.at += word.len();
-            Ok(v)
-        } else {
-            Err("bad literal")
-        }
+    /// Passes the punctuation `byte` if it is next.
+    fn eat(&mut self, byte: u8) -> bool {
+        self.at = skip_space(self.b, self.at);
+        let is = self.b.get(self.at) == Some(&byte);
+        self.at += usize::from(is);
+        is
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, &'static str> {
@@ -116,73 +118,53 @@ impl Parser<'_> {
         if self.values > MAX_VALUES {
             return Err("too many values");
         }
-        self.space();
-        match self.b.get(self.at).ok_or("unexpected end")? {
-            b'{' => {
-                self.at += 1;
+        let (kind, text) = self.next()?;
+        match kind {
+            Kind::OpenObject => {
                 let mut members = Vec::new();
-                self.space();
-                if self.b.get(self.at) == Some(&b'}') {
-                    self.at += 1;
+                if self.eat(b'}') {
                     return Ok(Value::Obj(members));
                 }
                 loop {
-                    self.space();
-                    if self.b.get(self.at) != Some(&b'"') {
+                    let (Kind::Str, key) = self.next()? else {
                         return Err("expected a key");
-                    }
-                    let key = self.string()?;
-                    self.space();
-                    if self.b.get(self.at) != Some(&b':') {
+                    };
+                    let key = decode(key)?;
+                    if !self.eat(b':') {
                         return Err("expected a colon");
                     }
-                    self.at += 1;
                     members.push((key, self.value(depth + 1)?));
-                    self.space();
-                    match self.b.get(self.at) {
-                        Some(b',') => self.at += 1,
-                        Some(b'}') => {
-                            self.at += 1;
-                            return Ok(Value::Obj(members));
-                        }
-                        _ => return Err("expected a comma or a brace"),
+                    if self.eat(b'}') {
+                        return Ok(Value::Obj(members));
+                    }
+                    if !self.eat(b',') {
+                        return Err("expected a comma or a brace");
                     }
                 }
             }
-            b'[' => {
-                self.at += 1;
+            Kind::OpenArray => {
                 let mut items = Vec::new();
-                self.space();
-                if self.b.get(self.at) == Some(&b']') {
-                    self.at += 1;
+                if self.eat(b']') {
                     return Ok(Value::Arr(items));
                 }
                 loop {
                     items.push(self.value(depth + 1)?);
-                    self.space();
-                    match self.b.get(self.at) {
-                        Some(b',') => self.at += 1,
-                        Some(b']') => {
-                            self.at += 1;
-                            return Ok(Value::Arr(items));
-                        }
-                        _ => return Err("expected a comma or a bracket"),
+                    if self.eat(b']') {
+                        return Ok(Value::Arr(items));
+                    }
+                    if !self.eat(b',') {
+                        return Err("expected a comma or a bracket");
                     }
                 }
             }
-            b'"' => Ok(Value::Str(self.string()?)),
-            b't' => self.literal(b"true", Value::Bool(true)),
-            b'f' => self.literal(b"false", Value::Bool(false)),
-            b'n' => self.literal(b"null", Value::Null),
-            b'-' | b'0'..=b'9' => {
-                let start = self.at;
-                while matches!(
-                    self.b.get(self.at),
-                    Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-                ) {
-                    self.at += 1;
-                }
-                let n: f64 = std::str::from_utf8(&self.b[start..self.at])
+            Kind::Str => Ok(Value::Str(decode(text)?)),
+            Kind::Literal => Ok(match text {
+                b"true" => Value::Bool(true),
+                b"false" => Value::Bool(false),
+                _ => Value::Null,
+            }),
+            Kind::Num => {
+                let n: f64 = std::str::from_utf8(text)
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .ok_or("bad number")?;
@@ -195,62 +177,54 @@ impl Parser<'_> {
             _ => Err("unexpected character"),
         }
     }
+}
 
-    /// A string; `at` is on its opening quote.
-    fn string(&mut self) -> Result<String, &'static str> {
-        self.at += 1;
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let c = *self.b.get(self.at).ok_or("unterminated string")?;
-            self.at += 1;
-            match c {
-                b'"' => return String::from_utf8(out).map_err(|_| "string is not UTF-8"),
-                0..=0x1f => return Err("control character in a string"),
-                b'\\' => {
-                    let e = *self.b.get(self.at).ok_or("unterminated string")?;
-                    self.at += 1;
-                    match e {
-                        b'"' | b'\\' | b'/' => out.push(e),
-                        b'b' => out.push(8),
-                        b'f' => out.push(12),
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'u' => {
-                            let mut unit = self.hex4()?;
-                            if (0xd800..0xdc00).contains(&unit)
-                                && self.b[self.at..].starts_with(b"\\u")
-                            {
-                                let save = self.at;
-                                self.at += 2;
-                                let low = self.hex4()?;
-                                if (0xdc00..0xe000).contains(&low) {
-                                    unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
-                                } else {
-                                    self.at = save;
-                                }
-                            }
-                            let ch = char::from_u32(unit).unwrap_or('\u{fffd}');
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        _ => return Err("bad escape"),
+/// What a string token, quotes included, stands for.
+fn decode(token: &[u8]) -> Result<String, &'static str> {
+    let body = &token[1..token.len() - 1];
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while let Some(&c) = body.get(at) {
+        at += 1;
+        if c != b'\\' {
+            out.push(c);
+            continue;
+        }
+        let e = *body.get(at).ok_or("bad escape")?;
+        at += 1;
+        match e {
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let mut unit = hex4(body, at)?;
+                at += 4;
+                if (0xd800..0xdc00).contains(&unit) && body[at..].starts_with(b"\\u") {
+                    let low = hex4(body, at + 2)?;
+                    if (0xdc00..0xe000).contains(&low) {
+                        unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                        at += 6;
                     }
                 }
-                _ => out.push(c),
+                let ch = char::from_u32(unit).unwrap_or('\u{fffd}');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             }
+            // `"`, `\` or `/`: the lexer lets no other through.
+            _ => out.push(e),
         }
     }
+    String::from_utf8(out).map_err(|_| "string is not UTF-8")
+}
 
-    fn hex4(&mut self) -> Result<u32, &'static str> {
-        let digits = self.b.get(self.at..self.at + 4).ok_or("bad escape")?;
-        let mut n = 0;
-        for &d in digits {
-            n = n * 16 + (d as char).to_digit(16).ok_or("bad escape")?;
-        }
-        self.at += 4;
-        Ok(n)
-    }
+/// The number the four hex digits at `at` write.
+fn hex4(b: &[u8], at: usize) -> Result<u32, &'static str> {
+    let digits = b.get(at..at + 4).ok_or("bad escape")?;
+    digits.iter().try_fold(0, |n, &d| {
+        Ok(n * 16 + (d as char).to_digit(16).ok_or("bad escape")?)
+    })
 }
 
 #[cfg(test)]
@@ -285,6 +259,17 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
         }
+    }
+
+    #[test]
+    fn numbers_are_those_of_rfc_8259() {
+        for bad in [
+            "01", "-01", "00", "1.", "-.5", ".5", "+1", "1e", "1.e3", "-", "1-2",
+        ] {
+            assert!(parse(format!("[{bad}]").as_bytes()).is_err(), "{bad}");
+        }
+        let v = parse(b"[0,-0,10,1.5,2E+2,1e-1]").unwrap();
+        assert_eq!(v.numbers(6).unwrap(), [0.0, -0.0, 10.0, 1.5, 200.0, 0.1]);
     }
 
     #[test]

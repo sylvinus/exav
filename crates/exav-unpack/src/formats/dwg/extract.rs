@@ -7,7 +7,7 @@
 //! The hyperlinks are not in the text member: [`Dwg::hyperlinks`] gives
 //! them, to the text view of exav-render.
 
-use super::{BitError, BitResult, Dwg, Error, PreviewKind, Version, file};
+use super::{BitError, BitResult, Dwg, Error, PreviewKind, Version, file, pre_r13};
 use crate::*;
 
 /// The compound file signature (MS-CFB 2.2).
@@ -83,15 +83,17 @@ fn emit(name: String, bytes: Vec<u8>, budget: &mut Budget, visit: Sink) -> crate
 }
 
 pub(crate) fn extract_dwg(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
-    // A release before R13 is a drawing whose contents were not examined.
     if let Some(v) = super::pre_r13_version(data) {
+        if pre_r13::reads(v) {
+            return from_pre_r13(data, v, budget, visit);
+        }
         budget.count_entry()?;
         return Ok(visit(
             Entry::unsupported(
                 format!("dwg-{v}"),
                 data.len() as u64,
                 false,
-                "a DWG release before R13 (AC1009, R12, or older), which exav does not read",
+                "a DWG release before R13 and older than AC2.10, which exav does not read",
             ),
             budget,
         ));
@@ -131,6 +133,82 @@ pub(crate) fn extract_dwg(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
         }
     }
     from_objects(data, budget, visit)
+}
+
+/// What a drawing of a release before R13 is found to hold as it is walked.
+struct Scan<'f, 'a> {
+    file: &'f pre_r13::File<'a>,
+    meta: Metadata,
+    damaged: bool,
+}
+
+impl<'a> pre_r13::Records<'a> for Scan<'_, 'a> {
+    fn problem(&mut self, _: pre_r13::Problem) {
+        self.damaged = true;
+    }
+
+    fn entity(&mut self, record: pre_r13::Record<'a>) {
+        let (_, fields) = record.common(self.file);
+        let known = (pre_r13::LINE..=pre_r13::VIEWPORT).contains(&record.kind);
+        self.damaged |= fields.short || !known;
+    }
+
+    fn attribute(&mut self, record: pre_r13::Record<'a>) {
+        self.entity(record);
+    }
+
+    fn vertex(&mut self, record: pre_r13::Record<'a>) {
+        self.entity(record);
+    }
+
+    fn block(&mut self, record: pre_r13::Record<'a>, _: usize) {
+        let (common, mut fields) = record.common(self.file);
+        // The base point, then the path.
+        fields.f64();
+        fields.f64();
+        if let Some(path) = pre_r13::Record::xref_path(self.file, &common, &mut fields)
+            && !path.is_empty()
+        {
+            self.meta.line("xref", &String::from_utf8_lossy(path));
+        }
+        self.damaged |= fields.short;
+    }
+
+    fn block_end(&mut self, _: Option<pre_r13::Record<'a>>) {}
+}
+
+/// A drawing of AC2.10 to R12: it embeds nothing, and names the drawings it
+/// links to (R11 on) in its block records.
+fn from_pre_r13(data: &[u8], id: &str, budget: &mut Budget, visit: Sink) -> crate::Extracted {
+    const DAMAGED: &str =
+        "part of the drawing could not be read, and what it holds was not examined";
+    let Ok(file) = pre_r13::File::open(data, id) else {
+        return unsupported("dwg-damaged", false, DAMAGED, budget, visit);
+    };
+    let cap = budget.reserve()?;
+    let mut scan = Scan {
+        file: &file,
+        meta: Metadata {
+            room: cap,
+            ..Metadata::default()
+        },
+        damaged: false,
+    };
+    for kind in pre_r13::TableKind::ALL {
+        scan.damaged |= !file.table(kind).1.is_empty();
+    }
+    let crc_failures = file.walk(&mut scan);
+    scan.damaged |= crc_failures > 0;
+    let damaged = scan.damaged;
+    if let Some(bytes) = scan.meta.finish()
+        && let Some(r) = emit("dwg-metadata".to_string(), bytes, budget, visit)?
+    {
+        return Ok(Some(r));
+    }
+    if damaged {
+        return unsupported("dwg-damaged", false, DAMAGED, budget, visit);
+    }
+    Ok(None)
 }
 
 /// The compound file a VBA project is: from the OLE2 signature in `bytes`
@@ -194,7 +272,12 @@ fn from_objects(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extract
             ));
         }
     };
-    let mut meta = Metadata::default();
+    let mut meta = Metadata {
+        room: cap,
+        ..Metadata::default()
+    };
+    // The handles of a map can share an object.
+    let mut taken = crate::stream::Taken::of(dwg.objects().len() as u64);
     // Objects the map lists whose type cannot be read: not examined.
     let mut unreadable = 0usize;
     for &(handle, offset) in dwg.object_map() {
@@ -202,6 +285,8 @@ fn from_objects(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extract
             unreadable += 1;
             continue;
         };
+        let size = dwg.object_bytes(offset).map_or(0, <[u8]>::len);
+        taken.take(offset as u64, size as u64, budget)?;
         meta.note_class(&dwg, t);
         if t == OLE2FRAME || (t >= 500 && dwg.class(t).is_some_and(|c| c.name() == "OLE2FRAME")) {
             let label = format!("ole2frame-{handle:X}");
@@ -313,11 +398,21 @@ fn unsupported(
 /// from [`Dwg::hyperlinks`].
 #[derive(Default)]
 struct Metadata {
-    lines: Vec<String>,
+    text: String,
+    /// The most `text` may be: no line is added once it is longer.
+    room: u64,
     seen_classes: std::collections::HashSet<String>,
 }
 
 impl Metadata {
+    fn line(&mut self, kind: &str, value: &str) {
+        if self.text.len() as u64 <= self.room {
+            for part in [kind, ": ", value, "\n"] {
+                self.text.push_str(part);
+            }
+        }
+    }
+
     fn note_class(&mut self, dwg: &Dwg<'_>, t: u16) {
         if t < 500 {
             return;
@@ -336,7 +431,7 @@ impl Metadata {
                 || app.starts_with("ACDB_")
                 || matches!(app.as_str(), "ISM" | "SCENEOE" | "AcDbDwgEngine");
             if !boilerplate && self.seen_classes.insert(app.clone()) {
-                self.lines.push(format!("app: {app}"));
+                self.line("app", &app);
             }
         }
     }
@@ -349,16 +444,12 @@ impl Metadata {
             && let Some(path) = block_xref_path(&mut o, dwg.version())
             && !path.is_empty()
         {
-            self.lines.push(format!("xref: {path}"));
+            self.line("xref", &path);
         }
     }
 
     fn finish(self) -> Option<Vec<u8>> {
-        (!self.lines.is_empty()).then(|| {
-            let mut s = self.lines.join("\n");
-            s.push('\n');
-            s.into_bytes()
-        })
+        (!self.text.is_empty()).then(|| self.text.into_bytes())
     }
 }
 
@@ -398,6 +489,21 @@ fn block_xref_path(o: &mut super::Object<'_>, version: Version) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text takes no line once it is past its room, which is enough for it
+    /// to be reported as too large.
+    #[test]
+    fn the_metadata_text_stops_past_its_room() {
+        let mut meta = Metadata {
+            room: 20,
+            ..Metadata::default()
+        };
+        for _ in 0..1000 {
+            meta.line("xref", "abc.dwg");
+        }
+        let text = meta.finish().unwrap();
+        assert_eq!(text, b"xref: abc.dwg\n".repeat(2));
+    }
 
     #[test]
     fn a_bitmap_gets_the_file_header_it_lacks() {

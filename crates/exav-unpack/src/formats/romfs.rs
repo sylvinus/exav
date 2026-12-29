@@ -189,11 +189,7 @@ pub(crate) fn walk_volume(
         let mut below = Vec::new();
         for (_, h) in list {
             budget.count_entry()?;
-            let path = if prefix.is_empty() {
-                h.name.clone()
-            } else {
-                format!("{prefix}/{}", h.name)
-            };
+            let path = super::vol::join(&prefix, &h.name);
             // A hard link is the file it names.
             let mut target = h;
             let mut hops = 0usize;

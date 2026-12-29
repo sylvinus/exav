@@ -42,7 +42,7 @@ if let Some(u) = report.unpacked {
 
 ## Command line
 
-`cargo install exav-pe-emu` gives `exav-pe-emu`, which runs the stub of each
+`cargo install exav-pe-emu --locked` gives `exav-pe-emu`, which runs the stub of each
 file it is given, says what happened and writes the image the stub rebuilt:
 
 ```text

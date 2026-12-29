@@ -52,6 +52,7 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
     }
     let mut out: Vec<Region> = Vec::new();
     let mut name_table: Vec<u8> = Vec::new();
+    let mut names = 0u64;
     let mut pos = MAGIC.len() as u64;
     let len = source
         .seek(SeekFrom::End(0))
@@ -96,7 +97,17 @@ pub(crate) fn stream_offsets<R: Read + Seek>(
                 source.read_exact(&mut name_table).ok();
             }
             "/" | "/SYM64/" | "__.SYMDEF" => {}
-            _ => out.push(Region::Member(name, body, size)),
+            _ => {
+                // Members can share a name of the table.
+                names = names.saturating_add(name.len() as u64);
+                if names > max_buffer {
+                    return Err(LimitHit::new(
+                        "ar: the names of the members are longer than --max-object-bytes in all"
+                            .to_string(),
+                    ));
+                }
+                out.push(Region::Member(name, body, size));
+            }
         }
         pos = body.saturating_add(size).saturating_add(size & 1);
     }
@@ -131,6 +142,23 @@ fn resolve_name(raw: &[u8], name_table: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name of the table is held once for each member that has it: past the
+    /// buffer limit in all, the list ends as a limit.
+    #[test]
+    fn members_that_share_a_long_name_are_held_to_the_buffer_limit() {
+        let member = |name: &str, data: &[u8]| {
+            let mut m = format!("{name:<48}{:<10}`\n", data.len()).into_bytes();
+            m.extend_from_slice(data);
+            m
+        };
+        let mut ar = MAGIC.to_vec();
+        ar.extend(member("//", &[b'A'; 1000]));
+        ar.extend(member("/0", b"xy").repeat(50));
+        let list = |max| stream_offsets(&mut std::io::Cursor::new(&ar), max);
+        assert_eq!(list(50_000).unwrap().len(), 50);
+        assert!(!list(49_999).err().unwrap().is_corrupt());
+    }
 
     #[test]
     fn extracts_two_members() {

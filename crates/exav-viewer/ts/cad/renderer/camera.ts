@@ -25,14 +25,25 @@ export class Camera {
   /**
    * Bound the zoom for a drawing of these extents: in, to where a pixel is
    * still a few f32 steps of its coordinates (past it, vertices snap and
-   * lines wobble); out, to twenty times the view that fits it.
+   * lines wobble); out, to twenty times the view that fits it, or as far as
+   * it takes to show the boxes of `all` the geometry, where some lies outside
+   * the extents.
    */
-  limit(extents: [number, number, number, number]) {
+  limit(
+    extents: [number, number, number, number],
+    all: { minX: number; minY: number; maxX: number; maxY: number }[] = [],
+  ) {
+    let far = 0
+    for (const b of all) {
+      far = Math.max(far, b.maxX - extents[0], extents[2] - b.minX, b.maxY - extents[1], extents[3] - b.minY)
+    }
     const [minX, minY, maxX, maxY] = extents
     const size = Math.max(maxX - minX, maxY - minY, 1e-9)
     const reach = Math.max(Math.abs(minX), Math.abs(minY), Math.abs(maxX), Math.abs(maxY), size)
     this.minScale = reach * 2 ** -21
-    this.maxScale = (size * 20) / Math.max(1, Math.min(this.width, this.height))
+    // Twice the reach: zooming about the pointer can leave the view off centre.
+    const widest = Math.max(size * 20, Number.isFinite(far) ? far * 2 : 0)
+    this.maxScale = widest / Math.max(1, Math.min(this.width, this.height))
   }
 
   /** Frame the given extents with a margin on each side, as a fraction of their size. */

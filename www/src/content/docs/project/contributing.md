@@ -10,8 +10,8 @@ targets. For a vulnerability, do not open a public issue: see
 [Security](/project/security/#reporting-a-vulnerability). Contributors follow the
 [code of conduct](https://github.com/sylvinus/exav/blob/main/CODE_OF_CONDUCT.md).
 
-To start, install Rust 1.95 or newer and a C compiler (the `http` build links
-`ring`), clone the repository and run `make test-native`. The rest of
+To start, install Rust 1.95 or newer, [cargo-nextest](https://nexte.st) and a C
+compiler (the `http` build links `ring`), clone the repository and run `make test-native`. The rest of
 `make test` also needs `wasmtime`, Node.js and `wasm-pack`
 ([below](#before-submitting)).
 
@@ -99,7 +99,7 @@ make lint    # CI's clippy passes (-D warnings), cargo fmt --check and a check o
 
 | target | what it covers | needs |
 | --- | --- | --- |
-| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums`, `--no-default-features`, `unstable-internals`, `testing-faults`, and exav-render's `office-*`, `markdown`, `text-pdf` and `text-office` passes | a C compiler |
+| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums`, `--no-default-features`, `unstable-internals`, `testing-faults`, and exav-render's `office-*`, `markdown`, `text-pdf` and `text-office` passes | cargo-nextest, a C compiler |
 | `make test-wasm` | the extractor, core and PE emulator unit tests on 32-bit `wasm32-wasip1` | `wasmtime` |
 | `make test-js` | the WASM bindings' vitest units and Playwright browser tests | Node.js, `wasm-pack`, python3; downloads Chromium |
 | `make test-viewer` | `@exav/viewer`: its wasm modules rebuilt from the current source, vitest units, the package as `npm publish` would upload it, the sink and wasm-import gates, and the demo driven in headless browsers under its Content-Security-Policy | Node.js, `wasm-bindgen-cli` at the version the viewer pins; downloads browsers |
@@ -123,7 +123,8 @@ opens with `#![cfg(feature = "x")]` compiles to zero tests without `x`, and the 
 reports green having checked nothing. Run `make test` before you push.
 
 CI runs, on every pull request and push to `main`: the `make lint` checks,
-`make test-native`, the MSRV check (`make msrv`), `make test-yara-diff-rules`, the WASM
+`make test-native`, the MSRV check (`make msrv`), three checks of the release
+binaries (`make compiled-once`, `make exec-check` and `make stack-frames`), `make test-yara-diff-rules`, the WASM
 builds with `make test-wasm` and `make test-js`, `make test-viewer` (a job for each of
 Chromium, Firefox and WebKit, every spec in each), `make test-www`, `cargo audit`,
 `cargo deny check`, and a `cargo-fuzz` smoke run of the targets it lists.

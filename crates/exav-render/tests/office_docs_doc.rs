@@ -412,6 +412,105 @@ fn cells_of_a_table_whose_row_never_ends_are_paragraphs() {
 }
 
 #[test]
+fn fields_in_fields_past_the_bound_keep_their_text() {
+    // A field in the result of a field, a hundred thousand times.
+    const N: usize = 100_000;
+    let mut text = b"\x13 A \x14".repeat(N);
+    text.extend_from_slice(b"kept");
+    text.extend_from_slice(&b"\x15".repeat(N));
+    text.push(b'\r');
+    let p = Para {
+        text,
+        runs: vec![],
+        grpprl: vec![],
+    };
+    let d = doc(&[p], &Options::default());
+    let c = convert(&d, Format::Doc, &Limits::default()).unwrap();
+    let b = part(&c.docx, "word/document.xml");
+    assert!(b.contains(">kept<"));
+    let count = |t: &str| b.matches(&format!("w:fldCharType=\"{t}\"")).count();
+    assert_eq!((count("begin"), count("end")), (N, N));
+}
+
+#[test]
+fn a_note_without_text_is_one_its_mark_refers_to() {
+    let spec = vec![0x55, 0x08, 1];
+    let p = Para {
+        text: b"a\x02b\x02\r".to_vec(),
+        runs: vec![(1, 2, spec.clone()), (3, 4, spec)],
+        grpprl: vec![],
+    };
+    let d = doc(
+        &[p],
+        &Options {
+            footnotes: vec![vec![], b"second\r".to_vec()],
+            footnote_refs: vec![1, 3],
+            ..Options::default()
+        },
+    );
+    let c = convert(&d, Format::Doc, &Limits::default()).unwrap();
+    let b = part(&c.docx, "word/document.xml");
+    let notes = part(&c.docx, "word/footnotes.xml");
+    for id in [1, 2] {
+        assert!(
+            b.contains(&format!("<w:footnoteReference w:id=\"{id}\"/>")),
+            "{b}"
+        );
+        assert!(
+            notes.contains(&format!("<w:footnote w:id=\"{id}\">")),
+            "{notes}"
+        );
+    }
+    assert!(notes.contains("second"), "{notes}");
+}
+
+#[test]
+fn a_row_mark_without_cells_keeps_the_text_of_its_row() {
+    // sprmPFInTable, and sprmPFTtp on the row mark, which has no
+    // sprmTDefTable.
+    let p = |t: &[u8], g: &[u8]| Para {
+        text: t.to_vec(),
+        runs: vec![],
+        grpprl: g.to_vec(),
+    };
+    let row = |mark: &[u8], data: Vec<u8>| {
+        let d = doc(
+            &[
+                p(b"one\x07", &[0x16, 0x24, 1]),
+                p(b"two\x07", &[0x16, 0x24, 1]),
+                p(b"\x07", mark),
+                p(b"after\r", &[]),
+            ],
+            &Options {
+                data,
+                ..Options::default()
+            },
+        );
+        let c = convert(&d, Format::Doc, &Limits::default()).unwrap();
+        part(&c.docx, "word/document.xml")
+    };
+    let b = row(&[0x16, 0x24, 1, 0x17, 0x24, 1], vec![]);
+    assert_eq!(b.matches("<w:tc>").count(), 2, "{b}");
+    assert!(b.contains(">one<") && b.contains(">two<"), "{b}");
+    // sprmPTableProps: the cells are defined in the data stream.
+    let mut def = vec![0x08, 0xD6, 48, 0, 2];
+    for edge in [0i16, 700, 1500] {
+        def.extend_from_slice(&edge.to_le_bytes());
+    }
+    def.extend_from_slice(&[0; 40]);
+    let mut data = (def.len() as u16).to_le_bytes().to_vec();
+    data.extend_from_slice(&def);
+    let b = row(
+        &[0x16, 0x24, 1, 0x17, 0x24, 1, 0x6B, 0x64, 0, 0, 0, 0],
+        data,
+    );
+    assert!(
+        b.contains("<w:gridCol w:w=\"700\"/><w:gridCol w:w=\"800\"/>"),
+        "{b}"
+    );
+}
+
+#[test]
 fn table_depth_is_bounded() {
     // Found by fuzzing: sprmPTableDepth (a four-byte operand) of 2^31
     // opened that many table builders.

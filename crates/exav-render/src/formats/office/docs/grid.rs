@@ -21,14 +21,24 @@ pub struct RowIn {
     pub cells: Vec<CellIn>,
 }
 
+/// The place in `grid`, sorted, of the edge nearest to `x`, the lower of two.
 fn nearest(grid: &[i32], x: i32) -> usize {
-    let mut best = 0usize;
-    for (i, g) in grid.iter().enumerate() {
-        if (g - x).abs() < (grid[best] - x).abs() {
-            best = i;
-        }
+    let above = grid.partition_point(|g| {
+        #[cfg(test)]
+        PROBES.with(|n| n.set(n.get() + 1));
+        *g < x
+    });
+    match (above.checked_sub(1), grid.get(above)) {
+        (Some(below), Some(g)) if x.abs_diff(grid[below]) <= g.abs_diff(x) => below,
+        (Some(below), None) => below,
+        _ => above,
     }
-    best
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Edges looked at by [`nearest`].
+    static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The table made of `rows`, with `props` for the whole table.
@@ -37,7 +47,7 @@ pub fn build(rows: Vec<RowIn>, mut props: TableProps) -> Table {
     all.sort_unstable();
     let mut grid: Vec<i32> = vec![];
     for x in all {
-        if grid.last().is_none_or(|l| x - l > TOL) {
+        if grid.last().is_none_or(|l| x.saturating_sub(*l) > TOL) {
             grid.push(x);
         }
     }
@@ -73,6 +83,9 @@ pub fn build(rows: Vec<RowIn>, mut props: TableProps) -> Table {
                 && let Some(prev) = placed.last_mut()
             {
                 prev.1 = rr.max(prev.1);
+                if let Some(Width::Twips(w)) = &mut prev.2.props.width {
+                    *w = w.saturating_add(re.saturating_sub(le).max(0));
+                }
                 continue;
             }
             let mut cell = Cell {
@@ -83,7 +96,7 @@ pub fn build(rows: Vec<RowIn>, mut props: TableProps) -> Table {
                     c.content
                 },
             };
-            cell.props.width = Some(Width::Twips((re - le).max(0)));
+            cell.props.width = Some(Width::Twips(re.saturating_sub(le).max(0)));
             placed.push((l, rr, cell));
         }
         if placed.is_empty() {
@@ -146,6 +159,38 @@ mod tests {
         assert_eq!(t.rows[1].cells.len(), 3);
         assert_eq!(t.rows[2].cells.len(), 2);
         assert_eq!(t.rows[2].cells[1].props.grid_span, 2);
+    }
+
+    #[test]
+    fn a_joined_cell_has_the_width_of_all() {
+        let rows = vec![RowIn {
+            edges: vec![0, 1000, 1500],
+            props: RowProps::default(),
+            cells: vec![cell(false), cell(true)],
+        }];
+        let t = build(rows, TableProps::default());
+        assert_eq!(t.rows[0].cells[0].props.width, Some(Width::Twips(1500)));
+    }
+
+    #[test]
+    fn edges_find_their_place_without_a_scan() {
+        assert_eq!(nearest(&[0, 10, 20], 5), 0);
+        assert_eq!(nearest(&[0, 10, 20], 6), 1);
+        assert_eq!(nearest(&[0, 10, 20], 99), 2);
+        assert_eq!(nearest(&[0, 10], i32::MIN), 0);
+        // Ten thousand rows, each with edges of its own.
+        let rows = (0..10_000)
+            .map(|i| RowIn {
+                edges: vec![0, 10 * i + 10, 200_000],
+                props: RowProps::default(),
+                cells: vec![cell(false), cell(false)],
+            })
+            .collect();
+        PROBES.with(|n| n.set(0));
+        let t = build(rows, TableProps::default());
+        assert_eq!(t.grid.len(), 10_001);
+        let probes = PROBES.with(|n| n.get());
+        assert!((40_000..=40_000 * 16).contains(&probes), "{probes}");
     }
 
     #[test]

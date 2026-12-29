@@ -1,0 +1,1438 @@
+// From BetterOffice 0.7.1 (Apache-2.0), changed by exav (paths, removed items): see exav-office's UPSTREAM.md.
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use crate::docx_layout::LayoutError;
+use crate::docx_layout::regions::{DocumentRegions, NoteProperties, advances_region_section, format_number};
+use crate::docx_layout::types::{
+    BlockExtent, BlockId, Fragment, Layout, LayoutBlock, NoteAreaContract, NoteLayoutItemContract,
+    Page, PageFloatBand, ParagraphBlock, Run, RunFormatting, TextRun,
+};
+
+pub const FOOTNOTE_SEPARATOR_HEIGHT: f64 = 12.0;
+pub const FOOTNOTE_COLUMN_GAP_PX: f64 = 24.0;
+pub const MAX_FOOTNOTE_LAYOUT_PASSES: usize = 6;
+/// Page layouts the settling fallback may spend; a long document gets fewer passes.
+pub const FOOTNOTE_SETTLE_PAGE_BUDGET: usize = 8000;
+pub const MAX_FOOTNOTE_SETTLE_PASSES: usize = 48;
+const FOOTNOTE_FONT_SIZE_PT: f64 = 8.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderedMap<K, V> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K: PartialEq, V> OrderedMap<K, V> {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.entries
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value)
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries
+            .iter_mut()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value)
+    }
+
+    pub fn set(&mut self, key: K, value: V) {
+        if let Some(current) = self.get_mut(&key) {
+            *current = value;
+        } else {
+            self.entries.push((key, value));
+        }
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (K, V)> {
+        self.entries.iter()
+    }
+}
+
+impl<K: PartialEq, V> Default for OrderedMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: PartialEq, V> FromIterator<(K, V)> for OrderedMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        let mut map = Self::new();
+        for (key, value) in iter {
+            map.set(key, value);
+        }
+        map
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteKind {
+    #[default]
+    Footnote,
+    Endnote,
+}
+
+impl NoteKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Footnote => "footnote",
+            Self::Endnote => "endnote",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSeparatorHeights {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub footnote: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endnote: BTreeMap<usize, f64>,
+    /// Width overrides keyed by caller section and `f64::to_bits`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub footnote_widths: BTreeMap<usize, BTreeMap<u64, f64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endnote_widths: BTreeMap<usize, BTreeMap<u64, f64>>,
+}
+
+impl NoteSeparatorHeights {
+    pub fn get(&self, kind: NoteKind, section_index: usize) -> Option<f64> {
+        match kind {
+            NoteKind::Footnote => self.footnote.get(&section_index).copied(),
+            NoteKind::Endnote => self.endnote.get(&section_index).copied(),
+        }
+    }
+
+    pub fn height(&self, kind: NoteKind, section_index: usize) -> f64 {
+        self.get(kind, section_index)
+            .unwrap_or(FOOTNOTE_SEPARATOR_HEIGHT)
+    }
+
+    pub fn insert_for_width(
+        &mut self,
+        kind: NoteKind,
+        section_index: usize,
+        width: f64,
+        height: f64,
+    ) {
+        match kind {
+            NoteKind::Footnote => &mut self.footnote_widths,
+            NoteKind::Endnote => &mut self.endnote_widths,
+        }
+        .entry(section_index)
+        .or_default()
+        .insert(width.to_bits(), height);
+    }
+
+    pub fn get_for_page(&self, kind: NoteKind, page: &Page) -> Option<f64> {
+        let margins = page.body_margins.as_ref().unwrap_or(&page.margins);
+        let width = (page.size.w - margins.left - margins.right).max(1.0);
+        match kind {
+            NoteKind::Footnote => &self.footnote_widths,
+            NoteKind::Endnote => &self.endnote_widths,
+        }
+        .get(&page.region_section_index)
+        .and_then(|widths| widths.get(&width.to_bits()))
+        .copied()
+        .or_else(|| self.get(kind, page.region_section_index))
+    }
+
+    pub fn height_for_page(&self, kind: NoteKind, page: &Page) -> f64 {
+        self.get_for_page(kind, page)
+            .unwrap_or(FOOTNOTE_SEPARATOR_HEIGHT)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteAnchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_end: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteContent {
+    #[serde(deserialize_with = "crate::docx_layout::whole_number::note_id")]
+    pub id: i64,
+    #[serde(default)]
+    pub note_kind: NoteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
+    #[serde(default)]
+    pub blocks: Vec<LayoutBlock>,
+    #[serde(default)]
+    pub measures: Vec<BlockExtent>,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<NoteAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_mark_follows: Option<bool>,
+}
+
+impl NoteContent {
+    pub fn map_id(&self) -> i64 {
+        note_reference_map_id(self.id, self.note_kind)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteLayoutInput {
+    #[serde(default)]
+    pub contents: Vec<NoteContent>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteRefLocation {
+    pub note_id: i64,
+    pub note_kind: NoteKind,
+    pub pm_pos: f64,
+    pub table_block_id: Option<BlockId>,
+    pub row_index: Option<usize>,
+}
+
+impl NoteRefLocation {
+    pub fn map_id(&self) -> i64 {
+        note_reference_map_id(self.note_id, self.note_kind)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotePresentation {
+    pub display_number: i64,
+    pub display_label: String,
+    pub anchor: NoteAnchor,
+}
+
+pub struct StabilizedNoteLayout {
+    pub layout: Layout,
+    pub page_note_map: OrderedMap<u32, Vec<i64>>,
+    pub reserved_heights: OrderedMap<u32, f64>,
+    pub converged: bool,
+}
+
+pub fn note_reference_map_id(note_id: i64, kind: NoteKind) -> i64 {
+    match kind {
+        NoteKind::Footnote => note_id,
+        NoteKind::Endnote => -note_id.saturating_abs() - 1,
+    }
+}
+
+pub fn collect_note_refs(blocks: &[LayoutBlock]) -> Vec<NoteRefLocation> {
+    struct TableContext<'a> {
+        id: &'a BlockId,
+        row_index: usize,
+    }
+
+    fn collect_paragraph(
+        paragraph: &ParagraphBlock,
+        table: Option<&TableContext<'_>>,
+        refs: &mut Vec<NoteRefLocation>,
+    ) {
+        for run in &paragraph.runs {
+            let Run::Text(text) = run else {
+                continue;
+            };
+            let (note_id, note_kind) = if let Some(id) = text.fmt.footnote_ref_id {
+                (id as i64, NoteKind::Footnote)
+            } else if let Some(id) = text.fmt.endnote_ref_id {
+                (id as i64, NoteKind::Endnote)
+            } else {
+                continue;
+            };
+            refs.push(NoteRefLocation {
+                note_id,
+                note_kind,
+                pm_pos: text.pm_start.unwrap_or(0.0),
+                table_block_id: table.map(|context| context.id.clone()),
+                row_index: table.map(|context| context.row_index),
+            });
+        }
+    }
+
+    fn walk(
+        blocks: &[LayoutBlock],
+        table: Option<&TableContext<'_>>,
+        refs: &mut Vec<NoteRefLocation>,
+    ) {
+        for block in blocks {
+            match block {
+                LayoutBlock::Paragraph(paragraph) => collect_paragraph(paragraph, table, refs),
+                LayoutBlock::Table(table_block) => {
+                    for (row_index, row) in table_block.rows.iter().enumerate() {
+                        let own_context;
+                        let context = if let Some(table) = table {
+                            table
+                        } else {
+                            own_context = TableContext {
+                                id: &table_block.id,
+                                row_index,
+                            };
+                            &own_context
+                        };
+                        for cell in &row.cells {
+                            walk(&cell.blocks, Some(context), refs);
+                        }
+                    }
+                }
+                LayoutBlock::TextBox(text_box) => {
+                    for paragraph in &text_box.content {
+                        collect_paragraph(paragraph, table, refs);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut refs = Vec::new();
+    walk(blocks, None, &mut refs);
+    refs
+}
+
+fn fragment_pm_range(fragment: &Fragment) -> (Option<f64>, Option<f64>) {
+    match fragment {
+        Fragment::Paragraph(value) => (value.pm_start, value.pm_end),
+        Fragment::Table(value) => (value.pm_start, value.pm_end),
+        Fragment::Image(value) => (value.pm_start, value.pm_end),
+        Fragment::Shape(value) => (value.pm_start, value.pm_end),
+        Fragment::Chart(value) => (value.pm_start, value.pm_end),
+        Fragment::TextBox(value) => (value.pm_start, value.pm_end),
+        Fragment::Reserved(_) => (None, None),
+    }
+}
+
+fn fragment_matches_ref(fragment: &Fragment, reference: &NoteRefLocation) -> bool {
+    if let (Some(table_id), Some(row_index)) = (&reference.table_block_id, reference.row_index) {
+        return matches!(
+            fragment,
+            Fragment::Table(table)
+                if &table.block_id == table_id
+                    && row_index >= table.row_start
+                    && row_index < table.row_end
+        );
+    }
+    let (start, end) = fragment_pm_range(fragment);
+    start.is_some_and(|start| start >= 0.0 && reference.pm_pos >= start)
+        && end.is_some_and(|end| end >= 0.0 && reference.pm_pos < end)
+}
+
+pub fn map_note_anchors_to_pages(
+    pages: &[Page],
+    refs: &[NoteRefLocation],
+) -> OrderedMap<u32, Vec<i64>> {
+    let mut result = OrderedMap::new();
+    let places = first_pages_of_positions(pages, refs);
+    let tables: Vec<(usize, &Fragment)> = pages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, page)| page.fragments.iter().map(move |fragment| (index, fragment)))
+        .filter(|(_, fragment)| matches!(fragment, Fragment::Table(_)))
+        .collect();
+    for (reference, place) in refs.iter().zip(places) {
+        let in_table = reference.table_block_id.is_some() && reference.row_index.is_some();
+        if !exav_office_base::shim::guard::work(1 + if in_table { tables.len() as u64 } else { 0 }) {
+            break;
+        }
+        let page = if in_table {
+            tables
+                .iter()
+                .find(|(_, fragment)| fragment_matches_ref(fragment, reference))
+                .map(|&(index, _)| index)
+        } else {
+            place
+        };
+        if let Some(page) = page {
+            append_unique(&mut result, pages[page].number, reference.map_id());
+        }
+    }
+    result
+}
+
+/// For each reference, the first page with a fragment whose positions hold its own.
+fn first_pages_of_positions(pages: &[Page], refs: &[NoteRefLocation]) -> Vec<Option<usize>> {
+    let spans = pages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, page)| page.fragments.iter().map(move |fragment| (index, fragment)))
+        .filter_map(|(index, fragment)| match fragment_pm_range(fragment) {
+            (Some(start), Some(end)) if start >= 0.0 && end >= 0.0 => Some((start, end, index)),
+            _ => None,
+        })
+        .collect();
+    let positions: Vec<f64> = refs.iter().map(|reference| reference.pm_pos).collect();
+    first_pages_of_spans(spans, &positions)
+}
+
+/// For each position, the first page with a span `(start, end, page)` around it.
+pub(crate) fn first_pages_of_spans(
+    mut spans: Vec<(f64, f64, usize)>,
+    positions: &[f64],
+) -> Vec<Option<usize>> {
+    let mut found = vec![None; positions.len()];
+    if !exav_office_base::shim::guard::work((spans.len() + positions.len()) as u64) {
+        return found;
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut order: Vec<usize> = (0..positions.len()).collect();
+    order.sort_by(|&a, &b| positions[a].total_cmp(&positions[b]));
+    let mut coming = spans.into_iter().peekable();
+    // The spans begun, by page. One that ended before a position holds none after it.
+    let mut begun: BTreeMap<usize, f64> = BTreeMap::new();
+    for index in order {
+        let at = positions[index];
+        while let Some((_, end, page)) = coming.next_if(|span| span.0 <= at) {
+            let last = begun.entry(page).or_insert(end);
+            *last = last.max(end);
+        }
+        while let Some(first) = begun.first_entry() {
+            if at < *first.get() {
+                found[index] = Some(*first.key());
+                break;
+            }
+            first.remove();
+        }
+    }
+    found
+}
+
+fn append_unique(map: &mut OrderedMap<u32, Vec<i64>>, page_number: u32, map_id: i64) {
+    if let Some(ids) = map.get_mut(&page_number) {
+        if !ids.contains(&map_id) {
+            ids.push(map_id);
+        }
+    } else {
+        map.set(page_number, vec![map_id]);
+    }
+}
+
+pub(crate) fn page_for_map_id<'a>(
+    pages: &'a [Page],
+    anchors: &OrderedMap<u32, Vec<i64>>,
+    map_id: i64,
+) -> Option<&'a Page> {
+    let page_number = anchors
+        .iter()
+        .find(|(_, ids)| ids.contains(&map_id))
+        .map(|(page_number, _)| *page_number)?;
+    pages.iter().find(|page| page.number == page_number)
+}
+
+pub fn map_notes_to_pages(
+    pages: &[Page],
+    refs: &[NoteRefLocation],
+    regions: &DocumentRegions,
+) -> OrderedMap<u32, Vec<i64>> {
+    let anchors = map_note_anchors_to_pages(pages, refs);
+    let mut result = OrderedMap::new();
+    for reference in refs {
+        let map_id = reference.map_id();
+        let Some(anchor_page) = page_for_map_id(pages, &anchors, map_id) else {
+            continue;
+        };
+        if crate::docx_layout::endnote_flow::flows_with_body(
+            reference.note_kind,
+            regions,
+            anchor_page.region_section_index,
+        ) {
+            continue;
+        }
+        let properties = regions.note_properties(
+            anchor_page.region_section_index,
+            reference.note_kind.as_str(),
+        );
+        let default_position = match reference.note_kind {
+            NoteKind::Footnote => "pageBottom",
+            NoteKind::Endnote => "docEnd",
+        };
+        let target = match properties.position.as_deref().unwrap_or(default_position) {
+            "docEnd" => pages.last().unwrap_or(anchor_page),
+            "sectEnd" => pages
+                .iter()
+                .rev()
+                .find(|page| page.region_section_index == anchor_page.region_section_index)
+                .unwrap_or(anchor_page),
+            _ => anchor_page,
+        };
+        append_unique(&mut result, target.number, map_id);
+    }
+    result
+}
+
+pub fn build_note_presentations(
+    refs: &[NoteRefLocation],
+    pages: &[Page],
+    regions: &DocumentRegions,
+) -> OrderedMap<i64, NotePresentation> {
+    let anchors = map_note_anchors_to_pages(pages, refs);
+    let mut result = OrderedMap::new();
+    let mut counters = NoteCounters::default();
+    for reference in refs {
+        let map_id = reference.map_id();
+        if result.get(&map_id).is_some() {
+            continue;
+        }
+        let Some(page) = page_for_map_id(pages, &anchors, map_id) else {
+            continue;
+        };
+        let properties =
+            regions.note_properties(page.region_section_index, reference.note_kind.as_str());
+        let section = page
+            .section_id
+            .clone()
+            .unwrap_or_else(|| page.region_section_index.to_string());
+        let (display_number, display_label) = counters.next(
+            reference.note_kind,
+            &properties,
+            &section,
+            Some(page.number),
+        );
+        result.set(
+            map_id,
+            NotePresentation {
+                display_number,
+                display_label,
+                anchor: NoteAnchor {
+                    doc_start: Some(reference.pm_pos),
+                    doc_end: Some(reference.pm_pos + 1.0),
+                },
+            },
+        );
+    }
+    result
+}
+
+/// The note numbering properties of one region section.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SectionNoteNumbering {
+    pub footnote: NoteProperties,
+    pub endnote: NoteProperties,
+}
+
+impl SectionNoteNumbering {
+    /// Each region section's note numbering, keeping only what changes a note's label. Regions
+    /// whose every section numbers notes continuously in decimal from 1 give none, the same
+    /// numbering as regions without sections.
+    pub fn for_regions(regions: &DocumentRegions) -> Vec<Self> {
+        let sections: Vec<Self> = (0..regions.sections.len().max(1))
+            .map(|index| Self {
+                footnote: numbering_properties(
+                    regions.note_properties(index, NoteKind::Footnote.as_str()),
+                ),
+                endnote: numbering_properties(
+                    regions.note_properties(index, NoteKind::Endnote.as_str()),
+                ),
+            })
+            .collect();
+        if sections.iter().all(|section| *section == Self::default()) {
+            Vec::new()
+        } else {
+            sections
+        }
+    }
+
+    fn properties(&self, kind: NoteKind) -> &NoteProperties {
+        match kind {
+            NoteKind::Footnote => &self.footnote,
+            NoteKind::Endnote => &self.endnote,
+        }
+    }
+}
+
+fn numbering_properties(properties: NoteProperties) -> NoteProperties {
+    NoteProperties {
+        num_fmt: properties.num_fmt.filter(|format| format != "decimal"),
+        num_start: properties.num_start.filter(|start| *start != 1),
+        num_restart: properties
+            .num_restart
+            .filter(|restart| matches!(restart.as_str(), "eachPage" | "eachSect")),
+        ..NoteProperties::default()
+    }
+}
+
+#[derive(Default)]
+struct NoteCounters(HashMap<String, i64>);
+
+impl NoteCounters {
+    /// The next number and label of a `kind` note in `section`. Without a page, a per-page
+    /// restart counts per section.
+    fn next(
+        &mut self,
+        kind: NoteKind,
+        properties: &NoteProperties,
+        section: &str,
+        page: Option<u32>,
+    ) -> (i64, String) {
+        let key = match (properties.num_restart.as_deref(), page) {
+            (Some("eachPage"), Some(page)) => format!("{}:page:{page}", kind.as_str()),
+            (Some("eachPage" | "eachSect"), _) => format!("{}:section:{section}", kind.as_str()),
+            _ => format!("{}:continuous", kind.as_str()),
+        };
+        let number = self
+            .0
+            .get(&key)
+            .copied()
+            .unwrap_or(properties.num_start.unwrap_or(1));
+        self.0.insert(key, number + 1);
+        let label = format_number(number, properties.num_fmt.as_deref().unwrap_or("decimal"));
+        (number, label)
+    }
+}
+
+/// A block of a lowered story, owned or shared, whose note reference marks
+/// [`number_note_references`] sets.
+pub trait NoteReferenceBlock {
+    fn block(&self) -> &LayoutBlock;
+    fn block_mut(&mut self) -> &mut LayoutBlock;
+}
+
+impl NoteReferenceBlock for LayoutBlock {
+    fn block(&self) -> &LayoutBlock {
+        self
+    }
+
+    fn block_mut(&mut self) -> &mut LayoutBlock {
+        self
+    }
+}
+
+impl NoteReferenceBlock for std::rc::Rc<LayoutBlock> {
+    fn block(&self) -> &LayoutBlock {
+        self
+    }
+
+    fn block_mut(&mut self) -> &mut LayoutBlock {
+        std::rc::Rc::make_mut(self)
+    }
+}
+
+fn referenced_note(text: &TextRun) -> Option<(i64, NoteKind)> {
+    if let Some(id) = text.fmt.footnote_ref_id {
+        Some((id as i64, NoteKind::Footnote))
+    } else {
+        text.fmt
+            .endnote_ref_id
+            .map(|id| (id as i64, NoteKind::Endnote))
+    }
+}
+
+enum ReferenceVisit<'a> {
+    Reference(&'a TextRun),
+    SectionEnd,
+}
+
+fn paragraph_references<'a>(
+    paragraph: &'a ParagraphBlock,
+    visit: &mut dyn FnMut(ReferenceVisit<'a>),
+) {
+    for run in &paragraph.runs {
+        if let Run::Text(text) = run
+            && referenced_note(text).is_some()
+        {
+            visit(ReferenceVisit::Reference(text));
+        }
+    }
+}
+
+fn block_references<'a>(block: &'a LayoutBlock, visit: &mut dyn FnMut(ReferenceVisit<'a>)) {
+    match block {
+        LayoutBlock::Paragraph(paragraph) => paragraph_references(paragraph, visit),
+        LayoutBlock::Table(table) => {
+            for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                for block in &cell.blocks {
+                    block_references(block, visit);
+                }
+            }
+        }
+        LayoutBlock::TextBox(text_box) => {
+            for paragraph in &text_box.content {
+                paragraph_references(paragraph, visit);
+            }
+        }
+        _ => {}
+    }
+    if advances_region_section(block) {
+        visit(ReferenceVisit::SectionEnd);
+    }
+}
+
+fn paragraph_references_mut(paragraph: &mut ParagraphBlock, visit: &mut dyn FnMut(&mut TextRun)) {
+    for run in &mut paragraph.runs {
+        if let Run::Text(text) = run
+            && referenced_note(text).is_some()
+        {
+            visit(text);
+        }
+    }
+}
+
+fn block_references_mut(block: &mut LayoutBlock, visit: &mut dyn FnMut(&mut TextRun)) {
+    match block {
+        LayoutBlock::Paragraph(paragraph) => paragraph_references_mut(paragraph, visit),
+        LayoutBlock::Table(table) => {
+            for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                for block in &mut cell.blocks {
+                    block_references_mut(block, visit);
+                }
+            }
+        }
+        LayoutBlock::TextBox(text_box) => {
+            for paragraph in &mut text_box.content {
+                paragraph_references_mut(paragraph, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sets each note reference run's text to its note's label, numbered in document order by the
+/// counters [`build_note_presentations`] numbers the notes with. `sections` holds each region
+/// section's properties; without any, notes number in decimal from 1. Only a block whose marks
+/// change is written, so a shared block whose marks already read their labels keeps its
+/// identity. Returns whether any block changed.
+pub fn number_note_references<B: NoteReferenceBlock>(
+    blocks: &mut [B],
+    sections: &[SectionNoteNumbering],
+) -> bool {
+    let fallback = SectionNoteNumbering::default();
+    let mut section = 0_usize;
+    let mut counters = NoteCounters::default();
+    let mut note_labels = HashMap::<i64, String>::new();
+    let mut labels = Vec::new();
+    let mut changed = false;
+    for block in blocks {
+        let mut stale = false;
+        block_references(block.block(), &mut |visit| match visit {
+            ReferenceVisit::SectionEnd => section += 1,
+            ReferenceVisit::Reference(text) => {
+                let Some((note_id, kind)) = referenced_note(text) else {
+                    return;
+                };
+                let label = note_labels
+                    .entry(note_reference_map_id(note_id, kind))
+                    .or_insert_with(|| {
+                        let numbering = sections
+                            .get(section)
+                            .or(sections.last())
+                            .unwrap_or(&fallback);
+                        let section = section.to_string();
+                        counters
+                            .next(kind, numbering.properties(kind), &section, None)
+                            .1
+                    })
+                    .clone();
+                stale |= text.text != label;
+                labels.push(label);
+            }
+        });
+        if stale {
+            let mut next = labels.drain(..);
+            block_references_mut(block.block_mut(), &mut |text| {
+                if let Some(label) = next.next() {
+                    text.text = label;
+                }
+            });
+            changed = true;
+        }
+        labels.clear();
+    }
+    changed
+}
+
+pub fn assign_note_presentations(
+    contents: &mut [NoteContent],
+    presentations: &OrderedMap<i64, NotePresentation>,
+) {
+    for content in contents {
+        let Some(presentation) = presentations.get(&content.map_id()) else {
+            continue;
+        };
+        content.display_number = Some(presentation.display_number);
+        content
+            .display_label
+            .clone_from(&Some(presentation.display_label.clone()));
+        content.anchor = Some(presentation.anchor.clone());
+    }
+}
+
+pub fn apply_note_presentation(
+    blocks: &mut Vec<LayoutBlock>,
+    display_number: i64,
+    display_label: &str,
+) {
+    if blocks.is_empty() {
+        blocks.push(LayoutBlock::Paragraph(ParagraphBlock {
+            sdt_groups: None,
+            id: BlockId::Str(format!("fn-empty-{display_number}")),
+            para_id: None,
+            runs: Vec::new(),
+            attrs: None,
+            pm_start: None,
+            pm_end: None,
+        }));
+    }
+    for block in blocks.iter_mut() {
+        let LayoutBlock::Paragraph(paragraph) = block else {
+            continue;
+        };
+        for run in &mut paragraph.runs {
+            match run {
+                Run::Text(text) if text.fmt.font_size.is_none() => {
+                    text.fmt.font_size = Some(FOOTNOTE_FONT_SIZE_PT);
+                }
+                Run::Tab(tab) if tab.fmt.font_size.is_none() => {
+                    tab.fmt.font_size = Some(FOOTNOTE_FONT_SIZE_PT);
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(LayoutBlock::Paragraph(first)) = blocks.first_mut() else {
+        return;
+    };
+    let font_family = first.runs.iter().find_map(|run| match run {
+        Run::Text(text) => text
+            .fmt
+            .font_family
+            .as_ref()
+            .filter(|family| !family.is_empty())
+            .cloned(),
+        _ => None,
+    });
+    first.runs.insert(
+        0,
+        Run::Text(TextRun {
+            fmt: RunFormatting {
+                font_family,
+                font_size: Some(FOOTNOTE_FONT_SIZE_PT),
+                superscript: Some(true),
+                ..Default::default()
+            },
+            text: format!("{display_label}  "),
+            pm_start: None,
+            pm_end: None,
+            inline_sdt_widget: None,
+        }),
+    );
+}
+
+pub trait HasHeight {
+    fn height(&self) -> f64;
+}
+
+impl<T: HasHeight + ?Sized> HasHeight for &T {
+    fn height(&self) -> f64 {
+        (*self).height()
+    }
+}
+
+impl HasHeight for NoteContent {
+    fn height(&self) -> f64 {
+        self.height
+    }
+}
+
+pub fn distribute_notes_into_columns<T: HasHeight>(items: Vec<T>, columns: u64) -> Vec<Vec<T>> {
+    let columns = columns.max(1) as usize;
+    if columns == 1 || items.len() <= 1 {
+        return vec![items];
+    }
+    let target = items.iter().map(HasHeight::height).sum::<f64>() / columns as f64;
+    let mut result = vec![Vec::new()];
+    let mut column_height = 0.0;
+    for item in items {
+        if result.len() < columns
+            && column_height > 0.0
+            && column_height + item.height() / 2.0 > target
+        {
+            result.push(Vec::new());
+            column_height = 0.0;
+        }
+        column_height += item.height();
+        result.last_mut().expect("column exists").push(item);
+    }
+    result
+}
+
+pub(crate) fn content_map(contents: &[NoteContent]) -> OrderedMap<i64, &NoteContent> {
+    contents
+        .iter()
+        .map(|content| (content.map_id(), content))
+        .collect()
+}
+
+pub fn calculate_note_reserved_heights(
+    page_note_map: &OrderedMap<u32, Vec<i64>>,
+    contents: &[NoteContent],
+    pages: &[Page],
+    separator_heights: &NoteSeparatorHeights,
+    regions: &DocumentRegions,
+) -> OrderedMap<u32, f64> {
+    let contents = content_map(contents);
+    let pages_by_number: BTreeMap<_, _> = pages.iter().map(|page| (page.number, page)).collect();
+    let mut reserved = OrderedMap::new();
+    for (page_number, note_ids) in page_note_map.iter() {
+        let page = pages_by_number.get(page_number).copied();
+        let section_index = page.map_or(0, |page| page.region_section_index);
+        let mut total_height = 0.0;
+        for kind in [NoteKind::Footnote, NoteKind::Endnote] {
+            let heights: Vec<Height> = note_ids
+                .iter()
+                .filter_map(|id| contents.get(id).copied())
+                .filter(|content| content.note_kind == kind && content.height > 0.0)
+                .map(|content| Height(content.height))
+                .collect();
+            if heights.is_empty() {
+                continue;
+            }
+            let columns = if kind == NoteKind::Footnote {
+                regions.footnote_columns(section_index)
+            } else {
+                1
+            };
+            let tallest = distribute_notes_into_columns(heights, columns)
+                .iter()
+                .map(|column| column.iter().map(HasHeight::height).sum::<f64>())
+                .fold(0.0_f64, f64::max);
+            let separator_height = page.map_or_else(
+                || separator_heights.height(kind, section_index),
+                |page| separator_heights.height_for_page(kind, page),
+            );
+            total_height += tallest + separator_height;
+        }
+        if total_height > 0.0 {
+            reserved.set(*page_number, total_height);
+        }
+    }
+    reserved
+}
+
+#[derive(Clone, Copy)]
+struct Height(f64);
+
+impl HasHeight for Height {
+    fn height(&self) -> f64 {
+        self.0
+    }
+}
+
+pub fn reserved_heights_equal(left: &OrderedMap<u32, f64>, right: &OrderedMap<u32, f64>) -> bool {
+    left.entries.len() == right.entries.len()
+        && left
+            .iter()
+            .all(|(page, height)| right.get(page).copied() == Some(*height))
+}
+
+fn reserved_heights_cover(
+    reserved: &OrderedMap<u32, f64>,
+    required: &OrderedMap<u32, f64>,
+) -> bool {
+    required
+        .iter()
+        .all(|(page, height)| reserved.get(page).copied().unwrap_or(0.0) >= *height)
+}
+
+/// The pages `reserved` keeps more note space on than `required` asks for, in page order, or
+/// `None` when some page's notes need more than `reserved` keeps.
+pub fn reservation_surplus_pages(
+    reserved: &OrderedMap<u32, f64>,
+    required: &OrderedMap<u32, f64>,
+) -> Option<Vec<u32>> {
+    if !reserved_heights_cover(reserved, required) {
+        return None;
+    }
+    let mut pages: Vec<u32> = reserved
+        .iter()
+        .filter(|(page, height)| *height > required.get(page).copied().unwrap_or(0.0))
+        .map(|(page, _)| *page)
+        .collect();
+    pages.sort_unstable();
+    Some(pages)
+}
+
+fn merge_reserved_heights(
+    left: &OrderedMap<u32, f64>,
+    right: &OrderedMap<u32, f64>,
+) -> OrderedMap<u32, f64> {
+    let mut merged = left.clone();
+    for (page, height) in right.iter() {
+        merged.set(*page, merged.get(page).copied().unwrap_or(0.0).max(*height));
+    }
+    merged
+}
+
+type PageStart = (Option<u64>, usize);
+
+fn page_starts(pages: &[Page]) -> BTreeMap<u32, PageStart> {
+    pages
+        .iter()
+        .filter_map(|page| {
+            let fragment = page.fragments.first()?;
+            let line = match fragment {
+                Fragment::Paragraph(value) => value.from_line,
+                Fragment::Table(value) => value.row_start,
+                _ => 0,
+            };
+            Some((
+                page.number,
+                (fragment_pm_range(fragment).0.map(f64::to_bits), line),
+            ))
+        })
+        .collect()
+}
+
+fn page_rooms(pages: &[Page]) -> BTreeMap<u32, f64> {
+    pages
+        .iter()
+        .map(|page| {
+            let margins = page.body_margins.as_ref().unwrap_or(&page.margins);
+            (page.number, page.size.h - margins.top - margins.bottom)
+        })
+        .collect()
+}
+
+/// Keeps a page's reservation only while the page still starts where it did when the
+/// reservation was made: there the reservation decides which lines stay on the page, so
+/// dropping it would bring them back. Pages that now start elsewhere hold other content and
+/// take what that content needs, and so does a page whose notes outgrow it, where keeping
+/// the space would only push more pages out.
+fn settle_reserved_heights(
+    reserved: &OrderedMap<u32, f64>,
+    required: &OrderedMap<u32, f64>,
+    previous: &BTreeMap<u32, PageStart>,
+    current: &BTreeMap<u32, PageStart>,
+    rooms: &BTreeMap<u32, f64>,
+) -> OrderedMap<u32, f64> {
+    let mut pages: Vec<u32> = reserved
+        .iter()
+        .chain(required.iter())
+        .map(|(page, _)| *page)
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let mut settled = OrderedMap::new();
+    for page in pages {
+        let need = required.get(&page).copied().unwrap_or(0.0);
+        let kept = reserved.get(&page).copied().unwrap_or(0.0);
+        let same_page = current.get(&page).is_some() && previous.get(&page) == current.get(&page);
+        let fits = rooms.get(&page).is_some_and(|room| kept.max(need) <= *room);
+        let height = if same_page && fits {
+            kept.max(need)
+        } else {
+            need
+        };
+        if height > 0.0 {
+            settled.set(page, height);
+        }
+    }
+    settled
+}
+
+pub fn stabilize_note_layout<F>(
+    layout_with_reserved: F,
+    refs: &[NoteRefLocation],
+    contents: &[NoteContent],
+    separator_heights: &NoteSeparatorHeights,
+    initial_layout: Layout,
+    regions: &DocumentRegions,
+) -> Result<StabilizedNoteLayout, LayoutError>
+where
+    F: FnMut(&OrderedMap<u32, f64>) -> Result<Layout, LayoutError>,
+{
+    stabilize_note_layout_retiring(
+        layout_with_reserved,
+        |_| {},
+        refs,
+        contents,
+        separator_heights,
+        initial_layout,
+        regions,
+    )
+}
+
+/// [`stabilize_note_layout`], handing each layout a later pass replaces to `retire`: the
+/// initial layout first, then the passes in the order they ran.
+#[doc(hidden)]
+pub fn stabilize_note_layout_retiring<F, R>(
+    mut layout_with_reserved: F,
+    mut retire: R,
+    refs: &[NoteRefLocation],
+    contents: &[NoteContent],
+    separator_heights: &NoteSeparatorHeights,
+    initial_layout: Layout,
+    regions: &DocumentRegions,
+) -> Result<StabilizedNoteLayout, LayoutError>
+where
+    F: FnMut(&OrderedMap<u32, f64>) -> Result<Layout, LayoutError>,
+    R: FnMut(Layout),
+{
+    let mut page_note_map = map_notes_to_pages(&initial_layout.pages, refs, regions);
+    let mut reserved = calculate_note_reserved_heights(
+        &page_note_map,
+        contents,
+        &initial_layout.pages,
+        separator_heights,
+        regions,
+    );
+    if reserved.is_empty() {
+        return Ok(StabilizedNoteLayout {
+            layout: initial_layout,
+            page_note_map,
+            reserved_heights: reserved,
+            converged: true,
+        });
+    }
+
+    let mut layout = initial_layout;
+    let mut converged = false;
+    for _ in 0..MAX_FOOTNOTE_LAYOUT_PASSES {
+        let next = layout_with_reserved(&reserved)?;
+        retire(std::mem::replace(&mut layout, next));
+        page_note_map = map_notes_to_pages(&layout.pages, refs, regions);
+        let next = calculate_note_reserved_heights(
+            &page_note_map,
+            contents,
+            &layout.pages,
+            separator_heights,
+            regions,
+        );
+        if reserved_heights_equal(&reserved, &next) {
+            reserved = next;
+            converged = true;
+            break;
+        }
+        reserved = next;
+    }
+
+    if !converged {
+        let mut fallback = reserved;
+        let mut covered = false;
+        let mut starts = page_starts(&layout.pages);
+        let settle_passes = (FOOTNOTE_SETTLE_PAGE_BUDGET / layout.pages.len().max(1))
+            .clamp(MAX_FOOTNOTE_LAYOUT_PASSES, MAX_FOOTNOTE_SETTLE_PASSES);
+        for pass in 0..settle_passes + MAX_FOOTNOTE_LAYOUT_PASSES {
+            let next = layout_with_reserved(&fallback)?;
+            retire(std::mem::replace(&mut layout, next));
+            page_note_map = map_notes_to_pages(&layout.pages, refs, regions);
+            let required = calculate_note_reserved_heights(
+                &page_note_map,
+                contents,
+                &layout.pages,
+                separator_heights,
+                regions,
+            );
+            if reserved_heights_cover(&fallback, &required) {
+                covered = true;
+                break;
+            }
+            let next_starts = page_starts(&layout.pages);
+            fallback = if pass < settle_passes {
+                settle_reserved_heights(
+                    &fallback,
+                    &required,
+                    &starts,
+                    &next_starts,
+                    &page_rooms(&layout.pages),
+                )
+            } else {
+                merge_reserved_heights(&fallback, &required)
+            };
+            starts = next_starts;
+        }
+        if !covered {
+            let next = layout_with_reserved(&fallback)?;
+            retire(std::mem::replace(&mut layout, next));
+            page_note_map = map_notes_to_pages(&layout.pages, refs, regions);
+        }
+        reserved = fallback;
+    }
+
+    stamp_note_pages(&mut layout, &page_note_map, regions);
+    Ok(StabilizedNoteLayout {
+        layout,
+        page_note_map,
+        reserved_heights: reserved,
+        converged,
+    })
+}
+
+pub fn stamp_note_pages(
+    layout: &mut Layout,
+    page_note_map: &OrderedMap<u32, Vec<i64>>,
+    regions: &DocumentRegions,
+) {
+    for page in &mut layout.pages {
+        let Some(ids) = page_note_map.get(&page.number) else {
+            continue;
+        };
+        page.footnote_ids = Some(ids.iter().map(|id| *id as f64).collect());
+        let columns = regions.footnote_columns(page.region_section_index);
+        if columns > 1 {
+            page.footnote_columns = Some(columns as f64);
+        }
+    }
+}
+
+fn fragment_bottom(fragment: &Fragment) -> f64 {
+    match fragment {
+        Fragment::Paragraph(value) => value.y + value.height,
+        Fragment::Table(value) => value.y + value.height,
+        Fragment::Image(value) => value.y + value.height,
+        Fragment::Shape(value) => value.y + value.height,
+        Fragment::Chart(value) => value.y + value.height,
+        Fragment::TextBox(value) => value.y + value.height,
+        Fragment::Reserved(value) => value.y + value.height,
+    }
+}
+
+pub(crate) fn note_item(content: &NoteContent) -> NoteLayoutItemContract {
+    let (blocks, measures) = note_item_content(content);
+    NoteLayoutItemContract {
+        blocks: Some(blocks),
+        measures: Some(measures),
+        ..note_item_outline(content)
+    }
+}
+
+/// [`note_item`] with the blocks `shown` alone.
+pub(crate) fn note_item_part(
+    content: &NoteContent,
+    shown: std::ops::RangeInclusive<usize>,
+) -> NoteLayoutItemContract {
+    fn json<T: Serialize>(
+        items: &[T],
+        shown: &std::ops::RangeInclusive<usize>,
+    ) -> Vec<serde_json::Value> {
+        let kept = items.iter().skip(*shown.start());
+        kept.take(shown.end().saturating_sub(*shown.start()) + 1)
+            .filter_map(|item| serde_json::to_value(item).ok())
+            .collect()
+    }
+    NoteLayoutItemContract {
+        blocks: Some(json(&content.blocks, &shown)),
+        measures: Some(json(&content.measures, &shown)),
+        blocks_from: Some(*shown.start()),
+        ..note_item_outline(content)
+    }
+}
+
+/// The blocks and measures a note's item carries, as JSON.
+#[doc(hidden)]
+pub fn note_item_content(
+    content: &NoteContent,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    (
+        content
+            .blocks
+            .iter()
+            .filter_map(|block| serde_json::to_value(block).ok())
+            .collect(),
+        content
+            .measures
+            .iter()
+            .filter_map(|measure| serde_json::to_value(measure).ok())
+            .collect(),
+    )
+}
+
+/// A note's item without the blocks and measures [`note_item_content`] gives.
+#[doc(hidden)]
+pub fn note_item_outline(content: &NoteContent) -> NoteLayoutItemContract {
+    NoteLayoutItemContract {
+        kind: Some(content.note_kind.as_str().to_owned()),
+        id: Some(content.id),
+        display_label: content.display_label.clone().or_else(|| {
+            content
+                .display_number
+                .map(|display_number| display_number.to_string())
+        }),
+        height: Some(content.height),
+        anchor_doc_start: content
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchor.doc_start)
+            .map(|value| value as i64),
+        anchor_doc_end: content
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchor.doc_end)
+            .map(|value| value as i64),
+        custom_mark_follows: content.custom_mark_follows,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn note_area_bottom(mut limit: f64, needed: f64, bands: &[PageFloatBand]) -> f64 {
+    if needed <= 0.0 {
+        return limit;
+    }
+    for band in bands.iter().rev() {
+        if band.bottom <= limit - needed {
+            break;
+        }
+        if band.top < limit {
+            limit = band.top;
+        }
+    }
+    limit
+}
+
+fn note_group_height(group: &[&NoteContent], columns: u64, separator_height: f64) -> f64 {
+    distribute_notes_into_columns(group.to_vec(), columns)
+        .iter()
+        .map(|column| column.iter().map(|content| content.height).sum::<f64>())
+        .fold(0.0_f64, f64::max)
+        + separator_height
+}
+
+pub fn attach_note_areas(
+    layout: &mut Layout,
+    page_note_map: &OrderedMap<u32, Vec<i64>>,
+    contents: &[NoteContent],
+    separator_heights: &NoteSeparatorHeights,
+    regions: &DocumentRegions,
+) {
+    attach_note_areas_with(
+        layout,
+        page_note_map,
+        contents,
+        separator_heights,
+        regions,
+        note_item,
+    );
+}
+
+/// [`attach_note_areas`], each note's item made by `item`.
+#[doc(hidden)]
+pub fn attach_note_areas_with(
+    layout: &mut Layout,
+    page_note_map: &OrderedMap<u32, Vec<i64>>,
+    contents: &[NoteContent],
+    separator_heights: &NoteSeparatorHeights,
+    regions: &DocumentRegions,
+    mut item: impl FnMut(&NoteContent) -> NoteLayoutItemContract,
+) {
+    let contents = content_map(contents);
+    for page in &mut layout.pages {
+        let Some(ids) = page_note_map.get(&page.number) else {
+            continue;
+        };
+        let mut groups = OrderedMap::<NoteKind, Vec<&NoteContent>>::new();
+        for content in ids.iter().filter_map(|id| contents.get(id).copied()) {
+            if let Some(group) = groups.get_mut(&content.note_kind) {
+                group.push(content);
+            } else {
+                groups.set(content.note_kind, vec![content]);
+            }
+        }
+        let margins = page.body_margins.as_ref().unwrap_or(&page.margins);
+        let content_bottom = page.size.h - margins.bottom;
+        let last_body_bottom = page
+            .fragments
+            .iter()
+            .map(fragment_bottom)
+            .fold(margins.top, f64::max);
+        let needed = if page.float_bands.is_empty() {
+            0.0
+        } else {
+            groups
+                .iter()
+                .map(|(kind, group)| {
+                    let columns = if *kind == NoteKind::Footnote {
+                        regions.footnote_columns(page.region_section_index)
+                    } else {
+                        1
+                    };
+                    note_group_height(
+                        group,
+                        columns,
+                        separator_heights.height_for_page(*kind, page),
+                    )
+                })
+                .sum()
+        };
+        let note_bottom = note_area_bottom(content_bottom, needed, &page.float_bands);
+        let mut bottom_cursor = note_bottom;
+        let mut beneath_text_cursor = last_body_bottom;
+        let mut areas = Vec::new();
+        for (kind, group) in groups.iter() {
+            let properties = regions.note_properties(page.region_section_index, kind.as_str());
+            let default_position = match kind {
+                NoteKind::Footnote => "pageBottom",
+                NoteKind::Endnote => "docEnd",
+            };
+            let placement = properties
+                .position
+                .unwrap_or_else(|| default_position.to_owned());
+            let columns = if *kind == NoteKind::Footnote {
+                regions.footnote_columns(page.region_section_index)
+            } else {
+                1
+            };
+            let height = note_group_height(
+                group,
+                columns,
+                separator_heights.height_for_page(*kind, page),
+            );
+            let y = if placement == "beneathText" {
+                let mut y = beneath_text_cursor.min(note_bottom - height);
+                let first = page.float_bands.partition_point(|band| band.bottom <= y);
+                if page
+                    .float_bands
+                    .get(first)
+                    .is_some_and(|band| band.top < y + height)
+                {
+                    y = bottom_cursor - height;
+                    bottom_cursor = y;
+                }
+                beneath_text_cursor = y + height;
+                y
+            } else {
+                bottom_cursor -= height;
+                bottom_cursor
+            };
+            areas.push(NoteAreaContract {
+                page_index: None,
+                section_id: page.section_id.clone(),
+                kind: Some(kind.as_str().to_owned()),
+                placement: Some(placement),
+                y: Some(y),
+                height: Some(height),
+                columns: Some(columns),
+                separator: separator_heights.get_for_page(*kind, page).map(|height| {
+                    crate::docx_layout::types::NoteLayoutItemContract {
+                        height: Some(height),
+                        ..Default::default()
+                    }
+                }),
+                notes: Some(group.iter().map(|content| item(content)).collect()),
+                continuation: None,
+                x: None,
+                width: None,
+            });
+        }
+        if !areas.is_empty() {
+            page.note_areas = Some(areas);
+        }
+    }
+}
+

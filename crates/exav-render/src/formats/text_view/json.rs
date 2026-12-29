@@ -5,6 +5,7 @@
 //! invalid, and `None` is returned.
 
 use super::{Formatted, LineBuilder, class, indent};
+use crate::formats::json_lex::{Kind, skip_space, token};
 
 /// Deeper than this is refused: the output indents by two spaces per level.
 pub const MAX_DEPTH: usize = 100;
@@ -30,22 +31,19 @@ pub fn format_json(text: &str, max_lines: usize) -> Option<Formatted<'_>> {
     let mut state = State::Value;
 
     loop {
-        while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
+        i = skip_space(b, i);
         if i >= n {
             break;
         }
-        let ch = b[i];
         if state == State::End {
             return None;
         }
+        let (kind, e) = token(b, i).ok()?;
         match state {
             State::Key => {
-                if ch != b'"' {
+                if kind != Kind::Str {
                     return None;
                 }
-                let e = string_end(b, i)?;
                 out.add(&text[i..e], Some(class::KEY));
                 i = skip_space(b, e);
                 if b.get(i) != Some(&b':') {
@@ -57,64 +55,60 @@ pub fn format_json(text: &str, max_lines: usize) -> Option<Formatted<'_>> {
             }
             State::After => {
                 let object = *stack.last()?;
-                if ch == b',' {
-                    i += 1;
+                let close = if object {
+                    Kind::CloseObject
+                } else {
+                    Kind::CloseArray
+                };
+                if kind == Kind::Comma {
+                    i = e;
                     out.add(",", None);
                     out.end();
                     out.add(indent(stack.len()), None);
                     state = if object { State::Key } else { State::Value };
-                } else if ch == if object { b'}' } else { b']' } {
+                } else if kind == close {
                     stack.pop();
                     out.end();
                     out.add(indent(stack.len()), None);
-                    out.add(&text[i..i + 1], None);
-                    i += 1;
+                    out.add(&text[i..e], None);
+                    i = e;
                     state = after(&stack);
                 } else {
                     return None;
                 }
             }
-            State::Value if ch == b'{' || ch == b'[' => {
-                if stack.len() >= MAX_DEPTH {
-                    return None;
-                }
-                i = skip_space(b, i + 1);
-                let (open, close) = if ch == b'{' { ("{", "}") } else { ("[", "]") };
-                if b.get(i) == Some(&close.as_bytes()[0]) {
-                    i += 1;
-                    out.add(if ch == b'{' { "{}" } else { "[]" }, None);
-                    state = after(&stack);
-                } else {
-                    stack.push(ch == b'{');
-                    out.add(open, None);
-                    out.end();
-                    out.add(indent(stack.len()), None);
-                    state = if ch == b'{' { State::Key } else { State::Value };
-                }
-            }
-            State::Value if ch == b'"' => {
-                let e = string_end(b, i)?;
-                out.add(&text[i..e], Some(class::STR));
-                i = e;
-                state = after(&stack);
-            }
-            State::Value => {
-                let mut e = None;
-                let mut cls = class::LIT;
-                for word in ["true", "false", "null"] {
-                    if b[i..].starts_with(word.as_bytes()) {
-                        e = Some(i + word.len());
+            State::Value => match kind {
+                Kind::OpenObject | Kind::OpenArray => {
+                    if stack.len() >= MAX_DEPTH {
+                        return None;
+                    }
+                    let object = kind == Kind::OpenObject;
+                    i = skip_space(b, e);
+                    let (open, close) = if object { ("{", b'}') } else { ("[", b']') };
+                    if b.get(i) == Some(&close) {
+                        i += 1;
+                        out.add(if object { "{}" } else { "[]" }, None);
+                        state = after(&stack);
+                    } else {
+                        stack.push(object);
+                        out.add(open, None);
+                        out.end();
+                        out.add(indent(stack.len()), None);
+                        state = if object { State::Key } else { State::Value };
                     }
                 }
-                if e.is_none() {
-                    e = number_end(b, i);
-                    cls = class::NUM;
+                Kind::Str | Kind::Num | Kind::Literal => {
+                    let cls = match kind {
+                        Kind::Str => class::STR,
+                        Kind::Num => class::NUM,
+                        _ => class::LIT,
+                    };
+                    out.add(&text[i..e], Some(cls));
+                    i = e;
+                    state = after(&stack);
                 }
-                let e = e?;
-                out.add(&text[i..e], Some(cls));
-                i = e;
-                state = after(&stack);
-            }
+                _ => return None,
+            },
             State::End => return None,
         }
     }
@@ -135,75 +129,6 @@ fn after(stack: &[bool]) -> State {
     } else {
         State::After
     }
-}
-
-fn skip_space(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    i
-}
-
-/// The end of the string starting at `i`.
-fn string_end(b: &[u8], i: usize) -> Option<usize> {
-    let mut j = i + 1;
-    while j < b.len() {
-        let c = b[j];
-        if c == b'"' {
-            return Some(j + 1);
-        }
-        if c < 0x20 {
-            return None;
-        }
-        if c == b'\\' {
-            match b.get(j + 1)? {
-                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => j += 2,
-                b'u' => {
-                    let hex = b.get(j + 2..j + 6)?;
-                    if !hex.iter().all(u8::is_ascii_hexdigit) {
-                        return None;
-                    }
-                    j += 6;
-                }
-                _ => return None,
-            }
-        } else {
-            j += 1;
-        }
-    }
-    None
-}
-
-fn digits(b: &[u8], mut j: usize) -> Option<usize> {
-    let start = j;
-    while j < b.len() && b[j].is_ascii_digit() {
-        j += 1;
-    }
-    (j > start).then_some(j)
-}
-
-/// The end of the number starting at `i`.
-fn number_end(b: &[u8], i: usize) -> Option<usize> {
-    let mut j = i;
-    if b.get(j) == Some(&b'-') {
-        j += 1;
-    }
-    if b.get(j) == Some(&b'0') {
-        j += 1;
-    } else {
-        j = digits(b, j)?;
-    }
-    if b.get(j) == Some(&b'.') {
-        j = digits(b, j + 1)?;
-    }
-    if matches!(b.get(j), Some(b'e' | b'E')) {
-        j += 1;
-        if matches!(b.get(j), Some(b'+' | b'-')) {
-            j += 1;
-        }
-        j = digits(b, j)?;
-    }
-    Some(j)
 }
 
 #[cfg(test)]

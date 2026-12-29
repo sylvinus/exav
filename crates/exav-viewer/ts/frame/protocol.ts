@@ -9,15 +9,19 @@
  */
 import { BUILTIN_ORDER, CONVERTED_FORMATS, MATCHERS, TEXT_KINDS, textMatcher, WASM_IMAGES, type TextKind } from "../core/formats.js";
 import { ARROW_KEYS, type ArrowKeys } from "../core/keys.js";
-import { clipText, MAX_TEXT, shownName } from "../core/names.js";
+import { clipText, MAX_TEXT, shownName, shownPassage } from "../core/names.js";
 import { WHEELS, type CanvasWheel } from "../core/wheel.js";
 import { checkRasterOptions, checkRegion, isRasterErrorCode, MAX_PICTURE_EDGE, MAX_PICTURE_PIXELS, regionMatches, type RasterErrorCode } from "../core/pictures.js";
 import { checkTheme, isColor, type FrameTheme } from "../core/theme.js";
-import { ARCHIVE_REFUSALS, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "../core/vocab.js";
+import { plain } from "../pdf/notes.js";
+import { ARCHIVE_REFUSALS, ATTACHMENT_FAILURES, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "../core/vocab.js";
 import { MAX_FIND_QUERY, MAX_HIGHLIGHT_RECTS, MAX_HIGHLIGHT_TEXT, MAX_HIGHLIGHTS } from "../core/highlights.js";
 import type {
+  AttachmentsState,
   BuiltinErrorCode,
   BuiltinFormat,
+  DocumentNote,
+  PicturesState,
   ElementDetails,
   FindState,
   FormatMatcher,
@@ -25,6 +29,8 @@ import type {
   LayerItem,
   LoadStep,
   MediaState,
+  NoteReply,
+  NotesState,
   OutlineEntry,
   PlacedHighlight,
   PropertyEntry,
@@ -34,6 +40,8 @@ import type {
   Region,
   RegionSpace,
   Selection,
+  SheetItem,
+  SheetSelection,
   StoreyItem,
   Viewport,
   Warning,
@@ -60,7 +68,7 @@ export function frameMatcher(id: BuiltinFormat, text?: FrameOptions["text"]): Fo
 }
 
 /** Bumped on any change to the messages; both sides must agree. */
-export const PROTOCOL = 9;
+export const PROTOCOL = 10;
 
 /** The `type` of the one `window.postMessage`, which carries the port. */
 export const HELLO = "exav-frame/hello";
@@ -80,8 +88,19 @@ export { MAX_TEXT };
 export const MAX_PATH = 4096;
 /** Default of `maxUrlChars`: longest link the frame may ask the host to open. */
 export const MAX_URL = 2048;
-/** Default of `maxListItems`: most items in one list (layers, members, outline entries...). Also the greatest page number taken. */
+/**
+ * Default of `maxListItems`: most items in one list (layers, members, outline
+ * entries...). Also the greatest page number taken (`maxPage`).
+ */
 export const MAX_ITEMS = 100_000;
+/** The longest text or formula of a cell, or notes of a slide, taken from the frame: what Excel keeps in a cell. */
+const MAX_PASSAGE = 32_767;
+/** `XFD1048576:XFD1048576`, the longest a range is written. */
+const MAX_RANGE = 21;
+/** The longest side of a page's paper taken from the frame, in points. */
+const MAX_PAPER_SIDE = 10_000_000;
+/** The deepest an outline entry is taken as; a deeper one is said to be this deep. */
+const MAX_OUTLINE_DEPTH = 64;
 /** Pictures the host waits for at once. */
 export const MAX_DRAWS = 8;
 /** A `warnings` list: its entries (`maxWarnings`), the names one entry gives, and the length of each name. */
@@ -91,7 +110,7 @@ export const WARNINGS = { maxEntries: 64, maxNames: 16, maxName: 256 };
  * What a frame may send, as the options of `createSandboxedViewer`; 0 is no
  * limit. The first six are per field, the frame cuts what it sends to them
  * (`fitSnapshot`) and the host refuses a message that goes beyond; the last
- * four end the session when a message or the stream of them reaches one.
+ * one ends the session when the messages of a second cost more than it.
  */
 export interface FrameLimits {
   /** Longest name or text, in UTF-16 units. Default 1,024. */
@@ -106,15 +125,14 @@ export interface FrameLimits {
   maxHighlights: number;
   /** Most entries in a `warnings` list. Default 64. */
   maxWarnings: number;
-  /** Size of one message, as `scan` counts it. Default 32 MiB. */
-  maxMessageBytes: number;
-  /** Objects and arrays in one message. Default 250,000. */
-  maxMessageItems: number;
-  /** Messages in any second. Default 2,000. */
-  maxMessagesPerSecond: number;
-  /** Objects and arrays of the messages of any second. Default 500,000. */
-  maxItemsPerSecond: number;
+  /** Work of the messages of any second, as `scan` counts it. Default 500,000. */
+  maxWorkPerSecond: number;
 }
+
+/** The work one message costs before its contents, so that a flood of small ones is bounded too. */
+export const WORK_PER_MESSAGE = 250;
+/** Bytes that cost one unit of work: a long string or a buffer is cheap next to an object. */
+export const BYTES_PER_WORK = 512;
 
 export const DEFAULT_FRAME_LIMITS: FrameLimits = {
   maxTextChars: MAX_TEXT,
@@ -123,10 +141,7 @@ export const DEFAULT_FRAME_LIMITS: FrameLimits = {
   maxListItems: MAX_ITEMS,
   maxHighlights: MAX_HIGHLIGHTS,
   maxWarnings: WARNINGS.maxEntries,
-  maxMessageBytes: 32 * 1024 * 1024,
-  maxMessageItems: 250_000,
-  maxMessagesPerSecond: 2000,
-  maxItemsPerSecond: 500_000,
+  maxWorkPerSecond: 500_000,
 };
 
 /** The per-field limits, which the frame is told in the `hello`. */
@@ -217,14 +232,50 @@ export const TREE = {
 
 /** Plugin options that are plain data, per plugin. Functions stay on the frame's side. */
 export interface FrameOptions {
+  /** The language of what the frame shows itself (a document's password), "fr" or "de-AT"; the browser's when not given. */
+  locale?: string;
   pdf?: {
+    /**
+     * The `@exav/fonts` folder, relative to the frame's page. The frame's policy
+     * lets it be read from the frame's own origin and from `origins.connect`.
+     * `timeoutMs`: as in `PdfFonts`.
+     */
+    fonts?: { url?: string; timeoutMs?: number };
     minZoom?: number;
     maxZoom?: number;
+    drag?: "pan" | "select";
     prerenderMargin?: string;
     pageMaxPixels?: number;
     detailMaxPixels?: number;
     outlineMaxDepth?: number;
     outlineMaxEntries?: number;
+    maxFindHits?: number;
+    notes?: boolean;
+    maxNotes?: number;
+    maxKeptPictureBytes?: number;
+    attachments?: boolean;
+    maxAttachments?: number;
+    maxAttachmentBytes?: number;
+  };
+  /** For `docx()`, `xlsx()`, `pptx()` and `csv()`. */
+  office?: {
+    /** As `pdf.fonts`. */
+    fonts?: { url?: string; timeoutMs?: number };
+    minZoom?: number;
+    maxZoom?: number;
+    drag?: "pan" | "select";
+    prerenderMargin?: string;
+    pageMaxPixels?: number;
+    detailMaxPixels?: number;
+    outlineMaxDepth?: number;
+    outlineMaxEntries?: number;
+    maxFindHits?: number;
+    maxExtractedBytes?: number;
+    maxArchiveEntries?: number;
+    maxPartBytes?: number;
+    maxPages?: number;
+    maxSheetCells?: number;
+    timeoutMs?: number;
   };
   image?: {
     minScale?: number;
@@ -260,6 +311,31 @@ export interface FrameOptions {
     timeoutMs?: number;
     maxTriangles?: number;
     maxPropertyBytes?: number;
+  };
+  step?: {
+    arrowKeys?: ArrowKeys;
+    keyboard?: boolean;
+    wheel?: CanvasWheel;
+    ground?: "light" | "dark";
+    colors?: { light: string; dark: string };
+    highlight?: string;
+    timeoutMs?: number;
+    maxTriangles?: number;
+    maxParts?: number;
+  };
+  invoice?: {
+    maxBytes?: number;
+    maxMemoryBytes?: number;
+    timeoutMs?: number;
+    save?: boolean;
+  };
+  dicom?: {
+    maxBytes?: number;
+    maxInflatedBytes?: number;
+    maxFrameBytes?: number;
+    maxElements?: number;
+    maxTags?: number;
+    timeoutMs?: number;
   };
   model?: {
     arrowKeys?: ArrowKeys;
@@ -297,7 +373,7 @@ export interface FrameOptions {
 
 /**
  * How the file's bytes reach the frame. `blob`: whole. `url`: an address the
- * frame's policy allows, for an element or pdf.js to fetch. `ranges`: its
+ * frame's policy allows, for an element or the PDF engine to fetch. `ranges`: its
  * size and first bytes; the rest on request (`read`).
  */
 export type OpenSource = { kind: "blob"; blob: Blob } | { kind: "url"; url: string } | { kind: "ranges"; size: number; head: ArrayBuffer };
@@ -386,7 +462,7 @@ export interface SniffMessage {
 
 /** The commands a host gives the frame: the actions of each controller. The frame has a handler for each (`COMMAND_HANDLERS`), the host calls them through `command`. */
 export const COMMANDS = {
-  pages: ["goTo", "next", "prev"],
+  pages: ["goTo", "goToLabel", "next", "prev"],
   zoom: ["setScale", "fit"],
   drag: ["choose"],
   outline: ["goTo"],
@@ -394,10 +470,13 @@ export const COMMANDS = {
   storeys: ["setVisible", "setAll"],
   layouts: ["select"],
   ground: ["set"],
-  find: ["setQuery", "next", "prev"],
+  find: ["setQuery", "next", "prev", "takeKey"],
+  notes: ["open", "read"],
   archive: ["open", "back"],
+  attachments: ["open", "save"],
   media: ["play", "pause", "seek", "setVolume", "setMuted", "setRate"],
   sheets: ["select"],
+  pictures: ["forPrint"],
   highlights: ["goTo", "set"],
 } as const satisfies { [K in ControllerKey]?: readonly string[] };
 
@@ -422,7 +501,7 @@ export interface CommandMessage {
  * working its value out costs: the frame reports it (`state`) from a `watch`
  * until the matching `unwatch`. Until then its value in `controllers` is null.
  */
-export const WATCHED_KEYS = ["viewport"] as const satisfies readonly ControllerKey[];
+export const WATCHED_KEYS = ["viewport", "notes"] as const satisfies readonly ControllerKey[];
 export type WatchedKey = (typeof WATCHED_KEYS)[number];
 
 /** Someone follows the store of `key` (a first listener, or a read), or no one does any more. */
@@ -437,10 +516,20 @@ export interface PingMessage {
   type: "ping";
 }
 
-export type HostMessage = OpenMessage | CommandMessage | BytesMessage | ThemeMessage | RasterMessage | UnrasterMessage | ReplaceMessage | WatchMessage | PingMessage | SniffMessage;
+/**
+ * To a frame that shows nothing: fetch what these formats need, so that the
+ * browser's cache holds it (`Viewer.prefetch`). Answered by a `prefetched`.
+ */
+export interface PrefetchMessage {
+  type: "prefetch";
+  formats: readonly BuiltinFormat[];
+  options: FrameOptions;
+}
+
+export type HostMessage = OpenMessage | CommandMessage | BytesMessage | ThemeMessage | RasterMessage | UnrasterMessage | ReplaceMessage | WatchMessage | PingMessage | SniffMessage | PrefetchMessage;
 /** The frame has a handler for each (`HOST_HANDLERS`). */
 export type HostMessageType = HostMessage["type"];
-const HOST_MESSAGE_TYPES: { [T in HostMessageType]: true } = { open: true, command: true, bytes: true, theme: true, raster: true, unraster: true, replace: true, watch: true, unwatch: true, ping: true, sniff: true };
+const HOST_MESSAGE_TYPES: { [T in HostMessageType]: true } = { open: true, command: true, bytes: true, theme: true, raster: true, unraster: true, replace: true, watch: true, unwatch: true, ping: true, sniff: true, prefetch: true };
 /** The `type` of a message the host sends, or null; its shape is for the check of that type. */
 export const hostMessageType = (v: unknown): HostMessageType | null =>
   isObject(v) && typeof v.type === "string" && Object.hasOwn(HOST_MESSAGE_TYPES, v.type) ? (v.type as HostMessageType) : null;
@@ -451,6 +540,8 @@ export type StatusSnapshot =
   | { phase: "loading" | "converting"; progress?: number; step?: LoadStep }
   | { phase: "ready"; partial?: boolean }
   | { phase: "empty" }
+  /** The frame is asking for the document's password, inside itself. */
+  | { phase: "password"; wrong?: boolean }
   | { phase: "error"; code: ErrorCode };
 
 /** The built-in codes (`ERROR_CODES`): the frame's plugins are the package's own. */
@@ -458,15 +549,19 @@ export type ErrorCode = BuiltinErrorCode;
 
 export interface ArchiveSnapshot {
   members: readonly { index: number; name: string; uncompressedSize: number; encrypted: boolean }[];
+  /** How many members the archive has, when `members` was cut to `maxListItems`. */
+  total?: number;
   opening: number | null;
   /** The member on screen, shown by the nested session `session`. */
   opened: { member: { index: number; name: string; uncompressedSize: number; encrypted: boolean }; name: string; format: string | null; session: number } | null;
   refused: { key: (typeof ARCHIVE_REFUSALS)[number] } | null;
+  /** "invoice": the members are the files packed in an invoice; "pdf": inside a PDF. */
+  of?: "invoice" | "pdf";
 }
 
 /** The value of each controller's store, as the frame sends it. */
 export interface Snapshots {
-  pages: { unit: "page" | "slide"; current: number; total: number } | null;
+  pages: { unit: "page" | "slide"; current: number; total: number; label?: string; notes?: string; more?: true } | null;
   zoom: { scale: number; min: number; max: number };
   drag: { mode: "pan" | "select"; available: boolean };
   outline: readonly OutlineEntry[];
@@ -477,11 +572,14 @@ export interface Snapshots {
   selection: Selection | null;
   info: Record<string, number>;
   find: FindState;
+  /** Null until the host follows it (`WATCHED_KEYS`). */
+  notes: NotesState | null;
   warnings: readonly Warning[];
   archive: ArchiveSnapshot;
+  attachments: AttachmentsState;
   media: MediaState;
-  sheets: { items: readonly { index: number; name: string }[]; current: number };
-  pictures: { count: number; space: RegionSpace };
+  sheets: { items: readonly SheetItem[]; current: number; selected?: SheetSelection };
+  pictures: PicturesState;
   viewport: Viewport | null;
   /** Where each highlight is; its label, colour and text are the host's own. */
   highlights: { items: readonly Pick<PlacedHighlight, "id" | "state" | "page" | "rects">[]; current: string | null };
@@ -491,7 +589,7 @@ export type ControllerKey = keyof Snapshots;
 
 /** What a controller has besides its store. */
 export interface Statics {
-  pages?: { goTo: boolean; step: boolean };
+  pages?: { goTo: boolean; label: boolean; step: boolean };
   ground?: { light: string; dark: string };
 }
 
@@ -508,6 +606,10 @@ export type FrameMessage =
   | { type: "done"; call: number; ok: boolean }
   /** A link the user followed in the document. The host decides. */
   | { type: "link"; url: string }
+  /** A file held in the document that the user asked to save: the frame cannot download. The host decides. `of`: a file inside a PDF. */
+  | { type: "save"; name: string; data: ArrayBuffer; of?: "pdf" }
+  /** Ctrl+F or Cmd+F pressed in the frame while the host has the find's key (`find.takeKey`). */
+  | { type: "findkey" }
   /** Bytes of the document `generation` read by ranges, answered by a `bytes` with the same id (unique over the frame's life). */
   | { type: "read"; id: number; generation: number; offset: number; length: number }
   /**
@@ -521,12 +623,14 @@ export type FrameMessage =
   | { type: "key"; key: NavKey; shift: boolean; repeat: boolean }
   /** The answer to a `raster`: the picture and what it shows, or why there is none. */
   | { type: "rastered"; id: number; result: RasterResult }
-  /** The answer to a `replace`: whether the document was replaced. False: nothing changed. */
-  | { type: "replaced"; call: number; ok: boolean }
+  /** The answer to a `replace`. `ok` false: this session cannot. `kept`: it can, but the document before is still the one shown (this one cannot be read, or a newer one superseded it). */
+  | { type: "replaced"; call: number; ok: boolean; kept?: true }
   /** The answer to a `sniff`: the format the file's bytes, name and type give, null for none. */
   | { type: "sniffed"; call: number; format: BuiltinFormat | null }
   /** The answer to a `ping`. */
-  | { type: "pong" };
+  | { type: "pong" }
+  /** The answer to a `prefetch`; `ok` false: something could not be had. */
+  | { type: "prefetched"; ok: boolean };
 
 /** The picture of a `rastered`, as the frame sends it. */
 export type RasterResult =
@@ -538,9 +642,12 @@ export type RasterResult =
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isText = (v: unknown, max = caps.text): v is string => typeof v === "string" && v.length <= max;
 const isInt = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): v is number => Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max;
+/** The greatest page number and page count taken: `maxListItems` above `MAX_ITEMS` raises it, one below does not lower it. */
+const maxPage = () => Math.max(MAX_ITEMS, caps.items);
 /** Not NaN: finite, or infinite (a live stream's duration). */
 const isNumber = (v: unknown): v is number => typeof v === "number" && !Number.isNaN(v);
 const isFinite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isPaperSide = (v: unknown): v is number => isFinite(v) && v > 0 && v <= MAX_PAPER_SIDE;
 /** An array of at most `max` entries, none of them a hole (`every`, `map` and `filter` skip holes, so what they check would pass). */
 function isList(v: unknown, max = caps.items): v is unknown[] {
   if (!Array.isArray(v) || v.length > max) return false;
@@ -574,6 +681,7 @@ const STATUS_CHECKS: { [P in Phase]: (v: Record<string, unknown>) => StatusSnaps
   converting: (v) => checkProgress("converting", v),
   ready: (v) => (v.partial === undefined || typeof v.partial === "boolean" ? { phase: "ready", ...(v.partial && { partial: true }) } : null),
   empty: () => ({ phase: "empty" }),
+  password: (v) => (v.wrong === undefined || typeof v.wrong === "boolean" ? { phase: "password", ...(v.wrong && { wrong: true }) } : null),
   error: (v) => (oneOf(v.code, ERROR_CODES) ? { phase: "error", code: v.code } : null),
 };
 
@@ -605,7 +713,16 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
     if (v === null) return null;
     if (!isObject(v) || !oneOf(v.unit, ["page", "slide"] as const) || !isInt(v.current) || !isInt(v.total)) return undefined;
     // A page past the last is the last.
-    return { unit: v.unit, current: Math.min(v.current, v.total), total: v.total };
+    if (v.label !== undefined && !isText(v.label)) return undefined;
+    if (v.notes !== undefined && !isText(v.notes, MAX_PASSAGE)) return undefined;
+    return {
+      unit: v.unit,
+      current: Math.min(v.current, v.total),
+      total: v.total,
+      ...(v.label !== undefined && { label: v.label }),
+      ...(v.notes !== undefined && { notes: shownPassage(v.notes) }),
+      ...(v.more === true && { more: true as const }),
+    };
   },
   zoom(v) {
     // Only the maximum may be open: a zoom with no limit.
@@ -620,7 +737,7 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
     if (!isList(v)) return undefined;
     const out: OutlineEntry[] = [];
     for (const e of v) {
-      if (!isObject(e) || !isText(e.title) || !isInt(e.page, 1) || !isInt(e.depth, 0, 64)) return undefined;
+      if (!isObject(e) || !isText(e.title) || !isInt(e.page, 1) || !isInt(e.depth, 0, MAX_OUTLINE_DEPTH)) return undefined;
       if (e.offset !== null && !(isFinite(e.offset) && e.offset >= 0 && e.offset <= 1)) return undefined;
       out.push({ title: shownName(e.title), page: e.page, depth: e.depth, offset: e.offset });
     }
@@ -630,8 +747,17 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
     if (!isObject(v) || !oneOf(v.kind, ["layers", "categories"] as const) || !isList(v.items)) return undefined;
     const items: LayerItem[] = [];
     for (const i of v.items) {
-      if (!isObject(i) || !isText(i.id) || !isText(i.name) || !isColor(i.color) || typeof i.visible !== "boolean") return undefined;
-      items.push({ id: i.id, name: shownName(i.name), color: i.color, visible: i.visible });
+      if (!isObject(i) || !isText(i.id) || !isText(i.name) || !(i.color === "" || isColor(i.color)) || typeof i.visible !== "boolean") return undefined;
+      if (!(i.level === undefined || isInt(i.level, 0, 64)) || !(i.locked === undefined || typeof i.locked === "boolean") || !(i.heading === undefined || typeof i.heading === "boolean")) return undefined;
+      items.push({
+        id: i.id,
+        name: shownName(i.name),
+        color: i.color as string,
+        visible: i.visible,
+        ...(i.level !== undefined && { level: i.level }),
+        ...(i.locked && { locked: true }),
+        ...(i.heading && { heading: true }),
+      });
     }
     return { kind: v.kind, items };
   },
@@ -684,7 +810,27 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
   },
   find(v) {
     if (!isObject(v) || !isText(v.query, MAX_FIND_QUERY) || !isInt(v.count) || !isInt(v.current, -1) || v.current >= v.count || typeof v.capped !== "boolean") return undefined;
-    return { query: v.query, count: v.count, current: v.current, capped: v.capped };
+    if (v.searching !== undefined && typeof v.searching !== "boolean") return undefined;
+    return { query: v.query, count: v.count, current: v.current, capped: v.capped, ...(v.searching !== undefined && { searching: v.searching }) };
+  },
+  notes(v) {
+    if (v === null) return null;
+    if (!isObject(v) || !isList(v.items, caps.items) || !(v.open === null || isText(v.open)) || typeof v.reading !== "boolean" || typeof v.capped !== "boolean") return undefined;
+    let room = caps.items;
+    const answer = (r: unknown) => (isObject(r) && isText(r.author) && isText(r.date) && isText(r.text) ? { author: shownName(r.author), date: shownName(r.date), text: plain(r.text) } : null);
+    const items: DocumentNote[] = [];
+    for (const n of v.items) {
+      if (!isObject(n) || !isText(n.id) || !isInt(n.page, 1) || !isInfoKey(n.type) || !isList(n.replies) || !(n.file === undefined || isText(n.file))) return undefined;
+      const own = answer(n);
+      const area = n.area === null ? null : isObject(n.area) ? checkRects([n.area])?.[0] : undefined;
+      room -= n.replies.length;
+      if (!own || area === undefined || room < 0) return undefined;
+      const replies = n.replies.map(answer);
+      if (replies.some((r) => r === null)) return undefined;
+      items.push({ id: n.id, page: n.page, type: n.type, ...own, ...(n.file !== undefined && { file: shownName(n.file) }), area, replies: replies as NoteReply[] });
+    }
+    if ([v.ask, v.asked].some((b) => b !== undefined && typeof b !== "boolean")) return undefined;
+    return { items, open: v.open, reading: v.reading, capped: v.capped, ...(v.ask === true && { ask: true }), ...(v.asked === true && { asked: true }) };
   },
   warnings(v) {
     if (!isList(v, caps.warnings)) return undefined;
@@ -721,7 +867,23 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
       if (!isObject(v.refused) || !oneOf(v.refused.key, ARCHIVE_REFUSALS)) return undefined;
       refused = { key: v.refused.key };
     }
-    return { members, opening: v.opening, opened, refused };
+    if (v.total !== undefined && !isInt(v.total, members.length)) return undefined;
+    if (v.of !== undefined && !oneOf(v.of, ["invoice", "pdf"] as const)) return undefined;
+    return { members, ...(v.total !== undefined && { total: v.total }), opening: v.opening, opened, refused, ...(v.of !== undefined && { of: v.of }) };
+  },
+  attachments(v) {
+    if (!isObject(v) || !isList(v.items, caps.items) || typeof v.capped !== "boolean" || !(v.opening === null || isInt(v.opening))) return undefined;
+    const items: Snapshots["attachments"]["items"][number][] = [];
+    for (const f of v.items) {
+      if (!isObject(f) || !isInt(f.id) || !isText(f.name, caps.path) || !(f.size === undefined || (isFinite(f.size) && f.size >= 0))) return undefined;
+      items.push({ id: f.id, name: shownName(f.name), ...(f.size !== undefined && { size: f.size }) });
+    }
+    let failed: Snapshots["attachments"]["failed"] = null;
+    if (v.failed !== null) {
+      if (!isObject(v.failed) || !isInt(v.failed.id) || !oneOf(v.failed.key, ATTACHMENT_FAILURES)) return undefined;
+      failed = { id: v.failed.id, key: v.failed.key };
+    }
+    return { items, capped: v.capped, opening: v.opening, failed };
   },
   media(v) {
     if (!isObject(v) || !oneOf(v.kind, ["video", "audio"] as const)) return undefined;
@@ -746,17 +908,30 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
   },
   sheets(v) {
     if (!isObject(v) || !isList(v.items) || !isInt(v.current)) return undefined;
-    const items: { index: number; name: string }[] = [];
+    const items: SheetItem[] = [];
     for (const i of v.items) {
-      if (!isObject(i) || !isInt(i.index) || !isText(i.name)) return undefined;
-      items.push({ index: i.index, name: shownName(i.name) });
+      if (!isObject(i) || !isInt(i.index) || !isText(i.name) || !(i.color === undefined || (typeof i.color === "string" && /^#[0-9a-f]{6}$/i.test(i.color)))) return undefined;
+      items.push({ index: i.index, name: shownName(i.name), ...(i.hidden === true && { hidden: true as const }), ...(i.color !== undefined && { color: i.color as string }) });
     }
-    return { items, current: v.current };
+    const s = v.selected;
+    if (s === undefined) return { items, current: v.current };
+    if (!isObject(s) || !isText(s.range, MAX_RANGE) || !isText(s.text, MAX_PASSAGE) || !(s.formula === undefined || isText(s.formula, MAX_PASSAGE)) || typeof s.copies !== "boolean") return undefined;
+    const selected = { range: s.range, text: shownPassage(s.text), ...(s.formula !== undefined && { formula: shownPassage(s.formula) }), copies: s.copies };
+    return { items, current: v.current, selected };
   },
-  pictures: (v) => (isObject(v) && isInt(v.count, 0, MAX_ITEMS) && oneOf(v.space, REGION_SPACES) ? { count: v.count, space: v.space } : undefined),
+  pictures(v) {
+    if (!isObject(v) || !isInt(v.count, 0, maxPage()) || !oneOf(v.space, REGION_SPACES)) return undefined;
+    // The host puts these in a stylesheet: numbers, one pair a page.
+    const isPaper = (list: unknown): list is [number, number][] => isList(list, caps.items) && list.every((p) => Array.isArray(p) && p.length === 2 && isPaperSide(p[0]) && isPaperSide(p[1]));
+    const pairs = (list: [number, number][]) => list.map(([w, h]) => [w, h] as const);
+    const { paper, printed } = v;
+    if (paper !== undefined && !(isPaper(paper) && paper.length === v.count)) return undefined;
+    if (printed !== undefined && !isPaper(printed)) return undefined;
+    return { count: v.count, space: v.space, ...(paper && { paper: pairs(paper) }), ...(printed && { printed: pairs(printed) }) };
+  },
   viewport(v) {
     if (v === null) return null;
-    if (!isObject(v) || !oneOf(v.space, REGION_SPACES) || !isInt(v.page, 1, MAX_ITEMS) || !(v.layout === undefined || isText(v.layout))) return undefined;
+    if (!isObject(v) || !oneOf(v.space, REGION_SPACES) || !isInt(v.page, 1, maxPage()) || !(v.layout === undefined || isText(v.layout))) return undefined;
     if (!regionMatches(v.space, v.region)) return undefined;
     const region = v.region === undefined ? undefined : checkRegion(v.region, v.space);
     // Only a rectangle or a camera has a region; "frame" has none, and no viewport to follow.
@@ -768,7 +943,7 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
     const items: Snapshots["highlights"]["items"][number][] = [];
     for (const i of v.items) {
       if (!isObject(i) || !isText(i.id) || !oneOf(i.state, ["pending", "shown", "missing"] as const)) return undefined;
-      if (!(i.page === null || isInt(i.page, 1, MAX_ITEMS)) || !isList(i.rects, MAX_HIGHLIGHT_RECTS)) return undefined;
+      if (!(i.page === null || isInt(i.page, 1, maxPage())) || !isList(i.rects, MAX_HIGHLIGHT_RECTS)) return undefined;
       const rects = checkRects(i.rects);
       if (!rects) return undefined;
       items.push({ id: i.id, state: i.state, page: i.page, rects });
@@ -802,7 +977,7 @@ export function checkHighlights(v: unknown): FrameHighlight[] | undefined {
     if (!isObject(h) || !isText(h.id)) continue;
     if (h.color !== undefined && !isColor(h.color)) continue;
     if (h.label !== undefined && !isText(h.label)) continue;
-    if (h.page !== undefined && !isInt(h.page, 1, MAX_ITEMS)) continue;
+    if (h.page !== undefined && !isInt(h.page, 1, maxPage())) continue;
     const common = { id: h.id, ...(h.color !== undefined && { color: h.color as string }), ...(h.label !== undefined && { label: h.label as string }) };
     if (typeof h.text === "string") {
       if (!isText(h.text, MAX_HIGHLIGHT_TEXT)) continue;
@@ -829,7 +1004,7 @@ export function fitWarnings(list: readonly Warning[]): Warning[] {
 
 /**
  * A snapshot cut to what the host takes, as the frame sends it: a document's
- * names (outline titles, layers, storeys, layouts, sheets, the selection) are
+ * names (page labels, outline titles, layers, storeys, layouts, sheets, the selection) are
  * cut to `maxTextChars`, an item whose id is longer is left out (it could not
  * be named back), and lists to `maxListItems`. One value past a limit would
  * drop every controller of the message.
@@ -847,8 +1022,16 @@ export function fitSnapshot<K extends ControllerKey>(key: K, value: Snapshots[K]
     case "warnings":
       out = fitWarnings(v as Snapshots["warnings"]);
       break;
+    case "notes":
+      out = v === null ? null : fitNotes(v as NotesState);
+      break;
+    case "pages": {
+      const p = v as Snapshots["pages"];
+      out = p && { ...p, ...(p.label !== undefined && { label: name(p.label) }), ...(p.notes !== undefined && { notes: clipText(p.notes, MAX_PASSAGE) }) };
+      break;
+    }
     case "outline":
-      out = (v as Snapshots["outline"]).slice(0, caps.items).map((e) => ({ ...e, title: name(e.title) }));
+      out = (v as Snapshots["outline"]).slice(0, caps.items).map((e) => ({ ...e, title: name(e.title), depth: Math.min(e.depth, MAX_OUTLINE_DEPTH) }));
       break;
     case "layers": {
       const l = v as Snapshots["layers"];
@@ -858,6 +1041,27 @@ export function fitSnapshot<K extends ControllerKey>(key: K, value: Snapshots[K]
     case "storeys":
       out = { items: named((v as Snapshots["storeys"]).items) };
       break;
+    case "pictures": {
+      const { paper, printed, ...rest } = v as Snapshots["pictures"];
+      const count = Math.min(rest.count, maxPage());
+      const whole = printed?.slice(0, caps.items).filter(([w, h]) => isPaperSide(w) && isPaperSide(h));
+      // A list cut would not be one of each page, and a side the host refuses is no paper: without it, pages are printed as pictures.
+      const fits = paper && paper.length === count && count <= caps.items && paper.every(([w, h]) => isPaperSide(w) && isPaperSide(h));
+      out = { ...rest, count, ...(fits && { paper }), ...(whole && { printed: whole }) };
+      break;
+    }
+    case "archive": {
+      const a = v as Snapshots["archive"];
+      const path = (s: string) => clipText(s, caps.path);
+      const member = (m: ArchiveSnapshot["members"][number]) => ({ ...m, name: path(m.name) });
+      out = {
+        ...a,
+        members: a.members.slice(0, caps.items).map(member),
+        ...(a.members.length > caps.items && { total: a.members.length }),
+        opened: a.opened && { ...a.opened, member: member(a.opened.member), name: path(a.opened.name) },
+      };
+      break;
+    }
     case "layouts": {
       const l = v as Snapshots["layouts"];
       out = { items: named(l.items), current: l.current.length <= caps.text ? l.current : "" };
@@ -868,9 +1072,18 @@ export function fitSnapshot<K extends ControllerKey>(key: K, value: Snapshots[K]
       out = { ...h, items: h.items.slice(0, caps.highlights) };
       break;
     }
+    case "attachments": {
+      const a = v as Snapshots["attachments"];
+      const items = a.items.slice(0, caps.items).map((f) => ({ ...f, name: clipText(f.name, caps.path) }));
+      out = { ...a, items, capped: a.capped || a.items.length > caps.items };
+      break;
+    }
     case "sheets": {
       const s = v as Snapshots["sheets"];
-      out = { ...s, items: s.items.slice(0, caps.items).map((i) => ({ ...i, name: name(i.name) })) };
+      const cell = s.selected;
+      const cut = (text: string) => clipText(text, MAX_PASSAGE);
+      const selected = cell && { ...cell, text: cut(cell.text), ...(cell.formula !== undefined && { formula: cut(cell.formula) }) };
+      out = { ...s, items: s.items.slice(0, caps.items).map((i) => ({ ...i, name: name(i.name) })), ...(selected && { selected }) };
       break;
     }
     case "selection": {
@@ -923,6 +1136,21 @@ function checkDetails(v: unknown): Selection["details"] | undefined {
   return { type: kind, materials, sets, truncated: v.truncated };
 }
 
+/** The list of notes, its strings and its replies cut to what the host takes. */
+function fitNotes(state: NotesState): NotesState {
+  const text = (s: string) => clipText(s, caps.text);
+  const said = <T extends NoteReply>(r: T) => ({ ...r, author: text(r.author), date: text(r.date), text: text(r.text) });
+  let room = caps.items;
+  let cut = state.capped || state.items.length > caps.items;
+  const items = state.items.slice(0, caps.items).map((n) => {
+    const replies = n.replies.slice(0, room);
+    room -= replies.length;
+    if (replies.length < n.replies.length) cut = true;
+    return { ...said(n), type: n.type.slice(0, 64), ...(n.file !== undefined && { file: text(n.file) }), replies: replies.map(said) };
+  });
+  return { ...state, items, capped: cut };
+}
+
 /** What an IFC selection says of its element, cut to what the host takes (see `checkDetails`); `truncated` when entries are left out. */
 function fitDetails(d: NonNullable<Selection["details"]>): NonNullable<Selection["details"]> {
   if (typeof d === "string") return d;
@@ -955,8 +1183,8 @@ export function checkStatics(v: unknown): Statics | null {
   const out: Statics = {};
   if (v.pages !== undefined) {
     const p = v.pages;
-    if (!isObject(p) || typeof p.goTo !== "boolean" || typeof p.step !== "boolean") return null;
-    out.pages = { goTo: p.goTo, step: p.step };
+    if (!isObject(p) || typeof p.goTo !== "boolean" || typeof p.label !== "boolean" || typeof p.step !== "boolean") return null;
+    out.pages = { goTo: p.goTo, label: p.label, step: p.step };
   }
   if (v.ground !== undefined) {
     const g = v.ground;
@@ -992,81 +1220,88 @@ const CLOSABLE = ["ImageBitmap", "MessagePort", "VideoFrame", "AudioData"] as co
 export interface Scan {
   /** Approximate size: 8 for each value, the length of each string and key, the byte length of each buffer. */
   bytes: number;
-  /** Objects and arrays (a string or a number is none): the cost of a message is in them. */
+  /** Objects and arrays (a string or a number is none). */
   items: number;
+  /** What the message costs: `WORK_PER_MESSAGE`, 1 for each of `items` and 1 for each `BYTES_PER_WORK` of `bytes`. */
+  work: number;
   /** The platform objects that hold memory or a channel until closed (`CLOSABLE`), wherever they are. */
   closable: { close(): void }[];
-  /** Which of `maxBytes` and `maxItems` the walk stopped at, with what it had found; null when it went through. */
-  over: "bytes" | "items" | null;
+  /** The kind of the first object the protocol never sends (`ImageData`, a `Date`...), null for none. */
+  foreign: string | null;
+  /** The work went past `maxWork`: `bytes`, `items` and `work` are what had been counted by then. */
+  over: boolean;
+}
+
+/** An object of this or of another realm's `Object.prototype`, or of none. */
+function isPlain(v: object): boolean {
+  const proto = Object.getPrototypeOf(v) as object | null;
+  return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
 /**
  * One walk over a message the frame sent, without cycles or depth to trip on
- * (iterative, each object once): its size and its objects, for the limits of
- * a message, and the objects to close. It stops at `maxBytes` or `maxItems`
- * (0: none), so the cost of a message past a limit stays small.
+ * (iterative, each object once): its cost, and the objects to close. Past
+ * `maxWork`, or at an object the protocol never sends, nothing more is counted
+ * and the walk only goes on to find what is to close.
  */
-export function scan(data: unknown, maxBytes = 0, maxItems = 0): Scan {
+export function scan(data: unknown, maxWork = Infinity): Scan {
   const global = globalThis as Record<string, unknown>;
   const classes = CLOSABLE.flatMap((name) => (typeof global[name] === "function" ? [global[name] as new () => { close(): void }] : []));
-  const out: Scan = { bytes: 0, items: 0, closable: [], over: null };
+  const out: Scan = { bytes: 0, items: 0, work: WORK_PER_MESSAGE, closable: [], foreign: null, over: WORK_PER_MESSAGE > maxWork };
+  const refused = () => out.over || out.foreign !== null;
   const seen = new Set<object>();
   // The buffers counted already: a view weighs its whole buffer, once however many views and buffers name it.
   const buffers = new Set<object>();
   const todo: object[] = [];
-  const check = () => {
-    if (maxBytes > 0 && out.bytes > maxBytes) out.over = "bytes";
-    else if (maxItems > 0 && out.items > maxItems) out.over = "items";
+  /** Adds to what the message costs, unless it is refused already. */
+  const count = (bytes: number, items = 0) => {
+    if (refused()) return;
+    out.bytes += bytes;
+    out.items += items;
+    out.work += items + bytes / BYTES_PER_WORK;
+    out.over = out.work > maxWork;
   };
   const buffer = (b: ArrayBufferLike) => {
     if (buffers.has(b)) return;
     buffers.add(b);
-    out.bytes += b.byteLength;
+    count(b.byteLength);
   };
-  // An object counts when it is queued, so the limits stop the walk before a long list of them is.
+  // An object counts when it is queued, so a long list of them is past the budget before it is walked.
   const visit = (x: unknown) => {
-    out.bytes += 8;
-    if (typeof x === "string") out.bytes += x.length;
-    else if (typeof x === "bigint") out.bytes += Math.ceil(x.toString(16).length / 2);
-    else if (typeof x === "object" && x !== null && !seen.has(x)) {
+    const isNew = typeof x === "object" && x !== null && !seen.has(x);
+    let bytes = 8;
+    if (typeof x === "string") bytes += x.length;
+    else if (typeof x === "bigint" && !refused()) bytes += Math.ceil(x.toString(16).length / 2);
+    count(bytes, isNew ? 1 : 0);
+    if (isNew) {
       seen.add(x);
-      out.items += 1;
       todo.push(x);
     }
-    check();
   };
   visit(data);
-  while (todo.length > 0 && out.over === null) {
+  while (todo.length > 0) {
     const v = todo.pop()!;
     if (classes.some((c) => v instanceof c)) out.closable.push(v as { close(): void });
     else if (v instanceof Map)
       for (const [k, x] of v) {
         visit(k);
         visit(x);
-        if (out.over !== null) break;
       }
-    else if (v instanceof Set)
-      for (const x of v) {
-        visit(x);
-        if (out.over !== null) break;
-      }
+    else if (v instanceof Set) for (const x of v) visit(x);
     else if (ArrayBuffer.isView(v)) buffer(v.buffer);
-    else if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && v instanceof SharedArrayBuffer)) buffer(v);
-    else if (typeof Blob === "function" && v instanceof Blob) out.bytes += v.size;
-    else if (v instanceof String) out.bytes += v.length;
+    // By tag: `instanceof` misses a buffer of another realm.
+    else if (/ (Shared)?ArrayBuffer\]$/.test(Object.prototype.toString.call(v))) buffer(v as ArrayBuffer);
+    else if (typeof Blob === "function" && v instanceof Blob) count(v.size);
     // An array's indexes are no keys to count; and `for in` skips the holes of a sparse one with a length of billions.
-    else if (Array.isArray(v))
-      for (const i in v) {
-        visit((v as unknown as Record<string, unknown>)[i]);
-        if (out.over !== null) break;
-      }
-    else
+    else if (Array.isArray(v)) for (const i in v) visit((v as unknown as Record<string, unknown>)[i]);
+    else {
+      if (!isPlain(v) && !refused()) out.foreign = Object.prototype.toString.call(v).slice(8, -1);
+      // Its own properties too: what is to close may hang from them.
       for (const k of Object.keys(v)) {
-        out.bytes += k.length;
+        count(k.length);
         visit((v as Record<string, unknown>)[k]);
-        if (out.over !== null) break;
       }
-    check();
+    }
   }
   return out;
 }
@@ -1115,14 +1350,18 @@ const FRAME_CHECKS: { [T in FrameMessage["type"]]: (v: Record<string, unknown>) 
   },
   done: (v) => (isInt(v.call) && typeof v.ok === "boolean" ? { type: "done", call: v.call, ok: v.ok } : null),
   link: (v) => (isText(v.url, caps.url) ? { type: "link", url: v.url } : null),
+  // By tag: `instanceof` misses a buffer of another realm.
+  save: (v) => (isText(v.name, caps.path) && Object.prototype.toString.call(v.data) === "[object ArrayBuffer]" ? { type: "save", name: v.name, data: v.data as ArrayBuffer, ...(v.of === "pdf" && { of: v.of }) } : null),
+  findkey: () => ({ type: "findkey" }),
   // Shapes only: whether a read is within the file and the limits is the host's to judge.
   read: (v) => (isInt(v.id) && isInt(v.generation) && isInt(v.offset) && isInt(v.length) ? { type: "read", id: v.id, generation: v.generation, offset: v.offset, length: v.length } : null),
   fetch: (v) => (isInt(v.id) && isText(v.path, caps.path) ? { type: "fetch", id: v.id, path: v.path } : null),
   cancel: (v) => (isInt(v.id) ? { type: "cancel", id: v.id } : null),
   key: (v) => (oneOf(v.key, NAV_KEYS) && typeof v.shift === "boolean" && typeof v.repeat === "boolean" ? { type: "key", key: v.key, shift: v.shift, repeat: v.repeat } : null),
-  replaced: (v) => (isInt(v.call) && typeof v.ok === "boolean" ? { type: "replaced", call: v.call, ok: v.ok } : null),
+  replaced: (v) => (isInt(v.call) && typeof v.ok === "boolean" && (v.kept === undefined || v.kept === true) ? { type: "replaced", call: v.call, ok: v.ok, ...(v.kept && { kept: true }) } : null),
   sniffed: (v) => (isInt(v.call) && (v.format === null || oneOf(v.format, BUILTIN_ORDER)) ? { type: "sniffed", call: v.call, format: v.format } : null),
   pong: () => ({ type: "pong" }),
+  prefetched: (v) => (typeof v.ok === "boolean" ? { type: "prefetched", ok: v.ok } : null),
   rastered: (v) => (isInt(v.id) ? { type: "rastered", id: v.id, result: checkRasterResult(v.result) } : null),
 };
 
@@ -1138,7 +1377,7 @@ function checkRasterResult(v: unknown): RasterResult {
   if (v.ok === false) return isRasterErrorCode(v.code) ? { ok: false, code: v.code } : fail;
   if (v.ok !== true || !isPicture(v.bitmap)) return fail;
   const { bitmap } = v;
-  if (v.width !== bitmap.width || v.height !== bitmap.height || !isInt(v.page, 1, MAX_ITEMS) || !oneOf(v.space, REGION_SPACES)) return fail;
+  if (v.width !== bitmap.width || v.height !== bitmap.height || !isInt(v.page, 1, maxPage()) || !oneOf(v.space, REGION_SPACES)) return fail;
   if (!(v.layout === undefined || isText(v.layout))) return fail;
   let region: RasterRegion | undefined;
   if (v.space !== "frame") {
@@ -1237,20 +1476,62 @@ function checkTextOptions(text: Record<string, unknown>): NonNullable<FrameOptio
   return defined({ kinds, extensions });
 }
 
+/** The options the PDF and the Office views share. */
+const checkPageOptions = (o: Record<string, unknown>) => ({
+  fonts: isObject(o.fonts) ? defined({ url: typeof o.fonts.url === "string" ? o.fonts.url : undefined, timeoutMs: num(o.fonts.timeoutMs) }) : undefined,
+  minZoom: num(o.minZoom),
+  maxZoom: num(o.maxZoom),
+  drag: oneOf(o.drag, ["pan", "select"] as const) ? o.drag : undefined,
+  prerenderMargin: typeof o.prerenderMargin === "string" && /^\d{1,4}(px|%)$/.test(o.prerenderMargin) ? o.prerenderMargin : undefined,
+  pageMaxPixels: num(o.pageMaxPixels),
+  detailMaxPixels: num(o.detailMaxPixels),
+  outlineMaxDepth: num(o.outlineMaxDepth),
+  outlineMaxEntries: num(o.outlineMaxEntries),
+  maxFindHits: num(o.maxFindHits),
+});
+
 /** The options the frame will use: known keys of the right type, the rest dropped. */
 export function checkOptions(v: unknown): FrameOptions {
   const out: FrameOptions = {};
-  const { pdf, image, cad, ifc, model, archive, conversion, media, sniff, limits, text } = isObject(v) ? v : {};
+  const { pdf, office, image, cad, ifc, step, model, invoice, dicom, archive, conversion, media, sniff, limits, text } = isObject(v) ? v : {};
+  if (isObject(dicom))
+    out.dicom = defined({
+      maxBytes: num(dicom.maxBytes),
+      maxInflatedBytes: num(dicom.maxInflatedBytes),
+      maxFrameBytes: num(dicom.maxFrameBytes),
+      maxElements: num(dicom.maxElements),
+      maxTags: num(dicom.maxTags),
+      timeoutMs: num(dicom.timeoutMs),
+    });
+  if (isObject(invoice))
+    out.invoice = defined({
+      maxBytes: num(invoice.maxBytes),
+      maxMemoryBytes: num(invoice.maxMemoryBytes),
+      timeoutMs: num(invoice.timeoutMs),
+      save: typeof invoice.save === "boolean" ? invoice.save : undefined,
+    });
   if (isObject(text)) out.text = checkTextOptions(text);
+  const locale = isObject(v) ? v.locale : undefined;
+  if (typeof locale === "string" && /^[A-Za-z0-9_-]{1,35}$/.test(locale)) out.locale = locale;
   if (isObject(pdf))
     out.pdf = defined({
-      minZoom: num(pdf.minZoom),
-      maxZoom: num(pdf.maxZoom),
-      prerenderMargin: typeof pdf.prerenderMargin === "string" && /^\d{1,4}(px|%)$/.test(pdf.prerenderMargin) ? pdf.prerenderMargin : undefined,
-      pageMaxPixels: num(pdf.pageMaxPixels),
-      detailMaxPixels: num(pdf.detailMaxPixels),
-      outlineMaxDepth: num(pdf.outlineMaxDepth),
-      outlineMaxEntries: num(pdf.outlineMaxEntries),
+      ...checkPageOptions(pdf),
+      notes: typeof pdf.notes === "boolean" ? pdf.notes : undefined,
+      maxNotes: num(pdf.maxNotes),
+      maxKeptPictureBytes: num(pdf.maxKeptPictureBytes),
+      attachments: typeof pdf.attachments === "boolean" ? pdf.attachments : undefined,
+      maxAttachments: num(pdf.maxAttachments),
+      maxAttachmentBytes: num(pdf.maxAttachmentBytes),
+    });
+  if (isObject(office))
+    out.office = defined({
+      ...checkPageOptions(office),
+      maxExtractedBytes: num(office.maxExtractedBytes),
+      maxArchiveEntries: num(office.maxArchiveEntries),
+      maxPartBytes: num(office.maxPartBytes),
+      maxPages: num(office.maxPages),
+      maxSheetCells: num(office.maxSheetCells),
+      timeoutMs: num(office.timeoutMs),
     });
   if (isObject(image))
     out.image = defined({
@@ -1289,6 +1570,18 @@ export function checkOptions(v: unknown): FrameOptions {
       timeoutMs: num(ifc.timeoutMs),
       maxTriangles: num(ifc.maxTriangles),
       maxPropertyBytes: num(ifc.maxPropertyBytes),
+    });
+  if (isObject(step))
+    out.step = defined({
+      arrowKeys: oneOf(step.arrowKeys, ARROW_KEYS) ? step.arrowKeys : undefined,
+      keyboard: typeof step.keyboard === "boolean" ? step.keyboard : undefined,
+      wheel: oneOf(step.wheel, WHEELS) ? step.wheel : undefined,
+      ground: ground(step.ground),
+      colors: colors(step.colors),
+      highlight: isColor(step.highlight) ? step.highlight : undefined,
+      timeoutMs: num(step.timeoutMs),
+      maxTriangles: num(step.maxTriangles),
+      maxParts: num(step.maxParts),
     });
   if (isObject(model))
     out.model = defined({
@@ -1424,6 +1717,11 @@ export function refusedRasterId(v: unknown): number | null {
 
 export function checkUnraster(v: unknown): UnrasterMessage | null {
   return isObject(v) && v.type === "unraster" && isInt(v.id) ? { type: "unraster", id: v.id } : null;
+}
+
+export function checkPrefetch(v: unknown, known: readonly BuiltinFormat[]): PrefetchMessage | null {
+  if (!isObject(v) || v.type !== "prefetch" || !isList(v.formats, 64)) return null;
+  return { type: "prefetch", formats: v.formats.filter((f): f is BuiltinFormat => oneOf(f, known)), options: checkOptions(v.options) };
 }
 
 export function checkPing(v: unknown): PingMessage | null {

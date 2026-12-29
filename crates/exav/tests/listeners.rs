@@ -164,8 +164,14 @@ impl Server {
     /// The same, run under a limit of `nofile` open descriptors, which is how a
     /// test makes the process run out of them.
     fn start_with_descriptor_limit(dir: TempDir, nofile: u32, args: &[&str]) -> Server {
+        Server::start_with_ulimit(dir, &format!("-n {nofile}"), args)
+    }
+
+    /// The same, run after `ulimit` with `limit`: `-S -n 64` lowers the soft
+    /// limit alone, `-n 64` both.
+    fn start_with_ulimit(dir: TempDir, limit: &str, args: &[&str]) -> Server {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "ulimit -n \"$0\" && exec \"$@\"", &nofile.to_string()])
+        cmd.args(["-c", "ulimit $0 && exec \"$@\"", limit])
             .arg(exav_bin())
             .args(args);
         Server::spawn(cmd, dir)
@@ -1177,12 +1183,12 @@ fn a_file_written_during_the_first_load_is_reloaded() {
 /// acted on as soon as it is free, not at the end of its next idle poll.
 ///
 /// Busy means reloading a database big enough to take seconds, started by a
-/// `SIGUSR2`. What is timed is the wait from the end of that reload to the
-/// start of the next (the supervisor reading the signatures again), or to the
-/// exit, against the ten-second poll: one left for the poll waits all of it,
-/// and a slow machine only slows the reloads, which are not timed. The worker
-/// a reload retires is kept in a job, so its exit is not what wakes the
-/// supervisor.
+/// `SIGUSR2`. A second reload also waits for the retired generation, which an
+/// upload keeps here. What is timed is the wait from the end of that upload to
+/// the start of the second reload (the supervisor reading the signatures
+/// again), or from the end of a reload to the exit, against the ten-second
+/// poll: one left for the poll waits all of it, and a slow machine only slows
+/// the reloads, which are not timed.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_request_while_the_supervisor_is_busy_is_not_left_for_the_next_poll() {
@@ -1233,7 +1239,7 @@ fn a_request_while_the_supervisor_is_busy_is_not_left_for_the_next_poll() {
         Instant::now()
     };
 
-    // A job the worker is in until the test ends.
+    // An upload the front of its generation is receiving.
     let hold = || {
         let mut s = dial(clamd, "clamd");
         s.write_all(b"zINSTREAM\0").unwrap();
@@ -1243,7 +1249,7 @@ fn a_request_while_the_supervisor_is_busy_is_not_left_for_the_next_poll() {
         s
     };
 
-    let _job = hold();
+    let job = hold();
     start_a_reload(&server);
     signal(&server, libc::SIGUSR2);
     assert_eq!(
@@ -1253,28 +1259,33 @@ fn a_request_while_the_supervisor_is_busy_is_not_left_for_the_next_poll() {
     );
     // The supervisor's idle poll.
     const POLL: Duration = Duration::from_secs(10);
-    let first = when("the first reload", &mut || reloads(&server) >= 1);
-    // Half the file: the second reload may have begun reading by the time the
-    // first one's line is seen.
+    when("the first reload", &mut || reloads(&server) >= 1);
+    wait_for_log(&server, "a reload waits");
     let read = bytes_read(pid) + big.len() as u64 / 2;
+    let released = Instant::now();
+    drop(job);
     let second = when("the second reload", &mut || bytes_read(pid) >= read);
     assert!(
-        second - first < POLL,
-        "the second reload started {:?} after the first ended:\n{}",
-        second - first,
+        second - released < POLL,
+        "the second reload started {:?} after the upload ended:\n{}",
+        second - released,
         server.stderr()
     );
     when("the second reload's end", &mut || reloads(&server) >= 2);
 
-    // The idle worker of the first reload, retired by the second, is gone.
-    when("the idle worker's exit", &mut || {
-        server.stderr().contains("retired after a reload")
+    // Both retired generations are gone, a worker and a front each.
+    when("the retired generations' exit", &mut || {
+        server.stderr().matches("retired after a reload").count() == 4
     });
-    let _job = hold();
+    let job = hold();
     start_a_reload(&server);
     signal(&server, libc::SIGTERM);
     assert_eq!(reloads(&server), 2, "the third reload ended before SIGTERM");
-    let third = when("the third reload", &mut || reloads(&server) >= 3);
+    // Nothing left to finish: the reload is all the stop waits for.
+    drop(job);
+    let third = when("the third reload's end", &mut || {
+        server.stderr().contains("the reload is dropped")
+    });
     let exit = when("the exit", &mut || {
         matches!(server.child.try_wait(), Ok(Some(_)))
     });
@@ -1298,6 +1309,127 @@ fn rewrite_unseen(dir: &Path, name: &str, body: &str) {
         .unwrap()
         .set_modified(before)
         .unwrap();
+}
+
+/// A worker stopped in the middle of a reply its client does not read exits
+/// without waiting for the client.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_does_not_wait_for_a_client_that_does_not_read() {
+    let dir = TempDir::new().unwrap();
+    let sigs = sig_dir();
+    // More replies than a socket holds: a few files with very long names.
+    let tree = TempDir::new().unwrap();
+    let mut deep = tree.path().to_path_buf();
+    deep.extend(std::iter::repeat_n("d".repeat(200), 14));
+    std::fs::create_dir_all(&deep).unwrap();
+    for i in 0..200 {
+        std::fs::write(deep.join(i.to_string()), ALPHA).unwrap();
+    }
+    let sock = dir.path().join("c.sock");
+    let listen = format!("{}?idle-secs=120", sock.display());
+    let server = Server::start(
+        dir,
+        &[
+            "--workers",
+            "1",
+            "--listen",
+            &listen,
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    wait_for_log(&server, "daemon listening on");
+    let mut client = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    write!(client, "zCONTSCAN {}\0", tree.path().display()).unwrap();
+    // Until the socket stops filling: the worker is then blocked writing.
+    let waiting = |client: &std::os::unix::net::UnixStream| {
+        use std::os::fd::AsRawFd;
+        let mut n: libc::c_int = 0;
+        // SAFETY: `FIONREAD` writes one `c_int` to `n`.
+        let failed = unsafe { libc::ioctl(client.as_raw_fd(), libc::FIONREAD, &mut n) };
+        assert_eq!(failed, 0);
+        n
+    };
+    let (mut held, mut since) = (0, Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while held == 0 || since.elapsed() < Duration::from_secs(2) {
+        assert!(Instant::now() < deadline, "the replies never stopped");
+        std::thread::sleep(Duration::from_millis(100));
+        let now = waiting(&client);
+        if now != held {
+            (held, since) = (now, Instant::now());
+        }
+    }
+
+    let children = child_pids(server.child.id());
+    signal(&server, libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !matches!(server.child.try_wait(), Ok(Some(_))) {
+        assert!(
+            Instant::now() < deadline,
+            "the stop waited for the client:\n{}",
+            server.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // And it left none of them behind.
+    for p in children {
+        assert!(
+            !Path::new(&format!("/proc/{p}")).exists(),
+            "child {p} outlived the daemon"
+        );
+    }
+}
+
+/// A file name cannot add a line, drive a terminal or reorder the text of the
+/// command's output or of the daemon's replies, and an ordinary name is
+/// written as it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_odd_file_name_is_shown_as_one_line() {
+    let dir = TempDir::new().unwrap();
+    let sigs = sig_dir();
+    let tree = TempDir::new().unwrap();
+    let odd = "a\u{1b}[31m\u{202e}\nfake: OK";
+    for name in [odd, "été-שלום"] {
+        std::fs::write(tree.path().join(name), ALPHA).unwrap();
+    }
+    let check = |said: &str| {
+        let lines: Vec<&str> = said
+            .split(['\n', '\0'])
+            .filter(|l| l.ends_with("FOUND"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{said:?}");
+        assert!(said.contains(r"/a\x1b[31m\u{202e}\nfake: OK: "), "{said:?}");
+        assert!(said.contains("/été-שלום: "), "{said:?}");
+        assert!(!said.contains(['\u{1b}', '\u{202e}']), "{said:?}");
+    };
+    let out = Command::new(exav_bin())
+        .args(["-d", sigs.path().to_str().unwrap()])
+        .arg(tree.path())
+        .output()
+        .unwrap();
+    check(&String::from_utf8_lossy(&out.stdout));
+
+    let sock = dir.path().join("c.sock");
+    let server = Server::start(
+        dir,
+        &[
+            "--workers",
+            "1",
+            "--listen",
+            sock.to_str().unwrap(),
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    wait_for_log(&server, "daemon listening on");
+    let mut client = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    write!(client, "zCONTSCAN {}\0", tree.path().display()).unwrap();
+    let mut said = String::new();
+    client.read_to_string(&mut said).unwrap();
+    check(&said);
 }
 
 fn signal(server: &Server, sig: libc::c_int) {
@@ -1649,7 +1781,7 @@ fn a_reload_keeps_the_pool_its_size() {
     let (clamd, icap) = (server.clamd(), server.icap());
     assert_eq!(clamd_ping(clamd), "PONG");
     let pid = server.child.id();
-    assert_eq!(children_of(pid), 3, "two workers and the ICAP child");
+    assert_eq!(children_of(pid), 4, "two workers and the two fronts");
     // An idle keep-alive connection does not keep a retired ICAP child alive.
     let _idle = dial(icap, "icap");
     for (i, name) in ["d.ndb", "e.ndb"].iter().enumerate() {
@@ -1666,7 +1798,7 @@ fn a_reload_keeps_the_pool_its_size() {
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(
             children_of(pid),
-            3,
+            4,
             "after reload {}:\n{}",
             i + 1,
             server.stderr()
@@ -1674,12 +1806,11 @@ fn a_reload_keeps_the_pool_its_size() {
     }
 }
 
-/// A retired worker does not outlive its grace period: one held by an idle
-/// session would otherwise keep serving it the old signatures until the client
-/// hangs up.
+/// A retired process does not outlive its grace period: a front held by an idle
+/// session would otherwise stay until the client hangs up.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_retired_worker_is_stopped_after_its_grace() {
+fn a_retired_front_is_stopped_after_its_grace() {
     let sigs = sig_dir();
     let server = Server::start(
         TempDir::new().unwrap(),
@@ -1713,10 +1844,11 @@ fn a_retired_worker_is_stopped_after_its_grace() {
     let reloaded = Instant::now();
     // The grace is one job's time limit and a margin: well under the minute an
     // idle session is otherwise allowed.
-    while children_of(pid) > 2 {
+    // Two new workers and the new front stay.
+    while children_of(pid) > 3 {
         server.still_waiting(
             reloaded + Duration::from_secs(30),
-            "the retired worker is still up",
+            "the retired front is still up",
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1725,11 +1857,165 @@ fn a_retired_worker_is_stopped_after_its_grace() {
     assert!(rest.is_empty(), "{rest:?}");
 }
 
-/// A worker stopped in the middle of a job answers it, as one stopped by its
-/// time limit does: a connection closed with no reply reads as clean to some
-/// clients.
+/// A worker stopped in the middle of a scan answers it, on the client's
+/// connection it was handed: a connection closed with no reply reads as clean to
+/// some clients.
 #[test]
-fn a_worker_stopped_mid_job_answers() {
+fn a_worker_stopped_mid_scan_answers() {
+    let sigs = sig_dir();
+    let dir = TempDir::new().unwrap();
+    // Sparse: seconds of scanning, and no disk.
+    let big = dir.path().join("zeros.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(2 << 30)
+        .unwrap();
+    let server = Server::start(
+        dir,
+        &[
+            "--workers",
+            "1",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+            // A stop that does not wait for the scan.
+            "--shutdown-wait-secs",
+            "0",
+        ],
+    );
+    let clamd = server.clamd();
+    assert_eq!(clamd_ping(clamd), "PONG");
+    let mut s = dial(clamd, "clamd");
+    s.write_all(format!("zSCAN {}\0", big.display()).as_bytes())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let status = Command::new("kill")
+        .args(["-TERM", &server.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let reply = String::from_utf8_lossy(&out);
+    assert!(
+        reply.contains("stopped before it finished ERROR"),
+        "no answer: {reply:?}"
+    );
+}
+
+/// A worker killed outright (the OOM killer's way) in the middle of a scan says
+/// nothing itself; the client is told by the front, and the pool goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_whose_worker_is_killed_is_answered() {
+    let sigs = sig_dir();
+    let dir = TempDir::new().unwrap();
+    // Sparse: seconds of scanning, and no disk.
+    let big = dir.path().join("zeros.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(2 << 30)
+        .unwrap();
+    let server = Server::start(
+        dir,
+        &[
+            "--workers",
+            "1",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let clamd = server.clamd();
+    assert_eq!(clamd_ping(clamd), "PONG");
+    for (sig, answer) in [
+        (
+            libc::SIGKILL,
+            "the scan worker ended before it answered ERROR\0",
+        ),
+        // Its time ran out: the worker says so, and the front adds nothing.
+        (
+            libc::SIGALRM,
+            ": scan exceeded --max-scan-secs LIMITS-EXCEEDED ERROR\n\0",
+        ),
+    ] {
+        let mut s = dial(clamd, "clamd");
+        s.write_all(format!("zSCAN {}\0", big.display()).as_bytes())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        kill(worker_of(server.child.id()), sig);
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        assert_eq!(String::from_utf8_lossy(&out), answer);
+        assert!(clamd_instream(clamd, ALPHA).contains("FOUND"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill(pid: u32, sig: libc::c_int) {
+    // SAFETY: `kill` has no memory precondition.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, sig) }, 0);
+}
+
+/// The scan worker among the children of the pool `pid`: the one the OOM killer
+/// is sent to. Waited for, as the front may answer before the worker says so.
+#[cfg(target_os = "linux")]
+fn worker_of(pid: u32) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let worker = child_pids(pid).into_iter().find(|child| {
+            std::fs::read_to_string(format!("/proc/{child}/oom_score_adj"))
+                .is_ok_and(|s| s.trim() == "1000")
+        });
+        if let Some(worker) = worker {
+            return worker;
+        }
+        assert!(Instant::now() < deadline, "no worker under {pid}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A pool that cannot fork a replacement (the limit on processes, no memory)
+/// goes on with the children it has, and forks it once it can.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_that_fails_is_tried_again() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--workers",
+            "1",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let clamd = server.clamd();
+    assert_eq!(clamd_ping(clamd), "PONG");
+    let pid = server.child.id();
+    let nproc = libc::RLIMIT_NPROC as i32;
+    let usual = soft_limit(pid, nproc, None);
+    soft_limit(pid, nproc, Some(1));
+    kill(worker_of(pid), libc::SIGKILL);
+    wait_for_log(&server, "cannot fork a child of the pool");
+    assert_eq!(clamd_ping(clamd), "PONG", "the front goes on");
+    soft_limit(pid, nproc, Some(usual));
+    // The replacement is the first the OOM killer takes on a machine short of
+    // memory, and the reply then says that the worker ended.
+    let reply = clamd_instream(clamd, ALPHA);
+    assert!(reply.contains("FOUND"), "{reply}\n{}", server.stderr());
+    assert_eq!(children_of(pid), 2, "{}", server.stderr());
+}
+
+/// A command still being received when the daemon stops is answered too.
+#[test]
+fn a_command_half_received_when_the_daemon_stops_is_answered() {
     let sigs = sig_dir();
     let server = Server::start(
         TempDir::new().unwrap(),
@@ -1760,10 +2046,10 @@ fn a_worker_stopped_mid_job_answers() {
     assert!(reply.contains("ERROR"), "no answer: {reply:?}");
 }
 
-/// So does one whose supervisor is killed outright, and it does not outlive it.
+/// So is one whose supervisor is killed outright, and no process outlives it.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_worker_whose_supervisor_dies_mid_job_answers() {
+fn a_supervisor_killed_mid_command_leaves_an_answer_and_no_process() {
     let sigs = sig_dir();
     let server = Server::start(
         TempDir::new().unwrap(),
@@ -1778,8 +2064,8 @@ fn a_worker_whose_supervisor_dies_mid_job_answers() {
     );
     let clamd = server.clamd();
     assert_eq!(clamd_ping(clamd), "PONG");
-    let workers = child_pids(server.child.id());
-    assert_eq!(workers.len(), 1, "{workers:?}");
+    let children = child_pids(server.child.id());
+    assert_eq!(children.len(), 2, "a worker and the front: {children:?}");
     let mut s = dial(clamd, "clamd");
     s.write_all(b"zINSTREAM\0").unwrap();
     s.write_all(&4u32.to_be_bytes()).unwrap();
@@ -1790,25 +2076,25 @@ fn a_worker_whose_supervisor_dies_mid_job_answers() {
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
     let reply = String::from_utf8_lossy(&out).into_owned();
-    let proc = format!("/proc/{}", workers[0]);
+    let alive = |pid: &u32| Path::new(&format!("/proc/{pid}")).exists();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Path::new(&proc).exists() && Instant::now() < deadline {
+    while children.iter().any(alive) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let gone = !Path::new(&proc).exists();
-    // Not a worker that is gone: init has reaped it, and its pid may already be
-    // another process's.
-    if !gone {
+    let left: Vec<u32> = children.iter().copied().filter(alive).collect();
+    // Only those still there: a gone one has been reaped by init, and its pid
+    // may already be another process's.
+    for pid in &left {
         // SAFETY: `kill` has no memory precondition.
         unsafe {
-            libc::kill(workers[0] as libc::pid_t, libc::SIGKILL);
+            libc::kill(*pid as libc::pid_t, libc::SIGKILL);
         }
     }
     assert!(
         reply.contains("stopped before it finished ERROR"),
         "{reply:?}"
     );
-    assert!(gone, "the worker outlived its supervisor");
+    assert!(left.is_empty(), "outlived their supervisor: {left:?}");
 }
 
 /// An updater-only run with nothing to fetch from is refused. A container told
@@ -2044,17 +2330,294 @@ fn clamd_command_within(port: u16, command: &[u8], limit: Duration) -> Option<St
     })
 }
 
-/// A `PING` to the scan listener waits for a worker, and a health listener
-/// does not: with the only worker held in a job, the first gets no answer and
-/// the second, and `exav --ping` pointed at the same configuration, do.
+/// `--allow-reload off` refuses the command, in either model, and a signal
+/// still reloads.
+#[cfg(unix)]
 #[test]
-fn a_health_listener_answers_while_every_worker_is_busy() {
+fn allow_reload_off_refuses_the_command_and_signals_still_reload() {
+    for workers in ["1", "threads"] {
+        let sigs = sig_dir();
+        let server = Server::start(
+            TempDir::new().unwrap(),
+            &[
+                "--workers",
+                workers,
+                "--allow-reload",
+                "off",
+                "--listen",
+                "clamd://127.0.0.1:0",
+                "--sig-dir",
+                sigs.path().to_str().unwrap(),
+            ],
+        );
+        let clamd = server.clamd();
+        assert_eq!(clamd_ping(clamd), "PONG");
+        assert_eq!(
+            clamd_command_within(clamd, b"zRELOAD\0", Duration::from_secs(30)).as_deref(),
+            Some("COMMAND UNAVAILABLE"),
+            "{workers}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            !server.stderr().contains("reloading signatures"),
+            "{workers}: {}",
+            server.stderr()
+        );
+        signal(&server, libc::SIGUSR2);
+        wait_for_log(&server, "reloading signatures");
+    }
+}
+
+/// While a retired generation is alive a reload waits, and all that is asked
+/// meanwhile is one.
+#[cfg(unix)]
+#[test]
+fn a_reload_waits_for_the_retired_generation() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--workers",
+            "1",
+            "--listen",
+            "clamd://127.0.0.1:0",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let clamd = server.clamd();
+    // A session keeps the front of its generation.
+    let mut session = dial(clamd, "clamd");
+    session.write_all(b"zIDSESSION\0zPING\0").unwrap();
+    let mut reply = [0u8; 8];
+    session.read_exact(&mut reply).unwrap();
+    let reloads = || server.stderr().matches("reloading signatures").count();
+    signal(&server, libc::SIGUSR2);
+    wait_for_log(&server, "reloading signatures");
+    for _ in 0..3 {
+        signal(&server, libc::SIGUSR2);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(reloads(), 1, "{}", server.stderr());
+    assert_eq!(
+        server.stderr().matches("a reload waits").count(),
+        1,
+        "{}",
+        server.stderr()
+    );
+    drop(session);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while reloads() < 2 {
+        server.still_waiting(deadline, "the waiting reload was not made");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(reloads(), 2, "{}", server.stderr());
+}
+
+/// A connection past `?max-connections=` waits `?queue-secs=`, is told that the
+/// daemon is full and is closed. As many wait as are served: one past that
+/// starts its wait when a place to wait in is free.
+#[cfg(unix)]
+#[test]
+fn a_clamd_connection_past_the_cap_is_told_the_daemon_is_full() {
+    for workers in ["1", "threads"] {
+        let sigs = sig_dir();
+        let server = Server::start(
+            TempDir::new().unwrap(),
+            &[
+                "--workers",
+                workers,
+                "--listen",
+                "clamd://127.0.0.1:0?max-connections=1&queue-secs=2",
+                "--sig-dir",
+                sigs.path().to_str().unwrap(),
+            ],
+        );
+        let clamd = server.clamd();
+        let mut held = dial(clamd, "clamd");
+        held.write_all(b"zIDSESSION\0zPING\0").unwrap();
+        let mut pong = [0u8; 8];
+        held.read_exact(&mut pong).unwrap();
+
+        let started = Instant::now();
+        let answer = move || {
+            let mut s = dial(clamd, "clamd");
+            s.write_all(b"zPING\0").unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            (
+                String::from_utf8_lossy(&out).into_owned(),
+                started.elapsed(),
+            )
+        };
+        let waiting = std::thread::spawn(answer);
+        std::thread::sleep(Duration::from_millis(300));
+        let beyond = answer();
+        let waiting = waiting.join().unwrap();
+        let full = "daemon full: no connection closed within ?queue-secs=2 ERROR\n";
+        assert_eq!(waiting.0, full, "{workers}");
+        assert_eq!(beyond.0, full, "{workers}");
+        assert!(waiting.1 >= Duration::from_secs(2), "{:?}", waiting.1);
+        assert!(beyond.1 >= Duration::from_millis(3900), "{:?}", beyond.1);
+
+        // The connection held is as good as before, and the refusals counted.
+        held.write_all(b"zSTATS\0zEND\0").unwrap();
+        let mut stats = Vec::new();
+        let _ = held.read_to_end(&mut stats);
+        let stats = String::from_utf8_lossy(&stats);
+        assert!(stats.contains("clamd-refused 2"), "{workers}: {stats}");
+    }
+}
+
+/// A command no worker takes within `?queue-secs=` is answered `ERROR`, and the
+/// session goes on. A connection answered so is closed, though the job left
+/// behind still has its descriptor.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_clamd_command_no_worker_takes_is_answered() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--workers",
+            "1",
+            "--listen",
+            "clamd://127.0.0.1:0?queue-secs=1",
+            "--sig-dir",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let clamd = server.clamd();
+    assert_eq!(clamd_ping(clamd), "PONG");
+    let workers: Vec<u32> = child_pids(server.child.id())
+        .into_iter()
+        .filter(|c| {
+            std::fs::read_to_string(format!("/proc/{c}/oom_score_adj"))
+                .is_ok_and(|s| s.trim() == "1000")
+        })
+        .collect();
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    let to_worker = |sig| {
+        // SAFETY: `kill` has no memory precondition.
+        assert_eq!(unsafe { libc::kill(workers[0] as libc::pid_t, sig) }, 0);
+    };
+    to_worker(libc::SIGSTOP);
+
+    let stream = |prefix: &[u8]| {
+        let mut m = prefix.to_vec();
+        m.extend_from_slice(&(ALPHA.len() as u32).to_be_bytes());
+        m.extend_from_slice(ALPHA);
+        m.extend_from_slice(&0u32.to_be_bytes());
+        m
+    };
+    let why = "no scan worker was free within ?queue-secs=1";
+    let mut session = dial(clamd, "clamd");
+    session
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    session
+        .write_all(&stream(b"zIDSESSION\0zINSTREAM\0"))
+        .unwrap();
+    let mut expected = format!("1: stream: {why} ERROR\0").into_bytes();
+    let mut got = vec![0u8; expected.len()];
+    session.read_exact(&mut got).unwrap();
+    assert_eq!(got, expected);
+    session.write_all(b"zPING\0").unwrap();
+    expected = b"2: PONG\0".to_vec();
+    got = vec![0u8; expected.len()];
+    session.read_exact(&mut got).unwrap();
+    assert_eq!(got, expected);
+
+    let mut one = dial(clamd, "clamd");
+    one.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    one.write_all(&stream(b"zEXINSTREAM\0")).unwrap();
+    let mut out = Vec::new();
+    one.read_to_end(&mut out).expect("closed after the reply");
+    let out = String::from_utf8_lossy(&out);
+    assert!(out.contains(why) && out.contains("\"ERROR\""), "{out}");
+
+    to_worker(libc::SIGCONT);
+    assert!(clamd_instream(clamd, ALPHA).contains("Exav.Test.Alpha FOUND"));
+}
+
+/// The daemon raises its soft limit on open files to the hard one; out of
+/// descriptors all the same, the request gets an `ERROR` and the daemon goes on.
+#[cfg(unix)]
+#[test]
+fn a_request_of_many_files_and_the_limit_on_open_files() {
+    // 100 files past the memory they share, a descriptor each.
+    let body = [b'x'; 2048];
+    let mut request = b"zEXINSTREAM MULTI\0".to_vec();
+    for i in 0..100 {
+        let name = format!("{i}.bin");
+        request.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        request.extend_from_slice(name.as_bytes());
+        request.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        request.extend_from_slice(&body);
+        request.extend_from_slice(&0u32.to_be_bytes());
+    }
+    request.extend_from_slice(&0u32.to_be_bytes());
+    for workers in ["1", "threads"] {
+        for (limit, served) in [("-S -n 64", true), ("-n 64", false)] {
+            let sigs = sig_dir();
+            let dir = TempDir::new().unwrap();
+            let sock = dir.path().join("clamd.sock");
+            let listen = format!("clamd://{}", sock.display());
+            let server = Server::start_with_ulimit(
+                dir,
+                limit,
+                &[
+                    "--workers",
+                    workers,
+                    "--spill-threshold-bytes",
+                    "1K",
+                    "--listen",
+                    &listen,
+                    "--sig-dir",
+                    sigs.path().to_str().unwrap(),
+                ],
+            );
+            let ask = |message: &[u8]| {
+                until_answered(sock.as_path(), "request", || {
+                    let mut s = std::os::unix::net::UnixStream::connect(&sock)?;
+                    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+                    // A refusal comes before the request is all sent.
+                    let _ = s.write_all(message);
+                    let mut out = Vec::new();
+                    let _ = s.read_to_end(&mut out);
+                    Ok(String::from_utf8_lossy(&out).into_owned())
+                })
+            };
+            let reply = ask(&request);
+            let what = format!("{workers} {limit}: {reply}\n{}", server.stderr());
+            if served {
+                assert!(
+                    reply.contains("99.bin") && !reply.contains("ERROR"),
+                    "{what}"
+                );
+            } else {
+                assert!(reply.contains("Too many open files"), "{what}");
+                assert!(reply.contains("\"ERROR\""), "{what}");
+            }
+            assert_eq!(ask(b"zPING\0"), "PONG\0", "{what}");
+        }
+    }
+}
+
+/// A connection past a scan listener's `?max-connections=` waits its turn, and
+/// a health listener does not: with the listener full, a `PING`
+/// to it gets no answer, and one to the health listener, and `exav --ping`
+/// pointed at the same configuration, do.
+#[test]
+fn a_health_listener_answers_while_the_scan_listener_is_full() {
     let sigs = sig_dir();
     let args = [
         "--workers",
         "1",
         "--listen",
-        "clamd://127.0.0.1:0",
+        "clamd://127.0.0.1:0?max-connections=1",
         "--listen-health",
         "clamd://127.0.0.1:0",
         "--sig-dir",
@@ -2065,17 +2628,17 @@ fn a_health_listener_answers_while_every_worker_is_busy() {
     let listen = format!("clamd://127.0.0.1:{clamd}");
     let listen_health = format!("clamd://127.0.0.1:{health}");
     assert_eq!(clamd_ping(clamd), "PONG");
-    // The worker, held in an INSTREAM that never ends.
+    // The one connection, held by a session.
     let mut busy = dial(clamd, "clamd");
-    busy.write_all(b"zINSTREAM\0").unwrap();
-    busy.write_all(&4u32.to_be_bytes()).unwrap();
-    busy.write_all(b"ab").unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    busy.write_all(b"zIDSESSION\0zPING\0").unwrap();
+    let mut pong = [0u8; 8];
+    busy.read_exact(&mut pong).unwrap();
+    assert_eq!(&pong, b"1: PONG\0");
 
     assert_eq!(
         clamd_command_within(clamd, b"zPING\0", Duration::from_secs(2)),
         None,
-        "the scan listener has no worker to answer with"
+        "the scan listener is full"
     );
     let started = Instant::now();
     let reply = until_answered(health, "health ping", || {
@@ -2113,7 +2676,20 @@ fn a_health_listener_answers_while_every_worker_is_busy() {
         String::from_utf8_lossy(&ping.stderr)
     );
     assert!(String::from_utf8_lossy(&ping.stdout).contains(&health.to_string()));
+    // Within `?queue-secs=` it waits and is served once the session ends.
+    let mut waiting = dial(clamd, "clamd");
+    waiting.write_all(b"zPING\0").unwrap();
+    waiting
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut out = [0u8; 5];
+    assert!(waiting.read_exact(&mut out).is_err(), "answered while full");
     drop(busy);
+    waiting
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    waiting.read_exact(&mut out).unwrap();
+    assert_eq!(&out, b"PONG\0");
 }
 
 /// What a process that scanned nothing reports of the pool: the scans the
@@ -2465,7 +3041,8 @@ fn a_listener_setting_in_the_environment_does_not_stop_a_one_shot_scan() {
         let mut env = vec![
             ("EXAV_MAX_JOBS_PER_WORKER", "5"),
             ("EXAV_LISTEN_HEALTH", "clamd://127.0.0.1:2"),
-            ("EXAV_WORKERS", "2"),
+            // A count is a scan's to use; `threads` is a listener's.
+            ("EXAV_WORKERS", "threads"),
         ];
         if with_listen {
             env.push(("EXAV_LISTEN", "clamd://127.0.0.1:1"));
@@ -2533,12 +3110,12 @@ fn a_health_address_in_the_environment_yields_silently_without_a_listener() {
 /// refused, also when the variable is set to something else.
 #[test]
 fn a_listener_setting_on_the_command_line_stops_a_one_shot_scan() {
-    for (flag, var) in [
-        ("--workers", "EXAV_WORKERS"),
-        ("--max-jobs-per-worker", "EXAV_MAX_JOBS_PER_WORKER"),
+    for (flag, var, value) in [
+        ("--workers", "EXAV_WORKERS", "threads"),
+        ("--max-jobs-per-worker", "EXAV_MAX_JOBS_PER_WORKER", "5"),
     ] {
         for env in [&[][..], &[(var, "9")][..]] {
-            let (out, _) = scan_eicar_with(env, &[flag, "5"]);
+            let (out, _) = scan_eicar_with(env, &[flag, value]);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(2), "{flag}: {stderr}");
             assert!(stderr.contains(flag), "{flag}: {stderr}");
@@ -2970,6 +3547,42 @@ fn a_clamd_listener_that_cannot_start_a_thread_keeps_accepting() {
     );
     wait_for_log(&server, "no thread for a new connection");
     assert_eq!(clamd_ping(clamd), "PONG", "{}", server.stderr());
+}
+
+/// The ICAP and the health listeners do the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_icap_and_health_listeners_outlive_a_thread_that_cannot_start() {
+    let sigs = sig_dir();
+    let server = Server::start(
+        TempDir::new().unwrap(),
+        &[
+            "--workers",
+            "threads",
+            "--listen",
+            "icap://127.0.0.1:0?max-connections=2",
+            "--listen-health",
+            "clamd://127.0.0.1:0",
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let (icap, health) = (server.icap(), server.health("clamd"));
+    assert_eq!(clamd_ping(health), "PONG");
+    let pid = server.child.id();
+    let nproc = libc::RLIMIT_NPROC as i32;
+    let usual = soft_limit(pid, nproc, None);
+    soft_limit(pid, nproc, Some(1));
+    for port in [icap, icap, icap, health] {
+        let mut refused = dial(port, "a listener");
+        let _ = refused.read_to_end(&mut Vec::new());
+    }
+    soft_limit(pid, nproc, Some(usual));
+    wait_for_log(&server, "icap: no thread for a new connection");
+    wait_for_log(&server, "health: no thread for a new connection");
+    let options = icap_options(icap);
+    assert!(options.starts_with("ICAP/1.0 200 OK"), "{options:?}");
+    assert_eq!(clamd_ping(health), "PONG", "{}", server.stderr());
 }
 
 /// Paths outside a temp dir are never touched by this suite; the helper exists

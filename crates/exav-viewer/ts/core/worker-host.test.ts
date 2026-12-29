@@ -41,6 +41,18 @@ describe("createWorkerHost", () => {
     expect(started[1]!.terminated).toBe(false);
   });
 
+  it.each([0, Infinity, 2 ** 31])("sets no time limit on a request with %d", async (timeoutMs) => {
+    vi.useFakeTimers();
+    let worker: ReturnType<typeof fakeWorker> | null = null;
+    const host = createWorkerHost<string, string>(() => (worker = fakeWorker()) as unknown as Worker);
+    const call = host.call("long", [], timeoutMs);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(worker!.terminated).toBe(false);
+    worker!.answer(worker!.sent[0]!.id, "done");
+    await expect(call).resolves.toBe("done");
+    vi.useRealTimers();
+  });
+
   it("leaves a worker that answered in time alone, its timer included", async () => {
     let worker: ReturnType<typeof fakeWorker> | null = null;
     const host = createWorkerHost<string, string>(() => (worker = fakeWorker()) as unknown as Worker);
@@ -50,6 +62,22 @@ describe("createWorkerHost", () => {
     // Past the deadline the answered request must not terminate the worker.
     await new Promise((r) => setTimeout(r, 60));
     expect(worker!.terminated).toBe(false);
+  });
+
+  it("a request that could not be sent does not stop the worker of the others", async () => {
+    let worker: ReturnType<typeof fakeWorker> | null = null;
+    const host = createWorkerHost<string, string>(() => (worker = fakeWorker()) as unknown as Worker);
+    const drawn = host.call("drawn");
+    const post = worker!.postMessage;
+    worker!.postMessage = () => {
+      throw new Error("the buffer is detached");
+    };
+    await expect(host.call("detached", [], 20)).rejects.toThrow(/detached/);
+    worker!.postMessage = post;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(worker!.terminated).toBe(false);
+    worker!.answer(worker!.sent[0]!.id, "done");
+    await expect(drawn).resolves.toBe("done");
   });
 
   it("starts no worker once destroyed", async () => {

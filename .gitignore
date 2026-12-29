@@ -42,4 +42,4 @@ playwright-report/
 # fuzz corpora and artifacts: never commit
 fuzz/corpora/
 .cargo/lld/
-.cargo/config.toml
+.cargo/local.toml

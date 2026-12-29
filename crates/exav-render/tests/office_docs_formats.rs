@@ -80,19 +80,17 @@ fn odt_collapses_white_space_as_the_format_says() {
     let d = body(&run(
         &fodt(
             "",
-            r#"<text:p>  a   b <text:s text:c="2"/>c<text:line-break/> d<text:tab/>e</text:p>"#,
+            r#"<text:p>  a   b <text:s text:c="2"/>c<text:line-break/> d<text:tab/> e <text:tab/> f</text:p>"#,
         ),
         Format::Fodt,
     ));
-    // Leading white space goes, runs collapse, text:s counts, a space after a
-    // break goes.
+    // Leading white space goes, runs collapse, text:s counts. A break and a
+    // tab are not characters: the space after one stays when there is none
+    // before it.
     assert!(d.contains(">a b   c<"), "{d}");
-    assert!(
-        d.contains(
-            "<w:br/><w:t xml:space=\"preserve\">d</w:t><w:tab/><w:t xml:space=\"preserve\">e</w:t>"
-        ),
-        "{d}"
-    );
+    let t = |s: &str| format!("<w:t xml:space=\"preserve\">{s}</w:t>");
+    let rest = [t(" d"), t(" e "), t("f")].join("<w:tab/>");
+    assert!(d.contains(&format!("<w:br/>{rest}")), "{d}");
 }
 
 #[test]
@@ -160,6 +158,30 @@ fn odt_notes_comments_links_and_lists() {
     assert_eq!(n.matches("<w:num ").count(), 2, "{n}");
     assert!(n.contains("<w:startOverride w:val=\"1\"/>"), "{n}");
     assert_eq!(b.matches("<w:numId w:val=\"2\"/>").count(), 2, "{b}");
+}
+
+/// An item that says its number starts an instance of its list, which the
+/// items after it and the list that continues it go on with.
+#[test]
+fn odt_an_item_restarts_its_list_where_it_says() {
+    let styles = r#"<office:styles><text:list-style style:name="N"><text:list-level-style-number text:level="1" style:num-format="1"/></text:list-style></office:styles>"#;
+    let c = r#"<text:list text:style-name="N"><text:list-item><text:p>a</text:p></text:list-item><text:list-item text:start-value="7"><text:p>b</text:p></text:list-item><text:list-item><text:p>c</text:p></text:list-item></text:list><text:list text:style-name="N" text:continue-numbering="true"><text:list-item><text:p>d</text:p></text:list-item></text:list>"#;
+    let d = run(&fodt(styles, c), Format::Fodt);
+    let n = part(&d, "word/numbering.xml");
+    let restart = r#"<w:num w:numId="2"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="7"/></w:lvlOverride></w:num>"#;
+    assert!(n.contains(restart), "{n}");
+    let b = body(&d);
+    assert_eq!(b.matches("<w:numId w:val=\"1\"/>").count(), 1, "{b}");
+    assert_eq!(b.matches("<w:numId w:val=\"2\"/>").count(), 3, "{b}");
+}
+
+#[test]
+fn odt_a_comment_in_a_comment_has_its_own_id() {
+    let c = r#"<text:p>a<office:annotation><text:p>outer<office:annotation><text:p>inner</text:p></office:annotation></text:p></office:annotation></text:p>"#;
+    let x = part(&run(&fodt("", c), Format::Fodt), "word/comments.xml");
+    for id in 0..2 {
+        assert_eq!(x.matches(&format!("<w:comment w:id=\"{id}\"")).count(), 1);
+    }
 }
 
 #[test]
@@ -391,6 +413,134 @@ fn rtf_pictures_and_links() {
 }
 
 #[test]
+fn rtf_groups_inside_a_destination_do_not_end_it() {
+    let d = run(
+        br#"{\rtf1 {\header{\b h1} h2\par}a{\footnote\pard\plain{\super\chftn}{\b bold} rest {\i it} end}{\field{\*\fldinst HYPERLINK "https://example.org/"}{\fldrslt{\b one}{\i two} three}}{\*\bkmkstart {m}x}t{\*\bkmkend {m}x}\par}"#,
+        Format::Rtf,
+    );
+    let b = body(&d);
+    assert_eq!(b.matches("<w:footnoteReference ").count(), 1, "{b}");
+    let notes = part(&d, "word/footnotes.xml");
+    for s in [">bold<", " rest ", ">it<", " end"] {
+        assert!(notes.contains(s) && !b.contains(s), "{s}: {notes} {b}");
+    }
+    let header = part(&d, "word/header1.xml");
+    assert!(header.contains("h1") && header.contains("h2"), "{header}");
+    assert!(!b.contains("h2"), "{b}");
+    let link = &b[b.find("<w:hyperlink").unwrap()..b.find("</w:hyperlink>").unwrap()];
+    for s in ["one", "two", " three"] {
+        assert!(link.contains(s), "{s}: {b}");
+    }
+    assert_eq!(b.matches("<w:bookmarkStart ").count(), 1, "{b}");
+    assert!(b.contains("w:name=\"mx\""), "{b}");
+}
+
+#[test]
+fn rtf_a_picture_written_in_two_forms_is_shown_once() {
+    let pict = r"{\pict\pngblip\picwgoal1440\pichgoal720 89504e470d0a1a0a0000000d49484452000000020000000308020000000000}";
+    let shown = |s: String| {
+        let b = rtf(&format!(r"{{\rtf1 {s}x\par}}"));
+        assert!(b.contains(">x<"), "{b}");
+        b.matches("<pic:pic").count()
+    };
+    assert_eq!(
+        shown(format!(r"{{\*\shppict{pict}}}{{\nonshppict{pict}}}")),
+        1
+    );
+    // A list's picture and the page background are not in the text.
+    assert_eq!(
+        shown(format!(
+            r"{{\*\listtable{{\*\listpicture{pict}{{\*\shppict{pict}}}}}}}"
+        )),
+        0
+    );
+    let shape = |name: &str| {
+        format!(r"{{\shp{{\*\shpinst{{\sp{{\sn {name}}}{{\sv {pict}}}}}}}{{\shprslt{pict}}}}}")
+    };
+    assert_eq!(shown(shape("pib")), 1);
+    // The fill of a shape is not its picture: the result has what is shown.
+    assert_eq!(shown(shape("fillBlip")), 1);
+    assert_eq!(shown(format!(r"{{\*\background{}}}", shape("fillBlip"))), 0);
+    // Nor is anything else read in a group left out.
+    let b = rtf(r"{\rtf1 {\*\unknown{\footnote n}{\field{\fldrslt f}}{\header h}}x\par}");
+    assert!(
+        !b.contains("footnoteReference") && !b.contains(">f<"),
+        "{b}"
+    );
+}
+
+#[test]
+fn rtf_lists_keep_their_own_numbers() {
+    // Identifiers as Word draws them, over 32 bits' half; the tables without
+    // the mark of an ignorable group; and an override of a list there is not.
+    let list = |id: &str, fmt: u8, text: &str| {
+        format!(
+            r"{{\list{{\listlevel\levelnfc{fmt}{{\leveltext\'02\'00{text};}}{{\levelnumbers\'01;}}}}\listid{id}}}"
+        )
+    };
+    let d = run(
+        format!(
+            r"{{\rtf1{{\listtable{}{}}}{{\listoverridetable{{\listoverride\listid1894192337\ls1}}{{\listoverride\listid1894192338\ls2}}{{\listoverride\listid5\ls3}}}}\pard\ls1 a\par\pard\ls2 b\par\pard\ls3 c\par}}",
+            list("1894192337", 0, "."),
+            list("1894192338", 4, ")")
+        )
+        .as_bytes(),
+        Format::Rtf,
+    );
+    let n = part(&d, "word/numbering.xml");
+    assert!(n.contains("<w:lvlText w:val=\"%1.\"/>"), "{n}");
+    assert!(n.contains("<w:lvlText w:val=\"%1)\"/>"), "{n}");
+    assert!(
+        n.contains("<w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/>"),
+        "{n}"
+    );
+    let b = body(&d);
+    assert!(b.contains("<w:numId w:val=\"2\"/>"), "{b}");
+    assert!(!b.contains("<w:numId w:val=\"3\"/>"), "{b}");
+}
+
+#[test]
+fn rtf_characters_and_marks_of_every_kind() {
+    let b = rtf(
+        r"{\rtf1\uc1 \u-10179?\u-8704? \zwj\up up\dn dn\plain {\deleted gone}{\revised new}\par}",
+    );
+    assert!(b.contains('\u{1F600}'), "{b}");
+    assert!(b.contains('\u{200D}'), "{b}");
+    assert!(
+        run_of(&b, ">up<").contains("<w:position w:val=\"6\"/>"),
+        "{b}"
+    );
+    assert!(
+        run_of(&b, ">dn<").contains("<w:position w:val=\"-6\"/>"),
+        "{b}"
+    );
+    assert!(run_of(&b, "gone").contains("<w:strike/>"), "{b}");
+    assert!(run_of(&b, "new").contains("<w:u w:val=\"single\"/>"), "{b}");
+    // An endnote, whose mark is not an ignorable one.
+    let d = run(br"{\rtf1 a{\footnote\ftnalt note}\par}", Format::Rtf);
+    assert!(part(&d, "word/endnotes.xml").contains("note"));
+    assert!(!has_part(&d, "word/footnotes.xml"));
+}
+
+#[test]
+fn rtf_tables_have_the_borders_and_place_of_their_rows() {
+    let b = rtf(
+        r"{\rtf1\trowd\trgaph100\trleft-100\trbrdrt\brdrs\brdrw20\trbrdrv\brdrdb\brdrw10\cellx2000\cellx4000\pard\intbl a\cell b\cell\row\pard after\par}",
+    );
+    let props = &b[b.find("<w:tblPr>").unwrap()..b.find("</w:tblPr>").unwrap()];
+    assert!(props.contains("<w:tblInd w:w=\"-100\" "), "{props}");
+    assert!(
+        props.contains("<w:top w:val=\"single\" w:sz=\"8\""),
+        "{props}"
+    );
+    assert!(props.contains("<w:insideV w:val=\"double\""), "{props}");
+    assert!(
+        props.contains("<w:tblCellMar>") && props.contains("w:w=\"100\""),
+        "{props}"
+    );
+}
+
+#[test]
 fn rtf_is_refused_when_it_is_not_and_bounded_when_it_is() {
     assert_eq!(
         convert(b"plain text", Format::Rtf, &Limits::default())
@@ -595,6 +745,25 @@ fn rtf_cells_and_paragraphs_are_counted_at_what_they_take() {
         };
         assert_eq!(within(64).unwrap_err(), Error::TooLarge("memory"));
         assert!(within(512).is_ok());
+    }
+}
+
+/// Word 2003 XML: the text of endnotes, of text boxes in a group, and of a
+/// comment in a comment.
+#[test]
+fn wml_text_outside_the_body_is_kept() {
+    let x = r#"<w:wordDocument xmlns:w="http://schemas.microsoft.com/office/word/2003/wordml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:aml="http://schemas.microsoft.com/aml/2001/core"><w:body><w:p><w:r><w:endnote><w:p><w:r><w:endnoteRef/><w:t>end</w:t></w:r></w:p></w:endnote></w:r><w:r><w:pict><v:group><v:shape style="width:72pt;height:36pt"><v:textbox><w:txbxContent><w:p><w:r><w:t>box one</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape><v:rect><v:textbox><w:txbxContent><w:p><w:r><w:t>box two</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></v:group></w:pict></w:r><aml:annotation w:type="Word.Comment"><aml:content><w:p><w:r><w:t>outer</w:t></w:r><aml:annotation w:type="Word.Comment"><aml:content><w:p/></aml:content></aml:annotation></w:p></aml:content></aml:annotation></w:p></w:body></w:wordDocument>"#;
+    let d = run(x.as_bytes(), Format::Wml2003);
+    let b = body(&d);
+    assert!(b.contains("<w:endnoteReference w:id=\"1\"/>"), "{b}");
+    let notes = part(&d, "word/endnotes.xml");
+    assert!(notes.contains(">end<") && notes.contains("<w:endnoteRef/>"));
+    let (one, two) = (b.find(">box one<"), b.find(">box two<"));
+    assert!(one.is_some() && one < two, "{b}");
+    assert!(b.contains("cx=\"914400\" cy=\"457200\""), "{b}");
+    let c = part(&d, "word/comments.xml");
+    for id in 0..2 {
+        assert_eq!(c.matches(&format!("<w:comment w:id=\"{id}\"")).count(), 1);
     }
 }
 

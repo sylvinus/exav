@@ -1,5 +1,5 @@
 //! Lossless JPEG: ITU-T T.81 process 14 (Annex H), the sensor data of DNG
-//! and Canon CR2.
+//! and Canon CR2, and a compression of DICOM pictures.
 //!
 //! Huffman coded differences from one of the seven predictors, one scan with
 //! all the components interleaved, 2 to 16 bits a sample, a point transform,
@@ -9,10 +9,29 @@
 //! cannot fit in the data (a sample takes at least one bit) or in the room the
 //! caller gives.
 
-use super::Why;
+/// Why the sensor data of a file, or a stream, is not decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A layout, compression or variant the decoder does not read.
+    Unsupported(&'static str),
+    /// The data contradicts itself or ends too soon.
+    Damaged(&'static str),
+    /// The data does not fit the room allowed.
+    TooLarge,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Why::Damaged(s) => write!(f, "damaged: {s}"),
+            Why::TooLarge => f.write_str("too large"),
+        }
+    }
+}
 
 /// A decoded frame: `width` pixels of `comps` samples a row, row after row.
-pub(super) struct Frame {
+pub(crate) struct Frame {
     pub width: usize,
     pub height: usize,
     pub comps: usize,
@@ -179,7 +198,8 @@ impl<'a> Bits<'a> {
 
 /// The frame header's size and precision, for a caller that wants them
 /// before decoding.
-pub(super) fn size(data: &[u8]) -> Result<(usize, usize, usize, u8), Why> {
+#[cfg(feature = "raw")]
+pub(crate) fn size(data: &[u8]) -> Result<(usize, usize, usize, u8), Why> {
     let h = parse(data)?;
     Ok((h.width, h.height, h.comps, h.precision))
 }
@@ -339,7 +359,7 @@ fn parse(d: &[u8]) -> Result<Header, Why> {
 }
 
 /// Decodes the lossless JPEG stream `data`, into at most `max_samples` samples.
-pub(super) fn decode(data: &[u8], max_samples: usize) -> Result<Frame, Why> {
+pub(crate) fn decode(data: &[u8], max_samples: usize) -> Result<Frame, Why> {
     let h = parse(data)?;
     let samples = h
         .width

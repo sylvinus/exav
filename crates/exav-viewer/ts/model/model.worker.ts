@@ -1,6 +1,6 @@
 // Model reading runs here, so the page never sees the file's entities: only
 // finished buffers come back, transferred. A 3MF is read by `threemf.worker.ts`.
-import init, { gltfFiles, mtlFiles, objFiles, openIfc, parseGltf, parseGltfWith, parseIfc, parseObj, parsePly, parseStl } from "../../wasm/exav_viewer_model.js";
+import init, { gltfFiles, mtlFiles, objFiles, openIfc, parseGltf, parseGltfWith, parseIfc, parseObj, parsePly, parseStep, parseStl } from "../../wasm/exav_viewer_model.js";
 
 import { serve } from "../core/worker-host.js";
 import type { ElementProperties, ModelAnswer, ModelCall, ModelRequest, ModelStats } from "./engine.js";
@@ -28,6 +28,9 @@ function read(r: ModelRequest, bytes: Uint8Array): Made {
   switch (r.kind) {
     case "ifc":
       return parseIfc(bytes, r.maxTriangles);
+    case "step":
+      if (r.maxParts === undefined) throw new Error("a STEP read needs maxParts");
+      return parseStep(bytes, r.maxTriangles, r.maxParts);
     case "stl":
       return parseStl(bytes, r.maxTriangles);
     case "obj": {
@@ -114,6 +117,9 @@ serve<ModelCall, ModelAnswer>(async (r) => {
     model.free();
     out.file = r.bytes;
     transfer.push(r.bytes);
+  } else if (r.kind === "step") {
+    // Nothing is asked of a STEP later.
+    model.free();
   } else {
     // What the figures need stays.
     kept = model;

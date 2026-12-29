@@ -9,6 +9,20 @@ use exav_imagehash::{Format, Hasher, Preset};
 /// a hash that lands near the median can differ by a bit or two.
 const JPEG_TOLERANCE: u32 = 2;
 
+/// A TIFF whose JPEG strip has 16-bit quantisation tables of large values:
+/// its inverse DCT wraps in zune-jpeg 0.4, as it does in ClamAV's decoder, so
+/// that decoder is built without overflow checks.
+#[test]
+fn a_tiff_with_large_quantisation_values_hashes_as_sigtool_does() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/img/large_quant.tif");
+    let Ok(data) = std::fs::read(file) else {
+        eprintln!("skipping: the fixtures are not in the published crate");
+        return;
+    };
+    let got = Hasher::new(Preset::ClamAv).hash(&data);
+    assert_eq!(got.unwrap().to_string(), "d08614ff9d107ef0");
+}
+
 #[test]
 fn reference_images_hash_as_the_tools_do() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");

@@ -6,6 +6,8 @@
 //! its bound is given up (`None`), so that the caller draws the first
 //! operand as it is.
 
+use std::collections::{HashMap, HashSet};
+
 use super::math::{V3, cross, dot, lerp, sub, unit};
 
 /// Most polygon placements (into a tree or through one) per operation.
@@ -308,7 +310,107 @@ fn bounds(p: &[Poly]) -> Option<(V3, V3)> {
     (lo[0] <= hi[0]).then_some((lo, hi))
 }
 
-/// `a op b`. `None` when the work bound is reached.
+/// How far off a solid's own figures may be: the share of its area (or of
+/// area times size) that may be missing for it still to count as closed, and
+/// of its volume a difference may gain, or lose beyond the cutter's. A boolean of this
+/// module is itself closed only to a few percent (coplanar faces), and is the
+/// first operand of the next one; a shell written with faces left out is off
+/// by far more.
+const OPENNESS: f64 = 0.1;
+
+/// What a set of triangles says of itself as the boundary of a solid. For a
+/// closed one the area vectors add up to nothing and the first moments of
+/// the area vectors are the volume, the same on each axis and nothing across
+/// them (the divergence theorem), however its triangles meet: points shared
+/// or not, T-junctions or not.
+#[derive(Default, Clone, Copy)]
+struct Flux {
+    area: f64,
+    sum: V3,
+    moment: [V3; 3],
+    size: f64,
+}
+
+impl Flux {
+    /// Adds a polygon, its points taken from `o`.
+    fn add(&mut self, p: &Poly, o: V3) {
+        for k in 1..p.v.len() - 1 {
+            let [a, b, c] = [p.v[0], p.v[k], p.v[k + 1]].map(|q| sub(q, o));
+            let n = cross(sub(b, a), sub(c, a)).map(|x| x / 2.0);
+            self.area += dot(n, n).sqrt();
+            for i in 0..3 {
+                let mid = (a[i] + b[i] + c[i]) / 3.0;
+                self.sum[i] += n[i];
+                for j in 0..3 {
+                    self.moment[i][j] += mid * n[j];
+                }
+                self.size = self.size.max(a[i].abs()).max(b[i].abs()).max(c[i].abs());
+            }
+        }
+    }
+
+    fn volume(&self) -> f64 {
+        (self.moment[0][0] + self.moment[1][1] + self.moment[2][2]) / 3.0
+    }
+
+    fn closed(&self) -> bool {
+        let tol = OPENNESS * self.area;
+        let v = self.volume();
+        self.sum.iter().all(|s| s.abs() <= tol)
+            && (0..3).all(|i| {
+                (0..3).all(|j| {
+                    let want = if i == j { v } else { 0.0 };
+                    (self.moment[i][j] - want).abs() <= tol * self.size
+                })
+            })
+    }
+}
+
+/// The operand with each of its solids facing outward (one written inside
+/// out is turned, piece by piece as its tags say, then as a whole) and its
+/// volume, or `None` when it does not close.
+fn outward(mut polys: Vec<Poly>) -> Option<(Vec<Poly>, f64)> {
+    let o = polys.first()?.v[0];
+    let mut pieces: HashMap<u32, Flux> = HashMap::new();
+    for p in &polys {
+        pieces.entry(p.tag).or_default().add(p, o);
+    }
+    let inward: HashSet<u32> = pieces
+        .iter()
+        .filter(|(_, f)| f.closed() && f.volume() < 0.0)
+        .map(|(&tag, _)| tag)
+        .collect();
+    let mut whole = Flux::default();
+    for p in &mut polys {
+        if inward.contains(&p.tag) {
+            p.flip();
+        }
+        whole.add(p, o);
+    }
+    if !whole.closed() {
+        return None;
+    }
+    let volume = whole.volume();
+    if volume < 0.0 {
+        polys.iter_mut().for_each(Poly::flip);
+    }
+    Some((polys, volume.abs()))
+}
+
+/// The volume a set of polygons encloses.
+fn volume_of(polys: &[Poly]) -> f64 {
+    let Some(o) = polys.first().map(|p| p.v[0]) else {
+        return 0.0;
+    };
+    let mut flux = Flux::default();
+    for p in polys {
+        flux.add(p, o);
+    }
+    flux.volume()
+}
+
+/// `a op b`. `None` when an operand is not closed, the work bound is
+/// reached, or a difference came out of a size it cannot have.
 pub fn combine(op: Op, a: Vec<Poly>, b: Vec<Poly>) -> Option<Vec<Poly>> {
     let (Some(ba), Some(bb)) = (bounds(&a), bounds(&b)) else {
         return Some(match op {
@@ -329,6 +431,7 @@ pub fn combine(op: Op, a: Vec<Poly>, b: Vec<Poly>) -> Option<Vec<Poly>> {
             Op::Intersection => Vec::new(),
         });
     }
+    let ((a, va), (b, vb)) = (outward(a)?, outward(b)?);
     let mut cx = Ctx { eps, work: 0 };
     let mut ta = Tree::new(a, &mut cx)?;
     let mut tb = Tree::new(b, &mut cx)?;
@@ -351,7 +454,14 @@ pub fn combine(op: Op, a: Vec<Poly>, b: Vec<Poly>) -> Option<Vec<Poly>> {
             tb.invert();
             ta.build(tb.all(), &mut cx)?;
             ta.invert();
-            Some(ta.all())
+            let out = ta.all();
+            // A cutter takes no more than its own volume, and adds none. A
+            // tree built from faces with a gap or a fold in them, however
+            // small, can do either.
+            let v = volume_of(&out);
+            let slack = OPENNESS * va;
+            // Nor can it be inside out.
+            (v >= (va - vb).max(0.0) - slack && v <= va + slack).then_some(out)
         }
         Op::Intersection => {
             ta.invert();
@@ -426,6 +536,55 @@ mod tests {
         assert!((volume(&u) - 15.0).abs() < 1e-9);
         let i = combine(Op::Intersection, a, b).unwrap();
         assert!((volume(&i) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_operand_written_inside_out_is_turned() {
+        let mut wall = bx([0.0, 0.0, 0.0], [4.0, 0.3, 3.0]);
+        let mut hole = bx([1.0, -1.0, 1.0], [2.0, 1.0, 2.0]);
+        wall.iter_mut().chain(&mut hole).for_each(Poly::flip);
+        let r = combine(Op::Difference, wall, hole).unwrap();
+        assert!(
+            (volume(&r) - (4.0 * 0.3 * 3.0 - 0.3)).abs() < 1e-9,
+            "{}",
+            volume(&r)
+        );
+    }
+
+    #[test]
+    fn an_operand_that_does_not_close_is_not_cut_with() {
+        let wall = bx([0.0; 3], [4.0, 0.3, 3.0]);
+        // Two facing sides of a box, which cancel as area vectors, and the
+        // box with one side left out.
+        let cube = bx([1.0, -1.0, 1.0], [2.0, 1.0, 2.0]);
+        for open in [cube[..4].to_vec(), cube[2..].to_vec()] {
+            assert!(combine(Op::Difference, wall.clone(), open.clone()).is_none());
+            assert!(combine(Op::Difference, open, wall.clone()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_difference_of_an_impossible_size_is_given_up() {
+        // A wedge without its thin end: too little is missing for its figures
+        // to show it, and the tree it makes has no end that way.
+        let wall = bx([-100.0, 0.0, 0.0], [20.0, 0.05, 1.0]);
+        let [a, b, c] = [[0.0, 0.0], [10.0, 0.0], [0.0, 0.01]].map(|p: [f64; 2]| {
+            let at = |z| [p[0], p[1], z];
+            (at(-1.0), at(2.0))
+        });
+        let wedge: Vec<Poly> = [
+            (a.0, c.0, b.0),
+            (a.1, b.1, c.1),
+            (a.0, b.0, b.1),
+            (a.0, b.1, a.1),
+            (b.0, c.0, c.1),
+            (b.0, c.1, b.1),
+        ]
+        .iter()
+        .map(|&(p, q, r)| Poly::triangle(p, q, r, 0).unwrap())
+        .collect();
+        assert!(outward(wedge.clone()).is_some());
+        assert!(combine(Op::Difference, wall, wedge).is_none());
     }
 
     #[test]

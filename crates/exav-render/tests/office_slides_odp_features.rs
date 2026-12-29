@@ -339,6 +339,79 @@ fn a_font_family_of_the_asian_or_complex_script_gives_its_font() {
     assert!(p.contains(r#"<a:cs typeface="Amiri"/>"#), "{x}");
 }
 
+/// White space collapses over the characters before it: a tab and a line
+/// break are none.
+#[test]
+fn white_space_collapses_across_tabs_and_breaks() {
+    let page = r#"<draw:frame svg:width="8cm" svg:height="4cm"><draw:text-box><text:p>a<text:line-break/> b <text:tab/> c</text:p></draw:text-box></draw:frame>"#;
+    let x = slide1(&fodp("", "", page));
+    assert!(x.contains("<a:t> b \tc</a:t>"), "{x}");
+}
+
+/// A document converted within `mib` MiB, and why it was not.
+fn within(doc: &str, mib: u64) -> Option<Error> {
+    let limits = Limits::default().with_max_memory(mib << 20);
+    convert(doc.as_bytes(), Format::Fodp, &limits).err()
+}
+
+#[test]
+fn a_picture_bullet_is_read_once_for_a_text() {
+    let mut png = PNG.to_vec();
+    png.resize(100_000, 7);
+    let auto = format!(
+        r#"<text:list-style style:name="L1"><text:list-level-style-image text:level="1"><office:binary-data>{}</office:binary-data></text:list-level-style-image></text:list-style>"#,
+        base64(&png)
+    );
+    let items = "<text:list-item><text:p>Item</text:p></text:list-item>".repeat(1000);
+    let page = format!(
+        r#"<draw:frame><draw:text-box><text:list text:style-name="L1">{items}</text:list></draw:text-box></draw:frame>"#
+    );
+    assert_eq!(within(&fodp("", &auto, &page), 32), None);
+}
+
+/// A run holds its fonts and its link.
+#[test]
+fn what_runs_hold_counts_in_the_memory_limit() {
+    let refused = Some(Error::TooLarge("memory"));
+    let long = "x".repeat(100_000);
+    let style = |name: &str, props: &str| {
+        format!(
+            r#"<style:style style:name="{name}" style:family="text"><style:text-properties {props}/></style:style>"#
+        )
+    };
+    let spans = r#"<text:span text:style-name="a">x</text:span><text:span text:style-name="b">y</text:span>"#
+        .repeat(1000);
+    let page = |p: &str| {
+        format!(r#"<draw:frame><draw:text-box><text:p>{p}</text:p></draw:text-box></draw:frame>"#)
+    };
+    let bold = style("b", r#"fo:font-weight="bold""#);
+    let plain = style("a", "") + &bold;
+    assert_eq!(within(&fodp("", &plain, &page(&spans)), 32), None);
+    let font = style("a", &format!(r#"fo:font-family="{long}""#)) + &bold;
+    assert_eq!(within(&fodp("", &font, &page(&spans)), 32), refused);
+    let link = format!(r#"<text:a xlink:href="http://{long}">{spans}</text:a>"#);
+    assert_eq!(within(&fodp("", &plain, &page(&link)), 32), refused);
+}
+
+#[test]
+fn the_commands_of_a_path_count_in_the_memory_limit() {
+    let arcs = custom(&format!("M 0 0 {}", "G 1 1 0 9999 ".repeat(10_000)), "");
+    assert_eq!(
+        within(&fodp("", "", &arcs), 16),
+        Some(Error::TooLarge("memory"))
+    );
+}
+
+#[test]
+fn a_table_has_no_more_columns_than_its_rows_can_fill() {
+    let columns = r#"<table:table-column table:number-columns-repeated="1000"/>"#.repeat(100);
+    let page = format!(
+        r#"<draw:frame svg:width="8cm" svg:height="4cm"><table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">{columns}<table:table-row><table:table-cell><text:p>x</text:p></table:table-cell></table:table-row></table:table></draw:frame>"#
+    );
+    let x = slide1(&fodp("", "", &page));
+    assert_eq!(x.matches("<a:gridCol ").count(), 1000);
+}
+
 #[test]
 fn resolved_styles_count_in_the_memory_limit() {
     // 30 styles deep with 40 properties each: a style resolved from the

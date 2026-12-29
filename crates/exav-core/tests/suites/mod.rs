@@ -28,10 +28,14 @@ mod checksum_mismatch;
 #[cfg(feature = "all-formats")]
 mod chm_oversize;
 #[cfg(feature = "all-formats")]
+mod closed_formats;
+#[cfg(feature = "all-formats")]
 mod compat_formats;
 mod crafted_tables;
 #[cfg(feature = "all-formats")]
 mod cut_short_members;
+#[cfg(feature = "all-formats")]
+mod depth_carve;
 #[cfg(feature = "all-formats")]
 mod detect_order;
 #[cfg(feature = "all-formats")]
@@ -78,6 +82,10 @@ mod oversize_container;
 mod packed_chance_magic;
 #[cfg(feature = "all-formats")]
 mod packed_overlay_once;
+#[cfg(feature = "all-formats")]
+mod partial_categories;
+#[cfg(feature = "all-formats")]
+mod pdf_by_end;
 mod pe_anchors;
 mod pe_past_limit;
 #[cfg(feature = "all-formats")]
@@ -96,6 +104,8 @@ mod salvage;
 mod second_structure;
 #[cfg(feature = "all-formats")]
 mod sevenz_ppmd;
+#[cfg(feature = "all-formats")]
+mod signed_envelope;
 mod size_caps;
 #[cfg(feature = "all-formats")]
 mod split_sets;

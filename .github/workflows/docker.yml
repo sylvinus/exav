@@ -90,7 +90,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # As the release and helm workflows do: the image is tagged from the git
+      # tag, `latest` included, and carries what Cargo.toml says.
+      - name: Check the tag matches the workspace version
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' Cargo.toml | head -n1)
+          [ "$version" = "${GITHUB_REF_NAME#v}" ] || { echo "Cargo.toml is $version, the tag is $GITHUB_REF_NAME"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
+      # Before any other cargo call: see scripts/check-locked.sh.
+      - name: Refuse an out-of-date Cargo.lock
+        run: scripts/check-locked.sh Cargo.toml
       - name: Install cross
         run: cargo install cross --locked
       # Paths mapped to fixed names, and passed on to cross's container.
@@ -99,7 +108,10 @@ jobs:
       # Same flags the Dockerfile compiles with, so the two image paths stay
       # one build apart: updater (`http`) on, everything else default.
       - name: Cross-compile static musl binary
-        run: cross build --release -p exav --features http --target ${{ matrix.target }}
+        run: cross build --locked --release -p exav --features http --target ${{ matrix.target }}
+      # Before the strip: it reads the symbol table.
+      - name: Refuse a call that starts a program
+        run: python3 -I scripts/exec-check.py "target/${{ matrix.target }}/release/exav"
       - name: Stage and strip per-arch binary
         run: |
           mkdir -p bins
@@ -147,14 +159,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # `latest` moves only for the highest release among the repository's tags,
+      # `X.Y` only for the highest of that X.Y, as the tags are now
+      # (scripts/docker-latest.py).
+      - name: Decide which short tags move
+        id: move
+        run: |
+          set -euo pipefail
+          git ls-remote --tags --refs origin 'v*' | python3 -I scripts/docker-latest.py "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
       - uses: docker/metadata-action@v5
         id: meta
         with:
           images: ghcr.io/${{ github.repository_owner }}/exav
+          # Without this the action adds `latest` itself to a `semver` tag.
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.move.outputs.minor }}
+            type=raw,value=latest,enable=${{ steps.move.outputs.latest }}
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -180,7 +202,7 @@ jobs:
           # compose-level `test:` has no shell to run in either. Docker reads
           # the field from both configs, so this is a no-op for `docker run`.
           #
-          # `provenance: false` is load-bearing, not tidying: attestations can
+          # `provenance: false` is needed for that: attestations can
           # only be referenced from an OCI index, so buildx's default
           # provenance attestation would force OCI mediatypes straight back.
           # Attaching SLSA provenance as a separate referrer instead (e.g.

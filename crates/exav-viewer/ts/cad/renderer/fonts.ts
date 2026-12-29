@@ -51,7 +51,7 @@ interface FaceFile {
  * Arimo ships as a variable font, so one file covers regular through bold.
  * Tinos and Cousine do not, so each weight is its own file.
  */
-const FILES: readonly FaceFile[] = [
+export const FONT_FILES: readonly FaceFile[] = [
   { family: 'sans', file: 'Arimo-wght.woff2', url: new URL('../../../assets/fonts/Arimo-wght.woff2', import.meta.url).href, weight: '400 700', style: 'normal' },
   { family: 'sans', file: 'Arimo-Italic-wght.woff2', url: new URL('../../../assets/fonts/Arimo-Italic-wght.woff2', import.meta.url).href, weight: '400 700', style: 'italic' },
   { family: 'serif', file: 'Tinos-Regular.woff2', url: new URL('../../../assets/fonts/Tinos-Regular.woff2', import.meta.url).href, weight: '400', style: 'normal' },
@@ -170,7 +170,7 @@ export async function loadFamilies(
   const wanted = new Set(families)
   const jobs: Promise<void>[] = []
 
-  for (const spec of FILES) {
+  for (const spec of FONT_FILES) {
     if (!wanted.has(spec.family)) continue
     let job = loaded.get(spec.file)
     if (!job) {

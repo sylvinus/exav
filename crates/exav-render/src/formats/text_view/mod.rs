@@ -103,7 +103,7 @@ impl Formatted<'_> {
 }
 
 /// `s` as a JSON string.
-fn string(out: &mut String, s: &str) {
+pub(crate) fn string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {

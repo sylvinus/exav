@@ -1,6 +1,76 @@
-//! The end-of-central-directory record of a ZIP, found at the end of a file.
-//! Every reader of a ZIP's end in this crate takes its candidates from here,
-//! so that they agree on which record is one.
+//! The records at the end of a ZIP: the end-of-central-directory record and,
+//! before it, the ZIP64 end record and its locator. Every reader of a ZIP's
+//! end in this crate takes them from here, so that they agree on which record
+//! is one and where its fields are.
+
+fn le<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    let mut v = [0u8; N];
+    v.copy_from_slice(&b[at..at + N]);
+    v
+}
+
+/// The ZIP64 end of central directory locator (APPNOTE 4.3.15).
+#[cfg_attr(not(feature = "zip"), allow(dead_code))]
+pub(crate) struct Zip64Locator {
+    /// The disk the ZIP64 end record is on.
+    pub(crate) disk: u32,
+    /// Where that record is, as the archive counts.
+    pub(crate) offset: u64,
+    /// Number of disks.
+    pub(crate) disks: u32,
+}
+
+impl Zip64Locator {
+    pub(crate) const LEN: usize = 20;
+    pub(crate) const SIG: &[u8; 4] = b"PK\x06\x07";
+
+    /// The locator at the start of `b`; `None` when it is not one or is cut.
+    pub(crate) fn parse(b: &[u8]) -> Option<Self> {
+        let b = b.get(..Self::LEN)?;
+        b.starts_with(Self::SIG).then(|| Zip64Locator {
+            disk: u32::from_le_bytes(le(b, 4)),
+            offset: u64::from_le_bytes(le(b, 8)),
+            disks: u32::from_le_bytes(le(b, 16)),
+        })
+    }
+}
+
+/// The fixed part of the ZIP64 end of central directory record (APPNOTE
+/// 4.3.14).
+#[cfg_attr(not(feature = "zip"), allow(dead_code))]
+pub(crate) struct Zip64End {
+    /// Bytes of the record after this field.
+    pub(crate) record_size: u64,
+    /// Number of this disk, and of the one the directory starts on.
+    pub(crate) disk: u32,
+    pub(crate) directory_disk: u32,
+    /// Entries of the directory held on this disk, and of the whole of it.
+    pub(crate) entries_here: u64,
+    pub(crate) entries: u64,
+    /// Length of the central directory, and where it starts as the archive
+    /// counts.
+    pub(crate) size: u64,
+    pub(crate) offset: u64,
+}
+
+impl Zip64End {
+    pub(crate) const LEN: usize = 56;
+    pub(crate) const SIG: &[u8; 4] = b"PK\x06\x06";
+
+    /// The record at the start of `b`; `None` when it is not one or is cut.
+    pub(crate) fn parse(b: &[u8]) -> Option<Self> {
+        let b = b.get(..Self::LEN)?;
+        b.starts_with(Self::SIG).then(|| Zip64End {
+            record_size: u64::from_le_bytes(le(b, 4)),
+            disk: u32::from_le_bytes(le(b, 16)),
+            directory_disk: u32::from_le_bytes(le(b, 20)),
+            entries_here: u64::from_le_bytes(le(b, 24)),
+            entries: u64::from_le_bytes(le(b, 32)),
+            size: u64::from_le_bytes(le(b, 40)),
+            offset: u64::from_le_bytes(le(b, 48)),
+        })
+    }
+}
 
 /// An end-of-central-directory record found at the end of a file. The span
 /// reads only where it is; the ZIP reader and the detection read its fields.

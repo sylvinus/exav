@@ -95,6 +95,7 @@ pub(crate) type CachePoolFn = alloc::boxed::Box<
 use crate::fancy_regex::error::RuntimeError;
 use crate::fancy_regex::input::{Input as HaystackInput, RegexInput};
 use crate::fancy_regex::Assertion;
+use crate::fancy_regex::ByteSet;
 use crate::fancy_regex::BytesMode;
 use crate::fancy_regex::Error;
 use crate::fancy_regex::Formatter;
@@ -121,6 +122,75 @@ pub(crate) const OPTION_LEFTMOST_LONGEST: u32 = 1 << 3;
 /// The most backtrack branches a run holds, unless its input says otherwise
 /// ([`RegexInput::max_stack`](crate::fancy_regex::RegexInput::max_stack)).
 pub const MAX_STACK: usize = 1_000_000;
+
+/// What a backtrack costs in the work a search is limited to, counted in
+/// bytes: the bytes a delegated search or a back reference reads cost one
+/// each. About the time a backtrack takes against the time of a lazy DFA to
+/// read that many bytes.
+pub const STEP_BYTES: usize = 32;
+
+/// A lazy DFA of a delegated pattern, run only to see how many bytes a search
+/// of the delegate reads: the regex crate does not say.
+#[derive(Clone)]
+pub struct Extent {
+    dfa: Arc<regex_automata::hybrid::dfa::DFA>,
+    cache_pool: Arc<Pool<regex_automata::hybrid::dfa::Cache, CachePoolFn>>,
+}
+
+impl Extent {
+    /// The extent of forward searches for `pattern`, with the syntax the
+    /// delegate itself is built with; `None` when the DFA cannot be built.
+    pub(crate) fn new(pattern: &str, utf8: bool, unicode: bool) -> Option<Self> {
+        use regex_automata::hybrid::dfa;
+        use regex_automata::nfa::thompson;
+        use regex_automata::util::syntax;
+        let dfa = Arc::new(
+            dfa::DFA::builder()
+                .configure(dfa::Config::new().unicode_word_boundary(true))
+                .syntax(syntax::Config::new().utf8(utf8).unicode(unicode))
+                .thompson(thompson::Config::new().utf8(utf8))
+                .build(pattern)
+                .ok()?,
+        );
+        let for_pool = Arc::clone(&dfa);
+        let create: CachePoolFn = Box::new(move || for_pool.create_cache());
+        Some(Extent {
+            dfa,
+            cache_pool: Arc::new(Pool::new(create)),
+        })
+    }
+}
+
+/// The bytes a search of a delegate from `at` in `hay` reads, at most `room`
+/// + 1: a search that goes on past `room` is cut there. When the DFA is
+/// missing, or cannot tell (it gave up, or its cache was cleared, which
+/// resets its count), it is all of what follows `at`.
+fn delegate_read(extent: Option<&Extent>, hay: &[u8], at: usize, room: usize) -> usize {
+    let rest = hay.len() - at;
+    let Some(extent) = extent else {
+        return rest;
+    };
+    let end = hay.len().min(at.saturating_add(room).saturating_add(1));
+    let input = Input::new(hay).span(at..end).anchored(Anchored::Yes);
+    let mut cache = extent.cache_pool.get();
+    let before = cache.search_total_len();
+    let clears = cache.clear_count();
+    let searched = extent.dfa.try_search_fwd(&mut cache, &input);
+    if searched.is_ok() && cache.clear_count() == clears {
+        cache.search_total_len().saturating_sub(before)
+    } else {
+        rest
+    }
+}
+
+/// Charge `n` to `work`, failing when that is more than `limit`.
+fn spend(work: &mut usize, limit: usize, n: usize) -> Result<()> {
+    *work = work.saturating_add(n);
+    if *work > limit {
+        return Err(Error::RuntimeError(RuntimeError::BacktrackLimitExceeded));
+    }
+    Ok(())
+}
 
 /// The repetition count to go on with after an iteration matched empty, or `None` to
 /// leave the loop. Below the minimum, a body that reads its own captures runs every
@@ -188,14 +258,49 @@ pub enum CharClassMatcher {
     /// Unicode bytes mode, where the haystack is valid UTF-8.
     Codepoint {
         ranges: Box<[(char, char)]>,
+        /// The ASCII members of `ranges`, for an O(1) test on ASCII bytes
+        /// (the common case) instead of a binary search over the ranges.
+        ascii: ByteSet,
         name: Option<String>,
     },
     /// Match one byte against inclusive byte ranges. Used in ASCII bytes mode
     /// (and for ASCII-only `(?-u:...)` classes).
     Byte {
         ranges: Box<[(u8, u8)]>,
+        /// All members of `ranges` as a bitmap; `ranges` is kept for the
+        /// first-set analysis at compile time.
+        set: ByteSet,
         name: Option<String>,
     },
+}
+
+impl CharClassMatcher {
+    pub(crate) fn codepoint(ranges: Box<[(char, char)]>, name: Option<String>) -> Self {
+        let mut ascii = ByteSet::default();
+        for &(lo, hi) in ranges.iter() {
+            if lo as u32 >= 0x80 {
+                break;
+            }
+            for b in (lo as u32)..=(hi as u32).min(0x7f) {
+                ascii.insert(b as u8);
+            }
+        }
+        CharClassMatcher::Codepoint {
+            ranges,
+            ascii,
+            name,
+        }
+    }
+
+    pub(crate) fn byte(ranges: Box<[(u8, u8)]>, name: Option<String>) -> Self {
+        let mut set = ByteSet::default();
+        for &(lo, hi) in ranges.iter() {
+            for b in lo..=hi {
+                set.insert(b);
+            }
+        }
+        CharClassMatcher::Byte { ranges, set, name }
+    }
 }
 
 impl fmt::Debug for CharClassMatcher {
@@ -232,14 +337,21 @@ impl CharClassMatcher {
             return None;
         }
         match self {
-            CharClassMatcher::Byte { ranges, .. } => {
-                if range_contains(ranges, bytes[ix]) {
+            CharClassMatcher::Byte { set, .. } => {
+                if set.contains(bytes[ix]) {
                     Some(1)
                 } else {
                     None
                 }
             }
-            CharClassMatcher::Codepoint { ranges, .. } => {
+            CharClassMatcher::Codepoint { ranges, ascii, .. } => {
+                if bytes[ix] < 0x80 {
+                    return if ascii.contains(bytes[ix]) {
+                        Some(1)
+                    } else {
+                        None
+                    };
+                }
                 let len = codepoint_len(bytes[ix]);
                 let end = ix + len;
                 if end > bytes.len() {
@@ -255,6 +367,247 @@ impl CharClassMatcher {
                 }
             }
         }
+    }
+}
+
+/// A zero-width assertion inside a [`ClassSeqMatcher`], replicating the
+/// corresponding `regex-automata` `Look` exactly: positions are absolute in
+/// the haystack (a delegated engine checks them against the full haystack, not
+/// the search span, and never sees fancy-regex's input assertion overrides).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeqLook {
+    /// `\A`: at absolute position 0.
+    Start,
+    /// `\z`: at the end of the haystack.
+    End,
+    /// `(?m:^)`: at position 0 or right after a `\n`.
+    StartLF,
+    /// `(?m:$)`: at the end of the haystack or right before a `\n`.
+    EndLF,
+}
+
+impl SeqLook {
+    fn matches(self, bytes: &[u8], ix: usize) -> bool {
+        match self {
+            SeqLook::Start => ix == 0,
+            SeqLook::End => ix == bytes.len(),
+            SeqLook::StartLF => ix == 0 || bytes[ix - 1] == b'\n',
+            SeqLook::EndLF => ix == bytes.len() || bytes[ix] == b'\n',
+        }
+    }
+}
+
+/// One element of a [`ClassSeqMatcher`] sequence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SeqElem {
+    /// A zero-width assertion.
+    Look(SeqLook),
+    /// An exact literal, compared byte-wise (case-insensitivity has already
+    /// been resolved into classes/alternations by Hir translation).
+    Lit(Box<[u8]>),
+    /// A single character class.
+    Class(CharClassMatcher),
+    /// A repetition of a character class. Valid as the final element of the
+    /// sequence, or earlier when the class is disjoint from the effective
+    /// first-character set of everything that can follow it (checked at build
+    /// time): a maximal-munch loop is then exactly equivalent to the engine —
+    /// giving characters back would put the next element on a character of
+    /// this class, which by disjointness can never match. Lazy repetitions are
+    /// only accepted in effectively final position, where consuming exactly
+    /// `min` reproduces an anchored engine search.
+    ClassRepeat {
+        class: CharClassMatcher,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+    },
+    /// Start of the capture group with this delegate-local index (1-based, in
+    /// order of appearance — exactly how a delegated engine numbers them).
+    GroupStart(u32),
+    /// End of the capture group with this delegate-local index.
+    GroupEnd(u32),
+    /// An optional sub-sequence (`X?`), the only branching construct. The
+    /// inner sequence is restricted to literals, classes and group markers,
+    /// so each branch is deterministic; trying take-then-skip (greedy) or
+    /// skip-then-take (lazy) reproduces the engine's leftmost-first semantics
+    /// exactly.
+    Optional { elems: Box<[SeqElem]>, greedy: bool },
+}
+
+/// Maximum engine-style capture slots a [`ClassSeqMatcher`] tracks (slots 0/1
+/// are unused, then two per group): up to 7 capture groups. Fragments with
+/// more groups fall back to a delegated engine.
+pub(crate) const CLASS_SEQ_MAX_SLOTS: usize = 16;
+
+/// Capture slots recorded while matching a sequence, laid out like a
+/// delegated engine's slots: group `g` at `[2g]`/`[2g + 1]`. `Copy` so branch
+/// rollback in [`ClassSeqMatcher::run`] is a plain assignment.
+pub(crate) type SeqSlots = [Option<usize>; CLASS_SEQ_MAX_SLOTS];
+
+/// A delegated fragment that is a plain sequence of literals and character
+/// classes, matched natively by the VM instead of being delegated to a
+/// `meta::Regex` engine.
+///
+/// Such fragments are extremely common as branches of alternations in
+/// lookbehinds (e.g. `[^\w]return`) and as whitespace runs (`\s*`), and
+/// building an engine per fragment dominates compile time. Matching is
+/// deterministic — each element either consumes a fixed amount or fails, and
+/// the trailing repetition consumes maximally (greedy) or minimally (lazy) —
+/// which is exactly what the anchored, atomic delegate search would return.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClassSeqMatcher {
+    elems: Box<[SeqElem]>,
+    /// The fancy-regex group numbers the local groups map to, like
+    /// `Delegate::capture_groups`. `None` when the fragment has no groups.
+    capture_groups: Option<CaptureGroupRange>,
+    /// The delegate pattern this replaces, for debug output.
+    pattern: String,
+}
+
+impl fmt::Debug for ClassSeqMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClassSeq {}", self.pattern)
+    }
+}
+
+impl ClassSeqMatcher {
+    pub(crate) fn new(
+        elems: Box<[SeqElem]>,
+        capture_groups: Option<CaptureGroupRange>,
+        pattern: String,
+    ) -> Self {
+        ClassSeqMatcher {
+            elems,
+            capture_groups,
+            pattern,
+        }
+    }
+
+    pub(crate) fn capture_groups(&self) -> Option<CaptureGroupRange> {
+        self.capture_groups
+    }
+
+    /// If the sequence matches at `ix`, returns the number of bytes consumed
+    /// (the same end position the delegated engine's anchored search would
+    /// report) and fills `slots` with the local group spans. Returns `None`
+    /// on no match. The bytes its repetitions read, found or not, are added
+    /// to `read`.
+    fn match_len<S: HaystackInput + ?Sized>(
+        &self,
+        s: &S,
+        ix: usize,
+        slots: &mut SeqSlots,
+        read: &mut usize,
+    ) -> Option<usize> {
+        self.run(&self.elems, s, ix, slots, read).map(|end| end - ix)
+    }
+
+    /// Returns `true` when the sequence certainly fails at `ix`: its first
+    /// consuming element cannot match there. `false` means "may match".
+    fn fails_at<S: HaystackInput + ?Sized>(&self, s: &S, ix: usize) -> bool {
+        for elem in self.elems.iter() {
+            match elem {
+                SeqElem::GroupStart(_) | SeqElem::GroupEnd(_) => {}
+                SeqElem::Class(class) => return class.match_len(s, ix).is_none(),
+                SeqElem::ClassRepeat { class, min, .. } if *min >= 1 => {
+                    return class.match_len(s, ix).is_none()
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Matches `elems` at `pos`, returning the end position. The only choice
+    /// points are `Optional` elements (their inner sequences are
+    /// deterministic), so this is bounded backtracking: greedy tries
+    /// take-then-skip, lazy skip-then-take — leftmost-first, like the engine.
+    /// `slots` is `Copy`, so a failed branch restores it by assignment.
+    fn run<S: HaystackInput + ?Sized>(
+        &self,
+        elems: &[SeqElem],
+        s: &S,
+        mut pos: usize,
+        slots: &mut SeqSlots,
+        read: &mut usize,
+    ) -> Option<usize> {
+        let bytes = s.as_bytes();
+        for (i, elem) in elems.iter().enumerate() {
+            match elem {
+                SeqElem::Look(look) => {
+                    if !look.matches(bytes, pos) {
+                        return None;
+                    }
+                }
+                SeqElem::GroupStart(g) => {
+                    slots[*g as usize * 2] = Some(pos);
+                }
+                SeqElem::GroupEnd(g) => {
+                    slots[*g as usize * 2 + 1] = Some(pos);
+                }
+                SeqElem::Optional {
+                    elems: inner,
+                    greedy,
+                } => {
+                    let rest = &elems[i + 1..];
+                    let snapshot = *slots;
+                    if *greedy {
+                        if let Some(p) = self.run(inner, s, pos, slots, read) {
+                            if let Some(end) = self.run(rest, s, p, slots, read) {
+                                return Some(end);
+                            }
+                        }
+                        *slots = snapshot;
+                        return self.run(rest, s, pos, slots, read);
+                    } else {
+                        if let Some(end) = self.run(rest, s, pos, slots, read) {
+                            return Some(end);
+                        }
+                        *slots = snapshot;
+                        let p = self.run(inner, s, pos, slots, read)?;
+                        return self.run(rest, s, p, slots, read);
+                    }
+                }
+                SeqElem::Lit(lit) => {
+                    let end = pos + lit.len();
+                    if end > bytes.len() || bytes[pos..end] != lit[..] {
+                        return None;
+                    }
+                    pos = end;
+                }
+                SeqElem::Class(class) => {
+                    pos += class.match_len(s, pos)?;
+                }
+                SeqElem::ClassRepeat {
+                    class,
+                    min,
+                    max,
+                    greedy,
+                } => {
+                    let mut count = 0u32;
+                    let limit = if *greedy {
+                        max.unwrap_or(u32::MAX)
+                    } else {
+                        *min
+                    };
+                    let from = pos;
+                    while count < limit {
+                        match class.match_len(s, pos) {
+                            Some(len) => {
+                                pos += len;
+                                count += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    *read += pos - from;
+                    if count < *min {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(pos)
     }
 }
 
@@ -333,75 +686,6 @@ fn range_contains<T: Ord + Copy>(ranges: &[(T, T)], needle: T) -> bool {
         .is_ok()
 }
 
-/// What a backtrack costs in the work a search is limited to, counted in
-/// bytes: the bytes a delegated search or a back reference reads cost one
-/// each. About the time a backtrack takes against the time of a lazy DFA to
-/// read that many bytes.
-pub const STEP_BYTES: usize = 32;
-
-/// A lazy DFA of a delegated pattern, run only to see how many bytes a search
-/// of the delegate reads: the regex crate does not say.
-#[derive(Clone)]
-pub struct Extent {
-    dfa: Arc<regex_automata::hybrid::dfa::DFA>,
-    cache_pool: Arc<Pool<regex_automata::hybrid::dfa::Cache, CachePoolFn>>,
-}
-
-impl Extent {
-    /// The extent of forward searches for `pattern`, with the syntax the
-    /// delegate itself is built with; `None` when the DFA cannot be built.
-    pub(crate) fn new(pattern: &str, utf8: bool, unicode: bool) -> Option<Self> {
-        use regex_automata::hybrid::dfa;
-        use regex_automata::nfa::thompson;
-        use regex_automata::util::syntax;
-        let dfa = Arc::new(
-            dfa::DFA::builder()
-                .configure(dfa::Config::new().unicode_word_boundary(true))
-                .syntax(syntax::Config::new().utf8(utf8).unicode(unicode))
-                .thompson(thompson::Config::new().utf8(utf8))
-                .build(pattern)
-                .ok()?,
-        );
-        let for_pool = Arc::clone(&dfa);
-        let create: CachePoolFn = Box::new(move || for_pool.create_cache());
-        Some(Extent {
-            dfa,
-            cache_pool: Arc::new(Pool::new(create)),
-        })
-    }
-}
-
-/// The bytes a search of a delegate from `at` in `hay` reads, at most `room`
-/// + 1: a search that goes on past `room` is cut there. When the DFA is
-/// missing, or cannot tell (it gave up, or its cache was cleared, which
-/// resets its count), it is all of what follows `at`.
-fn delegate_read(extent: Option<&Extent>, hay: &[u8], at: usize, room: usize) -> usize {
-    let rest = hay.len() - at;
-    let Some(extent) = extent else {
-        return rest;
-    };
-    let end = hay.len().min(at.saturating_add(room).saturating_add(1));
-    let input = Input::new(hay).span(at..end).anchored(Anchored::Yes);
-    let mut cache = extent.cache_pool.get();
-    let before = cache.search_total_len();
-    let clears = cache.clear_count();
-    let searched = extent.dfa.try_search_fwd(&mut cache, &input);
-    if searched.is_ok() && cache.clear_count() == clears {
-        cache.search_total_len().saturating_sub(before)
-    } else {
-        rest
-    }
-}
-
-/// Charge `n` to `work`, failing when that is more than `limit`.
-fn spend(work: &mut usize, limit: usize, n: usize) -> Result<()> {
-    *work = work.saturating_add(n);
-    if *work > limit {
-        return Err(Error::RuntimeError(RuntimeError::BacktrackLimitExceeded));
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 /// Delegate matching to the regex crate
 pub struct Delegate {
@@ -455,7 +739,7 @@ impl core::fmt::Debug for Seek {
 pub struct ReverseBackwardsDelegate {
     /// The regex pattern as a string which will be matched in reverse, in a backwards direction
     pub pattern: String,
-    /// The delegate regex to match backwards (wrapped in Arc for efficient cloning)
+    /// The delegate regex to match backwards (wrapped in Arc for sharing)
     pub(crate) dfa: Arc<regex_automata::hybrid::dfa::DFA>,
     /// Cache pool for DFA searches
     pub(crate) cache_pool: Pool<regex_automata::hybrid::dfa::Cache, CachePoolFn>,
@@ -463,21 +747,6 @@ pub struct ReverseBackwardsDelegate {
     pub(crate) capture_group_extraction_inner: Option<Regex>,
     /// The range of capture groups. None if there are no capture groups.
     pub capture_groups: Option<CaptureGroupRange>,
-}
-
-#[cfg(true)]
-impl Clone for ReverseBackwardsDelegate {
-    fn clone(&self) -> Self {
-        let dfa_for_closure = Arc::clone(&self.dfa);
-        let create: CachePoolFn = alloc::boxed::Box::new(move || dfa_for_closure.create_cache());
-        Self {
-            pattern: self.pattern.clone(),
-            cache_pool: Pool::new(create),
-            dfa: Arc::clone(&self.dfa),
-            capture_group_extraction_inner: self.capture_group_extraction_inner.clone(),
-            capture_groups: self.capture_groups,
-        }
-    }
 }
 
 #[cfg(true)]
@@ -495,6 +764,42 @@ impl core::fmt::Debug for ReverseBackwardsDelegate {
         f.debug_struct("ReverseBackwardsDelegate")
             .field("pattern", pattern)
             .field("capture_groups", capture_groups)
+            .finish()
+    }
+}
+
+#[cfg(true)]
+/// Hard variable-length lookbehind: use a reverse DFA to find candidate start
+/// positions, then verify each with the backtracking VM.
+pub struct HardVariableLookbehind {
+    /// Seek pattern used to build the reverse DFA (for debug display).
+    pub pattern: String,
+    /// Reverse DFA for finding candidate start positions.
+    pub(crate) dfa: Arc<regex_automata::hybrid::dfa::DFA>,
+    /// Cache pool for DFA searches.
+    pub(crate) cache_pool: Pool<regex_automata::hybrid::dfa::Cache, CachePoolFn>,
+    /// Slot containing the lookbehind end position (saved by the outer Save).
+    pub end_pos_slot: usize,
+    /// Slot holding the lookbehind end position on entry, and `end + 1 + i` once candidate `i`
+    /// has been tried, so that the checkpoint branch continues with the next candidate.
+    pub candidate_pos_slot: usize,
+}
+
+#[cfg(true)]
+impl core::fmt::Debug for HardVariableLookbehind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            pattern,
+            dfa: _,
+            cache_pool: _,
+            end_pos_slot,
+            candidate_pos_slot,
+        } = self;
+
+        f.debug_struct("HardVariableLookbehind")
+            .field("pattern", pattern)
+            .field("end_pos_slot", end_pos_slot)
+            .field("candidate_pos_slot", candidate_pos_slot)
             .finish()
     }
 }
@@ -522,6 +827,10 @@ pub enum Insn {
     /// Match a single character class (e.g. `\d`, `[a-z]`) at the current index,
     /// without delegating to a regex-automata engine.
     CharClass(CharClassMatcher),
+    /// Match a sequence of literals and character classes (e.g. `[^\w]return`,
+    /// `\s*`) at the current index, without delegating to a regex-automata
+    /// engine.
+    ClassSeq(ClassSeqMatcher),
     /// Split execution into two threads. The two fields are positions of instructions. Execution
     /// first tries the first thread. If that fails, the second position is tried.
     Split(usize, usize),
@@ -600,6 +909,19 @@ pub enum Insn {
     FailNegativeLookAround,
     /// Set IX back by the specified number of characters
     GoBack(usize),
+    /// Verify the inner body of a hard variable lookbehind matched the
+    /// expected span: if IX equals the saved end position, continue to the
+    /// next instruction. Otherwise truncate any inner backtrack states and
+    /// jump back to the `HardVariableLookbehind` instruction to try the next
+    /// candidate.
+    ReverseLookbehindPosCheck {
+        /// Slot containing the expected end position.
+        slot: usize,
+        /// Candidate slot of the enclosing `HardVariableLookbehind` (see its `candidate_pos_slot`).
+        candidate_pos_slot: usize,
+        /// PC of the enclosing `HardVariableLookbehind` instruction.
+        hard_lb_pc: usize,
+    },
     /// Back reference to a group number to check
     Backref {
         /// The save slot representing the start of the capture group
@@ -620,7 +942,7 @@ pub enum Insn {
         /// Whether this is at the start of the pattern (allowing early exit on failure)
         at_start: bool,
     },
-    /// Continue only if the capture group whose start is in the specified slot has already been
+    /// Continue only if the capture group whose start is in the given slot has already been
     /// populated as part of the match
     BackrefExistsCondition(usize),
     /// Immediately fail the current match attempt and trigger backtracking.
@@ -629,6 +951,10 @@ pub enum Insn {
     #[cfg(true)]
     /// Reverse lookbehind using regex-automata for variable-sized patterns
     BackwardsDelegate(ReverseBackwardsDelegate),
+    #[cfg(true)]
+    /// Hard variable-length lookbehind: reverse DFA finds candidate start positions,
+    /// then the VM verifies each candidate.
+    HardVariableLookbehind(HardVariableLookbehind),
     /// Absent repeater operator - matches if delegate does not match from current position
     AbsentRepeater(Delegate),
     /// Seek pre-filter: advance `ix` to the next position where the pattern could plausibly match,
@@ -673,12 +999,22 @@ pub struct Prog {
     n_saves: usize,
     /// How the VM advances positions: byte-level (Ascii) vs codepoint-level (Unicode/UnicodeBytes).
     bytes_mode: BytesMode,
+    /// Whether Unicode word rules are in effect for word-boundary assertions.
+    /// Must match the `unicode` flag used by the delegated sub-engines.
+    unicode: bool,
     /// A pattern compatible with a DFA which can be used to seek to candidate positions where the real/full pattern might match
     pub(crate) seek_pattern: String,
     scratch_pool: Pool<Scratch, fn() -> Scratch>,
     /// Maximum number of bytes this pattern can match. When `leftmost_longest` is enabled and a match
     /// of this length is found, no longer match is possible, so backtracking can stop early.
     pub max_size: usize,
+    /// For the standard `SplitUnanchored` / `Any` / `Jmp` preamble: its pc and
+    /// the number of characters a `GoBack` before the first checked
+    /// instruction steps back (0 if none), and the pc of the first instruction
+    /// after it that can fail (reached only through instructions that cannot
+    /// fail, apart from that `GoBack`). See [`first_insn_fails`].
+    /// `None` turns the check off, for example with `optimize(false)`.
+    pub(crate) unanchored_first: Option<(usize, usize, usize)>,
 }
 
 impl Prog {
@@ -686,13 +1022,17 @@ impl Prog {
         body: Vec<Insn>,
         n_saves: usize,
         bytes_mode: BytesMode,
+        unicode: bool,
         seek_pattern: String,
         max_size: usize,
     ) -> Prog {
+        let unanchored_first = find_unanchored_first(&body);
         Prog {
             body,
+            unanchored_first,
             n_saves,
             bytes_mode,
+            unicode,
             seek_pattern,
             scratch_pool: Pool::new(new_scratch),
             max_size,
@@ -741,6 +1081,23 @@ struct State {
     /// Reusable buffer for `backtrack_cut`'s slot dedup, kept to avoid
     /// allocating on every atomic-group exit.
     cut_scratch: Vec<usize>,
+    #[cfg(false)]
+    /// Reusable buffer for the leftmost-longest best-saves snapshot. Kept
+    /// across runs so that the hot backtrack path in `Insn::End` doesn't
+    /// re-allocate a `Vec` every time a longer match is found.
+    best_saves: Vec<usize>,
+    #[cfg(false)]
+    /// Whether `best_saves` holds a recorded best match. `best_match_len`
+    /// alone can't carry this: a legitimate empty match records length 0,
+    /// which is indistinguishable from "no match yet".
+    best_match_set: bool,
+    #[cfg(true)]
+    /// Candidate start positions collected by a `HardVariableLookbehind`.
+    hard_lb_candidates: Vec<usize>,
+    #[cfg(true)]
+    /// The pc of the `HardVariableLookbehind` and the end position that
+    /// `hard_lb_candidates` were collected for.
+    hard_lb_candidates_for: Option<(usize, usize)>,
 }
 
 // Each element in the stack conceptually represents the entire state
@@ -762,19 +1119,39 @@ impl State {
             max_stack,
             options,
             cut_scratch: Vec::new(),
+            #[cfg(false)]
+            best_saves: Vec::new(),
+            #[cfg(false)]
+            best_match_set: false,
+            #[cfg(true)]
+            hard_lb_candidates: Vec::new(),
+            #[cfg(true)]
+            hard_lb_candidates_for: None,
         }
     }
 
     /// Reset for a fresh run, keeping the allocated buffers.
-    fn reset(&mut self, n_saves: usize, max_stack: usize, options: u32) {
+    fn reset(&mut self, n_saves: usize, options: u32) {
         self.saves.clear();
         self.saves.resize(n_saves, usize::MAX);
         self.stack.clear();
         self.oldsave.clear();
         self.nsave = 0;
         self.explicit_sp = n_saves;
-        self.max_stack = max_stack;
         self.options = options;
+        #[cfg(false)]
+        {
+            // Mirror `saves` length so the reusable best-saves snapshot
+            // buffer never needs to grow on the hot backtrack path.
+            self.best_saves.clear();
+            self.best_saves.resize(n_saves, usize::MAX);
+            self.best_match_set = false;
+        }
+        #[cfg(true)]
+        {
+            self.hard_lb_candidates.clear();
+            self.hard_lb_candidates_for = None;
+        }
     }
 
     // push a backtrack branch
@@ -938,7 +1315,9 @@ impl State {
 }
 
 fn codepoint_len_at<S: HaystackInput + ?Sized>(s: &S, ix: usize) -> usize {
-    codepoint_len(s.as_bytes()[ix])
+    // In `UnicodeBytes` mode the haystack may end in a truncated UTF-8 sequence, so
+    // never step past its end.
+    codepoint_len(s.as_bytes()[ix]).min(s.len() - ix)
 }
 
 /// Returns the number of bytes to advance forward from `ix`, respecting the bytes mode.
@@ -976,30 +1355,35 @@ fn matches_literal<S: HaystackInput + ?Sized>(
     end <= s.len() && &s.as_bytes()[ix..end] == literal
 }
 
-fn matches_literal_casei_unicode(text: &str, literal: &str) -> bool {
-    let mut text_chars = text.chars();
-    let mut literal_chars = literal.chars();
-    loop {
-        match (text_chars.next(), literal_chars.next()) {
-            (None, None) => return true,
-            (Some(t), Some(l)) => {
-                if t == l {
-                    continue;
-                }
-                if t.is_ascii() && l.is_ascii() {
-                    if t.eq_ignore_ascii_case(&l) {
-                        continue;
-                    }
-                    return false;
-                }
-                if !chars_fold_equal(t, l) {
-                    return false;
-                }
-            }
-            // One string ended before the other: not equal under folding.
-            _ => return false,
+/// Matches the text at `ix` against `literal` under Unicode simple case folding, one
+/// character at a time. Returns the end of the matched text, which can have a different
+/// length in bytes than `literal` (e.g. `k` and KELVIN SIGN U+212A).
+fn matches_literal_casei_unicode<S: HaystackInput + ?Sized>(
+    s: &S,
+    ix: usize,
+    literal: &str,
+) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut end = ix;
+    for l in literal.chars() {
+        // Decode only the next character, the rest of the haystack doesn't need to be valid
+        let next = end + codepoint_len(*bytes.get(end)?);
+        let t = core::str::from_utf8(bytes.get(end..next)?)
+            .ok()?
+            .chars()
+            .next()?;
+        let equal = t == l
+            || if t.is_ascii() && l.is_ascii() {
+                t.eq_ignore_ascii_case(&l)
+            } else {
+                chars_fold_equal(t, l)
+            };
+        if !equal {
+            return None;
         }
+        end = next;
     }
+    Some(end)
 }
 
 /// Whether two codepoints are equal under Unicode simple case folding — the
@@ -1018,38 +1402,60 @@ fn chars_fold_equal(a: char, b: char) -> bool {
     }
 }
 
+/// Matches the text at `ix` against `literal` case insensitively. Returns the end of the
+/// matched text, which can have a different length in bytes than `literal` when Unicode
+/// case folding relates characters with UTF-8 encodings of different lengths.
 fn matches_literal_casei<S: HaystackInput + ?Sized>(
     s: &S,
     ix: usize,
-    end: usize,
     literal: &[u8],
     unicode: bool,
-) -> bool {
-    if end > s.len() {
-        return false;
-    }
+) -> Option<usize> {
+    let end = ix + literal.len();
     if matches_literal(s, ix, end, literal) {
-        return true;
+        return Some(end);
     }
-    if !s.is_char_boundary(ix) || !s.is_char_boundary(end) {
-        return false;
+    if unicode {
+        if let Ok(lit_str) = core::str::from_utf8(literal) {
+            if !s.is_char_boundary(ix) {
+                return None;
+            }
+            return matches_literal_casei_unicode(s, ix, lit_str);
+        }
+    }
+    if end > s.len() || !s.is_char_boundary(ix) || !s.is_char_boundary(end) {
+        return None;
     }
     let text_bytes = &s.as_bytes()[ix..end];
-    if text_bytes.is_ascii() && literal.is_ascii() {
-        return text_bytes.eq_ignore_ascii_case(literal);
+    // Only ASCII letters fold; the other bytes must be equal.
+    text_bytes.eq_ignore_ascii_case(literal).then_some(end)
+}
+
+/// Matches the text at `ix` against `literal`, comparing the characters after mapping them
+/// with `fold`. Returns the end of the matched text, which can have a different length in
+/// bytes than `literal`.
+fn matches_literal_folded<S: HaystackInput + ?Sized>(
+    s: &S,
+    ix: usize,
+    literal: &[u8],
+    fold: fn(char) -> char,
+) -> Option<usize> {
+    let end = ix + literal.len();
+    if matches_literal(s, ix, end, literal) {
+        return Some(end);
     }
-    if !unicode {
-        // ASCII-only case folding: if content is not ASCII, no match
-        return false;
+    let bytes = s.as_bytes();
+    let mut end = ix;
+    for l in core::str::from_utf8(literal).ok()?.chars() {
+        // Decode only the next character, the rest of the haystack doesn't need to be valid
+        let next = end + codepoint_len(*bytes.get(end)?);
+        let t = core::str::from_utf8(bytes.get(end..next)?).ok()?;
+        if fold(t.chars().next()?) != fold(l) {
+            return None;
+        }
+        end = next;
     }
-    // text captured and being backreferenced is not ascii, so we utilize regex-automata's case insensitive matching
-    if let (Ok(text_str), Ok(lit_str)) = (
-        core::str::from_utf8(text_bytes),
-        core::str::from_utf8(literal),
-    ) {
-        return matches_literal_casei_unicode(text_str, lit_str);
-    }
-    false
+    Some(end)
 }
 
 /// Helper function to store capture group positions from inner_slots into state.
@@ -1085,12 +1491,84 @@ fn store_capture_groups(
 
 #[cfg(false)]
 #[inline]
-fn apply_best_saves(state: &mut State, best_saves: &Option<Vec<usize>>) -> bool {
-    if let Some(saves) = best_saves {
-        state.saves.copy_from_slice(saves);
+fn apply_best_saves(
+    saves: &mut Vec<usize>,
+    best_saves: &mut Vec<usize>,
+    best_match_set: bool,
+) -> bool {
+    if best_match_set && !best_saves.is_empty() {
+        // Restore `saves` to the best snapshot. `saves` may have grown past
+        // the snapshot length via atomic-group explicit-stack pushes during
+        // subsequent match attempts (or shrunk back); `resize` handles both
+        // directions without reallocating when capacity already suffices. This
+        // is on the hot backtrack path, so the scalar resize avoids an
+        // allocation.
+        saves.resize(best_saves.len(), usize::MAX);
+        saves.copy_from_slice(best_saves);
         true
     } else {
         false
+    }
+}
+
+/// Finds the standard unanchored preamble (`SplitUnanchored(3, 1)`, `Any`,
+/// `Jmp(0)`) at the start of the program and the first instruction after it
+/// that can fail, if every instruction before that one only records state
+/// (which a failed attempt undoes on backtrack), except for at most one
+/// `GoBack`. The compiler emits this preamble first, so only the first
+/// instruction is checked: a program that starts with `Seek` or is anchored
+/// returns at once.
+fn find_unanchored_first(body: &[Insn]) -> Option<(usize, usize, usize)> {
+    let split_pc = 0;
+    let Some(&Insn::SplitUnanchored(x, y)) = body.first() else {
+        return None;
+    };
+    if y != split_pc + 1
+        || x != split_pc + 3
+        || !matches!(body.get(y), Some(Insn::Any))
+        || !matches!(body.get(y + 1), Some(Insn::Jmp(t)) if *t == split_pc)
+    {
+        return None;
+    }
+    let mut pc = x;
+    let mut go_back = None;
+    loop {
+        match body.get(pc)? {
+            Insn::Save(_) | Insn::SaveCaptureGroupStart(_) | Insn::BeginAtomic => pc += 1,
+            Insn::GoBack(count) if go_back.is_none() => {
+                go_back = Some(*count);
+                pc += 1;
+            }
+            Insn::CharClass(_) | Insn::ClassSeq(_) | Insn::Lit(_) | Insn::LitBytes(_) => {
+                return Some((split_pc, go_back.unwrap_or(0), pc))
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Returns `true` when `insn` (one accepted by [`find_unanchored_first`])
+/// certainly fails at `ix` after stepping back `go_back` characters, exactly
+/// as executing the `GoBack` and the instruction in the VM would.
+fn first_insn_fails<S: HaystackInput + ?Sized>(
+    insn: &Insn,
+    s: &S,
+    mut ix: usize,
+    go_back: usize,
+    bytes_mode: BytesMode,
+) -> bool {
+    for _ in 0..go_back {
+        if ix == 0 {
+            return true;
+        }
+        ix = prev_ix(s, ix, bytes_mode);
+    }
+    match insn {
+        Insn::CharClass(matcher) => matcher.match_len(s, ix).is_none(),
+        Insn::ClassSeq(matcher) => matcher.fails_at(s, ix),
+        Insn::Lit(val) => !matches_literal(s, ix, ix + val.len(), val.as_bytes()),
+        Insn::LitBytes(bytes) => !matches_literal(s, ix, ix + bytes.len(), bytes),
+        _ => false,
     }
 }
 
@@ -1146,10 +1624,12 @@ pub(crate) fn run_spans<S: HaystackInput + ?Sized>(
 /// Run the program with options; `extract` pulls the result out of the final
 /// state before the scratch returns to the pool.
 ///
-/// The work of the run is limited: [`STEP_BYTES`] for a backtrack, a byte for
-/// each one a delegated search or a back reference reads. The limit is the
-/// room in the input's cell when it has one, which the run leaves what it
-/// did not use in, and the options' backtrack limit otherwise.
+/// The work of the run is limited: [`STEP_BYTES`] for a backtrack or a start
+/// position passed over, a byte for each one a delegated search, a repeat of a
+/// class sequence or a back reference reads. The limit is the room in the
+/// input's cell when it has one, which the run leaves what it did not use in,
+/// and the options' backtrack limit otherwise. A [`Insn::Seek`] search is not
+/// charged.
 fn run_with<S: HaystackInput + ?Sized, T>(
     prog: &Prog,
     input: &RegexInput<'_, S>,
@@ -1187,10 +1667,10 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
     let match_range = input.get_range();
     let mut scratch_guard = prog.scratch_pool.get();
     let Scratch { state, inner_slots } = &mut *scratch_guard;
-    state.reset(prog.n_saves, input.stack_limit(), option_flags);
+    state.reset(prog.n_saves, option_flags);
+    state.max_stack = input.stack_limit();
     inner_slots.clear();
     let look_matcher = LookMatcher::new();
-    let ascii_words = matches!(prog.bytes_mode, BytesMode::Ascii);
     #[cfg(true)]
     if option_flags & OPTION_TRACE != 0 {
         println!("pos\tinstruction");
@@ -1201,8 +1681,6 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
     let mut match_attempt_start = pos;
     #[cfg(false)]
     let leftmost_longest = option_flags & OPTION_LEFTMOST_LONGEST != 0;
-    #[cfg(false)]
-    let mut best_saves: Option<Vec<usize>> = None;
     #[cfg(false)]
     let mut best_match_len = 0;
     loop {
@@ -1242,9 +1720,22 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                     #[cfg(false)]
                     if leftmost_longest {
                         let match_len = state.get(1) - state.get(0);
-                        if best_saves.is_none() || match_len > best_match_len {
-                            best_saves = Some(state.saves.clone());
+                        if !state.best_match_set || match_len > best_match_len {
+                            // Reuse the pooled `best_saves` buffer instead of
+                            // re-allocating on every longer match. This is on
+                            // the hot backtrack path, so the scalar copy avoids
+                            // both an allocation and a `Vec::clone`'s capacity
+                            // bookkeeping. `saves` may have grown past the
+                            // snapshot length via atomic-group explicit-stack
+                            // pushes, so resize the buffer to match on demand
+                            // (rare; only when an atomic group is in scope).
+                            let best = &mut state.best_saves;
+                            best.resize(state.saves.len(), usize::MAX);
+                            for (d, s) in best.iter_mut().zip(state.saves.iter()) {
+                                *d = *s;
+                            }
                             best_match_len = match_len;
+                            state.best_match_set = true;
                         }
                         if best_match_len == prog.max_size {
                             return Ok(Some(extract(state)));
@@ -1299,6 +1790,31 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                     Some(len) => ix += len,
                     None => break 'fail,
                 },
+                Insn::ClassSeq(ref matcher) => {
+                    let mut seq_slots: SeqSlots = [None; CLASS_SEQ_MAX_SLOTS];
+                    let mut read = 0;
+                    let matched = matcher.match_len(haystack, ix, &mut seq_slots, &mut read);
+                    spend(work, limit, read.max(1))?;
+                    match matched {
+                        Some(len) => {
+                            // Store group spans exactly like a captures
+                            // Delegate does (see store_capture_groups): local
+                            // group g + 1 maps to fancy group start + g.
+                            if let Some(range) = matcher.capture_groups() {
+                                for g in 0..(range.end() - range.start()) {
+                                    if let (Some(start), Some(end)) =
+                                        (seq_slots[(g + 1) * 2], seq_slots[(g + 1) * 2 + 1])
+                                    {
+                                        state.save((range.start() + g) * 2, start);
+                                        state.save((range.start() + g) * 2 + 1, end);
+                                    }
+                                }
+                            }
+                            ix += len;
+                        }
+                        None => break 'fail,
+                    }
+                }
                 Insn::Assertion(assertion) => {
                     if !match assertion {
                         Assertion::StartText => input
@@ -1352,46 +1868,60 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                         Assertion::EndLine { crlf: true } => {
                             look_matcher.is_end_crlf(haystack.as_bytes(), ix)
                         }
-                        // In `BytesMode::Ascii` a word character is an ASCII one,
-                        // as `\w` is: the Unicode boundary reads the bytes
-                        // beside `ix` as UTF-8 and takes a byte over 0x7F, with
-                        // the byte before it, for a letter.
-                        Assertion::LeftWordBoundary if ascii_words => {
-                            look_matcher.is_word_start_ascii(haystack.as_bytes(), ix)
+                        Assertion::LeftWordBoundary => {
+                            if prog.unicode {
+                                look_matcher
+                                    .is_word_start_unicode(haystack.as_bytes(), ix)
+                                    .unwrap()
+                            } else {
+                                look_matcher.is_word_start_ascii(haystack.as_bytes(), ix)
+                            }
                         }
-                        Assertion::RightWordBoundary if ascii_words => {
-                            look_matcher.is_word_end_ascii(haystack.as_bytes(), ix)
+                        Assertion::RightWordBoundary => {
+                            if prog.unicode {
+                                look_matcher
+                                    .is_word_end_unicode(haystack.as_bytes(), ix)
+                                    .unwrap()
+                            } else {
+                                look_matcher.is_word_end_ascii(haystack.as_bytes(), ix)
+                            }
                         }
-                        Assertion::LeftWordHalfBoundary if ascii_words => {
-                            look_matcher.is_word_start_half_ascii(haystack.as_bytes(), ix)
+                        Assertion::LeftWordHalfBoundary => {
+                            if prog.unicode {
+                                look_matcher
+                                    .is_word_start_half_unicode(haystack.as_bytes(), ix)
+                                    .unwrap()
+                            } else {
+                                look_matcher.is_word_start_half_ascii(haystack.as_bytes(), ix)
+                            }
                         }
-                        Assertion::RightWordHalfBoundary if ascii_words => {
-                            look_matcher.is_word_end_half_ascii(haystack.as_bytes(), ix)
+                        Assertion::RightWordHalfBoundary => {
+                            if prog.unicode {
+                                look_matcher
+                                    .is_word_end_half_unicode(haystack.as_bytes(), ix)
+                                    .unwrap()
+                            } else {
+                                look_matcher.is_word_end_half_ascii(haystack.as_bytes(), ix)
+                            }
                         }
-                        Assertion::WordBoundary if ascii_words => {
-                            look_matcher.is_word_ascii(haystack.as_bytes(), ix)
+                        Assertion::WordBoundary => {
+                            if prog.unicode {
+                                look_matcher
+                                    .is_word_unicode(haystack.as_bytes(), ix)
+                                    .unwrap()
+                            } else {
+                                look_matcher.is_word_ascii(haystack.as_bytes(), ix)
+                            }
                         }
-                        Assertion::NotWordBoundary if ascii_words => {
-                            look_matcher.is_word_ascii_negate(haystack.as_bytes(), ix)
+                        Assertion::NotWordBoundary => {
+                            if prog.unicode {
+                                look_matcher
+                                    .is_word_unicode_negate(haystack.as_bytes(), ix)
+                                    .unwrap()
+                            } else {
+                                look_matcher.is_word_ascii_negate(haystack.as_bytes(), ix)
+                            }
                         }
-                        Assertion::LeftWordBoundary => look_matcher
-                            .is_word_start_unicode(haystack.as_bytes(), ix)
-                            .unwrap(),
-                        Assertion::RightWordBoundary => look_matcher
-                            .is_word_end_unicode(haystack.as_bytes(), ix)
-                            .unwrap(),
-                        Assertion::LeftWordHalfBoundary => look_matcher
-                            .is_word_start_half_unicode(haystack.as_bytes(), ix)
-                            .unwrap(),
-                        Assertion::RightWordHalfBoundary => look_matcher
-                            .is_word_end_half_unicode(haystack.as_bytes(), ix)
-                            .unwrap(),
-                        Assertion::WordBoundary => look_matcher
-                            .is_word_unicode(haystack.as_bytes(), ix)
-                            .unwrap(),
-                        Assertion::NotWordBoundary => look_matcher
-                            .is_word_unicode_negate(haystack.as_bytes(), ix)
-                            .unwrap(),
                     } {
                         break 'fail;
                     }
@@ -1403,11 +1933,44 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                 }
                 Insn::SplitUnanchored(x, y) => {
                     #[cfg(false)]
-                    if leftmost_longest && apply_best_saves(state, &best_saves) {
+                    if leftmost_longest
+                        && apply_best_saves(
+                            &mut state.saves,
+                            &mut state.best_saves,
+                            state.best_match_set,
+                        )
+                    {
                         return Ok(Some(extract(state)));
                     }
                     if ix > match_range.end {
                         return Ok(None);
+                    }
+                    // Skip start positions where the first consuming
+                    // instruction fails, doing exactly what the VM would do
+                    // for each: count the backtrack, then step `Any`.
+                    #[cfg(false)]
+                    let skip_ok = !leftmost_longest;
+                    #[cfg(not(false))]
+                    let skip_ok = true;
+                    if let Some((split_pc, go_back, first_pc)) = prog.unanchored_first {
+                        if skip_ok
+                            && split_pc == pc
+                            && option_flags & OPTION_TRACE == 0
+                            && !input.is_anchored()
+                            && state.stack.is_empty()
+                        {
+                            let first = &prog.body[first_pc];
+                            while first_insn_fails(first, haystack, ix, go_back, prog.bytes_mode) {
+                                spend(work, limit, STEP_BYTES)?;
+                                if ix >= haystack.len() {
+                                    return Ok(None);
+                                }
+                                ix += advance_one(haystack, ix, prog.bytes_mode);
+                                if ix > match_range.end {
+                                    return Ok(None);
+                                }
+                            }
+                        }
                     }
                     match_attempt_start = ix;
                     slash_z_matched = false;
@@ -1433,8 +1996,11 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                     // i.e. execution is not currently inside this capture group
                     // or the end slot for that capture group is complete
                     // then we save the current position in the capture group start slot
-                    if state.get(start_slot) == usize::MAX || state.get(start_slot + 1) <= ix {
+                    // and clear the end slot so nested/re-entrant calls see it as open
+                    let (start, end) = (state.get(start_slot), state.get(start_slot + 1));
+                    if start == usize::MAX || end != usize::MAX {
                         state.save(start_slot, ix);
+                        state.save(start_slot + 1, usize::MAX);
                     }
                 }
                 Insn::SaveCaptureGroupStartKeepPrevious { group, previous } => {
@@ -1526,6 +2092,31 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                         ix = prev_ix(haystack, ix, prog.bytes_mode);
                     }
                 }
+                Insn::ReverseLookbehindPosCheck {
+                    slot,
+                    candidate_pos_slot: _,
+                    hard_lb_pc: _,
+                } => {
+                    if ix == state.get(slot) {
+                        // Inner instructions matched exactly up to the lookbehind end —
+                        // success.  We deliberately do *not* clear the candidate list
+                        // here: the candidate index has already advanced past the current
+                        // candidate, so if the surrounding pattern later fails and
+                        // backtracking pops our checkpoint, the next candidate will be
+                        // tried instead of re-collecting and re-trying the same one —
+                        // which would loop forever.
+                        pc += 1;
+                        continue;
+                    } else {
+                        // Inner instructions consumed the wrong span (ix !=
+                        // end_pos).  Let normal backtracking explore alternatives
+                        // within the inner expression.  When all inner states are
+                        // exhausted, the checkpoint branch pushed by
+                        // HardVariableLookbehind will be popped, redirecting
+                        // to the next candidate with nsave properly restored.
+                        break 'fail;
+                    }
+                }
                 Insn::FailNegativeLookAround => {
                     // Reaching this instruction means that the body of the
                     // look-around matched. Because it's a *negative* look-around,
@@ -1560,11 +2151,17 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                         break 'fail;
                     }
                     let ref_text = &haystack.as_bytes()[lo..hi];
-                    let ix_end = ix + ref_text.len();
+                    let mut ix_end = ix + ref_text.len();
                     spend(work, limit, ref_text.len())?;
-                    if casei {
-                        if !matches_literal_casei(haystack, ix, ix_end, ref_text, unicode) {
-                            break 'fail;
+                    if let (true, Some(fold)) = (casei, options.backref_fold) {
+                        match matches_literal_folded(haystack, ix, ref_text, fold) {
+                            Some(end) => ix_end = end,
+                            None => break 'fail,
+                        }
+                    } else if casei {
+                        match matches_literal_casei(haystack, ix, ref_text, unicode) {
+                            Some(end) => ix_end = end,
+                            None => break 'fail,
                         }
                     } else if !matches_literal(haystack, ix, ix_end, ref_text) {
                         break 'fail;
@@ -1626,6 +2223,7 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                                     if inner.search_slots(&forward_input, inner_slots).is_some() {
                                         // Store capture group positions, ignoring any whose range is earlier than what has been stored already
                                         store_capture_groups(state, inner_slots, range, true);
+                                        ix = match_start;
                                     } else {
                                         break 'fail;
                                     }
@@ -1639,6 +2237,82 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                             }
                         }
                         _ => break 'fail,
+                    }
+                }
+                #[cfg(true)]
+                Insn::HardVariableLookbehind(HardVariableLookbehind {
+                    ref dfa,
+                    ref cache_pool,
+                    ref end_pos_slot,
+                    pattern: _,
+                    ref candidate_pos_slot,
+                }) => {
+                    // Collect all candidate start positions where the seek pattern
+                    // matches ending at the lookbehind end position. The list is kept
+                    // for re-entries through the checkpoint branch, but another hard
+                    // lookbehind (or this one at another position) may have replaced it
+                    // in the meantime.
+                    let end_pos = state.get(*end_pos_slot);
+                    if state.hard_lb_candidates_for != Some((pc, end_pos)) {
+                        state.hard_lb_candidates.clear();
+                        state.hard_lb_candidates_for = Some((pc, end_pos));
+                        let mut cache_guard = cache_pool.get();
+                        let mut overlap_state =
+                            regex_automata::hybrid::dfa::OverlappingState::start();
+                        // Cut and charged like the search of a
+                        // `BackwardsDelegate`; each candidate kept is to cost a
+                        // backtrack.
+                        let room = limit.saturating_sub(*work);
+                        let input = Input::new(haystack.as_bytes())
+                            .anchored(Anchored::Yes)
+                            .range(end_pos.saturating_sub(room.saturating_add(1))..end_pos);
+                        let before = cache_guard.search_total_len();
+                        let clears = cache_guard.clear_count();
+                        loop {
+                            let kept = state.hard_lb_candidates.len();
+                            if work.saturating_add(kept.saturating_mul(STEP_BYTES)) > limit {
+                                break;
+                            }
+                            match dfa.try_search_overlapping_rev(
+                                &mut cache_guard,
+                                &input,
+                                &mut overlap_state,
+                            ) {
+                                Ok(()) => match overlap_state.get_match() {
+                                    Some(m) => state.hard_lb_candidates.push(m.offset()),
+                                    None => break,
+                                },
+                                Err(_) => break,
+                            }
+                        }
+                        let read = if cache_guard.clear_count() == clears {
+                            cache_guard.search_total_len().saturating_sub(before)
+                        } else {
+                            end_pos
+                        };
+                        spend(work, limit, read.max(1))?;
+                    }
+
+                    // The candidate slot is `end_pos` on entry (saved just before this
+                    // instruction) and `end_pos + 1 + i` once candidate `i` was tried.
+                    let next = state.get(*candidate_pos_slot) - end_pos;
+                    if let Some(&candidate) = state.hard_lb_candidates.get(next) {
+                        state.save(*candidate_pos_slot, end_pos + 1 + next);
+                        ix = candidate;
+                        // Push a checkpoint branch: when all inner backtrack
+                        // states are exhausted (via normal `break 'fail`
+                        // backtracking), this branch is popped and re-enters
+                        // HardVariableLookbehind to try the next candidate.
+                        // The stored `nsave` ensures save-delta from the inner
+                        // expression is properly restored.  This handles nested
+                        // lookbehinds naturally — each level has its own
+                        // checkpoint on the stack.
+                        state.push(pc, candidate)?;
+                        pc += 1;
+                        continue;
+                    } else {
+                        // Exhausted all candidates.
+                        break 'fail;
                     }
                 }
                 Insn::BeginAtomic => {
@@ -1687,7 +2361,8 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
 
                     // Check if delegate matches at current position
                     let room = limit.saturating_sub(*work);
-                    let read = delegate_read(delegate.extent.as_ref(), haystack.as_bytes(), ix, room);
+                    let read =
+                        delegate_read(delegate.extent.as_ref(), haystack.as_bytes(), ix, room);
                     spend(work, limit, read.max(1))?;
                     let input = Input::new(haystack.as_bytes())
                         .span(ix..haystack.len())
@@ -1733,7 +2408,13 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
                 }
                 Insn::Seek(Seek { ref inner, .. }) => {
                     #[cfg(false)]
-                    if leftmost_longest && apply_best_saves(state, &best_saves) {
+                    if leftmost_longest
+                        && apply_best_saves(
+                            &mut state.saves,
+                            &mut state.best_saves,
+                            state.best_match_set,
+                        )
+                    {
                         return Ok(Some(extract(state)));
                     }
                     // A sentinel value greater than haystack.len() is pushed onto the backtrack stack
@@ -1802,7 +2483,13 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
         // "break 'fail" goes here
         if state.stack.is_empty() {
             #[cfg(false)]
-            if leftmost_longest && apply_best_saves(state, &best_saves) {
+            if leftmost_longest
+                && apply_best_saves(
+                    &mut state.saves,
+                    &mut state.best_saves,
+                    state.best_match_set,
+                )
+            {
                 return Ok(Some(extract(state)));
             }
             return Ok(None);
@@ -1811,7 +2498,11 @@ fn run_loop<S: HaystackInput + ?Sized, T>(
         #[cfg(false)]
         if leftmost_longest
             && best_match_len == prog.max_size
-            && apply_best_saves(state, &best_saves)
+            && apply_best_saves(
+                &mut state.saves,
+                &mut state.best_saves,
+                state.best_match_set,
+            )
         {
             return Ok(Some(extract(state)));
         }
@@ -1831,24 +2522,35 @@ mod tests {
 
     #[test]
     fn casei_unicode_fold_equality() {
+        // Whether `text` as a whole matches `literal`.
+        fn fold_eq(text: &str, literal: &str) -> bool {
+            matches_literal_casei_unicode(text, 0, literal) == Some(text.len())
+        }
+
         // Same-case and simple-fold pairs match.
-        assert!(matches_literal_casei_unicode("ΑΛΦΑ", "αλφα"));
-        assert!(matches_literal_casei_unicode("σ", "ς"));
+        assert!(fold_eq("ΑΛΦΑ", "αλφα"));
+        assert!(fold_eq("σ", "ς"));
         // Fold orbits that cross scripts/blocks: ſ (U+017F) folds to s,
         // K (U+212A, Kelvin sign) folds to k, Å (U+212B, Angstrom sign)
         // folds to å.
-        assert!(matches_literal_casei_unicode("ſ", "s"));
-        assert!(matches_literal_casei_unicode("S", "ſ"));
-        assert!(matches_literal_casei_unicode("\u{212A}", "k"));
-        assert!(matches_literal_casei_unicode("\u{212B}", "å"));
+        assert!(fold_eq("ſ", "s"));
+        assert!(fold_eq("S", "ſ"));
+        assert!(fold_eq("\u{212A}", "k"));
+        assert!(fold_eq("\u{212B}", "å"));
         // Mixed ASCII/non-ASCII content.
-        assert!(matches_literal_casei_unicode("aΛb", "AλB"));
+        assert!(fold_eq("aΛb", "AλB"));
         // Simple folding does not include full case folding (ß ≠ ss).
-        assert!(!matches_literal_casei_unicode("straße", "STRASSE"));
+        assert!(!fold_eq("straße", "STRASSE"));
         // Both strings must end together: a folded prefix is not a match.
-        assert!(!matches_literal_casei_unicode("sab", "ſa"));
-        assert!(!matches_literal_casei_unicode("ſa", "ſab"));
-        assert!(!matches_literal_casei_unicode("αα", "α"));
+        assert!(!fold_eq("sab", "ſa"));
+        assert!(!fold_eq("ſa", "ſab"));
+        assert!(!fold_eq("αα", "α"));
+
+        // The matched text can differ in UTF-8 length from the literal.
+        assert_eq!(matches_literal_casei_unicode("\u{212A}x", 0, "k"), Some(3));
+        assert_eq!(matches_literal_casei_unicode("kx", 0, "\u{212A}"), Some(1));
+        assert_eq!(matches_literal_casei_unicode("a\u{17F}", 1, "S"), Some(3));
+        assert_eq!(matches_literal_casei_unicode("k", 0, "kk"), None);
     }
 
     #[test]
@@ -1864,6 +2566,26 @@ mod tests {
         state.push(2, 2).unwrap();
         assert_eq!(state.pop(), (2, 2));
         assert!(state.stack.is_empty());
+    }
+
+    #[test]
+    #[cfg(true)]
+    fn state_reset_clears_hard_lb_candidates() {
+        // `reset` is called between matches on the shared scratch state, so
+        // leftover candidate data from a previous hard lookbehind must not
+        // leak into the next search.
+        let mut state = State::new(2, MAX_STACK, 0);
+        state.hard_lb_candidates.push(7);
+        state.hard_lb_candidates.push(8);
+        state.hard_lb_candidates_for = Some((3, 9));
+
+        state.reset(2, 0);
+
+        assert!(state.hard_lb_candidates.is_empty());
+        assert_eq!(state.hard_lb_candidates_for, None);
+        // saves are reset to the new length, as in the other reset paths.
+        assert_eq!(state.get(0), usize::MAX);
+        assert_eq!(state.get(1), usize::MAX);
     }
 
     #[test]
@@ -2047,6 +2769,18 @@ mod tests {
             .unwrap()
     }
 
+    /// Whether the program of `pattern` has an instruction named `name`: what
+    /// each test below is about.
+    fn compiles_to(pattern: &str, name: &str) -> bool {
+        let re = bytes_regex(pattern);
+        let crate::fancy_regex::RegexImpl::Fancy { prog, .. } = &re.inner else {
+            return false;
+        };
+        prog.body
+            .iter()
+            .any(|insn| format!("{insn:?}").starts_with(name))
+    }
+
     /// A search holds the backtrack branches its input allows, and
     /// `MAX_STACK` when the input says nothing; one that needs more fails with
     /// a stack overflow.
@@ -2102,9 +2836,15 @@ mod tests {
 
     #[test]
     fn a_backtrack_costs_a_step() {
-        // `b` after a lone `a` fails at each of the offsets: one backtrack each.
-        let hay = vec![b'a'; 100];
-        let work = work_of("(?<=z)a+b", &hay);
+        // Each of the ten `a` can be matched two ways, none followed by `c`.
+        let work = work_of(r"\A(?:(?=a)a|a)*c", &[b'a'; 10]);
+        assert!(work >= 1000 * STEP_BYTES, "{work}");
+    }
+
+    #[test]
+    fn a_start_position_passed_over_costs_a_step() {
+        // No position has a `z` before it: the VM passes over each one.
+        let work = work_of("(?<=z)a+b", &[b'a'; 100]);
         assert!(work >= 100 * STEP_BYTES, "{work}");
         assert!(work < 120 * STEP_BYTES, "{work}");
     }
@@ -2112,34 +2852,54 @@ mod tests {
     /// The run is read from each offset of it that passes the lookbehind, up to
     /// the byte that ends it: the bytes read grow with the square of the run,
     /// the backtracks with the run.
-    #[test]
-    fn the_bytes_a_delegated_search_reads_are_work() {
-        let one = work_of("(?<=[xa])a+d", &run_of(1000));
-        let two = work_of("(?<=[xa])a+d", &run_of(2000));
+    fn assert_the_reads_are_work(pattern: &str, instruction: &str) {
+        assert!(compiles_to(pattern, instruction), "{pattern}");
+        let one = work_of(pattern, &run_of(1000));
+        let two = work_of(pattern, &run_of(2000));
         assert!(two > 3 * one, "{one} then {two}");
         assert!(one > 1000 * 1000 / 2, "{one}");
+        // 2,000 backtracks are 64,000 bytes of room; the reads are some
+        // 2,000,000.
+        assert!(runs_out(pattern, &run_of(2000), 500_000));
+        assert!(!runs_out(pattern, &run_of(2000), 5_000_000));
+        assert!(!runs_out(pattern, &run_of(10), 10_000));
     }
 
     #[test]
-    fn a_delegated_search_that_reads_past_the_room_ends_the_search() {
-        // 2,000 backtracks are 64,000 bytes of room; the reads are some 2,000,000.
-        assert!(runs_out("(?<=[xa])a+d", &run_of(2000), 500_000));
-        assert!(!runs_out("(?<=[xa])a+d", &run_of(2000), 5_000_000));
-        assert!(!runs_out("(?<=[xa])a+d", &run_of(10), 10_000));
+    fn the_bytes_a_delegated_search_reads_are_work() {
+        assert_the_reads_are_work("(?<=[xa])(?:a|aa)+d", "Delegate");
     }
 
-    /// A lookbehind of no fixed length runs a DFA back from the offset.
+    #[test]
+    fn the_bytes_a_class_sequence_reads_are_work() {
+        assert_the_reads_are_work("(?<=[xa])[ac]+d", "ClassSeq");
+    }
+
+    fn a_then_b(n: usize) -> Vec<u8> {
+        let mut hay = vec![b'a'];
+        hay.extend(vec![b'b'; n]);
+        hay
+    }
+
+    /// A lookbehind of no fixed length runs a DFA back from the offset: by
+    /// itself, or to find where its backtracking part can start.
     #[test]
     fn the_bytes_a_search_reads_back_are_work() {
-        let hay = |n: usize| {
-            let mut hay = vec![b'a'];
-            hay.extend(vec![b'b'; n]);
-            hay
-        };
-        let one = work_of("(?<=ab+)d", &hay(1000));
-        let two = work_of("(?<=ab+)d", &hay(2000));
-        assert!(two > 3 * one, "{one} then {two}");
-        assert!(runs_out("(?<=ab+)d", &hay(100_000), 10_000));
+        for (pattern, instruction) in [
+            ("(?<=ab+)d", "Backwards"),
+            ("(?<=a(?=z)b+)d", "HardVariableLookbehind"),
+        ] {
+            assert!(compiles_to(pattern, instruction), "{pattern}");
+            let one = work_of(pattern, &a_then_b(1000));
+            let two = work_of(pattern, &a_then_b(2000));
+            assert!(two > 3 * one, "{pattern}: {one} then {two}");
+            assert!(runs_out(pattern, &a_then_b(100_000), 10_000), "{pattern}");
+        }
+        // The hard one reads the run back twice from each offset, about a
+        // million bytes: for its last part alone, then to find where its
+        // backtracking part can start, which here fails at once.
+        let hard = work_of("(?<=a(?=z)b+)d", &a_then_b(1000));
+        assert!(hard > 900_000, "{hard}");
     }
 
     #[test]

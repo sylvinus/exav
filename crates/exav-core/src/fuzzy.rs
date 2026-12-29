@@ -10,12 +10,8 @@
 //!    so near-variants of a known-bad sample are caught.
 
 use std::collections::HashMap;
-use std::str::FromStr;
 
-use tlsh2::{Tlsh, TlshDefaultBuilder};
-
-/// The concrete Tlsh type produced by [`TlshDefaultBuilder`] (128/1).
-type DefaultTlsh = Tlsh<1, 72, 32>;
+use crate::tlsh::{Builder, Tlsh};
 
 /// Serializable form of a [`FuzzyDb`] (TLSH digests as hex strings).
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -39,7 +35,7 @@ pub struct FuzzyDb {
     /// of a `.fdb` file.
     imphash: HashMap<String, String>,
     /// (parsed TLSH, name, max distance) for distance matching.
-    tlsh: Vec<(DefaultTlsh, String, i32)>,
+    tlsh: Vec<(Tlsh, String, i32)>,
 }
 
 impl FuzzyDb {
@@ -121,7 +117,8 @@ impl FuzzyDb {
                 Some("tlsh") => match (parts.next(), parts.next()) {
                     (Some(h), Some(name)) => {
                         let dist = parts.next().and_then(|d| d.parse().ok()).unwrap_or(100);
-                        DefaultTlsh::from_str(h.trim())
+                        h.trim()
+                            .parse()
                             .map(|t| self.tlsh.push((t, name.to_string(), dist)))
                             .is_ok()
                     }
@@ -149,13 +146,7 @@ impl FuzzyDb {
             tlsh: self
                 .tlsh
                 .iter()
-                .map(|(t, n, d)| {
-                    (
-                        String::from_utf8_lossy(&t.hash()).into_owned(),
-                        n.clone(),
-                        *d,
-                    )
-                })
+                .map(|(t, n, d)| (t.to_string(), n.clone(), *d))
                 .collect(),
         }
     }
@@ -164,7 +155,7 @@ impl FuzzyDb {
     pub(crate) fn from_cache(c: FuzzyCache) -> Self {
         let mut tlsh = Vec::with_capacity(c.tlsh.len());
         for (hex, name, dist) in c.tlsh {
-            if let Ok(t) = DefaultTlsh::from_str(&hex) {
+            if let Ok(t) = hex.parse() {
                 tlsh.push((t, name, dist));
             }
         }
@@ -180,17 +171,21 @@ impl FuzzyDb {
         }
     }
 
+    /// The first of [`Self::match_imp_all`].
+    #[cfg(test)]
+    fn match_imp(&self, imp: &str, hashed_len: u64) -> Option<String> {
+        self.match_imp_all(imp, hashed_len).into_iter().next()
+    }
+
     /// `.imp` lookup: an exact `(hash, hashed_len)` match first, then a
     /// size-agnostic match. `imp` is the import hash as clamscan makes it, and
     /// `hashed_len` the length in bytes of the string it is the MD5 of.
-    pub fn match_imp(&self, imp: &str, hashed_len: u64) -> Option<String> {
+    pub(crate) fn match_imp_all(&self, imp: &str, hashed_len: u64) -> Vec<String> {
         if imp.is_empty() {
-            return None;
+            return Vec::new();
         }
-        if let Some(n) = self.imp_sized.get(&(imp.to_string(), hashed_len)) {
-            return Some(n.clone());
-        }
-        self.imp_any.get(imp).cloned()
+        let sized = self.imp_sized.get(&(imp.to_string(), hashed_len));
+        sized.into_iter().chain(self.imp_any.get(imp)).cloned().collect()
     }
 
     /// `imphash:` lookup of the import hash `pe.imphash()` gives.
@@ -204,42 +199,41 @@ impl FuzzyDb {
     /// Distance-based TLSH match; returns the closest signature within its
     /// configured threshold.
     pub fn match_tlsh(&self, data: &[u8]) -> Option<String> {
-        self.match_tlsh_source(&data)
+        self.match_tlsh_source(&data).into_iter().next()
     }
 
-    /// As [`Self::match_tlsh`], over an object that need not be held in memory.
-    pub(crate) fn match_tlsh_source(&self, data: &dyn crate::byte_source::ByteSource) -> Option<String> {
+    /// Every signature [`Self::match_tlsh`] could return, the closest first,
+    /// over an object that need not be held in memory.
+    pub(crate) fn match_tlsh_source(&self, data: &dyn crate::byte_source::ByteSource) -> Vec<String> {
         if self.tlsh.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let mut b = TlshDefaultBuilder::new();
+        let mut b = Builder::new();
         data.chunks(0, data.len(), &mut |_, piece| {
             b.update(piece);
             true
         });
-        let sample = b.build()?;
-        let mut best: Option<(i32, &str)> = None;
+        let Some(sample) = b.digest() else {
+            return Vec::new();
+        };
+        let mut near: Vec<(i32, &String)> = Vec::new();
         for (t, name, max) in &self.tlsh {
-            let d = sample.diff(t, true);
-            if d <= *max && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                best = Some((d, name));
+            let d = sample.diff(t);
+            if d <= *max {
+                near.push((d, name));
             }
         }
-        best.map(|(_, n)| n.to_string())
+        near.sort_by_key(|&(d, _)| d);
+        near.into_iter().map(|(_, n)| n.clone()).collect()
     }
 }
 
-/// Compute a TLSH for a buffer. Returns `None` if the input is too small
-/// or too uniform for TLSH to produce a digest (it needs ~50+ bytes).
-pub fn tlsh_of(data: &[u8]) -> Option<DefaultTlsh> {
-    let mut b = TlshDefaultBuilder::new();
-    b.update(data);
-    b.build()
-}
-
-/// TLSH digest as a hex string (for storing in a fuzzy DB), or `None`.
+/// TLSH digest as a hex string (for storing in a fuzzy DB). `None` if the
+/// input is too small or too uniform to have one (it needs 50 bytes).
 pub fn tlsh_string(data: &[u8]) -> Option<String> {
-    tlsh_of(data).map(|t| String::from_utf8_lossy(&t.hash()).into_owned())
+    let mut b = Builder::new();
+    b.update(data);
+    b.digest().map(|t| t.to_string())
 }
 
 #[cfg(test)]
@@ -358,6 +352,6 @@ mod tests {
         db.extend_from_text(&format!("tlsh:{h}:Family.C:0\n"));
         let cache = BlockCache::with_sizes(std::io::Cursor::new(data), 509, 4096).unwrap();
         // Distance 0 only: the chunked digest must be exactly the whole one.
-        assert_eq!(db.match_tlsh_source(&cache).as_deref(), Some("Family.C"));
+        assert_eq!(db.match_tlsh_source(&cache), ["Family.C"]);
     }
 }

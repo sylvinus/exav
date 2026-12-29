@@ -2,10 +2,8 @@
 //!
 //! Parses the header metadata, the triggering logical signature, the API
 //! declarations, and the functions, including the full instruction stream
-//! (see [`super::instr`]). Everything is fallible and bounded: a malformed
-//! program yields an `Err`, never a panic. *Lowering* the decoded instructions
-//! to the executable VM IR is staged separately; until that lands a program is
-//! marked [`Bytecode::executable`] = false and is never run.
+//! (see [`super::instr`]), which [`super::exec`] runs. Everything is fallible
+//! and bounded: a malformed program yields an `Err`, never a panic.
 
 use super::decode::Reader;
 use super::instr::{self, Function};
@@ -63,9 +61,6 @@ pub struct Bytecode {
     pub globals: Globals,
     /// Function headers (signatures + counts), in file order.
     pub functions: Vec<Function>,
-    /// True only when the full body decoded into an executable form. False
-    /// programs are loaded (and their trigger known) but never executed.
-    pub executable: bool,
 }
 
 impl Bytecode {
@@ -94,8 +89,7 @@ pub fn parse(text: &str) -> P<Bytecode> {
         return err("empty bytecode signature name");
     }
 
-    // Remaining records, by leading character. We only need the `E` (API)
-    // records for now; the rest are validated for shape but not yet modeled.
+    // Remaining records, by leading character.
     let mut apis = Vec::new();
     let mut types = TypeTable::default();
     let mut globals = Globals::default();
@@ -150,9 +144,6 @@ pub fn parse(text: &str) -> P<Bytecode> {
         types,
         globals,
         functions,
-        // The instruction stream isn't decoded into an executable IR yet, so no
-        // real program is marked executable (keeps live scanning safe).
-        executable: false,
     })
 }
 
@@ -289,7 +280,6 @@ mod tests {
         assert_eq!(bc.name, "Test.BC.Detect");
         assert_eq!(bc.apis, vec![(5, "setvirusname".to_string())]);
         assert!(bc.apis_supported());
-        assert!(!bc.executable); // not yet runnable
         assert_eq!(bc.functions.len(), 1);
         let f = &bc.functions[0];
         assert_eq!(f.num_args, 0);

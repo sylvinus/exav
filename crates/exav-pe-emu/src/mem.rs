@@ -68,6 +68,9 @@ pub struct Mem {
     max_pages: usize,
     /// A page was asked for past `max_pages`, or the run stopped at the cap.
     out_of_pages: bool,
+    /// Memory of the emulator's own that the stub can grow, in bytes: it takes
+    /// from the same cap as the pages.
+    held: usize,
     /// Single-entry lookup cache. Emulated code has extreme page locality (a
     /// decompression loop walks one source and one destination page for
     /// thousands of instructions), so this removes most hash lookups.
@@ -105,6 +108,7 @@ impl Mem {
             index: FxHashMap::default(),
             max_pages,
             out_of_pages: false,
+            held: 0,
             cache_page: 0,
             cache_slot: 0,
             cached: false,
@@ -183,7 +187,18 @@ impl Mem {
     /// (rather than faulting) when this goes false, because running out of the
     /// page budget says nothing about the stub's correctness.
     pub fn at_capacity(&self) -> bool {
-        self.pages.len() >= self.max_pages
+        self.pages.len().saturating_add(self.held / PAGE_SIZE) >= self.max_pages
+    }
+
+    /// Count `bytes` of the emulator's own memory against the page cap. False,
+    /// and not counted, when the cap is reached.
+    pub fn hold(&mut self, bytes: usize) -> bool {
+        if self.at_capacity() {
+            self.out_of_pages = true;
+            return false;
+        }
+        self.held = self.held.saturating_add(bytes);
+        true
     }
 
     /// Whether the page cap refused a page, or ended the run at the cap
@@ -224,7 +239,7 @@ impl Mem {
             if self.index.contains_key(&page) {
                 continue;
             }
-            if self.pages.len() >= self.max_pages {
+            if self.at_capacity() {
                 self.out_of_pages = true;
                 return Err(MapError::OutOfPages);
             }
@@ -367,12 +382,38 @@ impl Mem {
 
     #[inline]
     pub fn write_u16(&mut self, addr: u32, v: u16) -> MemResult<()> {
-        self.write_bytes(addr, &v.to_le_bytes())
+        self.write_whole(addr, &v.to_le_bytes())
     }
 
     #[inline]
     pub fn write_u32(&mut self, addr: u32, v: u32) -> MemResult<()> {
-        self.write_bytes(addr, &v.to_le_bytes())
+        self.write_whole(addr, &v.to_le_bytes())
+    }
+
+    /// Write all of `src` or, when a page of it cannot be written, nothing: how
+    /// an instruction stores. A handler may resume an instruction that faulted,
+    /// which must then find its operand as it was.
+    #[inline]
+    pub fn write_whole(&mut self, addr: u32, src: &[u8]) -> MemResult<()> {
+        if (addr & PAGE_MASK) as usize + src.len() > PAGE_SIZE {
+            let mut at = addr;
+            let mut left = src.len();
+            while left > 0 {
+                let here = (PAGE_SIZE - (at & PAGE_MASK) as usize).min(left);
+                match self.slot(at >> PAGE_SHIFT) {
+                    Some(slot) if !self.pages[slot as usize].read_only => {}
+                    _ => {
+                        return Err(Fault {
+                            addr: at,
+                            write: true,
+                        });
+                    }
+                }
+                at = at.wrapping_add(here as u32);
+                left -= here;
+            }
+        }
+        self.write_bytes(addr, src)
     }
 
     /// Read exactly `out.len()` bytes. Fast path when the range sits inside one
@@ -396,20 +437,21 @@ impl Mem {
         Ok(())
     }
 
-    /// Write `src` at `addr`, marking the touched pages dirty.
+    /// Write `src` at `addr`, marking the touched pages dirty. What precedes
+    /// the first page that cannot be written stays written.
     pub fn write_bytes(&mut self, addr: u32, src: &[u8]) -> MemResult<()> {
-        if src.is_empty() {
-            return Ok(());
-        }
-        let off = (addr & PAGE_MASK) as usize;
-        if off + src.len() <= PAGE_SIZE {
+        let mut addr = addr;
+        let mut src = src;
+        while !src.is_empty() {
+            let off = (addr & PAGE_MASK) as usize;
+            let (here, rest) = src.split_at((PAGE_SIZE - off).min(src.len()));
             let page = addr >> PAGE_SHIFT;
             let slot = self.slot(page).ok_or(Fault { addr, write: true })?;
             let p = &mut self.pages[slot as usize];
             if p.read_only {
                 return Err(Fault { addr, write: true });
             }
-            p.bytes[off..off + src.len()].copy_from_slice(src);
+            p.bytes[off..off + here.len()].copy_from_slice(here);
             let was = p.dirty;
             self.recent_pages |= 1u64 << (page & 63);
             p.dirty = true;
@@ -419,10 +461,8 @@ impl Mem {
             if !was {
                 self.count_dirty(page);
             }
-            return Ok(());
-        }
-        for (i, &b) in src.iter().enumerate() {
-            self.write_u8(addr.wrapping_add(i as u32), b)?;
+            addr = addr.wrapping_add(here.len() as u32);
+            src = rest;
         }
         Ok(())
     }
@@ -516,8 +556,38 @@ mod tests {
     fn a_cross_page_write_that_runs_into_a_hole_faults() {
         let mut m = Mem::new(16);
         m.map(0x1000, PAGE_SIZE as u32).unwrap();
-        // The first two bytes land on the mapped page, the last two do not.
-        assert!(m.write_u32(0x1ffe, 0).is_err());
+        // The first two bytes would land on the mapped page, the last two not:
+        // nothing is written, and the fault is at the hole.
+        let fault = Fault {
+            addr: 0x2000,
+            write: true,
+        };
+        assert_eq!(m.write_u32(0x1ffe, u32::MAX), Err(fault));
+        assert_eq!(m.read_u16(0x1ffe), Ok(0));
+    }
+
+    /// A block copy that runs into a hole keeps what it wrote before it.
+    #[test]
+    fn a_block_write_goes_as_far_as_it_can() {
+        let mut m = Mem::new(16);
+        m.map(0x1000, 0x2000).unwrap();
+        let data: Vec<u8> = (0..0x2800u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(m.write_bytes(0x1800, &data[..0x1800]), Ok(()));
+        assert_eq!(m.snapshot(0x1800, 0x1800), data[..0x1800]);
+        let end = m.write_bytes(0x1004, &data);
+        assert_eq!(end.unwrap_err().addr, 0x3000);
+        assert_eq!(m.snapshot(0x1004, 0x1ffc), data[..0x1ffc]);
+    }
+
+    #[test]
+    fn held_memory_takes_from_the_page_cap() {
+        let mut m = Mem::new(4);
+        m.map(0x1000, 0x2000).unwrap();
+        assert!(m.hold(2 * PAGE_SIZE));
+        assert!(!m.out_of_pages());
+        assert!(!m.hold(1));
+        assert!(m.at_capacity() && m.out_of_pages());
+        assert!(m.map(0x8000, 1).is_err());
     }
 
     #[test]

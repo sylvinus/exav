@@ -115,18 +115,21 @@ struct Dynamic<'a> {
 }
 
 impl Dynamic<'_> {
-    /// Where block `idx`, whose table entry is `ent`, is in the file, when
-    /// all of it is there.
-    fn place(&self, ent: u32, idx: u64) -> Option<u64> {
-        let host = u64::from(ent)
+    /// Where the block whose table entry is `ent` is in the file.
+    fn host(&self, ent: u32) -> u64 {
+        u64::from(ent)
             .saturating_mul(SECTOR)
-            .saturating_add(self.bitmap);
+            .saturating_add(self.bitmap)
+    }
+
+    /// Whether all of block `idx`, whose table entry is `ent`, is in the file.
+    fn whole(&self, ent: u32, idx: u64) -> bool {
         let n = self
             .block
             .min(self.size.saturating_sub(idx.saturating_mul(self.block)));
-        host.checked_add(n)
+        self.host(ent)
+            .checked_add(n)
             .is_some_and(|end| end <= self.file_len)
-            .then_some(host)
     }
 
     /// Whether the table allocates blocks and every one of them is outside
@@ -153,7 +156,7 @@ impl Dynamic<'_> {
                 }
                 allocated = allocated.saturating_add(1);
                 let idx = i.saturating_add(k as u64);
-                if self.place(ent, idx).is_none() {
+                if !self.whole(ent, idx) {
                     missing = missing.saturating_add(1);
                 }
             }
@@ -183,9 +186,7 @@ impl Layout for Dynamic<'_> {
         if ent == BAT_UNUSED {
             return Map::Zero; // never written: reads as zeroes when mounted, as here
         }
-        // A BAT that points at a block outside the file is a truncated image:
-        // those bytes are absent rather than hidden, so they stay zero.
-        self.place(ent, idx).map_or(Map::Zero, Map::Plain)
+        Map::plain(self.host(ent), self.file_len)
     }
 }
 

@@ -1,7 +1,8 @@
 //! The images of PDF streams that pdf.js 6 decodes with C and C++ compiled
 //! to WebAssembly (OpenJPEG for JPXDecode, PDFium's decoders for
 //! JBIG2Decode and CCITTFaxDecode), decoded into the buffers those
-//! decoders give pdf.js, so that @exav/viewer can stand in for them.
+//! decoders give pdf.js. @exav/viewer no longer uses them; the TIFF, JBIG2,
+//! JPEG 2000 and QR readers of this crate use parts.
 //!
 //! The layouts were taken from pdf.js's own decoders, run as black boxes.
 
@@ -14,6 +15,8 @@ mod jbig2;
 #[cfg(feature = "jp2")]
 mod jpx;
 
+#[cfg(all(feature = "ccitt", feature = "raster"))]
+pub(crate) use ccitt::decode_rows as decode_ccitt_rows;
 #[cfg(feature = "ccitt")]
 pub use ccitt::{CcittParams, decode_ccitt};
 #[cfg(all(feature = "jbig2", feature = "image"))]
@@ -22,6 +25,8 @@ pub(crate) use jbig2::region_pixels;
 pub(crate) use jbig2::{declared_page_pixels, declared_pixels};
 #[cfg(feature = "jbig2")]
 pub use jbig2::{decode_jbig2, decode_jbig2_strict};
+#[cfg(all(feature = "jp2", feature = "image"))]
+pub(crate) use jpx::Subsampled;
 #[cfg(feature = "jp2")]
 pub use jpx::{JpxImage, JpxParams, decode_jpx};
 
@@ -30,6 +35,10 @@ pub use jpx::{JpxImage, JpxParams, decode_jpx};
 pub struct Error(&'static str);
 
 impl Error {
+    /// The deadline came while the decoder ran.
+    #[allow(dead_code)]
+    pub(crate) const OUT_OF_TIME: Error = Error("The image took too long to decode");
+
     #[allow(dead_code)]
     pub(crate) const fn new(message: &'static str) -> Error {
         Error(message)

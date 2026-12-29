@@ -19,6 +19,7 @@
 //! which are cheap, rather than in the bundle, which is not.
 
 use super::metrics;
+use super::shape_widths;
 use super::stroke_font;
 
 /// Generic shape of a face. The bundle carries one family for each.
@@ -41,11 +42,50 @@ pub struct TrueTypeFace {
     pub italic: bool,
 }
 
+/// Which of AutoCAD's shape fonts a stroke run stands in for. It decides the
+/// advance widths.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum ShapeFont {
+    /// Any other, whose widths are not known: the stroke font's own.
+    #[default]
+    Other = 0,
+    Simplex = 1,
+    Romans = 2,
+    Romand = 3,
+    Romant = 4,
+    /// `complex` and `romanc`.
+    Complex = 5,
+}
+
+impl ShapeFont {
+    pub const ALL: [ShapeFont; 6] = [
+        ShapeFont::Other,
+        ShapeFont::Simplex,
+        ShapeFont::Romans,
+        ShapeFont::Romand,
+        ShapeFont::Romant,
+        ShapeFont::Complex,
+    ];
+
+    /// By the font's file name, without folder or extension, in lower case.
+    fn of(stem: &str) -> ShapeFont {
+        match stem {
+            "simplex" => ShapeFont::Simplex,
+            "romans" => ShapeFont::Romans,
+            "romand" => ShapeFont::Romand,
+            "romant" => ShapeFont::Romant,
+            "complex" | "romanc" => ShapeFont::Complex,
+            _ => ShapeFont::Other,
+        }
+    }
+}
+
 /// How a run of text will be drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Face {
     /// Bundled stroke font, drawn as geometry on this side.
-    Stroke,
+    Stroke(ShapeFont),
     /// Bundled outline face, rasterised by the host.
     TrueType(TrueTypeFace),
 }
@@ -67,23 +107,19 @@ pub const FACE_COUNT: u8 = 12;
 impl TrueTypeFace {
     /// Pack into the byte a text record carries, which the host turns back
     /// into a face name. Dense over `0..FACE_COUNT`, so the host's side is an
-    /// array rather than a match. Stroke runs never reach a record.
+    /// array rather than a match.
     pub fn to_byte(self) -> u8 {
         self.family as u8 * 4 + (self.bold as u8) * 2 + self.italic as u8
     }
 }
 
 impl Face {
-    /// The byte a text record carries. Stroke runs are drawn here, so if one
-    /// ever reaches a record it should still name something drawable.
+    /// The byte a text record carries. A stroke run's record is only searched:
+    /// its byte counts down from 255 by shape font, and the host asks for the
+    /// advances with it.
     pub fn to_byte(self) -> u8 {
         match self {
-            Face::Stroke => TrueTypeFace {
-                family: Family::Sans,
-                bold: false,
-                italic: false,
-            }
-            .to_byte(),
+            Face::Stroke(font) => u8::MAX - font as u8,
             Face::TrueType(f) => f.to_byte(),
         }
     }
@@ -115,7 +151,11 @@ pub fn resolve_style(style: &crate::cad::TextStyle) -> Face {
 /// The extension decides. Stock stroke fonts are stored without one at all
 /// ("txt", not "txt.shx"), so testing for ".shx" would miss exactly the common
 /// case, and an empty name is AutoCAD's default, which is `txt.shx`.
+///
+/// What follows a `,` (a big font) or a `|` (an override's code page) is not
+/// part of the name.
 pub fn resolve_file(named: &str) -> Face {
+    let named = named.split(['|', ',']).next().unwrap_or(named);
     let lower = named.trim().to_ascii_lowercase();
     let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     let (stem, extension) = match base.rsplit_once('.') {
@@ -123,7 +163,7 @@ pub fn resolve_file(named: &str) -> Face {
         None => (base, None),
     };
     if !matches!(extension, Some("ttf" | "otf" | "ttc")) {
-        return Face::Stroke;
+        return Face::Stroke(ShapeFont::of(stem));
     }
     let (legacy_bold, legacy_italic) = legacy_style(stem);
     Face::TrueType(TrueTypeFace {
@@ -162,7 +202,7 @@ pub fn resolve_override(body: &str) -> Face {
     let lower = name.to_ascii_lowercase();
     let stem = lower.rsplit_once('.').map(|(s, _)| s).unwrap_or(&lower);
     if STOCK_STROKE_FONTS.contains(&stem) {
-        return Face::Stroke;
+        return Face::Stroke(ShapeFont::of(stem));
     }
     Face::TrueType(TrueTypeFace {
         family: family_of(stem, pitch_family),
@@ -298,7 +338,7 @@ impl Metrics {
     pub fn for_face(face: Face) -> Metrics {
         let (dense, sparse, cap_ratio) = match face {
             // Unused: the stroke font answers from its own tables below.
-            Face::Stroke => (
+            Face::Stroke(_) => (
                 &metrics::SANS[..],
                 &metrics::SANS_SPARSE[..],
                 metrics::SANS_CAP,
@@ -317,6 +357,12 @@ impl Metrics {
         self.face
     }
 
+    /// The advances are those of the font the drawing names, not a
+    /// substitute's.
+    pub(super) fn exact(&self) -> bool {
+        matches!(self.face, Face::Stroke(font) if font != ShapeFont::Other)
+    }
+
     /// Cap height as a fraction of em. Only an outline face has one; the
     /// stroke font is defined in cap heights already.
     pub fn cap_ratio(&self) -> f64 {
@@ -325,8 +371,9 @@ impl Metrics {
 
     /// Advance of one character, in cap heights.
     pub fn advance(&self, c: char) -> f64 {
-        if self.face == Face::Stroke {
-            return stroke_font::newstroke().advance(c) as f64;
+        if let Face::Stroke(font) = self.face {
+            return shape_widths::advance(font, c)
+                .unwrap_or_else(|| stroke_font::newstroke().advance(c) as f64);
         }
         let cp = c as u32;
         let em = if (metrics::FIRST..=metrics::LAST).contains(&cp) {
@@ -480,11 +527,57 @@ pub fn map_symbols(s: &str, set: Symbols) -> String {
 mod tests {
     use super::*;
 
+    /// The stroke face of a font whose widths are not known.
+    const TXT: Face = Face::Stroke(ShapeFont::Other);
+
     fn tt(face: Face) -> TrueTypeFace {
         match face {
             Face::TrueType(f) => f,
-            Face::Stroke => panic!("expected a TrueType face, got stroke"),
+            Face::Stroke(_) => panic!("expected a TrueType face, got stroke"),
         }
+    }
+
+    /// A shape font whose widths are known advances by them, and its name is
+    /// kept through a style's file name and an MTEXT override.
+    #[test]
+    fn a_named_shape_font_takes_its_own_widths() {
+        for (name, font) in [
+            ("simplex", ShapeFont::Simplex),
+            ("C:\\Fonts\\ROMANS.SHX", ShapeFont::Romans),
+            ("romand.shx", ShapeFont::Romand),
+            ("romant", ShapeFont::Romant),
+            ("romanc", ShapeFont::Complex),
+            ("complex.shx", ShapeFont::Complex),
+            ("isocp2.shx", ShapeFont::Other),
+        ] {
+            assert_eq!(resolve_file(name), Face::Stroke(font), "{name}");
+        }
+        assert_eq!(
+            resolve_override("simplex"),
+            Face::Stroke(ShapeFont::Simplex)
+        );
+
+        let of = |font| Metrics::for_face(Face::Stroke(font));
+        // Measured; a lower case letter is rare in the plots and is Hershey's.
+        assert_eq!(of(ShapeFont::Simplex).advance('A'), 1.047);
+        assert_eq!(of(ShapeFont::Simplex).advance('a'), 19.0 / 21.0);
+        assert_eq!(of(ShapeFont::Romans).advance('A'), 18.0 / 21.0);
+        assert_eq!(of(ShapeFont::Romand).advance('!'), 11.0 / 21.0);
+        assert_eq!(of(ShapeFont::Romant).advance('J'), 17.0 / 21.0);
+        assert_eq!(of(ShapeFont::Complex).advance('~'), 24.0 / 21.0);
+        let own = f64::from(stroke_font::newstroke().advance('°'));
+        assert_eq!(of(ShapeFont::Simplex).advance('°'), own);
+    }
+
+    /// The host asks for a stroke run's advances by its record's byte.
+    #[test]
+    fn stroke_face_bytes_are_apart_from_the_outline_faces() {
+        let bytes: Vec<u8> = ShapeFont::ALL
+            .iter()
+            .map(|f| Face::Stroke(*f).to_byte())
+            .collect();
+        assert_eq!(bytes, [255, 254, 253, 252, 251, 250]);
+        assert!(bytes.iter().all(|b| *b >= FACE_COUNT));
     }
 
     /// Greek and Cyrillic have their own widths, not the fallback's.
@@ -521,14 +614,14 @@ mod tests {
             "monotxt",
             "ltypeshp.shx",
         ] {
-            assert_eq!(resolve_file(name), Face::Stroke, "{name}");
+            assert!(matches!(resolve_file(name), Face::Stroke(_)), "{name}");
         }
     }
 
     #[test]
     fn an_unnamed_font_is_the_autocad_default() {
         // AutoCAD falls back to txt.shx, which is a stroke font.
-        assert_eq!(resolve_file(""), Face::Stroke);
+        assert_eq!(resolve_file(""), TXT);
     }
 
     fn style(font_file: &str, family: &str, flags: i64) -> crate::cad::TextStyle {
@@ -547,8 +640,9 @@ mod tests {
     fn a_style_with_a_truetype_file_and_its_family_is_truetype() {
         let f = tt(resolve_style(&style("arial.ttf", "Arial", 34)));
         assert_eq!((f.family, f.bold, f.italic), (Family::Sans, false, false));
-        assert_eq!(resolve_style(&style("romans.shx", "", 0)), Face::Stroke);
-        assert_eq!(resolve_style(&style("", "", 0)), Face::Stroke);
+        let romans = Face::Stroke(ShapeFont::Romans);
+        assert_eq!(resolve_style(&style("romans.shx", "", 0)), romans);
+        assert_eq!(resolve_style(&style("", "", 0)), TXT);
     }
 
     /// A style naming no file is the family its extended data names, with
@@ -680,8 +774,8 @@ mod tests {
     /// to it. Only the stock stroke font names resolve to strokes.
     #[test]
     fn override_names_a_typeface_not_a_file() {
-        assert_eq!(resolve_override("txt|b0|i0|c0|p0"), Face::Stroke);
-        assert_eq!(resolve_override("romans"), Face::Stroke);
+        assert_eq!(resolve_override("txt|b0|i0|c0|p0"), TXT);
+        assert_eq!(resolve_override("romans"), Face::Stroke(ShapeFont::Romans));
         // No extension, but plainly an outline face.
         assert!(matches!(
             resolve_override("Arial Narrow"),
@@ -764,7 +858,7 @@ mod tests {
     /// The stroke font answers from its own data, in its own native unit.
     #[test]
     fn stroke_metrics_come_from_the_stroke_font() {
-        let m = Metrics::for_face(Face::Stroke);
+        let m = Metrics::for_face(TXT);
         assert_eq!(m.advance('A'), stroke_font::newstroke().advance('A') as f64);
         assert!(m.advance('I') < m.advance('W'));
     }
@@ -786,7 +880,8 @@ mod tests {
     #[test]
     fn every_character_has_a_finite_width() {
         for face in [
-            Face::Stroke,
+            TXT,
+            Face::Stroke(ShapeFont::Simplex),
             Face::default(),
             Face::TrueType(TrueTypeFace {
                 family: Family::Mono,

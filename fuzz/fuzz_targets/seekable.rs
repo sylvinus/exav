@@ -24,6 +24,7 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use exav_core::{Verdict, VerdictCategory, analyze, scan_seekable};
+use exav_fuzz_support::alloc::bounded;
 use libfuzzer_sys::fuzz_target;
 
 #[path = "../db.rs"]
@@ -66,7 +67,10 @@ fuzz_target!(|input: &[u8]| {
         piece: 1 + *piece as usize * 37,
         fail_at,
     };
-    let answer = scan_seekable(db::scanner(), reader, len, &opts);
+    let db = db::scanner();
+    let answer = bounded(options::held(&opts), || {
+        scan_seekable(db, reader, len, &opts)
+    });
 
     match (fail_at, answer) {
         (None, Ok(report)) => {

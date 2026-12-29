@@ -13,7 +13,7 @@ serve<DecodeRequest, DecodeResult>(async ({ bytes, maxBytes }) => {
   try {
     const rgba = image.takeRgba();
     return {
-      value: { width: image.width, height: image.height, rgba: rgba.buffer as ArrayBuffer },
+      value: { width: image.width, height: image.height, rgba: rgba.buffer as ArrayBuffer, smallPreview: image.smallPreview, uncorrected: image.uncorrected },
       transfer: [rgba.buffer as ArrayBuffer],
     };
   } finally {

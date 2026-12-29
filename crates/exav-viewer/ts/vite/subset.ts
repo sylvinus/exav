@@ -12,6 +12,8 @@ export interface FrameFilesManifest {
   core: string[];
   /** The files of each engine. */
   engines: Record<string, string[]>;
+  /** Those of them that are not in the frame app but elsewhere in the package, and where. */
+  shared: Record<string, string>;
   /** What `licenses/README.txt` says, by package. */
   notices: { header: string[]; packages: Record<string, string[]> };
 }

@@ -20,10 +20,11 @@ const HEAD: usize = 64 * 1024;
 
 /// The formats that have no type of their own for the scanner and are read
 /// from their magic: disk images, `compress`, LZMA-alone, RPM, DXF and DWG
-/// drawings, and the pictures (JPEG, TIFF, camera RAW), whose type the
-/// signature databases give. In `--clamav-compat` only DMG is, as ClamAV
-/// opens it.
+/// drawings, deflated DICOM files, and the pictures (JPEG, TIFF, camera RAW),
+/// whose type the signature databases give. In `--clamav-compat` only DMG is,
+/// as ClamAV opens it.
 pub const MAGIC_DISPATCH_ONLY: &[Format] = &[
+    Format::Dicom,
     Format::Jpeg,
     Format::Tiff,
     Format::Raw,
@@ -37,6 +38,12 @@ pub const MAGIC_DISPATCH_ONLY: &[Format] = &[
     Format::Vhdx,
     Format::Dxf,
     Format::Dwg,
+    Format::P7m,
+    Format::Asar,
+    Format::Vdi,
+    Format::AndroidSparse,
+    Format::Encrypted,
+    Format::Unread,
 ];
 
 /// Containers that live inside an executable: an installer or self-extractor
@@ -67,6 +74,7 @@ pub const NOT_OPENED_BY_CLAMAV: &[Format] = &[
     Format::Ar,
     Format::Arc,
     Format::Cramfs,
+    Format::Dicom,
     Format::Erofs,
     Format::Exfat,
     Format::Ext,
@@ -79,12 +87,14 @@ pub const NOT_OPENED_BY_CLAMAV: &[Format] = &[
     Format::Lz4,
     Format::Lzip,
     Format::Ntfs,
+    Format::Pst,
     Format::Pyc,
     Format::Romfs,
     Format::Squashfs,
     Format::StuffIt,
     Format::Wim,
     Format::Zoo,
+    Format::Zpaq,
     Format::Zstd,
 ];
 
@@ -235,6 +245,7 @@ impl Typing {
             let message = crate::is_message(&head)
                 && match format {
                     None | Some(Format::Dxf) => true,
+                    Some(f) if crate::is_found_deep(f) => true,
                     Some(f) => {
                         crate::is_found_by_string(f) && crate::text_keeps(f, &head).is_some()
                     }
@@ -276,7 +287,14 @@ impl Typing {
         seen: &dyn Observed,
     ) -> Typed {
         if let Some(f) = format {
-            if MAGIC_DISPATCH_ONLY.contains(&f) && (!self.clamav || f == Format::Dmg) {
+            // Not DICOM: its preamble can be a program's header, and the packer
+            // check below comes first. Nor a program that carries files: it may
+            // be packed.
+            if MAGIC_DISPATCH_ONLY.contains(&f)
+                && f != Format::Dicom
+                && f != Format::Unread
+                && (!self.clamav || f == Format::Dmg)
+            {
                 return Typed::Container(f);
             }
             if EXECUTABLE_CONTAINERS.contains(&f) {
@@ -328,6 +346,17 @@ impl Typing {
         };
         match packer {
             Some(packer) => Typed::Container(packer),
+            // A bootable disc image can start with an executable's magic: its
+            // files are read as well as the executable.
+            None if format == Some(Format::Iso) => Typed::Container(Format::Iso),
+            // The files a PyInstaller or .NET program carries are not read.
+            None if format == Some(Format::Unread) && !self.clamav => {
+                Typed::Container(Format::Unread)
+            }
+            // The preamble of a deflated DICOM file can be a program's header.
+            None if format == Some(Format::Dicom) && !self.clamav => {
+                Typed::Container(Format::Dicom)
+            }
             None => Typed::Plain,
         }
     }
@@ -779,6 +808,32 @@ mod tests {
                 reader
             };
             assert_eq!(read(Typing::default(), &data), Some(want), "{shape}");
+        }
+    }
+
+    /// The preamble of a deflated DICOM file can be a program's header: the
+    /// data set is read all the same.
+    #[cfg(feature = "dicom")]
+    #[test]
+    fn a_program_that_is_a_deflated_dicom_file_is_read_as_one() {
+        let mut data = vec![0u8; 128];
+        data[..2].copy_from_slice(b"MZ");
+        data.extend_from_slice(b"DICM\x02\0\x10\0UI\x16\x001.2.840.10008.1.2.1.99\x03\0");
+        assert_eq!(read(Typing::default(), &data), Some(Format::Dicom));
+        assert_eq!(read(clamav(), &data), None);
+        // Declared a page or a text, it is read from its magic as the other
+        // formats without a type of their own are.
+        assert_eq!(
+            declared(scanner(), &data, Declared::Other),
+            Some(Format::Dicom)
+        );
+        // A packed program comes first: the DICOM data set is read after it.
+        #[cfg(feature = "upx")]
+        {
+            let mut packed = fake_upx(b"MZ");
+            packed.resize(128, 0);
+            packed.extend_from_slice(&data[128..]);
+            assert_eq!(read(Typing::default(), &packed), Some(Format::Upx));
         }
     }
 }

@@ -1,0 +1,206 @@
+// From BetterOffice 0.7.1 (Apache-2.0), changed by exav (paths, removed items): see exav-office's UPSTREAM.md.
+use std::fmt;
+
+const SUGGESTING_EDIT_UNSUPPORTED: &str =
+    "suggesting (tracked-change) edits are not supported by this call";
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    #[cfg(any())]
+    FontSource(exav_office_base::fonts::FontError),
+    Parse(crate::docx_parse::ParseError),
+    NotAWordDocument(String),
+    Edit(crate::docx_edit::EditError),
+    Operation(crate::docx_edit::OpError),
+    Layout(crate::docx_layout::LayoutError),
+    DisplayList(String),
+    ParagraphNotFound(String),
+    /// More than one body paragraph has the ID.
+    AmbiguousParagraph(String),
+    /// No body paragraph has the index.
+    ParagraphIndexOutOfRange {
+        index: usize,
+        len: usize,
+    },
+    UnsupportedParagraphEdit(String),
+    /// The edit context is in suggesting mode, which a text box paragraph edit cannot save.
+    SuggestingEditUnsupported,
+    /// The native session save refused or failed to write the session's edits.
+    SessionSave(crate::docx_edit::save::session::SessionSaveError),
+    /// The model holds changes the editing session cannot replay, such as a `model_mut` borrow.
+    SessionConflict,
+    /// Applying a peer update requires an active collaboration replica.
+    NotCollaborative,
+    /// The client ID is out of range, reserved by the seed, or differs from the replica's edit ID.
+    InvalidClientId {
+        client_id: u64,
+        max: u64,
+    },
+    /// The update depends on changes this document has not received.
+    MissingUpdateDependencies,
+    Font(String),
+    Image(String),
+    ResourceLimit(String),
+    RenderTooLarge {
+        width: u32,
+        height: u32,
+        max: u32,
+    },
+    RenderAreaTooLarge {
+        width: u32,
+        height: u32,
+        max_pixels: u64,
+    },
+    Render(String),
+    /// A structured export refused its options.
+    Export(crate::docx_edit::structured::ExportFailure),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(any())]
+            Self::FontSource(error) => error.fmt(formatter),
+            Self::Parse(error) => error.fmt(formatter),
+            Self::NotAWordDocument(message) => formatter.write_str(message),
+            Self::Edit(error) => error.fmt(formatter),
+            Self::Operation(error) => error.fmt(formatter),
+            Self::Layout(error) => error.fmt(formatter),
+            Self::DisplayList(error) => formatter.write_str(error),
+            Self::ParagraphNotFound(id) => write!(formatter, "paragraph {id:?} was not found"),
+            Self::AmbiguousParagraph(id) => {
+                write!(formatter, "more than one paragraph has the ID {id:?}")
+            }
+            Self::ParagraphIndexOutOfRange { index, len } => write!(
+                formatter,
+                "paragraph index {index} is out of range for {len} paragraphs"
+            ),
+            Self::UnsupportedParagraphEdit(id) => {
+                write!(
+                    formatter,
+                    "paragraph {id:?} is not a plain single-run paragraph"
+                )
+            }
+            Self::SuggestingEditUnsupported => formatter.write_str(SUGGESTING_EDIT_UNSUPPORTED),
+            Self::SessionSave(error) => error.fmt(formatter),
+            Self::SessionConflict => {
+                formatter.write_str("the model holds changes the editing session cannot replay")
+            }
+            Self::NotCollaborative => {
+                formatter.write_str("the document has no active collaboration replica")
+            }
+            Self::InvalidClientId { client_id, max } => write!(
+                formatter,
+                "invalid client id {client_id}; open with an id in 2..={max} and edit with the replica's id"
+            ),
+            Self::MissingUpdateDependencies => {
+                formatter.write_str("the update depends on changes this document has not received")
+            }
+            Self::Font(error) => formatter.write_str(error),
+            Self::Image(error) => formatter.write_str(error),
+            Self::ResourceLimit(error) => formatter.write_str(error),
+            Self::RenderTooLarge { width, height, max } => write!(
+                formatter,
+                "requested render is {width}x{height}px, exceeds the {max}px per-side cap; lower the page dimensions"
+            ),
+            Self::RenderAreaTooLarge {
+                width,
+                height,
+                max_pixels,
+            } => write!(
+                formatter,
+                "requested render is {width}x{height}px, exceeds the {max_pixels}-pixel allocation cap; lower the page dimensions"
+            ),
+            Self::Render(error) => formatter.write_str(error),
+            Self::Export(failure) => failure.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            #[cfg(any())]
+            Self::FontSource(error) => Some(error),
+            Self::Parse(error) => Some(error),
+            Self::Edit(error) => Some(error),
+            Self::Operation(error) => Some(error),
+            Self::Layout(error) => Some(error),
+            Self::Export(failure) => Some(failure),
+            Self::SessionSave(error) => Some(error),
+            Self::NotAWordDocument(_)
+            | Self::DisplayList(_)
+            | Self::ParagraphNotFound(_)
+            | Self::AmbiguousParagraph(_)
+            | Self::ParagraphIndexOutOfRange { .. }
+            | Self::UnsupportedParagraphEdit(_)
+            | Self::SuggestingEditUnsupported
+            | Self::SessionConflict
+            | Self::NotCollaborative
+            | Self::InvalidClientId { .. }
+            | Self::MissingUpdateDependencies
+            | Self::Font(_)
+            | Self::Image(_)
+            | Self::ResourceLimit(_)
+            | Self::RenderTooLarge { .. }
+            | Self::RenderAreaTooLarge { .. }
+            | Self::Render(_) => None,
+        }
+    }
+}
+
+impl From<crate::docx_parse::ParseError> for Error {
+    fn from(error: crate::docx_parse::ParseError) -> Self {
+        match error {
+            crate::docx_parse::ParseError::Container(message)
+                if message.starts_with("not a Word document") =>
+            {
+                Self::NotAWordDocument(message)
+            }
+            error => Self::Parse(error),
+        }
+    }
+}
+
+impl From<crate::docx_edit::EditError> for Error {
+    fn from(error: crate::docx_edit::EditError) -> Self {
+        Self::Edit(error)
+    }
+}
+
+impl From<crate::docx_edit::OpError> for Error {
+    fn from(error: crate::docx_edit::OpError) -> Self {
+        Self::Operation(error)
+    }
+}
+
+impl From<crate::docx_layout::LayoutError> for Error {
+    fn from(error: crate::docx_layout::LayoutError) -> Self {
+        Self::Layout(error)
+    }
+}
+
+impl From<crate::docx_edit::structured::ExportFailure> for Error {
+    fn from(failure: crate::docx_edit::structured::ExportFailure) -> Self {
+        Self::Export(failure)
+    }
+}
+
+impl From<crate::docx_edit::structured::ExportError> for Error {
+    fn from(error: crate::docx_edit::structured::ExportError) -> Self {
+        match error {
+            crate::docx_edit::structured::ExportError::Parse(message) => {
+                if let Some(part) = crate::docx_parse::nesting::nesting_depth_part(&message) {
+                    return Self::Parse(crate::docx_parse::ParseError::ResourceLimit {
+                        kind: "nestingDepth",
+                        part: part.to_owned(),
+                    });
+                }
+                Self::Edit(crate::docx_edit::EditError::InvalidUpdate(message))
+            }
+            crate::docx_edit::structured::ExportError::Refused(failure) => Self::Export(failure),
+        }
+    }
+}
+

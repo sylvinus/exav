@@ -23,7 +23,7 @@ use crate::formats::office::common::iwa::proto::Msg;
 use crate::formats::office::slides::error::Result;
 use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const PT: f64 = 12700.0;
 const MAX_CHAIN: usize = 32;
@@ -52,15 +52,19 @@ fn data_list<'a>(store: &'a Store, id: Option<u64>) -> HashMap<u32, Msg<'a>> {
         return out;
     };
     let mut add = |list: Msg<'a>| {
-        for e in list.msgs(3).take(1 << 20) {
+        for e in list.msgs(3) {
             if let Some(k) = e.uint(1) {
                 out.insert(k as u32, e);
             }
         }
     };
     add(m);
-    for seg in m.references(4).take(1 << 12) {
-        if let Some((_, s)) = store.get(seg) {
+    // A segment named again would add nothing.
+    let mut seen = HashSet::new();
+    for seg in m.references(4) {
+        if seen.insert(seg)
+            && let Some((_, s)) = store.get(seg)
+        {
             add(s);
         }
     }
@@ -72,9 +76,13 @@ type Headers = HashMap<u32, (f32, Option<u64>)>;
 
 fn headers(store: &Store, buckets: impl Iterator<Item = u64>, max: u32) -> Headers {
     let mut out = HashMap::new();
-    for b in buckets.take(4096) {
-        let Some((_, m)) = store.get(b) else { continue };
-        for h in m.msgs(2).take(1 << 16) {
+    let mut seen = HashSet::new();
+    for b in buckets {
+        // A bucket named again would add nothing.
+        let Some((_, m)) = store.get(b).filter(|_| seen.insert(b)) else {
+            continue;
+        };
+        for h in m.msgs(2) {
             let Some(i) = h.uint(1).map(|i| i as u32).filter(|&i| i < max) else {
                 continue;
             };
@@ -245,7 +253,8 @@ fn plain_number(v: f64) -> String {
 
 /// A date as ISO text, from seconds since 2001-01-01.
 fn date_text(seconds: f64) -> String {
-    let days = (seconds / 86_400.0).floor();
+    // A billion years either way.
+    let days = (seconds / 86_400.0).floor().clamp(-4e11, 4e11);
     // Days from 1970-01-01 to 2001-01-01 are 11323; civil from days.
     let z = days as i64 + 11_323 + 719_468;
     let era = z.div_euclid(146_097);
@@ -281,6 +290,11 @@ fn edge(s: Msg) -> Option<Line> {
 
 /// Each cell's left, right, top and bottom edges.
 type Borders = HashMap<(u32, u32), [Option<Line>; 4]>;
+
+/// What a cell takes before its text: itself, its borders and its record.
+pub(super) const CELL_BYTES: u64 = (size_of::<Cell>()
+    + size_of::<((u32, u32), [Option<Line>; 4])>()
+    + size_of::<((u32, u32), Raw)>()) as u64;
 
 struct Dims {
     rows: u32,
@@ -429,7 +443,7 @@ fn banding(store: &Store, model: Msg) -> Option<Color> {
 /// TST.StrokeLayerArchive (row_column_index 1, stroke_runs 2: origin 1,
 /// length 2, stroke 3, order 4). A run of a higher order draws over a lower
 /// one.
-fn sidecar_borders(store: &Store, model: Msg, d: &Dims, out: &mut Borders) {
+fn sidecar_borders(store: &Store, model: Msg, d: &Dims, budget: &mut Budget, out: &mut Borders) {
     let Some((_, side)) = model.reference(49).and_then(|r| store.get(r)) else {
         return;
     };
@@ -464,6 +478,10 @@ fn sidecar_borders(store: &Store, model: Msg, d: &Dims, out: &mut Borders) {
         } else {
             to.min(d.rows)
         };
+        // Runs may repeat over the same cells.
+        if !budget.sweep(u64::from(to.saturating_sub(from))) {
+            break;
+        }
         for k in from..to {
             let (r, c) = if horizontal { (idx, k) } else { (k, idx) };
             if r >= d.rows || c >= d.cols {
@@ -568,6 +586,7 @@ pub fn table(
     };
     let (xf, _, _) = super::shapes::xfrm(drawable);
     budget.shape(0)?;
+    budget.alloc(u64::from(d.rows) * u64::from(d.cols) * CELL_BYTES)?;
     let ds = model.msg(4).unwrap_or_default();
     let strings = data_list(store, ds.reference(4));
     let styles = data_list(store, ds.reference(5));
@@ -605,7 +624,6 @@ pub fn table(
             })
             .collect(),
     };
-    budget.alloc(u64::from(d.rows) * u64::from(d.cols) * 256)?;
     let region = |row: u32, col: u32| {
         if row < d.header_rows {
             1
@@ -625,7 +643,7 @@ pub fn table(
     // Borders.
     let mut borders: Borders = HashMap::new();
     style_borders(store, model, &d, &mut borders);
-    sidecar_borders(store, model, &d, &mut borders);
+    sidecar_borders(store, model, &d, budget, &mut borders);
 
     // Cells.
     let mut raws: HashMap<(u32, u32), Raw> = HashMap::new();
@@ -798,6 +816,39 @@ mod tests {
         assert_eq!(date_text(86_400.0 * 365.0), "2002-01-01");
         // 2004 is a leap year: 2004-03-01 is 1155 days after 2001-01-01.
         assert_eq!(date_text(86_400.0 * 1155.0), "2004-03-01");
+        // Any number a file holds.
+        assert!(date_text(f64::MAX).len() > 10 && date_text(f64::MIN).len() > 10);
+    }
+
+    /// Lines drawn over the same cells count each time.
+    #[test]
+    fn lines_are_drawn_within_the_budget() {
+        use crate::formats::office::common::iwa::proto::write::W;
+        use crate::formats::office::slides::limits::Limits;
+        let stroke = |w: f32| {
+            let black = W::default().uint(1, 1).float(3, 0.0);
+            W::default().msg(1, black).float(2, w)
+        };
+        let run = |w: f32| W::default().uint(1, 0).uint(2, 3).msg(3, stroke(w));
+        let layer = W::default().uint(1, 0).msg(2, run(1.0)).msg(2, run(3.0));
+        let sidecar = W::default().reference(7, 2);
+        let store = Store::of(&[(1, 9, sidecar), (2, 9, layer)]);
+        let model = W::default().reference(49, 1);
+        let d = Dims {
+            rows: 1,
+            cols: 3,
+            header_rows: 0,
+            header_cols: 0,
+            footer_rows: 0,
+        };
+        let width = |mut budget: Budget| {
+            let mut out = Borders::new();
+            sidecar_borders(&store, Msg(&model.0), &d, &mut budget, &mut out);
+            out[&(0, 2)][3].as_ref().unwrap().width
+        };
+        let all = width(Budget::new(Limits::default()));
+        let tight = width(Budget::new(Limits::default()).with_max_swept(5));
+        assert!(tight > 0 && all > tight, "{tight} {all}");
     }
 
     #[test]

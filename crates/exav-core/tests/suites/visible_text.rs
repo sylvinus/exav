@@ -290,19 +290,22 @@ fn a_link_that_says_one_site_and_goes_to_another_is_phishing_in_markdown_too() {
 fn links_past_the_bound_are_a_limit_that_names_the_flag() {
     let md =
         b"[one](https://a.example/1) [two](https://b.example/2) [three](https://c.example/3)\n";
-    let scan = |max_page_links: u64| {
+    let scan = |max_page_links: u64, alert_phishing: bool| {
         let mut o = ScanOptions::default();
         o.filename = Some("many.md".to_string());
+        o.alert_phishing = alert_phishing;
         o.limits.max_page_links = max_page_links;
         analyze(&scanner(7, "never present"), md, &o).verdict
     };
-    assert!(matches!(scan(3), Verdict::Clean));
-    match scan(2) {
+    assert!(matches!(scan(3, true), Verdict::Clean));
+    match scan(2, true) {
         Verdict::LimitsExceeded { reason } => {
             assert!(reason.contains("--max-page-links"), "{reason}")
         }
         v => panic!("{v:?}"),
     }
+    // Links that nothing judges cut nothing that is looked at.
+    assert!(matches!(scan(2, false), Verdict::Clean));
 }
 
 /// A Markdown document of some 9 KB whose reference link, used a thousand

@@ -9,14 +9,21 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   produced (`Pixels`), or RGBA8 for display. The decoders are the versions
   libclamav 1.5.4 links, so exav-imagehash hashes exactly the pixels
   `sigtool --fuzzy-img` does. JPEG and TIFF go through `src/image_codecs/`,
-  the `image` crate's own decoders over zune-jpeg built without its SIMD
-  code (its only `unsafe`); see the README there. JPEG 2000 and JBIG2
+  the `image` crate's own decoders over exav-unpack's copy of zune-jpeg (JPEG)
+  and zune-jpeg built without its SIMD code, its only `unsafe` (TIFF); see the
+  README there. A JPEG is shown with libjpeg's rounding and hashed with the one
+  the hashes of ClamAV's databases have. JPEG 2000 and JBIG2
   files too (`jp2`, `jbig2`, default), through hayro-jpeg2000 and
   hayro-jbig2 built without their SIMD code (libclamav decodes neither;
   exav-imagehash hashes them like the others). JPEG XL (`jxl`, not a
   default) goes through zenjxl-decoder, a fork of the libjxl team's jxl-rs
   that is `forbid(unsafe_code)`, built without its SIMD: the first frame, as
   8-bit grey or RGBA, within the caller's memory budget.
+- **Colour profiles** (`icc`, default): `decode_any` and RAW previews give
+  sRGB for a TIFF, BMP, JPEG 2000 or JPEG XL that carries a profile or names
+  another colour space, read by exav-unpack's `icc` module (moxcms). `decode`,
+  which hashes, applies none. PNG, JPEG, WebP, ICO and the other formats are
+  given as stored, a PNG's `iCCP`, `gAMA` and `cHRM` included.
 - **Camera RAW files** (`raw`, default): the largest JPEG or RGB preview a
   RAW file embeds, as 8-bit pixels with the Exif orientation applied
   (`image::raw`, and `decode_any`). DNG, Canon CR2, CR3 and CRW, Nikon NEF and
@@ -29,7 +36,10 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   size (`image::raw::develop` does it whatever the previews are): the
   linearization table, black and white levels, white balance, the colour
   matrix to sRGB and the sRGB curve, with each 2 by 2 cell of the colour filter
-  array (3 by 3 for X-Trans) as one pixel. Read: DNG (uncompressed or lossless
+  array (3 by 3 for X-Trans) as one pixel. A DNG also has its opcode lists,
+  black level deltas, stated exposure and profile tone curve applied
+  (`Info::uncorrected` says when a mandatory opcode was not). A picture whose
+  file states no tone curve takes a standard contrast curve. Read: DNG (uncompressed or lossless
   JPEG, strips or tiles, colour filter array or linear raw; lossy DNG as
   8-bit JPEG tiles; not JPEG XL DNG), Canon CR2, Minolta MRW, Olympus ORF and Nikon NEF and other TIFF/EP
   files of uncompressed samples, Fujifilm RAF of uncompressed X-Trans samples.
@@ -41,10 +51,26 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   crate decodes the largest or develops the sensor. Written from the public
   specifications and from sample files read with tools of our own, see
   `raw.rs` there.
+- **PDF pages** (`draw`, `pdf`, not defaults): a page read by exav-unpack's
+  copy of hayro into a list of drawing operations (`pdf::Document`), drawn into
+  pixels by vello_cpu (`draw::draw` for a part of a page, `draw::draw_bands`
+  for a whole page of any size). What a page cannot show is listed with the
+  pixels. The `exav-render` command (feature `cli`) writes pages as PNG files:
+  `cargo install exav-render --features cli --locked`, then
+  `exav-render file.pdf -o page.png`. Encrypted files open with their password.
+  It draws a DWG or DXF too, as the viewer does. `--view` can show or hide
+  layers by name, of a PDF or a drawing: `'{"layers": {"Electricity": false}}'`.
+  `--xrefs DIR` draws the external references of a drawing from the files of
+  that folder, found by the last part of the path the drawing wrote; nothing
+  outside it is read, and `--max-xrefs` bounds how many are (default 64).
+- **Thumbnails** (`thumbnail`, not a default): a small PNG of an image, a
+  camera RAW file, a PDF's or an Office document's first page or a DWG or DXF
+  drawing that fits in a box, within limits on time and memory
+  (`thumbnail::render`). The command writes one with `--thumbnail 320x180`.
+  Feature `builtin-fonts` builds in the command's fonts.
 - **PDF images** (`jp2`, `jbig2`, `ccitt`): the JPXDecode, JBIG2Decode and
-  CCITTFaxDecode images of PDF streams, into the buffers pdf.js reads from
-  its own decoders (`src/formats/pdf_image/`), which @exav/viewer gives
-  pdf.js in place of its OpenJPEG and PDFium builds.
+  CCITTFaxDecode images of PDF streams, in the layouts of pdf.js's decoders
+  (`src/formats/pdf_image/`). The image readers use parts of them.
 - **Markdown** (`markdown`, not a default): CommonMark with tables and
   strikethrough, read by pulldown-cmark (without its `html` and `simd`
   features: `forbid(unsafe_code)`) into a tree of blocks and inlines, as
@@ -67,9 +93,10 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   R12 to 2018, into a model of the drawing (header, tables, blocks with
   their entities, layouts, the objects drawing depends on), from the pairs
   and records `exav_unpack::dxf` gives. Written from the DXF reference and
-  checked against ezdxf. `cad::read_dwg` reads R13 to 2018 DWG into the
-  same model, objects included, from `exav_unpack::dwg`, checked against the DXF reader's reading of the
-  ODA File Converter's DXF of each file. Custom objects keep the proxy
+  checked against ezdxf. `cad::read_dwg` reads DWG, AutoCAD 2.1 to 2018,
+  into the same model (objects included, from `exav_unpack::dwg`, from R13
+  on), checked against the DXF reader's reading of the ODA File Converter's
+  DXF of each file. Custom objects keep the proxy
   graphics they were saved with, which the tessellator draws, and the model
   carries the drawing's thumbnail (`cad::preview` reads it alone). See
   `src/formats/cad/`.
@@ -79,11 +106,18 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   (`mesh::Scene`): batches by class and colour, each element's ranges, its
   GlobalId, class, name and storey, the spatial tree. Written from
   buildingSMART's schemas and documentation, booleans and openings
-  included. See `src/formats/ifc/`. Wavefront OBJ (`obj`), Stanford PLY
-  (`ply`) and glTF 2.0 with GLB (`gltf`, with a JSON reader of its own and
-  no dependency) read into the same meshes, never opening another file: the
-  buffers, material libraries and images of an OBJ or glTF are given to the
-  reader. So does 3MF (`threemf`): the package is read by exav-unpack's
+  included. See `src/formats/ifc/`. STEP parts and assemblies (`step`:
+  AP203, AP214, AP242; solids and surface models, placed, coloured and
+  named) read and mesh with the same code (`src/formats/part21.rs`,
+  `src/formats/brep/`). See `src/formats/step/`. Electronic invoices
+  (`invoice`: UBL, Cross Industry Invoice, ZUGFeRD 1.0, FatturaPA) are read into the
+  values a page shows, as the file writes them. See `src/formats/invoice/`.
+  DICOM files (`dicom`: frames with window and level, data elements,
+  encapsulated documents) are not for diagnosis. See `src/formats/dicom/`.
+  Wavefront OBJ (`obj`), Stanford PLY (`ply`) and glTF 2.0 with GLB (`gltf`,
+  with an in-tree JSON reader and no dependency) read into the same meshes,
+  never opening another file: the buffers, material libraries and images of
+  an OBJ or glTF are given to the reader. So does 3MF (`threemf`): the package is read by exav-unpack's
   package reader and the model's XML as a stream (quick-xml), from the build
   items with their transforms, components, base material and colour group
   colours, the textures of the package, the
@@ -102,9 +136,13 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   building storey (`Element::storey`, `Batch::storey`, `Node::elevation`).
   What is not drawn yet is on exav.org's exav-render page.
 
-- **Office documents** (`office-sheets`, `office-slides`, `office-docs`, or
-  `office` for the three; not defaults): converted to the Open XML package an
-  Open XML renderer draws, in the browser behind `@exav/viewer`. A
+- **Word, Excel and PowerPoint pages**: DOCX, XLSX and PPTX files are drawn by
+  `exav-office`, a changed, render-only copy of the drawing part of
+  [BetterOffice](https://github.com/openooxml/betteroffice) (Apache-2.0), here
+  and behind `@exav/viewer`.
+- **Older and open office documents** (`office-sheets`, `office-slides`,
+  `office-docs`, or `office` for the three; not defaults): converted to the
+  DOCX, XLSX or PPTX that the Office engine draws. A
   conversion is bounded by `Limits` (input, cells, slides, paragraphs,
   memory, each decompressed part) and fails with `Error::TooLarge` rather
   than convert part of a document. Nothing is recalculated and no macro runs.

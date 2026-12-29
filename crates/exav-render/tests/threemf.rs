@@ -98,6 +98,15 @@ fn a_cube_is_twelve_triangles_enclosing_its_volume() {
     assert!(m.closed());
 }
 
+#[test]
+fn a_bare_ampersand_in_a_text_does_not_stop_the_read() {
+    let xml = model("", &plain_cube(1), "<item objectid=\"1\"/>").replace(
+        "<resources>",
+        "<metadata name=\"Title\">a & b</metadata><resources>",
+    );
+    assert_eq!(parse(&xml).triangles(), 12);
+}
+
 /// The cracked cube (see `cracked_faces`) as an object.
 fn cracked_cube(sliver: bool) -> String {
     let mut s = String::from("<object id=\"1\"><mesh><vertices>");
@@ -303,6 +312,83 @@ fn the_content_of_extensions_is_counted_and_a_component_in_another_part_is_not_r
     assert_eq!(s.triangles(), 12);
     assert_eq!(s.warnings.unsupported.get("compositematerials"), Some(&1));
     assert_eq!(s.warnings.unsupported.get("path"), Some(&2));
+    assert_eq!(s.warnings.invalid, 0);
+}
+
+#[test]
+fn a_model_of_nothing_but_what_is_not_drawn_names_it() {
+    let b = "xmlns:b=\"http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02\"";
+    let object = "<object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/></vertices>\
+                  <b:beamlattice radius=\"1\"/></mesh></object>";
+    let xml = model(b, object, "<item objectid=\"1\"/>");
+    let e = read_model(xml.as_bytes(), &Limits::default()).unwrap_err();
+    assert_eq!(e, Error::Unsupported("beam lattices".to_string()));
+    assert_eq!(
+        e.to_string(),
+        "unsupported 3MF file: it needs beam lattices, not drawn"
+    );
+    // Beside a mesh, it is counted and the mesh drawn.
+    let xml = model(
+        b,
+        &format!("{}{}", plain_cube(2), object),
+        "<item objectid=\"1\"/><item objectid=\"2\"/>",
+    );
+    let s = parse(&xml);
+    assert_eq!(s.triangles(), 12);
+    assert_eq!(s.warnings.unsupported.get("beamlattice"), Some(&1));
+}
+
+#[test]
+fn an_old_cura_model_is_read_in_its_own_namespace() {
+    let xml = model("", &plain_cube(1), "<item objectid=\"1\"/>").replace(
+        &format!("xmlns=\"{NS}\""),
+        &format!(
+            "xmlns=\"http://software.ultimaker.com/xml/cura/3mf/2015/10\" xmlns:cura=\"{NS}\""
+        ),
+    );
+    assert_eq!(parse(&xml).triangles(), 12);
+    // A group listed before what it groups, and one that names itself.
+    let group = "<object id=\"2\"><components><component objectid=\"1\"/>\
+                 <component objectid=\"2\"/></components></object>";
+    let xml = model(
+        "",
+        &format!("{group}{}", plain_cube(1)),
+        "<item objectid=\"2\"/>",
+    )
+    .replace(
+        &format!("xmlns=\"{NS}\""),
+        &format!(
+            "xmlns=\"http://software.ultimaker.com/xml/cura/3mf/2015/10\" xmlns:cura=\"{NS}\""
+        ),
+    );
+    let s = parse(&xml);
+    assert_eq!((s.triangles(), s.warnings.invalid), (12, 1));
+}
+
+#[test]
+fn a_part_encrypted_as_secure_content_says_is_said_to_be() {
+    let secret: &[u8] = b"%3McF\0\x0c\0\0\0ciphertext";
+    let whole = package(&[
+        ("_rels/.rels", rels("/3D/3dmodel.model").as_bytes()),
+        ("3D/3dmodel.model", secret),
+    ]);
+    assert_eq!(
+        read(&whole, &Limits::default()).unwrap_err(),
+        Error::Encrypted
+    );
+    let root = model(
+        P,
+        &plain_cube(2),
+        "<item objectid=\"2\"/><item objectid=\"1\" p:path=\"/3D/other.model\"/>",
+    );
+    let part = package(&[
+        ("_rels/.rels", rels("/3D/3dmodel.model").as_bytes()),
+        ("3D/3dmodel.model", root.as_bytes()),
+        ("3D/other.model", secret),
+    ]);
+    let s = read(&part, &Limits::default()).unwrap();
+    assert_eq!(s.triangles(), 12);
+    assert_eq!(s.warnings.unsupported.get("encrypted"), Some(&1));
     assert_eq!(s.warnings.invalid, 0);
 }
 

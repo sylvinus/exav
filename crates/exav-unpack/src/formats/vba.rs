@@ -10,6 +10,9 @@
 //! followed by the decompressed source). Everything here works from documented
 //! record layouts; the source text is emitted verbatim.
 
+use crate::Budget;
+use std::collections::{HashMap, HashSet};
+
 /// Decompress an MS-OVBA "CompressedContainer" ([MS-OVBA] §2.4.1.1).
 ///
 /// Returns `None` if the signature byte is not 0x01. On truncated/corrupt
@@ -98,6 +101,7 @@ fn copy_token_bits(difference: usize) -> u32 {
 struct Module {
     name: String,
     stream_name: String,
+    unicode_stream_name: String,
     text_offset: u32,
     is_class: bool,
     private: bool,
@@ -109,6 +113,8 @@ struct Module {
 struct DirInfo {
     headers: Vec<String>, // project-level "REM ..." lines, in emission order
     modules: Vec<Module>,
+    /// The number of modules `PROJECTMODULES` says there are.
+    declared: Option<u16>,
 }
 
 fn read_u16(d: &[u8], p: usize) -> Option<u16> {
@@ -128,6 +134,7 @@ fn parse_dir(d: &[u8]) -> DirInfo {
     let mut headers = Vec::new();
     let mut modules: Vec<Module> = Vec::new();
     let mut cur: Option<Module> = None;
+    let mut declared = None;
     let mut p = 0usize;
     while p.saturating_add(6) <= d.len() {
         let record = p;
@@ -227,10 +234,8 @@ fn parse_dir(d: &[u8]) -> DirInfo {
             }
             0x000F => {
                 // PROJECTMODULES: Count u16
-                headers.push(format!(
-                    "REM PROJECTMODULES: {}",
-                    read_u16(d, body).unwrap_or(0)
-                ));
+                declared = read_u16(d, body);
+                headers.push(format!("REM PROJECTMODULES: {}", declared.unwrap_or(0)));
                 p = body + size;
             }
             0x0013 => {
@@ -249,6 +254,7 @@ fn parse_dir(d: &[u8]) -> DirInfo {
                 cur = Some(Module {
                     name: read_str(d, body, size),
                     stream_name: String::new(),
+                    unicode_stream_name: String::new(),
                     text_offset: 0,
                     is_class: false,
                     private: false,
@@ -260,11 +266,14 @@ fn parse_dir(d: &[u8]) -> DirInfo {
             0x001A => {
                 // MODULESTREAMNAME: StreamName[size], Reserved(0x0032) u16,
                 // SizeOfStreamNameUnicode u32, StreamNameUnicode[..]
-                if let Some(m) = cur.as_mut() {
-                    m.stream_name = read_str(d, body, size);
-                }
                 let u_off = body + size + 2;
                 let u_sz = read_u32(d, u_off).unwrap_or(0) as usize;
+                if let Some(m) = cur.as_mut() {
+                    m.stream_name = read_str(d, body, size);
+                    // The same name in UTF-16: the one the compound file has
+                    // when the code page one is not ASCII.
+                    m.unicode_stream_name = decode_utf16(d, u_off + 4, u_sz);
+                }
                 p = u_off + 4 + u_sz;
             }
             0x001C => {
@@ -334,7 +343,11 @@ fn parse_dir(d: &[u8]) -> DirInfo {
     if let Some(m) = cur.take() {
         modules.push(m);
     }
-    DirInfo { headers, modules }
+    DirInfo {
+        headers,
+        modules,
+        declared,
+    }
 }
 
 fn decode_utf16(d: &[u8], p: usize, n: usize) -> String {
@@ -418,61 +431,185 @@ fn normalize_vba_code(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Build the macro-source artifacts from the OLE project's streams. Returns
-/// `(dump, raw)`: `dump` is the `REM`-headed layout with code-lowercased source
-/// (string literals preserved) that `Doc.*` macro signatures match; `raw`
-/// is the concatenated decompressed module source in ORIGINAL case, which
-/// `Target:2` (OLE) signatures match (e.g. `Attribute VB_Name =`/`CreateObject`).
-/// `None` if there is no VBA project.
-pub(crate) fn build_artifacts(streams: &[(String, &[u8])], cap: u64) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Find the compressed `dir` stream (under a `VBA` storage).
-    let (dir_parent, dir_raw) = streams.iter().find_map(|(path, data)| {
-        let comps: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-        if comps.last().map(|s| s.eq_ignore_ascii_case("dir")) == Some(true)
-            && comps.len() >= 2
-            && comps[comps.len() - 2].eq_ignore_ascii_case("vba")
-        {
-            let parent = comps[..comps.len() - 1].join("/");
-            Some((parent, *data))
-        } else {
-            None
-        }
-    })?;
+/// What [`build_artifacts`] makes of the VBA project of a compound file.
+#[derive(Default)]
+pub(crate) struct Artifacts {
+    /// The `REM`-headed layout with code-lowercased source (string literals
+    /// preserved) that `Doc.*` macro signatures match. Empty when there is no
+    /// project to list.
+    pub dump: Vec<u8>,
+    /// The decompressed module source in original case, which `Target:2` (OLE)
+    /// signatures match (e.g. `Attribute VB_Name =`/`CreateObject`).
+    pub raw: Vec<u8>,
+    /// Why some of the source was not read.
+    pub unread: Option<&'static str>,
+    /// The budget that left source unread, and why.
+    pub limit: Option<(crate::LimitKind, &'static str)>,
+}
 
-    let dir = decompress(dir_raw, cap)?;
-    let info = parse_dir(&dir);
-    if info.modules.is_empty() {
+const NO_DIR: &str = "VBA project whose dir stream is missing or cannot be read";
+const NO_MODULE: &str =
+    "VBA module that cannot be decompressed: no stream, or no source at its offset";
+
+/// The source containers of the streams of a `VBA` storage, decompressed for
+/// each (stream, offset) once: the bytes of each are charged to the scan.
+struct Containers<'a> {
+    budget: &'a mut Budget,
+    done: HashSet<(*const u8, usize)>,
+    cap: u64,
+    limit: Option<(crate::LimitKind, &'static str)>,
+    /// The source read, original case.
+    raw: Vec<u8>,
+}
+
+impl Containers<'_> {
+    /// The source in the container of `stream` at `offset`, `None` when there
+    /// is none there. One already read gives nothing again.
+    fn read(&mut self, stream: &[u8], offset: usize) -> Option<Vec<u8>> {
+        if !self.done.insert((stream.as_ptr(), offset)) {
+            return Some(Vec::new());
+        }
+        let data = stream.get(offset..).filter(|d| d.first() == Some(&0x01))?;
+        if let Err(hit) = self.budget.charge_scan(data.len() as u64) {
+            self.limit = Some((hit.kind, "VBA source not read: the scan budget is spent"));
+            return Some(Vec::new());
+        }
+        let src = decompress(data, self.cap)?;
+        if let Err(hit) = self.budget.charge_scan(src.len() as u64) {
+            self.limit = Some((hit.kind, "VBA source not read: the scan budget is spent"));
+            return Some(Vec::new());
+        }
+        if src.len() as u64 >= self.cap {
+            self.limit = Some((
+                crate::LimitKind::MaxFileSize,
+                "VBA source over the size limit, cut",
+            ));
+        }
+        Some(src)
+    }
+
+    /// Whether the source read is all the caller can hold.
+    fn full(&mut self) -> bool {
+        let full = self.raw.len() as u64 >= self.cap;
+        if full {
+            self.limit = Some((
+                crate::LimitKind::MaxFileSize,
+                "VBA source over the size limit, cut",
+            ));
+        }
+        full
+    }
+}
+
+/// Where the source containers of `stream` are, told by the text every module
+/// begins with, `Attribute`, and the container and chunk headers before it.
+fn source_containers(stream: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    memchr::memmem::find_iter(stream, b"Attribut").filter_map(move |at| {
+        let header = |back: usize| at.checked_sub(back).and_then(|i| stream.get(i..at));
+        // Compressed, the chunk opens with a byte of flags, all literals; raw,
+        // with the text itself.
+        match header(4) {
+            Some(&[0x01, _, high, 0x00]) if high & 0x80 != 0 => return Some(at - 4),
+            _ => {}
+        }
+        match header(3) {
+            Some(&[0x01, _, high]) if high & 0x80 == 0 => Some(at - 3),
+            _ => None,
+        }
+    })
+}
+
+/// The path of a stream as its components.
+fn components(path: &str) -> Vec<&str> {
+    path.split(['/', '\\']).filter(|s| !s.is_empty()).collect()
+}
+
+/// Whether `path` is of a stream of a storage named `VBA`.
+fn in_vba_storage(path: &str) -> bool {
+    let c = components(path);
+    c.len() >= 2 && c[c.len() - 2].eq_ignore_ascii_case("vba")
+}
+
+/// Build the macro-source artifacts from the OLE project's streams. Where a
+/// module cannot be read as the `dir` stream says, the source containers of the
+/// `VBA` storage are found by what they begin with, and the failure is said.
+/// `None` if there is no VBA project.
+pub(crate) fn build_artifacts(
+    streams: &[(String, &[u8])],
+    budget: &mut Budget,
+) -> Option<Artifacts> {
+    let cap = budget.limits().max_buffer_bytes;
+    // The compressed `dir` stream, under a `VBA` storage.
+    let dir = streams.iter().find(|(path, _)| {
+        in_vba_storage(path)
+            && components(path)
+                .last()
+                .is_some_and(|s| s.eq_ignore_ascii_case("dir"))
+    });
+    // A `_VBA_PROJECT` stream says a project is there without its `dir`.
+    if dir.is_none()
+        && !streams.iter().any(|(path, data)| {
+            in_vba_storage(path)
+                && (components(path)
+                    .last()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("_VBA_PROJECT"))
+                    || source_containers(data).next().is_some())
+        })
+    {
         return None;
     }
+    let dir_parent = dir.map(|(path, _)| {
+        let c = components(path);
+        c[..c.len() - 1].join("/")
+    });
+    let info = dir
+        .and_then(|(_, data)| decompress(data, cap))
+        .map(|d| parse_dir(&d));
+    // A project that says it has no module has none to read.
+    let dir_read = info.as_ref().is_some_and(|i| {
+        i.declared
+            .map_or(!i.modules.is_empty(), |n| usize::from(n) <= i.modules.len())
+    });
+    let mut out = String::new();
+    let mut unread = (!dir_read).then_some(NO_DIR);
 
-    // Index streams by lowercased final component for module lookup.
+    // Streams by lowercased path, and by lowercased final component.
+    let mut by_path: HashMap<String, &[u8]> = HashMap::new();
+    let mut by_name: HashMap<String, &[u8]> = HashMap::new();
+    for (path, data) in streams {
+        let lower = path.to_lowercase();
+        let name = components(&lower).last().map(|s| (*s).to_string());
+        by_path.entry(lower).or_insert(data);
+        by_name.entry(name.unwrap_or_default()).or_insert(data);
+    }
     let find_stream = |stream_name: &str| -> Option<&[u8]> {
-        let want = format!("{dir_parent}/{stream_name}");
-        streams.iter().find_map(|(path, data)| {
-            if path.eq_ignore_ascii_case(&want) {
-                Some(*data)
-            } else {
-                // Fall back to matching on the final path component.
-                let last = path.rsplit(['/', '\\']).next().unwrap_or("");
-                if last.eq_ignore_ascii_case(stream_name) {
-                    Some(*data)
-                } else {
-                    None
-                }
-            }
-        })
+        let name = stream_name.to_lowercase();
+        let path = dir_parent
+            .as_ref()
+            .map(|p| format!("{}/{name}", p.to_lowercase()));
+        path.and_then(|p| by_path.get(&p))
+            .or_else(|| by_name.get(&name))
+            .copied()
     };
 
-    let mut out = String::new();
-    let mut raw = Vec::new();
-    out.push_str("REM VBA project extracted from Microsoft Office document\n\n");
-    for h in &info.headers {
-        out.push_str(h);
-        out.push('\n');
+    let mut containers = Containers {
+        budget,
+        done: HashSet::new(),
+        cap,
+        limit: None,
+        raw: Vec::new(),
+    };
+    let modules = info.as_ref().map_or(&[][..], |i| &i.modules);
+    if !modules.is_empty() {
+        out.push_str("REM VBA project extracted from Microsoft Office document\n\n");
+        for h in info.iter().flat_map(|i| &i.headers) {
+            out.push_str(h);
+            out.push('\n');
+        }
+        out.push_str("\n\n");
     }
-    out.push_str("\n\n");
 
-    for m in &info.modules {
+    for m in modules {
         out.push_str(&format!("REM MODULENAME: {}\n", m.name));
         out.push_str(&format!("REM MODULENAMEUNICODE: {}\n", m.name));
         out.push_str(&format!("REM MODULESTREAMNAME: {}\n", m.stream_name));
@@ -494,27 +631,68 @@ pub(crate) fn build_artifacts(streams: &[(String, &[u8])], cap: u64) -> Option<(
             out.push_str("REM MODULEPRIVATE\n");
         }
         out.push_str("REM ##################################################\n");
-        if let Some(stream) = find_stream(&m.stream_name) {
-            let off = m.text_offset as usize;
-            if let Some(src) = stream.get(off..).and_then(|s| decompress(s, cap)) {
+        let stream = find_stream(&m.unicode_stream_name).or_else(|| find_stream(&m.stream_name));
+        let offset = m.text_offset as usize;
+        match stream.and_then(|stream| containers.read(stream, offset)) {
+            Some(src) => {
+                // An offset into something else decompresses to something: a
+                // source starting elsewhere in the stream says which.
+                if !src.is_empty()
+                    && !src.starts_with(b"Attribut")
+                    && stream.is_some_and(|s| source_containers(s).any(|at| at != offset))
+                {
+                    unread = unread.or(Some(NO_MODULE));
+                }
                 // Dump: code lowercased + whitespace-collapsed (string literals
                 // preserved) after the uppercase REM headers, so a header+source
                 // logical sig matches in one buffer. Raw: original case, for
                 // Target:2 OLE sigs.
                 out.push_str(&String::from_utf8_lossy(&normalize_vba_code(&src)));
-                raw.extend_from_slice(&src);
-                raw.push(b'\n');
+                if !src.is_empty() {
+                    containers.raw.extend_from_slice(&src);
+                    containers.raw.push(b'\n');
+                }
             }
+            None => unread = unread.or(Some(NO_MODULE)),
         }
         out.push('\n');
         // Bound the combined artifact buffers by the global peak-buffer limit:
         // many modules, each ≤ `cap`, must not sum without limit.
-        if out.len() as u64 >= cap || raw.len() as u64 >= cap {
+        if containers.full() || out.len() as u64 >= cap {
+            containers.limit = containers.limit.or(Some((
+                crate::LimitKind::MaxFileSize,
+                "VBA project listing over the size limit, cut",
+            )));
             break;
         }
     }
 
-    Some((out.into_bytes(), raw))
+    // What the `dir` stream did not lead to.
+    if unread.is_some() {
+        let storage = streams.iter().filter(|(path, _)| in_vba_storage(path));
+        for (_, data) in storage {
+            for at in source_containers(data) {
+                if containers.full() {
+                    break;
+                }
+                if let Some(src) = containers.read(data, at)
+                    && !src.is_empty()
+                {
+                    out.push_str(&String::from_utf8_lossy(&normalize_vba_code(&src)));
+                    out.push('\n');
+                    containers.raw.extend_from_slice(&src);
+                    containers.raw.push(b'\n');
+                }
+            }
+        }
+    }
+
+    Some(Artifacts {
+        dump: out.into_bytes(),
+        raw: containers.raw,
+        unread,
+        limit: containers.limit,
+    })
 }
 
 #[cfg(test)]

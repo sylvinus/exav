@@ -7,26 +7,27 @@ that dominates C scanners' CVE history.
 **exav's own code that reads hostile file content has no `unsafe`.** `exav-core`
 (file typing, signature/CVD parsing, PE parsing, the bytecode interpreter, the
 YARA engine), `exav-unpack` (every archive/document decoder), `exav-x86` (the
-instruction decoder), `exav-pe-emu` (the packer emulator), `exav-grep` and
-`exav-update` all carry `#![forbid(unsafe_code)]`, which the compiler enforces.
-Some third-party decoders they call do use `unsafe` internally; the
+instruction decoder), `exav-pe-emu` (the packer emulator), `exav-grep`,
+`exav-qr`, `exav-imagehash`, `exav-render`, `exav-office` (with
+`exav-office-base` and `exav-office-word`), `exav-viewer`, `exav-unpack-wasm`
+and `exav-update` all carry `#![forbid(unsafe_code)]`, which the compiler
+enforces. Some third-party crates they call do use `unsafe` internally; the
 [dependencies page](https://exav.org/project/dependencies/) counts it per
 crate.
 
-One crate does not: `crates/exav-unpack-wasm`, the WebAssembly bindings
-published to npm. `#[wasm_bindgen]` expands to `unsafe`, and `forbid` cannot be
-overridden from inside, so the attribute has to be absent for the crate to
-build at all. The decoders it exposes are the same `forbid`-carrying
-`exav-unpack` code; the exception covers the generated binding layer.
-
 exav's own `unsafe` lives in the `exav` binary, almost all of it in
-**`crates/exav/src/daemon.rs`**, and none of it touches scanned bytes:
+**`crates/exav/src/daemon.rs`** and its modules (`daemon/`), and none of it
+touches scanned bytes:
 
 - **Process control for the prefork worker pool:** `fork`, `waitpid`, `kill`,
-  `_exit`, `getpid`/`getppid`.
+  `_exit`, `prctl`, and the `pipe` and `poll` its processes wait on.
+- **Stopping:** the last reply `send` to each client from the thread that ends
+  the process on `SIGTERM`.
 - **Signal and resource-limit setup:** `sigaction`/`signal`/`sigemptyset`,
   `setitimer` (the per-job watchdog), `setrlimit` (the kernel-enforced
   per-worker caps), and the `SIGPIPE` disposition in `main.rs`.
+- **The pool's shared counters:** the `mmap` in `crates/exav/src/metrics.rs`
+  that every process of the pool counts into.
 - **SCM_RIGHTS file-descriptor passing** over the local clamd-compatible socket
   (`recvmsg`/`sendmsg` + `OwnedFd::from_raw_fd`): the daemon's `FILDES` command and
   the client's `--send-as fd`, required for `clamdscan --fdpass` interop. The
@@ -35,8 +36,8 @@ exav's own `unsafe` lives in the `exav` binary, almost all of it in
   socket is created with no permissions and carries the mode its address asked
   for before any client can reach it, whatever mask the daemon inherited.
 
-The ICAP listener, whose parsers read straight off the network, carries
-`#![forbid(unsafe_code)]` of its own. The residual `unsafe` in third-party
+The ICAP and HTTP listeners, whose parsers read straight off the network, carry
+`#![forbid(unsafe_code)]` of their own. The residual `unsafe` in third-party
 dependencies (compression/crypto SIMD, syscall shims) is inventoried at
 <https://exav.org/project/dependencies/>.
 
@@ -56,6 +57,13 @@ one, exav must:
   `UNSCANNABLE` or `PASSWORD-PROTECTED` (status `PARTIAL`, exit code 3);
 - stay within its budgets, which bound decompressed bytes, per-member size,
   compression ratio, file count, recursion depth and emulation steps.
+
+**A network listener is not a boundary of trust.** The HTTP listener has no
+password, and a web page of any origin may call it. Keep it, as the clamd and
+ICAP ones, on a private network or a Unix socket, or behind a proxy that
+authenticates. Where the daemon draws (thumbnails, and the pages `--qr` reads),
+the drawing runs over the same hostile bytes; a thumbnail is drawn in a pool
+worker, which can be stopped.
 
 **A signature database is a trusted input.** Load only databases you trust.
 Detection content is code (`.cbc` bytecode programs run on an interpreter, and
@@ -95,10 +103,17 @@ that can refuse safely, which is why the bound lives there.
   recursion depth. The budget is reserved *before* each member is read, so peak
   memory across an archive (and nested archives) cannot exceed the total cap.
   Hitting any bound yields `LIMITS-EXCEEDED`, never a clean result.
-- **No extraction to named paths.** Members are decoded in memory. An object too
-  large to hold goes to an unnamed temporary file under `--spill-dir` (`off` to
-  never write one), never to a path taken from the archive, which removes the
-  zip-slip / path-traversal / symlink class.
+- **The scanner and the libraries write no path taken from an archive.** Members
+  are decoded in memory. An object too large to hold goes to an unnamed
+  temporary file under `--spill-dir` (`off` to never write one), which keeps them
+  out of the zip-slip / path-traversal / symlink class.
+- **The `exav-unpack` command extracts, under rules of its own.** It writes the
+  members under the names the archive records, into the `-d` directory (the
+  current one by default). A `..` or a root (`/`, a drive letter) in a member
+  name is dropped, a symbolic link that would lead out of the directory is not
+  made, nothing is written through a link already there, and a hard link is made
+  only to a file inside the directory. A write outside that directory is a
+  vulnerability.
 - **No silent skips.** A file too large to hold gets the full scan through a
   block cache; a check that needs it whole and could not run makes it
   `LIMITS-EXCEEDED` rather than cleared. An unsupported codec is `UNSCANNABLE`
@@ -108,10 +123,17 @@ that can refuse safely, which is why the bound lives there.
   silently bypassing a limit.
 - **Panic isolation.** Each container walk runs under `catch_unwind`; a parser
   panic is reported for that container and does not abort a batch.
-- **Fuzzing.** Every parser (file typing, signature text, CVD container, archive
-  extraction, PE) and the full pipeline has a `cargo-fuzz` target under `fuzz/`.
-  CI runs a short smoke pass per target; extended fuzzing is recommended before
-  production use.
+- **No program started, no code loaded.** On Linux (x86-64, ARM64, RISC-V 64),
+  `exav` installs a seccomp filter when it starts: the kernel then refuses it
+  and its workers `execve`, `ptrace` and executable memory, for good
+  (`--no-sandbox` turns this off). It restricts neither files nor the network.
+  Where the kernel does not take the filter, exav says so on stderr and goes on
+  without it.
+  CI checks that no release binary holds a call that starts a program.
+- **Fuzzing.** File typing, signature text, the CVD container, archive
+  extraction, PE and the full pipeline each have a `cargo-fuzz` target under
+  `fuzz/`. CI compiles every target and runs a short smoke pass of those its
+  workflow lists; extended fuzzing is recommended before production use.
 - **Dependency auditing.** CI runs `cargo audit` and `cargo deny` against the
   RustSec advisory database.
 

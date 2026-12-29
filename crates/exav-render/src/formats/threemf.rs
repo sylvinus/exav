@@ -4,8 +4,8 @@
 //! Written from the 3MF Core Specification. A 3MF file is a ZIP package read
 //! by exav-unpack's package reader; the 3D model part is the target of the
 //! package's StartPart relationship (`3D/3dmodel.model` when it names none)
-//! and is read as a stream of XML events (quick-xml), so a model costs the
-//! memory of its vertices and triangles and no tree.
+//! and is read as a stream of XML events (exav-unpack's XML reader), so a
+//! model costs the memory of its vertices and triangles and no tree.
 //!
 //! Read: the model's `unit` (millimeter by default, see [`Scene::unit`]); the
 //! objects with their meshes and components; the `basematerials` groups and
@@ -66,6 +66,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use exav_unpack::package::{Package, PartError};
+use exav_unpack::xml;
 use quick_xml::NsReader;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
@@ -88,6 +89,9 @@ pub enum Error {
     Unreadable,
     /// The model part is encrypted.
     Encrypted,
+    /// Nothing can be drawn, and what the file holds is of these kinds,
+    /// which are not drawn.
+    Unsupported(String),
     /// The model part holds more than [`Limits::max_part_bytes`].
     TooLarge,
     /// The model part is not a 3MF model.
@@ -101,6 +105,9 @@ impl fmt::Display for Error {
             Error::NoModel => f.write_str("the 3MF file has no 3D model part"),
             Error::Unreadable => f.write_str("the 3MF model part cannot be read"),
             Error::Encrypted => f.write_str("the 3MF model part is encrypted"),
+            Error::Unsupported(what) => {
+                write!(f, "unsupported 3MF file: it needs {what}, not drawn")
+            }
             Error::TooLarge => f.write_str("the 3MF model part is too large"),
             Error::Invalid(why) => write!(f, "invalid 3MF model: {why}"),
         }
@@ -139,6 +146,21 @@ impl Default for Limits {
 
 /// The namespace of the core specification.
 const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+/// Old versions of Cura write their models with this as the default
+/// namespace, and the core one under a prefix nothing uses.
+const OLD_CURA: &str = "http://software.ultimaker.com/xml/cura/3mf/2015/10";
+/// Components deep an old Cura model may go.
+const MAX_CURA_DEPTH: usize = 64;
+/// What the header of a part encrypted as the secure content extension says
+/// starts with.
+const ENCRYPTED_MAGIC: &[u8] = b"%3McF";
+/// The elements that hold geometry this reader does not draw, and their name
+/// in [`Error::Unsupported`].
+const NOT_DRAWN: &[(&str, &str)] = &[
+    ("beamlattice", "beam lattices"),
+    ("booleanshape", "boolean shapes"),
+    ("displacementmesh", "displacement meshes"),
+];
 /// The production extension's, whose `path` names an object in another part.
 const PRODUCTION: &str = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
 /// The materials extension's, whose `colorgroup` colours triangles.
@@ -288,6 +310,8 @@ struct TextureGroup {
 /// What one part of the package holds of the model.
 struct Part {
     unit: LengthUnit,
+    /// Written by an old Cura, which lists a group before what it groups.
+    old_cura: bool,
     objects: HashMap<u32, Object>,
     /// The groups of colours, by id.
     groups: HashMap<u32, Group>,
@@ -431,6 +455,7 @@ const EXTENSION_ELEMENTS: &[&str] = &[
     "beamlattice",
     "volumetricstack",
     "displacement2d",
+    "displacementmesh",
     "booleanshape",
     "levelset",
 ];
@@ -856,7 +881,9 @@ impl Model<'_> {
                 // part has no way back.
                 match (id, transform) {
                     (Some(id), Some(transform))
-                        if part.is_some() || self.part.objects.contains_key(&id) =>
+                        if part.is_some()
+                            || self.part.old_cura
+                            || self.part.objects.contains_key(&id) =>
                     {
                         if let Some((_, o)) = &mut self.object {
                             o.components.push(Component {
@@ -939,6 +966,7 @@ fn parse(
     let mut m = Model {
         part: Part {
             unit: LengthUnit::Millimeter,
+            old_cura: false,
             objects: HashMap::new(),
             groups: HashMap::new(),
             textures: HashMap::new(),
@@ -954,11 +982,9 @@ fn parse(
         group: None,
         texture_group: None,
     };
-    let mut r = NsReader::from_reader(xml);
-    // The reader keeps no stack of open names (it already bounds the
-    // nesting of namespaces); this one keeps the elements it reads, which
-    // nest six deep, and counts the levels inside one it does not.
-    r.config_mut().check_end_names = false;
+    let mut r = xml::ns_reader(xml);
+    // End names are not checked. `path` keeps the elements this reads, which
+    // nest six deep, and `skipping` counts the levels inside one it does not.
     let mut path: Vec<Ctx> = Vec::new();
     let mut skipping: u64 = 0;
     let mut seen = false;
@@ -967,7 +993,10 @@ fn parse(
         let (ns, event) = r
             .read_resolved_event()
             .map_err(|_| Error::Invalid("not well-formed XML"))?;
-        let core = matches!(ns, ResolveResult::Bound(n) if n.as_ref() == CORE);
+        let core = matches!(
+            ns,
+            ResolveResult::Bound(n) if n.as_ref() == CORE || n.as_ref() == OLD_CURA
+        );
         let materials = matches!(ns, ResolveResult::Bound(n) if n.as_ref() == MATERIALS);
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
@@ -979,6 +1008,8 @@ fn parse(
                         return Err(Error::Invalid("the root element is not a 3MF model"));
                     }
                     seen = true;
+                    m.part.old_cura =
+                        matches!(ns, ResolveResult::Bound(n) if n.as_ref() == OLD_CURA);
                     m.open(Ctx::Model, e, &r);
                     if empty {
                         m.close(Ctx::Model);
@@ -1251,13 +1282,23 @@ impl<'a> Builder<'a, '_> {
                 }
             };
             // In its own part, an object is defined before the one that
-            // names it, so it is there; in another, it may not be.
+            // names it, so it is there; in another, or in an old Cura file,
+            // it may not be.
             let Some(object) = part.objects.get(&component.object) else {
-                if component.part.is_some() {
+                if component.part.is_some() || part.old_cura {
                     self.tally.invalid();
                 }
                 continue;
             };
+            // Forward references can make a cycle, which the other files
+            // cannot.
+            if part.old_cura
+                && (stack.len() > MAX_CURA_DEPTH
+                    || stack.iter().any(|f| std::ptr::eq(f.object, object)))
+            {
+                self.tally.invalid();
+                continue;
+            }
             if self.drawn(object.kind, false) {
                 stack.push(Frame {
                     object,
@@ -1351,8 +1392,7 @@ fn model_part(package: &mut Package, max: u64) -> Result<String, Error> {
 /// The name of the part a package's `.rels` file gives the StartPart
 /// relationship, without its leading slash.
 fn start_part(xml: &[u8]) -> Option<String> {
-    let mut r = NsReader::from_reader(xml);
-    r.config_mut().check_end_names = false;
+    let mut r = xml::ns_reader(xml);
     loop {
         let (_, event) = r.read_resolved_event().ok()?;
         match event {
@@ -1392,6 +1432,9 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Scene, Error> {
         Err(PartError::Encrypted) => return Err(Error::Encrypted),
         Err(PartError::TooLarge) => return Err(Error::TooLarge),
     };
+    if xml.starts_with(ENCRYPTED_MAGIC) {
+        return Err(Error::Encrypted);
+    }
     build(&xml, limits, Some((&mut package, &name)))
 }
 
@@ -1411,6 +1454,10 @@ fn load(
     rooms: &mut Rooms,
 ) -> Slot {
     match package.read(name, *left) {
+        Ok(Some(xml)) if xml.starts_with(ENCRYPTED_MAGIC) => {
+            tally.unsupported("encrypted");
+            Slot::Failed
+        }
         Ok(Some(xml)) => {
             *left = left.saturating_sub(xml.len() as u64);
             // Another part names no part of its own: its paths are not kept.
@@ -1502,6 +1549,21 @@ fn build(
         .truncated
         .max(u32::from(tally.truncated || spent));
     scene.warnings.damaged |= tally.damaged;
+    if scene.batches.is_empty()
+        && scene.undrawn.is_empty()
+        && scene.warnings.truncated == 0
+        && !scene.warnings.damaged
+    {
+        let unsupported = &scene.warnings.unsupported;
+        let names: Vec<&str> = NOT_DRAWN
+            .iter()
+            .filter(|(key, _)| unsupported.contains_key(*key))
+            .map(|&(_, name)| name)
+            .collect();
+        if !names.is_empty() {
+            return Err(Error::Unsupported(names.join(", ")));
+        }
+    }
     all.dress(&mut scene, &limits.textures);
     Ok(scene)
 }

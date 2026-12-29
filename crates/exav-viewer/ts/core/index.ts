@@ -31,5 +31,6 @@ export {
 export { createPictures, drawTiled, encodeBitmap, picturesOver } from "./raster.js";
 export { createHighlights, findQuote, fold, highlightId, MAX_HIGHLIGHT_RECTS, MAX_HIGHLIGHT_TEXT, MAX_HIGHLIGHTS, type HighlightTarget, type Highlights } from "./highlights.js";
 export { TOKENS, themeOf, type FrameTheme, type Token } from "./theme.js";
-export { builtinTranslate, errorKey, MESSAGES, type MessageKey, type Translate } from "./messages.js";
+export { addLanguage, builtinLanguage, builtinTranslate, errorKey, languageDirection, LANGUAGES, loadLanguage, MESSAGES, type Language, type MessageKey, type Translate } from "./messages.js";
 export { printPictures, type PrintOptions } from "./print.js";
+export { passwordForm } from "./password-form.js";

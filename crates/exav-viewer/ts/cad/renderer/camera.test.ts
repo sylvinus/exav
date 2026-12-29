@@ -80,6 +80,15 @@ describe('Camera', () => {
     expect(c.scale).toBeCloseTo((100 * 20) / Math.min(c.width, c.height), 9)
   })
 
+  it('zooms out far enough to show geometry outside the extents', () => {
+    const c = cam()
+    const extents: [number, number, number, number] = [0, 0, 100, 100]
+    c.fit(extents)
+    c.limit(extents, [{ minX: 0, minY: 0, maxX: 1e5, maxY: 100 }])
+    for (let i = 0; i < 200; i++) c.zoomAt(10, 10, 0.5)
+    expect(c.scale * Math.min(c.width, c.height)).toBeCloseTo(2e5, 3)
+  })
+
   it('pans by exactly the pixel delta given', () => {
     const c = cam()
     c.scale = 0.5

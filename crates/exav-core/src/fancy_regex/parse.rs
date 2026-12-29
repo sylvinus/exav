@@ -36,14 +36,18 @@ use crate::fancy_regex::{
 };
 
 #[cfg(not(true))]
-pub(crate) type NamedGroups = alloc::collections::BTreeMap<String, usize>;
+use alloc::collections::BTreeMap as Map;
 #[cfg(true)]
-pub(crate) type NamedGroups = std::collections::HashMap<String, usize>;
+use std::collections::HashMap as Map;
+
+pub(crate) type NamedGroups = Map<String, Vec<usize>>;
 
 #[derive(Debug, Clone)]
 pub struct ExprTree {
     pub expr: Expr,
     pub backrefs: BitSet,
+    /// Capture groups observed by `(?(N)... )` conditionals.
+    pub condition_groups: BitSet,
     pub named_groups: NamedGroups,
     pub(crate) numeric_capture_group_references: bool,
     pub contains_subroutines: bool,
@@ -51,9 +55,10 @@ pub struct ExprTree {
     /// Total number of capture groups in the pattern, as counted by the resolver.
     /// Used by the analyzer to validate that backreferences refer to groups that exist.
     pub(crate) total_groups: usize,
-    /// The first backreference group number that exceeds `total_groups`, if any.
-    /// Such numbers are not inserted into `backrefs` (to avoid allocating memory proportional
-    /// to an arbitrarily large value); the analyzer reads this field instead to report the error.
+    /// The first capture group reference (backreference or conditional) that exceeds
+    /// `total_groups`, if any. Such numbers are not inserted into `backrefs`/`condition_groups`
+    /// to avoid allocating memory proportional to an arbitrarily large value; the analyzer reads
+    /// this field instead to report the error.
     pub(crate) out_of_range_backref: Option<usize>,
     /// Whether numbered groups were ignored (treated as non-capturing) during parsing
     pub(crate) numbered_groups_ignored: bool,
@@ -85,7 +90,7 @@ impl<'a> Parser<'a> {
 
         let mut resolver = Resolver {
             named_groups: NamedGroups::default(),
-            named_group_positions: NamedGroups::default(),
+            named_group_positions: Map::default(),
             ignore_numbered_groups: p.flag(FLAG_IGNORE_NUMBERED_GROUPS_WHEN_NAMED_GROUPS_EXIST)
                 && p.has_named_groups,
             next_group_index: 1,
@@ -93,6 +98,8 @@ impl<'a> Parser<'a> {
             out_of_range_backref: None,
             curr_group: 0,
             backrefs: Default::default(),
+            condition_groups: Default::default(),
+            numeric_capture_group_references: false,
         };
         resolver.resolve_groups(&mut expr);
         resolver.total_groups = resolver.next_group_index - 1;
@@ -103,8 +110,10 @@ impl<'a> Parser<'a> {
         Ok(ExprTree {
             expr,
             backrefs: resolver.backrefs,
+            condition_groups: resolver.condition_groups,
             named_groups: resolver.named_groups,
-            numeric_capture_group_references: p.numeric_capture_group_references,
+            numeric_capture_group_references: p.numeric_capture_group_references
+                || resolver.numeric_capture_group_references,
             contains_subroutines: p.contains_subroutines,
             self_recursive: p.self_recursive,
             total_groups: resolver.total_groups,
@@ -168,15 +177,15 @@ impl<'a> Parser<'a> {
     ) -> Result<(usize, Expr)> {
         let mut ix = self.optional_whitespace(ix)?;
         if ix < self.re.len() {
-            let (mut lo, mut hi, user_specified) = match self.re.as_bytes()[ix] {
-                b'?' => (0, 1, false),
-                b'*' => (0, usize::MAX, false),
-                b'+' => (1, usize::MAX, false),
+            let (mut lo, mut hi, user_specified, fixed) = match self.re.as_bytes()[ix] {
+                b'?' => (0, 1, false, false),
+                b'*' => (0, usize::MAX, false, false),
+                b'+' => (1, usize::MAX, false, false),
                 b'{' => {
                     match self.parse_repeat(ix) {
-                        Ok((next, lo, hi)) => {
+                        Ok((next, lo, hi, fixed)) => {
                             ix = next - 1;
-                            (lo, hi, true)
+                            (lo, hi, true, fixed)
                         }
                         Err(_) => {
                             // Invalid repeat syntax, which results in `{` being treated as a literal
@@ -200,19 +209,42 @@ impl<'a> Parser<'a> {
                     return Err(Error::ParseError(ix, ParseError::TargetNotRepeatable));
                 }
             }
-            ix = self.optional_whitespace(ix + 1)?;
-            let mut greedy = true;
-            if ix < self.re.len() && self.re.as_bytes()[ix] == b'?' {
-                greedy = false;
+            let modifier_ix = ix + 1;
+            ix = self.optional_whitespace(modifier_ix)?;
+            // Oniguruma only reads a `?` or `+` right after the quantifier as a
+            // modifier, so `(?x)a* ?` is `(?:a*)?` there
+            let modifier_allowed = !self.flag(FLAG_ONIGURUMA_MODE) || ix == modifier_ix;
+            // In Oniguruma, an interval with its limits swapped (like `{3,2}`) is
+            // possessive, and a `?` after it is another quantifier, not a lazy modifier
+            let swapped = self.flag(FLAG_ONIGURUMA_MODE) && hi < lo;
+            // A `?` after a fixed interval like `{3}` is another quantifier too, so
+            // `a{3}?` is `(?:a{3})?`
+            let greedy_only = swapped || (fixed && self.flag(FLAG_ONIGURUMA_MODE));
+            let lazy = !greedy_only
+                && modifier_allowed
+                && ix < self.re.len()
+                && self.re.as_bytes()[ix] == b'?';
+            if lazy {
                 ix += 1;
             }
-            greedy ^= self.flag(FLAG_SWAP_GREED);
+            let greedy = !lazy ^ self.flag(FLAG_SWAP_GREED);
             let mut atomic_group = false;
             if self.flag(FLAG_ONIGURUMA_MODE) {
-                if hi < lo {
+                if swapped {
                     (lo, hi) = (hi, lo);
                     atomic_group = true;
-                } else if !user_specified && ix < self.re.len() && self.re.as_bytes()[ix] == b'+' {
+                } else if !user_specified
+                    && modifier_allowed
+                    && ix < self.re.len()
+                    && self.re.as_bytes()[ix] == b'+'
+                {
+                    // Oniguruma reads a `+` after a lazy quantifier as another
+                    // quantifier, so `a*?+` is `(?:a*?)+`. Reject it instead of
+                    // silently making the lazy repeat possessive. A skipped `(?:)`
+                    // repeat is a no-op either way.
+                    if lazy && !skip {
+                        return Err(Error::ParseError(ix, ParseError::InvalidRepeat));
+                    }
                     ix += 1;
                     atomic_group = true;
                 }
@@ -256,8 +288,13 @@ impl<'a> Parser<'a> {
             let mut depth = depth;
             let mut adjacent = 0;
             loop {
+                // Whitespace or a comment after a lazy or possessive modifier is
+                // skipped here, so that it isn't counted as another quantifier
+                ix = self.optional_whitespace(ix)?;
                 let before = ix;
-                let (next_ix, next_repeat) = self.parse_quantifier(ix, before, repeat)?;
+                // Pass the start of the piece, so that a quantifier after a dropped
+                // `(?:)` repeat is dropped too instead of having nothing to target
+                let (next_ix, next_repeat) = self.parse_quantifier(ix, start, repeat)?;
                 ix = next_ix;
                 repeat = next_repeat;
                 if ix == before {
@@ -287,15 +324,25 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // ix, lo, hi
-    fn parse_repeat(&self, ix: usize) -> Result<(usize, usize, usize)> {
-        let ix = self.optional_whitespace(ix + 1)?; // skip opening '{'
+    // ix, lo, hi, fixed (an interval with no comma, like `{3}`)
+    fn parse_repeat(&self, ix: usize) -> Result<(usize, usize, usize, bool)> {
+        // Oniguruma doesn't skip whitespace or comments inside an interval, even
+        // with `(?x)`, so `(?x)a{1 ,2}` is literal text there
+        let optional_whitespace = |ix| {
+            if self.flag(FLAG_ONIGURUMA_MODE) {
+                Ok(ix)
+            } else {
+                self.optional_whitespace(ix)
+            }
+        };
+        let ix = optional_whitespace(ix + 1)?; // skip opening '{'
         let bytes = self.re.as_bytes();
         if ix == self.re.len() {
             return Err(Error::ParseError(ix, ParseError::InvalidRepeat));
         }
         let mut end = ix;
-        let lo = if bytes[ix] == b',' {
+        let lo_omitted = bytes[ix] == b',';
+        let lo = if lo_omitted {
             0
         } else if let Some((next, lo)) = parse_usize(self.re, ix) {
             end = next;
@@ -303,29 +350,33 @@ impl<'a> Parser<'a> {
         } else {
             return Err(Error::ParseError(ix, ParseError::InvalidRepeat));
         };
-        let ix = self.optional_whitespace(end)?; // past lo number
+        let ix = optional_whitespace(end)?; // past lo number
         if ix == self.re.len() {
             return Err(Error::ParseError(ix, ParseError::InvalidRepeat));
         }
         end = ix;
+        let fixed = bytes[ix] == b'}';
         let hi = match bytes[ix] {
             b'}' => lo,
             b',' => {
-                end = self.optional_whitespace(ix + 1)?; // past ','
+                end = optional_whitespace(ix + 1)?; // past ','
                 if let Some((next, hi)) = parse_usize(self.re, end) {
                     end = next;
                     hi
+                } else if lo_omitted && self.flag(FLAG_ONIGURUMA_MODE) {
+                    // Oniguruma needs at least one of the limits, so `{,}` is literal text
+                    return Err(Error::ParseError(end, ParseError::InvalidRepeat));
                 } else {
                     usize::MAX
                 }
             }
             _ => return Err(Error::ParseError(ix, ParseError::InvalidRepeat)),
         };
-        let ix = self.optional_whitespace(end)?; // past hi number
+        let ix = optional_whitespace(end)?; // past hi number
         if ix == self.re.len() || bytes[ix] != b'}' {
             return Err(Error::ParseError(ix, ParseError::InvalidRepeat));
         }
-        Ok((ix + 1, lo, hi))
+        Ok((ix + 1, lo, hi, fixed))
     }
 
     fn parse_atom(&mut self, ix: usize, depth: usize) -> Result<(usize, Expr)> {
@@ -535,6 +586,79 @@ impl<'a> Parser<'a> {
         parse_usize(self.re, ix).ok_or(Error::ParseError(ix, ParseError::InvalidBackref))
     }
 
+    /// Parse an escape that starts with a decimal digit, following Oniguruma's rules.
+    /// `ix` points to the `\` character.
+    ///
+    /// - `\1` to `\9` are always backreferences, as is a longer number like `\12` if that many
+    ///   capture groups have been opened before it. Which one it is depends on how the capture
+    ///   groups are numbered, so that is decided by the resolver, see
+    ///   [`AstNode::BackrefOrOctalEscape`].
+    /// - Otherwise `\8` and `\9` are the literal digits `8` and `9`.
+    /// - Otherwise the escape is an octal character code of up to three digits, like `\101`
+    ///   or `\0`, and it only counts the digits that are octal. For example `\18` is `\1`
+    ///   followed by a literal `8`.
+    ///
+    /// Inside a character class there are no backreferences, so a digit is always an octal
+    /// escape (or a literal `8` or `9`).
+    fn parse_oniguruma_digit_escape(&mut self, ix: usize, in_class: bool) -> Result<(usize, Expr)> {
+        let bytes = self.re.as_bytes();
+        let start = ix + 1;
+        let first = bytes[start];
+        let mut digits_end = start;
+        while matches!(bytes.get(digits_end), Some(b'0'..=b'9')) {
+            digits_end += 1;
+        }
+        // the number to use if this is a backreference
+        let number = if in_class || first == b'0' {
+            None
+        } else {
+            self.re[start..digits_end].parse::<usize>().ok()
+        };
+        if matches!(number, Some(0..=9)) {
+            return self.parse_numbered_backref(start);
+        }
+
+        // the escape as an octal character code
+        let (end, octal) = if first == b'8' || first == b'9' {
+            (start + 1, Some(make_literal(&self.re[start..start + 1])))
+        } else {
+            let mut end = start;
+            let mut value = 0u32;
+            while end < start + 3 && matches!(bytes.get(end), Some(b'0'..=b'7')) {
+                value = value * 8 + u32::from(bytes[end] - b'0');
+                end += 1;
+            }
+            let octal = if value > 0xFF {
+                None
+            } else {
+                Some(
+                    self.hex_to_literal(ix, end, &format!("{value:02x}"), true)?
+                        .1,
+                )
+            };
+            (end, octal)
+        };
+
+        if let Some(number) = number {
+            // could be a backreference to a group with a number this big
+            let node = AstNode::BackrefOrOctalEscape {
+                number,
+                casei: self.flag(FLAG_CASEI),
+                octal: octal.map(Box::new),
+                escape: self.re[ix..end].to_string(),
+                trailing_digits: self.re[end..digits_end].to_string(),
+            };
+            return Ok((digits_end, Expr::AstNode(node, ix)));
+        }
+        match octal {
+            Some(octal) => Ok((end, octal)),
+            None => Err(Error::ParseError(
+                ix,
+                ParseError::InvalidEscape(self.re[ix..end].to_string()),
+            )),
+        }
+    }
+
     // ix points to \ character
     fn parse_escape(&mut self, ix: usize, in_class: bool) -> Result<(usize, Expr)> {
         let bytes = self.re.as_bytes();
@@ -543,6 +667,9 @@ impl<'a> Parser<'a> {
         };
         let end = ix + 1 + codepoint_len(b);
         Ok(if b.is_ascii_digit() {
+            if self.flag(FLAG_ONIGURUMA_MODE) {
+                return self.parse_oniguruma_digit_escape(ix, in_class);
+            }
             return self.parse_numbered_backref(ix + 1);
         } else if matches!(b, b'k') && !in_class {
             // Named backref: \k<name>
@@ -617,13 +744,13 @@ impl<'a> Parser<'a> {
                 },
             )
         } else if b == b'x' {
-            let end = self.optional_whitespace(end)?;
+            let end = self.hex_whitespace(end)?;
             return self.parse_hex(end, 2, true);
         } else if b == b'u' {
-            let end = self.optional_whitespace(end)?;
+            let end = self.hex_whitespace(end)?;
             return self.parse_hex(end, 4, false);
         } else if b == b'U' {
-            let end = self.optional_whitespace(end)?;
+            let end = self.hex_whitespace(end)?;
             return self.parse_hex(end, 8, false);
         } else if (b | 32) == b'p' && end != bytes.len() {
             let mut end = end;
@@ -697,6 +824,10 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_delimited_subroutine_call(end, "<", ">", true)?
             }
+        } else if b == b'c' && self.flag(FLAG_ONIGURUMA_MODE) {
+            self.parse_control_char(ix, end)?
+        } else if b == b'C' && bytes.get(end) == Some(&b'-') && self.flag(FLAG_ONIGURUMA_MODE) {
+            self.parse_control_char(ix, end + 1)?
         } else {
             // printable ASCII (including space, see issue #29)
             (
@@ -732,6 +863,25 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // ix points to \ character, end points after `\c` or `\C-`
+    fn parse_control_char(&self, ix: usize, end: usize) -> Result<(usize, Expr)> {
+        let bytes = self.re.as_bytes();
+        let (end, b) = match bytes.get(end) {
+            Some(&b'\\') if bytes.get(end + 1) == Some(&b'\\') => (end + 2, b'\\'),
+            Some(&b) if b.is_ascii() && b != b'\\' => (end + 1, b),
+            _ => {
+                return Err(Error::ParseError(
+                    ix,
+                    ParseError::InvalidEscape(self.re[ix..end].to_string()),
+                ))
+            }
+        };
+        // As in Oniguruma, `\c?` is DEL, otherwise bits 5 and 6 are cleared,
+        // so `\ca` and `\cA` are both 0x01
+        let c = if b == b'?' { 0x7f } else { b & 0x9f };
+        Ok((end, make_literal(&char::from(c).to_string())))
+    }
+
     // ix points after '\x', eg to 'A0' or '{12345}', or after `\u` or `\U`
     fn parse_hex(&self, ix: usize, digits: usize, byte_escape: bool) -> Result<(usize, Expr)> {
         if ix >= self.re.len() {
@@ -750,8 +900,7 @@ impl<'a> Parser<'a> {
             let mut pos = ix + 1;
             let mut hex_chars = String::new();
             while pos < self.re.len() {
-                // Skip whitespace/comments if FLAG_IGNORE_SPACE is set
-                pos = self.optional_whitespace(pos)?;
+                pos = self.hex_whitespace(pos)?;
                 if pos >= self.re.len() {
                     return Err(Error::ParseError(ix, ParseError::InvalidHex));
                 }
@@ -771,6 +920,18 @@ impl<'a> Parser<'a> {
             }
         }
         Err(Error::ParseError(ix, ParseError::InvalidHex))
+    }
+
+    // Skip whitespace/comments inside a hex escape if FLAG_IGNORE_SPACE is set.
+    // Oniguruma doesn't allow them there, even with `(?x)`, and reads a space in
+    // `\x{41 42}` as a separator between code points, so in Oniguruma mode they
+    // are not skipped and the escape is invalid instead.
+    fn hex_whitespace(&self, ix: usize) -> Result<usize> {
+        if self.flag(FLAG_ONIGURUMA_MODE) {
+            Ok(ix)
+        } else {
+            self.optional_whitespace(ix)
+        }
     }
 
     fn hex_to_literal(
@@ -806,7 +967,7 @@ impl<'a> Parser<'a> {
         let bytes = self.re.as_bytes();
 
         // Verify that we have '\b' or '\B'
-        if !matches!(crate::bytes::at(bytes, ix, 2), Some([b'\\', b'b' | b'B'])) {
+        if !matches!(bytes.get(ix..ix + 2), Some([b'\\', b'b' | b'B'])) {
             return Err(Error::ParseError(
                 ix,
                 ParseError::InvalidEscape("\\b{...}".to_string()),
@@ -990,6 +1151,8 @@ impl<'a> Parser<'a> {
             return Err(Error::ParseError(ix, ParseError::RecursionExceeded));
         }
         let open_paren_ix = ix; // position of the opening `(`
+                                // Flags set inside the group, e.g. `(a(?i)b)`, only apply until the group is closed
+        let oldflags = self.flags;
         let ix = self.optional_whitespace(ix + 1)?;
         let mut group_name = None;
         let (la, skip) = if self.re[ix..].starts_with("?=") {
@@ -1027,11 +1190,15 @@ impl<'a> Parser<'a> {
             // Backref using Python syntax: (?P=name)
             return self.parse_delimited_backref(ix + 3, "", ")", false);
         } else if self.re[ix..].starts_with("?~") {
-            return self.parse_absent(ix + 1, depth);
+            let result = self.parse_absent(ix + 1, depth);
+            self.flags = oldflags;
+            return result;
         } else if self.re[ix..].starts_with("?>") {
             (None, 2)
         } else if self.re[ix..].starts_with("?(") {
-            return self.parse_conditional(ix + 2, depth);
+            let result = self.parse_conditional(ix + 2, depth);
+            self.flags = oldflags;
+            return result;
         } else if self.re[ix..].starts_with("?P>") {
             return self.parse_unrestricted_subroutine_call(ix + 3, "", ")");
         } else if self.re[ix..].starts_with("*") {
@@ -1044,6 +1211,7 @@ impl<'a> Parser<'a> {
         let ix = ix + skip;
         let (ix, child) = self.parse_re(ix, depth)?;
         let ix = self.check_for_close_paren(ix)?;
+        self.flags = oldflags;
         let result = match (la, skip) {
             (Some(la), _) => Expr::LookAround(Box::new(child), la),
             (None, 2) => Expr::AtomicGroup(Box::new(child)),
@@ -1109,7 +1277,16 @@ impl<'a> Parser<'a> {
                     if ix == start || neg && ix == start + 1 {
                         return Err(unknown_flag(self.re, start, ix));
                     }
-                    return Ok((ix + 1, Expr::Empty));
+                    ix += 1;
+                    if self.flag(FLAG_ONIGURUMA_MODE) {
+                        // In Oniguruma, a bare flag group creates an implicit non
+                        // capturing group (i.e. can begin an alternation branch,
+                        // and applies until the enclosing `)` or end).
+                        let (end, child) = self.parse_re(ix, depth)?;
+                        self.flags = oldflags;
+                        return Ok((end, child));
+                    }
+                    return Ok((ix, Expr::Empty));
                 }
                 b':' => {
                     if neg && ix == start + 1 {
@@ -1395,18 +1572,21 @@ impl<'a> Parser<'a> {
 struct Resolver {
     named_groups: NamedGroups,
     backrefs: BitSet,
+    /// Capture groups observed by `(?(N)... )` conditionals.
+    condition_groups: BitSet,
     /// Maps each named group's name to the byte offset of its opening `(` in the pattern.
     /// Used to enforce that named backrefs (`\k<name>`) cannot refer to groups that appear
     /// later in the pattern (forward references by name are not supported for backrefs,
     /// only for subroutine calls).
-    named_group_positions: NamedGroups,
+    named_group_positions: Map<String, usize>,
     ignore_numbered_groups: bool,
     next_group_index: usize,
     /// Total number of capture groups in the pattern, set after the first resolution pass.
-    /// Used to guard `backrefs` BitSet insertions against unreasonably large group numbers.
+    /// Used to guard capture-observing group insertions against unreasonably large group numbers.
     total_groups: usize,
-    /// The first backreference group number that exceeds `total_groups`, if any. Such numbers
-    /// are not inserted into `backrefs` to avoid allocating memory proportional to the raw value.
+    /// The first capture group reference (backreference or conditional) that exceeds
+    /// `total_groups`, if any. Such numbers are not inserted into `backrefs`/`condition_groups`
+    /// to avoid allocating memory proportional to the raw value.
     out_of_range_backref: Option<usize>,
     /// The number of the most recently opened capture group, mirroring the old single-pass
     /// parser's `curr_group` counter. It is updated each time a `Group` node is entered
@@ -1414,6 +1594,8 @@ struct Resolver {
     /// backref at any position sees the same value the old parser would have had at that
     /// point in its left-to-right scan.
     curr_group: usize,
+    /// Set when an escape like `\12` turned out to be a backreference instead of an octal escape.
+    numeric_capture_group_references: bool,
 }
 
 impl Resolver {
@@ -1432,7 +1614,9 @@ impl Resolver {
             if let Expr::AstNode(AstNode::AstGroup { name, inner }, ix) = node {
                 let group_index = if let Some(name) = name {
                     self.named_groups
-                        .insert(name.clone(), self.next_group_index);
+                        .entry(name.clone())
+                        .or_default()
+                        .push(self.next_group_index);
                     self.named_group_positions.insert(name, ix);
                     Some(self.next_group_index)
                 } else if !self.ignore_numbered_groups {
@@ -1489,7 +1673,10 @@ impl Resolver {
                 })
             }
             CaptureGroupTarget::ByName(name) => {
-                let group = self.named_groups.get(name.as_str()).copied();
+                let group = self
+                    .named_groups
+                    .get(name.as_str())
+                    .and_then(|groups| groups.last().copied());
                 // For backrefs, reject forward references: the group's opening `(` must appear
                 // before the backref in the pattern.
                 if let (Some(backref_ix), Some(group_ix)) = (
@@ -1502,6 +1689,61 @@ impl Resolver {
                 }
                 group
             }
+        }
+    }
+
+    /// Resolve an escape like `\12` into either a backreference, if that many capture groups
+    /// have been opened so far, or an octal escape (followed by literal digits for any digits
+    /// that are not part of the escape). `ix` is the position of the escape in the pattern.
+    fn resolve_backref_or_octal_escape(&mut self, node: AstNode, ix: usize) -> Result<Vec<Expr>> {
+        let AstNode::BackrefOrOctalEscape {
+            number,
+            casei,
+            octal,
+            escape,
+            trailing_digits,
+        } = node
+        else {
+            unreachable!()
+        };
+        if number <= self.curr_group {
+            self.numeric_capture_group_references = true;
+            self.backrefs.insert(number);
+            return Ok(vec![Expr::Backref {
+                group: number,
+                casei,
+            }]);
+        }
+        let Some(octal) = octal else {
+            return Err(Error::ParseError(ix, ParseError::InvalidEscape(escape)));
+        };
+        let mut parts = vec![*octal];
+        parts.extend(
+            trailing_digits
+                .chars()
+                .map(|c| make_literal(&c.to_string())),
+        );
+        Ok(parts)
+    }
+
+    /// If `expr` is an escape like `\1234` inside of repeats, resolve it and replace it with the
+    /// last expression it resolves to. The earlier expressions are returned, so that the caller
+    /// can put them in front of the repeat.
+    fn split_octal_escape_prefix(&mut self, expr: &mut Expr) -> Result<Option<Vec<Expr>>> {
+        match expr {
+            Expr::Repeat { child, .. } | Expr::AtomicGroup(child) => {
+                self.split_octal_escape_prefix(child)
+            }
+            Expr::AstNode(AstNode::BackrefOrOctalEscape { .. }, ix) => {
+                let ix = *ix;
+                let Expr::AstNode(node, _) = core::mem::replace(expr, Expr::Empty) else {
+                    unreachable!()
+                };
+                let mut parts = self.resolve_backref_or_octal_escape(node, ix)?;
+                *expr = parts.pop().unwrap();
+                Ok(if parts.is_empty() { None } else { Some(parts) })
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1556,11 +1798,31 @@ impl Resolver {
                         return Err(Error::ParseError(*ix, err));
                     }
                 }
+                AstNode::BackrefOrOctalEscape { .. } => {
+                    let ix = *ix;
+                    let Expr::AstNode(node, _) = core::mem::replace(expr, Expr::Empty) else {
+                        unreachable!()
+                    };
+                    let mut parts = self.resolve_backref_or_octal_escape(node, ix)?;
+                    *expr = if parts.len() == 1 {
+                        parts.pop().unwrap()
+                    } else {
+                        Expr::Concat(parts)
+                    };
+                }
                 AstNode::SubroutineCall(target) => {
-                    // TODO: if multiple groups with this name, don't resolve
-                    // and instead just leave it as an AstNode for the analyzer to complain about
-                    if let Some(resolved_group) = self.resolve_target(target, None) {
-                        *expr = Expr::SubroutineCall(resolved_group);
+                    // If a by-name target matches multiple capture groups sharing
+                    // that name, don't resolve it: a subroutine call has no defined
+                    // meaning across several groups. Leave it as an AstNode so the
+                    // analyzer reports SubroutineCallTargetNotFound. Single-group
+                    // names (and by-number/relative targets) resolve as before, so
+                    // matching behaviour is unchanged.
+                    let ambiguous = matches!(target, CaptureGroupTarget::ByName(name)
+                        if self.named_groups.get(name.as_str()).map_or(false, |g| g.len() > 1));
+                    if !ambiguous {
+                        if let Some(resolved_group) = self.resolve_target(target, None) {
+                            *expr = Expr::SubroutineCall(resolved_group);
+                        }
                     }
                 }
                 AstNode::BackrefExistsCondition {
@@ -1568,6 +1830,11 @@ impl Resolver {
                     relative_recursion_level,
                 } => {
                     if let Some(resolved_group) = self.resolve_target(target, None) {
+                        if resolved_group > self.total_groups {
+                            self.out_of_range_backref.get_or_insert(resolved_group);
+                        } else {
+                            self.condition_groups.insert(resolved_group);
+                        }
                         *expr = Expr::BackrefExistsCondition {
                             group: resolved_group,
                             relative_recursion_level: *relative_recursion_level,
@@ -1578,6 +1845,31 @@ impl Resolver {
                 }
             }
         } else {
+            // A quantifier only applies to the last character of an octal escape followed by
+            // digits (`\1234*` is `\123` and `4*`), so split off the escape before it.
+            if matches!(expr, Expr::Repeat { .. } | Expr::AtomicGroup(_)) {
+                if let Some(mut prefix) = self.split_octal_escape_prefix(expr)? {
+                    prefix.push(core::mem::replace(expr, Expr::Empty));
+                    *expr = Expr::Concat(prefix);
+                }
+            }
+            if let Expr::Concat(children) = expr {
+                let mut resolved = Vec::with_capacity(children.len());
+                for mut child in core::mem::take(children) {
+                    let may_split = matches!(
+                        child,
+                        Expr::AstNode(..) | Expr::Repeat { .. } | Expr::AtomicGroup(_)
+                    );
+                    self.resolve_capture_group_targets(&mut child)?;
+                    match child {
+                        // an octal escape followed by digits is more than one expression
+                        Expr::Concat(parts) if may_split => resolved.extend(parts),
+                        child => resolved.push(child),
+                    }
+                }
+                *children = resolved;
+                return Ok(());
+            }
             match expr {
                 Expr::Group(_) => {
                     self.next_group_index += 1;
@@ -2083,12 +2375,260 @@ mod tests {
     }
 
     #[test]
+    fn control_escape_oniguruma_mode() {
+        let p = |s| parse_oniguruma(s).unwrap();
+        assert_eq!(p("\\ca"), make_literal("\x01"));
+        assert_eq!(p("\\cA"), make_literal("\x01"));
+        assert_eq!(p("\\cz"), make_literal("\x1a"));
+        assert_eq!(p("\\c@"), make_literal("\x00"));
+        assert_eq!(p("\\c["), make_literal("\x1b"));
+        assert_eq!(p("\\c?"), make_literal("\x7f"));
+        assert_eq!(p("\\c\\\\"), make_literal("\x1c"));
+        assert_eq!(p("\\C-b"), make_literal("\x02"));
+        assert_eq!(p("\\C-\\\\"), make_literal("\x1c"));
+        assert_eq!(
+            p("\\cab"),
+            Expr::Concat(vec![make_literal("\x01"), make_literal("b")])
+        );
+        assert_eq!(
+            p("[\\ca\\C-b]"),
+            Expr::Delegate {
+                inner: "[\x01\x02]".to_string(),
+                casei: false,
+            }
+        );
+        assert_eq!(
+            p("[\\c\\\\]"),
+            Expr::Delegate {
+                inner: "[\x1c]".to_string(),
+                casei: false,
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_control_escape_oniguruma_mode() {
+        let cases = [
+            ("\\c", "\\c"),
+            ("\\c\\", "\\c"),
+            ("\\c\\n", "\\c"),
+            ("\\cé", "\\c"),
+            ("\\C", "\\C"),
+            ("\\Cb", "\\C"),
+            ("\\C-", "\\C-"),
+        ];
+        for (pattern, escape) in cases {
+            assert_error_oniguruma(
+                pattern,
+                &format!("Parsing error at position 0: Invalid escape: {}", escape),
+            );
+        }
+    }
+
+    #[test]
+    fn octal_escape_oniguruma_mode() {
+        let p = |s: &str| parse_oniguruma(s).unwrap();
+        assert_eq!(p("\\0"), make_literal("\x00"));
+        assert_eq!(p("\\00"), make_literal("\x00"));
+        assert_eq!(p("\\012"), make_literal("\n"));
+        assert_eq!(p("\\101"), make_literal("A"));
+        assert_eq!(p("\\052"), make_literal("*"));
+        assert_eq!(p("\\17"), make_literal("\x0f"));
+        assert_eq!(p("\\377"), make_literal("\u{ff}"));
+        assert_eq!(p("(?i)\\101"), make_literal_case_insensitive("A", true));
+        // at most three digits are part of the escape
+        assert_eq!(
+            p("\\0123"),
+            Expr::Concat(vec![make_literal("\n"), make_literal("3")])
+        );
+        assert_eq!(
+            p("\\1000"),
+            Expr::Concat(vec![make_literal("@"), make_literal("0")])
+        );
+        // a quantifier only applies to the last character
+        assert_eq!(
+            p("\\1234*"),
+            Expr::Concat(vec![
+                make_literal("S"),
+                Expr::Repeat {
+                    child: Box::new(make_literal("4")),
+                    lo: 0,
+                    hi: usize::MAX,
+                    greedy: true,
+                }
+            ])
+        );
+        // only octal digits are part of the escape, a following 8 or 9 is a literal
+        assert_eq!(
+            p("\\18"),
+            Expr::Concat(vec![make_literal("\x01"), make_literal("8")])
+        );
+        assert_eq!(
+            p("\\08"),
+            Expr::Concat(vec![make_literal("\x00"), make_literal("8")])
+        );
+        // `\8` and `\9` are literals unless there are that many groups
+        assert_eq!(
+            p("\\81"),
+            Expr::Concat(vec![make_literal("8"), make_literal("1")])
+        );
+        // a number that is too big for a byte
+        for (re, escape) in [("\\400", "\\400"), ("\\777", "\\777"), ("[\\400]", "\\400")] {
+            let pos = re.find('\\').unwrap();
+            assert_error_oniguruma(
+                re,
+                &format!("Parsing error at position {pos}: Invalid escape: {escape}"),
+            );
+        }
+        // the digits are always an octal escape if they are too big for a group number
+        assert_eq!(
+            p("(a)\\1000"),
+            Expr::Concat(vec![
+                make_group(make_literal("a")),
+                make_literal("@"),
+                make_literal("0")
+            ])
+        );
+    }
+
+    #[test]
+    fn octal_escape_or_backref_oniguruma_mode() {
+        let p = |s: &str| parse_oniguruma(s).unwrap();
+        let groups = |n: usize| "()".repeat(n);
+        let backref = |group| Expr::Backref {
+            group,
+            casei: false,
+        };
+        let last = |expr: Expr| match expr {
+            Expr::Concat(mut children) => children.pop().unwrap(),
+            _ => panic!("expected a concatenation"),
+        };
+
+        // `\1` to `\9` are always backreferences
+        assert_eq!(p("\\1"), backref(1));
+        assert_eq!(p("\\9"), backref(9));
+        assert_eq!(last(p(&format!("{}\\9", groups(2)))), backref(9));
+        assert_eq!(p("\\1\\2"), Expr::Concat(vec![backref(1), backref(2)]));
+
+        // a longer number is a backreference when that many groups have been opened
+        assert_eq!(p("\\12"), make_literal("\n"));
+        assert_eq!(last(p(&format!("{}\\12", groups(11)))), make_literal("\n"));
+        assert_eq!(last(p(&format!("{}\\12", groups(12)))), backref(12));
+        assert_eq!(last(p(&format!("{}\\12", groups(13)))), backref(12));
+        assert_eq!(last(p(&format!("{}\\10", groups(9)))), make_literal("\x08"));
+        assert_eq!(last(p(&format!("{}\\10", groups(10)))), backref(10));
+        assert_eq!(last(p(&format!("{}\\81", groups(80)))), make_literal("1"));
+        assert_eq!(last(p(&format!("{}\\81", groups(81)))), backref(81));
+
+        // a backreference to a group which comes after it is an octal escape
+        assert_eq!(
+            p("\\10()()()()()()()()()()"),
+            Expr::Concat(
+                core::iter::once(make_literal("\x08"))
+                    .chain((0..10).map(|_| make_group(Expr::Empty)))
+                    .collect()
+            )
+        );
+
+        // all kinds of capture groups are counted, but not other groups
+        let named = "(?<a>)(?P<b>)(?'c')()()()()()()()";
+        assert_eq!(last(p(&format!("{named}\\10"))), backref(10));
+        let other = "(?:)(?=)(?!)(?<=)(?<!)(?>)()()()()()()()()()";
+        assert_eq!(last(p(&format!("{other}\\10"))), make_literal("\x08"));
+        assert_eq!(last(p(&format!("{other}()\\10"))), backref(10));
+
+        // groups that are ignored because there are named groups are not counted
+        let p_ignoring = |s: &str| {
+            let mut options = RegexOptions::default();
+            options.oniguruma_mode = true;
+            options.ignore_numbered_groups_when_named_groups_exist = true;
+            Expr::parse_tree_with_flags(s, options.compute_flags())
+                .unwrap()
+                .expr
+        };
+        let ignored = "(?<a>)()()()()()()()()()";
+        assert_eq!(last(p(&format!("{ignored}\\10"))), backref(10));
+        assert_eq!(
+            last(p_ignoring(&format!("{ignored}\\10"))),
+            make_literal("\x08")
+        );
+        let named_only = "(?<a>)(?<b>)(?<c>)(?<d>)(?<e>)(?<f>)(?<g>)(?<h>)(?<i>)(?<j>)";
+        assert_eq!(last(p_ignoring(&format!("{named_only}\\10"))), backref(10));
+
+        // a quantifier applies to the backreference or to the last digit of the octal escape
+        let repeat = |child| Expr::Repeat {
+            child: Box::new(child),
+            lo: 0,
+            hi: usize::MAX,
+            greedy: true,
+        };
+        assert_eq!(
+            last(p(&format!("{}\\18*", groups(17)))),
+            repeat(make_literal("8"))
+        );
+        assert_eq!(
+            last(p(&format!("{}\\18*", groups(18)))),
+            repeat(backref(18))
+        );
+
+        // numbers that are too big to fit are never a backreference
+        assert_eq!(
+            p("\\99999999999999999999999"),
+            Expr::Concat(vec![make_literal("9"); 23])
+        );
+    }
+
+    #[test]
+    fn octal_escape_in_class_oniguruma_mode() {
+        let p = |s: &str| parse_oniguruma(s).unwrap();
+        assert_eq!(p("[\\101]"), p("[A]"));
+        assert_eq!(p("[\\0]"), p("[\\x00]"));
+        assert_eq!(p("[\\1]"), p("[\\x01]"));
+        assert_eq!(p("[\\052]"), p("[\\x2a]"));
+        assert_eq!(p("[\\135]"), p("[\\x5d]"));
+        assert_eq!(p("[a\\055z]"), p("[a\\x2dz]"));
+        assert_eq!(p("[\\044-\\047]"), p("[\\x24-\\x27]"));
+        assert_eq!(p("[\\18]"), p("[\\x018]"));
+        assert_eq!(p("[\\8\\9]"), p("[89]"));
+        assert_eq!(p("[^\\1\\2\\3]"), p("[^\\x01\\x02\\x03]"));
+        // it doesn't matter how many groups there are
+        assert_eq!(
+            p("()()()()()()()()()()()()[\\12]"),
+            p("()()()()()()()()()()()()[\\x0a]")
+        );
+    }
+
+    #[test]
+    fn octal_escape_not_supported_without_oniguruma_mode() {
+        assert_eq!(
+            p("\\101"),
+            Expr::Backref {
+                group: 101,
+                casei: false
+            }
+        );
+        assert_eq!(
+            p("\\0"),
+            Expr::Backref {
+                group: 0,
+                casei: false
+            }
+        );
+        fail("[\\101]");
+        fail("[\\1]");
+    }
+
+    #[test]
     fn invalid_escape() {
         assert_error(
             "\\",
             "Parsing error at position 0: Backslash without following character",
         );
         assert_error("\\q", "Parsing error at position 0: Invalid escape: \\q");
+        // control escapes are only supported in Oniguruma mode
+        assert_error("\\ca", "Parsing error at position 0: Invalid escape: \\c");
+        assert_error("\\C-b", "Parsing error at position 0: Invalid escape: \\C");
+        assert_error("[\\ca]", "Parsing error at position 1: Invalid escape: \\c");
         assert_error("\\u", "Parsing error at position 2: Invalid hex escape");
         assert_error("\\U", "Parsing error at position 2: Invalid hex escape");
         assert_error("\\x", "Parsing error at position 2: Invalid hex escape");
@@ -2170,14 +2710,57 @@ mod tests {
 
         // Name that looks numeric with hyphens (treated as named, not numeric)
         let tree = Expr::parse_tree("(?<1-2>a)").unwrap();
-        assert_eq!(tree.named_groups.get("1-2"), Some(&1));
+        assert_eq!(tree.named_groups.get("1-2"), Some(&vec![1]));
 
         // Verify named_groups map is populated correctly for hyphenated names
         let tree = Expr::parse_tree("(?<foo-bar>a)").unwrap();
-        assert_eq!(tree.named_groups.get("foo-bar"), Some(&1));
+        assert_eq!(tree.named_groups.get("foo-bar"), Some(&vec![1]));
 
         let tree = Expr::parse_tree("(?P<data-value>a)").unwrap();
-        assert_eq!(tree.named_groups.get("data-value"), Some(&1));
+        assert_eq!(tree.named_groups.get("data-value"), Some(&vec![1]));
+    }
+
+    #[test]
+    fn multiple_groups_with_same_name() {
+        let tree = Expr::parse_tree("(?<a>x)(?<b>y)(?<a>z)").unwrap();
+        assert_eq!(tree.named_groups.get("a"), Some(&vec![1, 3]));
+        assert_eq!(tree.named_groups.get("b"), Some(&vec![2]));
+        assert_eq!(tree.total_groups, 3);
+
+        // A backref by name still resolves to the last group with that name.
+        let tree = Expr::parse_tree("(?<a>x)(?<a>y)\\k<a>").unwrap();
+        assert_eq!(
+            tree.expr,
+            Expr::Concat(vec![
+                make_group(make_literal("x")),
+                make_group(make_literal("y")),
+                Expr::Backref {
+                    group: 2,
+                    casei: false
+                },
+            ])
+        );
+        assert!(tree.backrefs.contains(2));
+        assert!(!tree.backrefs.contains(1));
+
+        // A subroutine call by name is NOT resolved when several groups share
+        // that name: it has no defined single target, so it is left as an
+        // unresolved AstNode for the analyzer to reject.
+        let tree = Expr::parse_tree("(?<a>x)(?<a>y)\\g<a>").unwrap();
+        match &tree.expr {
+            Expr::Concat(parts) => match parts.last() {
+                Some(Expr::AstNode(
+                    crate::fancy_regex::parse::AstNode::SubroutineCall(
+                        crate::fancy_regex::parse::CaptureGroupTarget::ByName(name),
+                    ),
+                    _,
+                )) => {
+                    assert_eq!(name, "a");
+                }
+                other => panic!("expected unresolved SubroutineCall AstNode, got {other:?}"),
+            },
+            other => panic!("expected Concat, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2753,6 +3336,74 @@ mod tests {
                 },
             ])
         );
+        assert_eq!(
+            p("((?s).)."),
+            Expr::Concat(vec![
+                make_group(Expr::Any {
+                    newline: true,
+                    crlf: false
+                }),
+                Expr::Any {
+                    newline: false,
+                    crlf: false
+                },
+            ])
+        );
+        assert_eq!(
+            p("(?<name>(?s).)."),
+            Expr::Concat(vec![
+                make_group(Expr::Any {
+                    newline: true,
+                    crlf: false
+                }),
+                Expr::Any {
+                    newline: false,
+                    crlf: false
+                },
+            ])
+        );
+        assert_eq!(
+            p("(?>(?s).)."),
+            Expr::Concat(vec![
+                Expr::AtomicGroup(Box::new(Expr::Any {
+                    newline: true,
+                    crlf: false
+                })),
+                Expr::Any {
+                    newline: false,
+                    crlf: false
+                },
+            ])
+        );
+        assert_eq!(
+            p("(?=(?s).)."),
+            Expr::Concat(vec![
+                Expr::LookAround(
+                    Box::new(Expr::Any {
+                        newline: true,
+                        crlf: false
+                    }),
+                    LookAhead
+                ),
+                Expr::Any {
+                    newline: false,
+                    crlf: false
+                },
+            ])
+        );
+        assert_eq!(
+            p("(?~(?s).)."),
+            Expr::Concat(vec![
+                Expr::Absent(Absent::Repeater(Box::new(Expr::Any {
+                    newline: true,
+                    crlf: false
+                }))),
+                Expr::Any {
+                    newline: false,
+                    crlf: false
+                },
+            ])
+        );
     }
 
     #[test]
@@ -3182,6 +3833,75 @@ mod tests {
     }
 
     #[test]
+    fn question_mark_after_swapped_quantifier_oniguruma_mode() {
+        // A swapped interval is possessive, so a `?` after it is another
+        // quantifier instead of making it lazy
+        let possessive = Expr::AtomicGroup(Box::new(Expr::Repeat {
+            child: Box::new(make_literal("a")),
+            lo: 2,
+            hi: 3,
+            greedy: true,
+        }));
+        let optional = |greedy| Expr::Repeat {
+            child: Box::new(possessive.clone()),
+            lo: 0,
+            hi: 1,
+            greedy,
+        };
+        assert_eq!(parse_oniguruma("a{3,2}?").unwrap(), optional(true));
+        assert_eq!(parse_oniguruma("(?x)a{3,2} ?").unwrap(), optional(true));
+        assert_eq!(parse_oniguruma("a{3,2}??").unwrap(), optional(false));
+
+        // The quantifiers after a dropped `(?:)` repeat are dropped too
+        assert_eq!(parse_oniguruma("(?:){3,2}?").unwrap(), Expr::Empty);
+        assert_eq!(parse_oniguruma("(?:){3,2}+").unwrap(), Expr::Empty);
+        assert_eq!(parse_oniguruma("(?:)**").unwrap(), Expr::Empty);
+
+        // An interval in order can still be lazy
+        assert_eq!(
+            parse_oniguruma("a{2,3}?").unwrap(),
+            Expr::Repeat {
+                child: Box::new(make_literal("a")),
+                lo: 2,
+                hi: 3,
+                greedy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn question_mark_after_fixed_quantifier_oniguruma_mode() {
+        // A `?` after a fixed interval like `{3}` is another quantifier
+        // instead of making it lazy
+        let fixed = Expr::Repeat {
+            child: Box::new(make_literal("a")),
+            lo: 3,
+            hi: 3,
+            greedy: true,
+        };
+        let optional = |greedy| Expr::Repeat {
+            child: Box::new(fixed.clone()),
+            lo: 0,
+            hi: 1,
+            greedy,
+        };
+        assert_eq!(parse_oniguruma("a{3}?").unwrap(), optional(true));
+        assert_eq!(parse_oniguruma("(?x)a{3} ?").unwrap(), optional(true));
+        assert_eq!(parse_oniguruma("a{3}??").unwrap(), optional(false));
+        assert_eq!(parse_oniguruma("(?:){3}?").unwrap(), Expr::Empty);
+
+        // `{3,3}` can still be lazy, and so can `{3}` outside Oniguruma mode
+        let lazy = Expr::Repeat {
+            child: Box::new(make_literal("a")),
+            lo: 3,
+            hi: 3,
+            greedy: false,
+        };
+        assert_eq!(parse_oniguruma("a{3,3}?").unwrap(), lazy);
+        assert_eq!(p("a{3}?"), lazy);
+    }
+
+    #[test]
     fn plus_after_user_specified_quantifier_oniguruma_mode() {
         assert_eq!(
             parse_oniguruma("x{2}+").unwrap(),
@@ -3197,6 +3917,240 @@ mod tests {
                 greedy: true,
             }
         );
+    }
+
+    #[test]
+    fn plus_after_lazy_quantifier_oniguruma_mode() {
+        // Oniguruma reads a `+` after a lazy quantifier as another quantifier,
+        // which we don't support, so it is rejected instead of being possessive
+        let cases = [
+            ("a*?+", 3),
+            ("a+?+", 3),
+            ("a??+", 3),
+            ("a*?+b", 3),
+            ("(?:ab)+?+", 8),
+            ("x[ab]*?+", 7),
+        ];
+        for (re, position) in cases {
+            assert_error_oniguruma(
+                re,
+                &format!(
+                    "Parsing error at position {}: Invalid repeat syntax",
+                    position
+                ),
+            );
+        }
+
+        let lazy = |lo, hi| Expr::Repeat {
+            child: Box::new(make_literal("a")),
+            lo,
+            hi,
+            greedy: false,
+        };
+        // A greedy `*` can still be possessive, and so can a lazy one outside
+        // Oniguruma mode
+        assert_eq!(
+            parse_oniguruma("a*+").unwrap(),
+            Expr::AtomicGroup(Box::new(Expr::Repeat {
+                child: Box::new(make_literal("a")),
+                lo: 0,
+                hi: usize::MAX,
+                greedy: true,
+            }))
+        );
+        assert_eq!(p("a*?+"), Expr::AtomicGroup(Box::new(lazy(0, usize::MAX))));
+    }
+
+    #[test]
+    fn whitespace_before_repeat_modifier_oniguruma_mode() {
+        // Oniguruma only reads a `?` or `+` right after a quantifier as a modifier,
+        // so after whitespace or a comment it is another quantifier
+        let cases = [
+            ("(?x)a* ?", "(?:a*)?"),
+            ("(?x)a+ ?", "(?:a+)?"),
+            ("(?x)a? ?", "(?:a?)?"),
+            ("(?x)a{1,2} ?", "(?:a{1,2})?"),
+            ("(?x)a* +", "(?:a*)+"),
+            ("(?x)a+ +", "(?:a+)+"),
+            ("(?x)a*? +", "(?:a*?)+"),
+            ("(?x)a*#c\n?", "(?:a*)?"),
+            ("a*(?#c)?", "(?:a*)?"),
+            ("a+(?#c)+", "(?:a+)+"),
+        ];
+        for (re, expected) in cases {
+            assert_eq!(
+                parse_oniguruma(re).unwrap(),
+                parse_oniguruma(expected).unwrap(),
+                "{:?}",
+                re
+            );
+        }
+
+        let star = |greedy| Expr::Repeat {
+            child: Box::new(make_literal("a")),
+            lo: 0,
+            hi: usize::MAX,
+            greedy,
+        };
+        // Whitespace before the quantifier is still ignored
+        assert_eq!(parse_oniguruma("(?x)a *?").unwrap(), star(false));
+        assert_eq!(
+            parse_oniguruma("(?x)a *+").unwrap(),
+            Expr::AtomicGroup(Box::new(star(true)))
+        );
+
+        // Without Oniguruma mode it is still a modifier
+        assert_eq!(p("(?x)a* ?"), star(false));
+        assert_eq!(p("a*(?#c)?"), star(false));
+        assert_eq!(p("(?x)a* +"), Expr::AtomicGroup(Box::new(star(true))));
+    }
+
+    #[test]
+    fn whitespace_after_repeat_modifier_oniguruma_mode() {
+        // Whitespace or a comment after a lazy or possessive modifier isn't
+        // another quantifier, so it doesn't count against the adjacent quantifier limit
+        let cases = [
+            ("(?x)a{1}{1}{1}{1}*? b", "a{1}{1}{1}{1}*?b"),
+            ("(?x)a{1}{1}{1}{1}*+ b", "a{1}{1}{1}{1}*+b"),
+            ("(?x)a{1}{1}{1}{1}{1,2}? b", "a{1}{1}{1}{1}{1,2}?b"),
+            ("(?x)a{1}{1}{1}{1}*?#c\nb", "a{1}{1}{1}{1}*?b"),
+            ("a{1}{1}{1}{1}*?(?#c)b", "a{1}{1}{1}{1}*?b"),
+            ("(?x)a{1}{1}{1}{1}*? ", "a{1}{1}{1}{1}*?"),
+        ];
+        for (re, expected) in cases {
+            assert_eq!(
+                parse_oniguruma(re).unwrap(),
+                parse_oniguruma(expected).unwrap(),
+                "{:?}",
+                re
+            );
+        }
+
+        // A quantifier after the whitespace still counts
+        assert_error_oniguruma(
+            "(?x)a{1}{1}{1}{1}*? ?",
+            "Parsing error at position 21: Pattern too deeply nested",
+        );
+    }
+
+    #[test]
+    fn hex_escape_whitespace_oniguruma_mode() {
+        // Oniguruma doesn't skip whitespace or comments inside a hex escape, even
+        // with `(?x)`, and reads `\x{41 42}` as `AB`, so these are rejected instead
+        // of becoming a single code point like U+4142
+        let cases = [
+            ("(?x)\\x{41 42}", 6),
+            ("(?x)[\\x{41 42}]", 7),
+            ("(?x)\\x{41#c\n42}", 6),
+            ("\\x{41(?#c)42}", 2),
+            ("(?x)\\x 41", 6),
+            ("\\x(?#c)41", 2),
+            ("(?x)\\u 0041", 6),
+            ("(?x)\\u{0041 0042}", 6),
+            ("(?x)\\U{0001 F600}", 6),
+        ];
+        for (re, position) in cases {
+            assert_error_oniguruma(
+                re,
+                &format!("Parsing error at position {}: Invalid hex escape", position),
+            );
+        }
+
+        // Whitespace around the escape is still ignored
+        assert_eq!(
+            parse_oniguruma("(?x) \\x{41} \\x42 ").unwrap(),
+            parse_oniguruma("\\x{41}\\x42").unwrap()
+        );
+        // Without Oniguruma mode it is still skipped inside the escape too
+        assert_eq!(p("(?x)\\x{41 42}"), make_literal("\u{4142}"));
+        assert_eq!(p("\\x(?#c)41"), make_literal("A"));
+    }
+
+    #[test]
+    fn empty_interval_oniguruma_mode() {
+        // Oniguruma doesn't accept `{,}` as an interval, so it is literal text
+        let literal_braces = Expr::Concat(vec![
+            make_literal("a"),
+            make_literal("{"),
+            make_literal(","),
+            make_literal("}"),
+        ]);
+        assert_eq!(parse_oniguruma("a{,}").unwrap(), literal_braces);
+        assert_eq!(parse_oniguruma("(?x)a{ , }").unwrap(), literal_braces);
+        assert_eq!(
+            parse_oniguruma("a{2}{,}").unwrap(),
+            Expr::Concat(vec![
+                Expr::Repeat {
+                    child: Box::new(make_literal("a")),
+                    lo: 2,
+                    hi: 2,
+                    greedy: true,
+                },
+                make_literal("{"),
+                make_literal(","),
+                make_literal("}"),
+            ])
+        );
+
+        // `{,n}` is still `{0,n}`
+        assert_eq!(
+            parse_oniguruma("a{,2}").unwrap(),
+            Expr::Repeat {
+                child: Box::new(make_literal("a")),
+                lo: 0,
+                hi: 2,
+                greedy: true,
+            }
+        );
+
+        // Outside Oniguruma mode `{,}` is the same as `{0,}`
+        assert_eq!(
+            p("a{,}"),
+            Expr::Repeat {
+                child: Box::new(make_literal("a")),
+                lo: 0,
+                hi: usize::MAX,
+                greedy: true,
+            }
+        );
+    }
+
+    #[test]
+    fn interval_whitespace_oniguruma_mode() {
+        // Oniguruma doesn't skip whitespace or comments inside an interval, so the
+        // `{` is literal text, like for other invalid intervals
+        let cases = [
+            ("(?x)a{1 ,2}", "a\\{1,2}"),
+            ("(?x)a{1, 2}", "a\\{1,2}"),
+            ("(?x)a{1,2 }", "a\\{1,2}"),
+            ("(?x)a{ 2}", "a\\{2}"),
+            ("(?x)a{2 }", "a\\{2}"),
+            ("(?x)a{ ,2}", "a\\{,2}"),
+            ("(?x)a{1#c\n,2}", "a\\{1,2}"),
+            ("a{1(?#c),2}", "a\\{1,2}"),
+            ("a{(?#c)2}", "a\\{2}"),
+        ];
+        for (re, literal) in cases {
+            assert_eq!(
+                parse_oniguruma(re).unwrap(),
+                parse_oniguruma(literal).unwrap(),
+                "{:?}",
+                re
+            );
+        }
+
+        // Whitespace before the interval is still ignored
+        let repeat = Expr::Repeat {
+            child: Box::new(make_literal("a")),
+            lo: 1,
+            hi: 2,
+            greedy: true,
+        };
+        assert_eq!(parse_oniguruma("(?x)a {1,2}").unwrap(), repeat);
+
+        // Without Oniguruma mode it is still skipped inside the interval too
+        assert_eq!(p("(?x)a{ 1 , 2 }"), repeat);
+        assert_eq!(p("a{1(?#c),2}"), repeat);
     }
 
     #[test]
@@ -3428,6 +4382,30 @@ mod tests {
                         Expr::Concat(vec![make_literal("x"), make_literal("y"),]),
                         make_literal("z"),
                     ])),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn conditional_true_branch_can_be_a_group_with_alternatives() {
+        // The `|` inside the group belongs to the true branch; there is no false branch.
+        assert_eq!(
+            p("(h)?(?(1)(?:i|x))"),
+            Expr::Concat(vec![
+                Expr::Repeat {
+                    child: Box::new(make_group(make_literal("h"))),
+                    lo: 0,
+                    hi: 1,
+                    greedy: true
+                },
+                Expr::Conditional {
+                    condition: Box::new(Expr::BackrefExistsCondition {
+                        group: 1,
+                        relative_recursion_level: None
+                    }),
+                    true_branch: Box::new(Expr::Alt(vec![make_literal("i"), make_literal("x")])),
+                    false_branch: Box::new(Expr::Empty),
                 },
             ])
         );
@@ -3957,6 +4935,59 @@ mod tests {
                 make_literal_case_insensitive("l", true),
                 make_literal_case_insensitive("o", true),
                 Expr::Assertion(Assertion::EndLine { crlf: false })
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_flag_scope_oniguruma() {
+        let expr = parse_oniguruma("ab(?i)c|d").unwrap();
+        assert_eq!(
+            expr,
+            Expr::Concat(vec![
+                make_literal("a"),
+                make_literal("b"),
+                Expr::Alt(vec![
+                    make_literal_case_insensitive("c", true),
+                    make_literal_case_insensitive("d", true),
+                ]),
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_flag_scope_group_oniguruma() {
+        let expr = parse_oniguruma("(?:ab(?i)c|d)e").unwrap();
+        assert_eq!(
+            expr,
+            Expr::Concat(vec![
+                Expr::Concat(vec![
+                    make_literal("a"),
+                    make_literal("b"),
+                    Expr::Alt(vec![
+                        make_literal_case_insensitive("c", true),
+                        make_literal_case_insensitive("d", true),
+                    ]),
+                ]),
+                make_literal("e"),
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_flag_scope_later_alternative_oniguruma() {
+        let expr = parse_oniguruma("ab|c(?i)d|e").unwrap();
+        assert_eq!(
+            expr,
+            Expr::Alt(vec![
+                Expr::Concat(vec![make_literal("a"), make_literal("b")]),
+                Expr::Concat(vec![
+                    make_literal("c"),
+                    Expr::Alt(vec![
+                        make_literal_case_insensitive("d", true),
+                        make_literal_case_insensitive("e", true),
+                    ]),
+                ]),
             ])
         );
     }

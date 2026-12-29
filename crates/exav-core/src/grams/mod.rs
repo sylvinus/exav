@@ -195,6 +195,67 @@ fn word_of(s: &[u8]) -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// Threads a large build may use.
+fn threads() -> usize {
+    #[cfg(target_family = "wasm")]
+    return 1;
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Items of one unit of [`in_chunks`].
+const CHUNK: usize = 8192;
+
+/// Call `work` on consecutive ranges covering `0..items`, on `threads` threads,
+/// this one among them. Fewer when the system gives no more.
+fn in_chunks(items: usize, threads: usize, work: impl Fn(std::ops::Range<usize>) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        loop {
+            let at = next.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+            if at >= items {
+                break;
+            }
+            work(at..items.min(at + CHUNK));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            if std::thread::Builder::new().spawn_scoped(s, run).is_err() {
+                break;
+            }
+        }
+        run();
+    });
+}
+
+/// [`place`] for every anchor of the index, on every processor for a large set.
+fn place_all(anchors: &[IndexAnchor], stats: &GramStats) -> Vec<(usize, Vec<usize>)> {
+    let one = |a: &IndexAnchor| {
+        if a.nocase {
+            let folded: Vec<u8> = a.bytes.iter().map(|&b| FOLD[b as usize]).collect();
+            place(&folded, stats)
+        } else {
+            place(a.bytes, stats)
+        }
+    };
+    let threads = threads();
+    if threads < 2 || anchors.len() < 2 * CHUNK {
+        return anchors.iter().map(one).collect();
+    }
+    let done = std::sync::Mutex::new(Vec::new());
+    in_chunks(anchors.len(), threads, |range| {
+        let start = range.start;
+        let part: Vec<_> = anchors[range].iter().map(one).collect();
+        done.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((start, part));
+    });
+    let mut done = done.into_inner().unwrap_or_else(|p| p.into_inner());
+    done.sort_unstable_by_key(|&(start, _)| start);
+    done.into_iter().flat_map(|(_, part)| part).collect()
+}
+
 fn is_uniform(a: &[u8]) -> bool {
     a.iter().all(|&b| b == a[0])
 }
@@ -339,14 +400,13 @@ impl Grams {
     pub(crate) fn build(anchors: &[IndexAnchor], stats: &GramStats) -> Grams {
         let mut pool = Vec::new();
         let mut lists: [Vec<Entry>; 5] = Default::default();
-        for a in anchors {
+        for (a, (c, backs)) in anchors.iter().zip(place_all(anchors, stats)) {
             let off = pool.len() as u32;
             pool.extend(
                 a.bytes
                     .iter()
                     .map(|&b| if a.nocase { FOLD[b as usize] } else { b }),
             );
-            let (c, backs) = place(&pool[off as usize..], stats);
             lists[c].extend(backs.into_iter().map(|back| Entry {
                 off,
                 len: a.bytes.len() as u32,
@@ -754,6 +814,47 @@ mod tests {
     use super::sweep::{Sweeper, sweep_fed};
     use super::*;
     use crate::byte_source::BlockCache;
+
+    /// A large set is counted and placed on several threads: the result is that
+    /// of one.
+    #[test]
+    fn a_large_set_is_indexed_the_same_on_several_threads() {
+        let literals: Vec<Vec<u8>> = (0..FILTER_MIN_BODIES as u32 + 1)
+            .map(|i| format!("lit{:x}-{}", i.wrapping_mul(2_654_435_761), i % 7).into_bytes())
+            .collect();
+        let each = |range: std::ops::Range<usize>, f: &mut dyn FnMut(&[u8])| {
+            literals[range].iter().for_each(|l| f(l))
+        };
+        let serial = GramStats::build(literals.len(), |f| each(0..literals.len(), f));
+        let parallel = GramStats::build_over(literals.len(), each);
+        for lit in &literals {
+            for gram in [2, 3, 4].into_iter().flat_map(|n| lit.windows(n)) {
+                assert_eq!(
+                    serial.popularity(gram),
+                    parallel.popularity(gram),
+                    "{gram:?}"
+                );
+            }
+        }
+        let anchors: Vec<IndexAnchor> = literals
+            .iter()
+            .enumerate()
+            .map(|(i, l)| IndexAnchor {
+                part: 0,
+                nocase: i % 2 == 0,
+                value: i as u32,
+                bytes: l,
+            })
+            .collect();
+        let one: Vec<_> = anchors
+            .iter()
+            .map(|a| match a.nocase {
+                true => place(&a.bytes.to_ascii_lowercase(), &serial),
+                false => place(a.bytes, &serial),
+            })
+            .collect();
+        assert!(one == place_all(&anchors, &parallel));
+    }
 
     #[test]
     fn fold8_is_ascii_lowercasing() {

@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the PDFs on which this package's JPXDecode decoder is compared with
-pdf.js 6.5's own for the component layouts pdf.js 6.4's decoder gives no
-pixels for (e2e/pdfjs-versions.spec.ts, ts/pdf/decoders.test.ts): two
+"""Writes PDFs of JPXDecode images of less common component layouts: two
 components, five, more asked than the image has, and components stored at a
 lower resolution. Their codestreams are exav-render's
 (crates/exav-render/tests/fixtures/images/make-layouts.py), copied here with
@@ -63,7 +61,7 @@ cases = []
 
 def case(name, stream, colour_space, components, tint=None):
     """A PDF with the image `stream` under `colour_space`, which has
-    `components` components (pdf.js's `numComponents`). `tint` is the body of
+    `components` components. `tint` is the body of
     the PostScript function of a DeviceN colour space."""
     d = {"Width": W, "Height": H, "BitsPerComponent": 8, "Filter": "/JPXDecode", "ColorSpace": colour_space}
     extra = []

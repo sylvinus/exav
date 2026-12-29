@@ -7,6 +7,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { decodePng, find } from "./pixels.js";
 import { openSample } from "./samples.js";
+import { skipWithoutWebGL } from "./webgl.js";
 
 test.use({ hasTouch: true });
 
@@ -16,6 +17,7 @@ const RULE: Test = (r, g, b) => r < 90 && g > 80 && g < 130 && b > 180;
 const COLUMN: Test = (r, g, b) => r < 160 && g < 160 && b < 160;
 
 async function open(page: Page, name: string) {
+  await skipWithoutWebGL(page, name);
   // The engines in the page, whose elements the tests read.
   await openSample(page, name, { mode: "page" });
   await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
@@ -172,6 +174,25 @@ test("a pinch on an image zooms about the fingers", async ({ page }) => {
 test("a pinch on a PDF zooms about the fingers", async ({ page }) => {
   await open(page, "report.pdf");
   await zoomsAbout(page, page.locator(".demo-frame .exav-viewer-surface"), RULE, 30, false);
+});
+
+test("a pinch on a sheet zooms about the fingers, and a tap takes a cell", async ({ page }) => {
+  await open(page, "quote.xlsx");
+  const grid = page.locator(".demo-frame .exav-viewer-sheet-scroller");
+  const said = page.locator(".demo-frame .exav-viewer-sheet-said");
+  // The page has settled.
+  await expect(said).toHaveText(/^A1/);
+  await page.evaluate(() => document.fonts.ready);
+  const box = (await grid.boundingBox())!;
+  const width = () => page.locator(".demo-frame .exav-viewer-sheet-spacer").evaluate((e) => e.getBoundingClientRect().width);
+  const before = await width();
+  await pinch(page, box.x + 300, box.y + 200, 60, 120);
+  await expect.poll(async () => (await width()) / before).toBeCloseTo(2, 1);
+  expect(await grid.evaluate((e) => [e.scrollLeft, e.scrollTop].map(Math.round))).toEqual([300, 200]);
+  // Neither finger's lift is a tap.
+  await expect(said).not.toHaveText(/^[B-Z]/);
+  await page.touchscreen.tap(box.x + 92 + 352 - 300 + 20, box.y + 100);
+  await expect(said).toHaveText(/^B/);
 });
 
 test("a pinch on a drawing zooms about the fingers", async ({ page }) => {

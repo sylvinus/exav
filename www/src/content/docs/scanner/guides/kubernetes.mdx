@@ -62,11 +62,11 @@ That mode serves one built-in EICAR test signature.
 
 The chart's only probe is `/exav --ping`, an exec probe, and it asks a health
 listener on the pod's loopback address (`probes.healthListen`, default
-`clamd://127.0.0.1:3311`), not the scan port. A scan worker answers a `PING`
-only between jobs, so a ping to the scan port with every worker busy would time
-out and restart a pod that is only loaded. The health listener waits for no
-worker. It is bound after the signatures are loaded, so the startup and
-readiness probes still fail until the pod serves.
+`clamd://127.0.0.1:3311`), not the scan port. The scan port holds no more than
+its `?max-connections=`, so a ping to a port full of clients would time out and
+restart a pod that is only loaded. The health listener has connections of its
+own and needs no worker. It is bound after the signatures are loaded, so the
+startup and readiness probes still fail until the pod serves.
 
 The chart keeps an exec probe rather than an `httpGet` on `/healthz` because an
 `httpGet` goes through the pod IP: the listener would have to be on `0.0.0.0`,
@@ -79,8 +79,16 @@ allows about 40 minutes by default, which covers the fetch and the first
 load, and the Deployment progress deadline follows the same window.
 `signatures.startupWaitSecs` applies only when no source is set and a
 sidecar fills the volume. A signature hot reload keeps the listener open, so
-it does not fail a readiness probe. The daemon replaces the workers at once,
-so a scan in flight loses its connection.
+it does not fail a readiness probe, and a scan in flight finishes on the old
+workers (see [hot-reloading](/scanner/guides/daemon/#hot-reloading-signatures)).
+
+## Shutdown
+
+On SIGTERM a pod [finishes its scans](/scanner/guides/daemon/#stopping), for 8
+seconds at most, and takes no new connection. The chart delays the SIGTERM by
+`preStopSleepSeconds` (5), so that the Service has stopped sending connections
+by then. The delay needs Kubernetes 1.30. `terminationGracePeriodSeconds` (30)
+covers both.
 
 ## Storage
 
@@ -130,7 +138,7 @@ profile: non-root uid/gid/fsGroup 65532, all capabilities dropped,
 The image runs as the same uid and needs neither root nor a capability. exav
 writes only to `/var/lib/exav` (an `emptyDir`, or the PVC) for the signatures
 and to `/tmp` (an `emptyDir`) for objects too large to hold in RAM while
-scanned, and for the worker pool's private socket when ICAP is served.
+scanned, and for the worker pool's private socket.
 
 On OpenShift, the `restricted-v2` SCC assigns each namespace its own uid
 range and refuses a pod that asks for 65532. Set

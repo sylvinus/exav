@@ -799,13 +799,17 @@ impl<'a> Machine<'a> {
         let w = self.op_width(fi, op);
         self.value(fi, op, w)
     }
-    /// Evaluate the first three call arguments as integers.
+    /// Call argument `n` as the `int32_t` the ABI declares; 0 when absent.
+    fn arg_i32(&mut self, fi: usize, args: &[Operand], n: usize) -> i64 {
+        let v = self.value_nat(fi, args.get(n).unwrap_or(&Operand::Const(0)));
+        sext(v, 32)
+    }
+    /// The first three call arguments, each an `int32_t`.
     fn arg3(&mut self, fi: usize, args: &[Operand]) -> (i64, i64, i64) {
-        let z = Operand::Const(0);
         (
-            self.value_nat(fi, args.first().unwrap_or(&z)),
-            self.value_nat(fi, args.get(1).unwrap_or(&z)),
-            self.value_nat(fi, args.get(2).unwrap_or(&z)),
+            self.arg_i32(fi, args, 0),
+            self.arg_i32(fi, args, 1),
+            self.arg_i32(fi, args, 2),
         )
     }
 
@@ -1157,7 +1161,7 @@ impl<'a> Machine<'a> {
                 bytes.len() as i64
             }
             Api::Seek => {
-                let off = self.value_nat(fi, args.first().unwrap_or(&Operand::Const(0)));
+                let off = self.arg_i32(fi, args, 0);
                 let whence = self.value_nat(fi, args.get(1).unwrap_or(&Operand::Const(0)));
                 let base = match whence {
                     1 => self.cursor as i64,
@@ -2572,6 +2576,25 @@ mod tests {
         assert_ne!(m.call_api(0, Api::Malloc, &[Operand::Const(MAX_MALLOC as u64)]), 0);
         assert_eq!(m.call_api(0, Api::Malloc, &[Operand::Const(MAX_MALLOC as u64 + 1)]), 0);
         assert!(!m.unsupported && !m.gap);
+    }
+
+    /// The offset of `seek` and the arguments of the maths calls are
+    /// `int32_t`: a program holds -4 as the constant 0xFFFFFFFC.
+    #[test]
+    fn a_negative_argument_is_read_as_signed() {
+        let (apis, globals, types) = (apis(), Globals::default(), TypeTable::default());
+        let file = vec![0u8; 20];
+        let c = ctx(&file, &apis, &globals, &types);
+        let mut m = machine(&c);
+        let minus = |n: u32| Operand::Const(u64::from(n.wrapping_neg()));
+        m.cursor = 10;
+        assert_eq!(m.call_api(0, Api::Seek, &[minus(4), Operand::Const(1)]), 6);
+        assert_eq!(m.cursor, 6);
+        assert_eq!(m.call_api(0, Api::Seek, &[minus(5), Operand::Const(2)]), 15);
+        assert_eq!(m.call_api(0, Api::Seek, &[minus(16), Operand::Const(1)]), -1);
+        assert_eq!(m.cursor, 15);
+        let two = Operand::Const(2);
+        assert_eq!(m.call_api(0, Api::Ipow, &[minus(3), two, two]), 18);
     }
 
     /// An object that is not in memory is copied out by the span asked of it.

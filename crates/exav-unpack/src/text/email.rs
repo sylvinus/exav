@@ -6,6 +6,7 @@
 use mail_parser::{Address, MessageParser};
 
 use super::Out;
+use crate::formats::{ParseCost, parse_room};
 
 /// Whether `head` starts as a message does: a header line first, and at
 /// least two of the headers every message has near the start.
@@ -42,7 +43,12 @@ pub(super) fn is_email(head: &[u8]) -> bool {
         >= 2
 }
 
-pub(super) fn read(data: &[u8], out: &mut Out) {
+pub(super) fn read(data: &[u8], limits: &crate::Limits, out: &mut Out) {
+    let head = split(data).0;
+    if ParseCost::of(head) > parse_room(limits.max_buffer_bytes) {
+        out.cut("the message lists more headers than --max-object-bytes leaves room to read");
+        return;
+    }
     let Some(msg) = MessageParser::new().parse_headers(data) else {
         return;
     };

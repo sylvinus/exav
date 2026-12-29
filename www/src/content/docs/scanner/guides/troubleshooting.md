@@ -123,7 +123,9 @@ If a signature matches a file you trust, suppress that match rather than
 disabling detection. exav loads ClamAV's formats for this from the signature
 directory:
 
-- `.fp` / `.sfp`: an allowlist by file hash (this file is trusted).
+- `.fp` / `.sfp`: an allowlist by file hash (this file is trusted). An entry
+  made from a program that clamscan unpacked from MEW, Upack or Yoda's Crypter
+  works too.
 - `.ign` / `.ign2`: an ignore list by signature name (this signature is off).
 
 For example, to trust one file (GNU `md5sum` and `stat`; use your own signature
@@ -142,12 +144,11 @@ came from); exav runs signatures, it does not write them.
 
 ## Does exav do real-time / on-access scanning?
 
-No. exav has no on-access scanner (no equivalent of ClamAV's `clamonacc` and its
-fanotify hooks). It is an on-demand scanner: a CLI for one-shot and scheduled
-scans, and a resident [daemon](/scanner/guides/daemon/) other tools call over the `clamd`
-protocol. To scan on events, drive the daemon from your own trigger (a file
-watcher, an upload handler, a mail or proxy hook). For kernel-level blocking,
-ClamAV's `clamonacc` remains the tool.
+Not on its own, but ClamAV's `clamonacc` works with the exav
+[daemon](/scanner/guides/daemon/) and blocks infected files when they are opened:
+see [Check files as they are opened](/scanner/guides/on-access/). To scan on
+other events, call the daemon from your own trigger (a file watcher, an upload
+handler, a [mail](/scanner/guides/mail/) or proxy hook).
 
 ## Can I write my own signatures for exav?
 
@@ -157,6 +158,19 @@ with the usual ecosystem tools and put the files in your signature directory (se
 [Comparison with ClamAV](/scanner/reference/comparison-with-clamav/#signature--format-support-whats-missing-whats-added)).
 YARA `.yar`/`.yara` files are often the easiest route for custom rules (see
 [YARA rules](/scanner/guides/yara/)).
+
+## `daemon full` or `no scan worker was free`
+
+A connection past `?max-connections=` waited `?queue-secs=` (30 s) for one to
+close, or a command waited that long for a worker. Raise `?max-connections=` or
+`--workers`, or `?queue-secs=` (`off` waits as long as it takes). Both are
+counted in `exav_clamd_refused_total`.
+
+## `Too many open files`
+
+A request of many files holds a descriptor for each one spilled to disk. The
+daemon already raises its soft limit to the hard one: raise the hard limit
+(`LimitNOFILE=` in a systemd unit, `--ulimit nofile=` for a container).
 
 ## The daemon won't stop from a client
 

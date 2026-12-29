@@ -1,4 +1,5 @@
 //! What the slides targets check of a conversion that succeeds.
+use exav_fuzz_support::alloc::bounded;
 use exav_render::slides::{Format, Limits, convert, convert_first};
 
 #[path = "zip_parts.rs"]
@@ -8,12 +9,13 @@ mod zip_parts;
 /// slide alone; checks both.
 pub fn run(doc: &[u8], format: Format) {
     let limits = limits();
-    let Ok(c) = convert(doc, format, &limits) else {
+    let max = (64 << 20) + 3 * limits.max_memory as usize;
+    let Ok(c) = bounded(max, || convert(doc, format, &limits)) else {
         return;
     };
     pptx(&c.pptx, c.slides, &limits);
     if c.slides > 1 {
-        let f = convert_first(doc, format, &limits, 1)
+        let f = bounded(max, || convert_first(doc, format, &limits, 1))
             .expect("the first slide of a document that converts whole");
         assert_eq!((f.slides, f.total_slides), (1, c.total_slides));
         pptx(&f.pptx, 1, &limits);

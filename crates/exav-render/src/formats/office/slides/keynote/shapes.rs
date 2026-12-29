@@ -380,6 +380,7 @@ pub fn drawable(
     #[cfg(test)]
     DRAWABLES_READ.with(|c| c.set(c.get() + 1));
     if depth > 32 {
+        budget.cut_deep("groups of drawings", 32);
         return Ok(None);
     }
     let Some((kind, m)) = r.store.get(id) else {
@@ -465,7 +466,7 @@ pub fn drawable(
             }
             let (xf, w, h) = xfrm(d);
             let mut kids = vec![];
-            for c in m.references(2).take(10_000) {
+            for c in budget.first(m.references(2), "drawings of a group") {
                 if let Some(s) = drawable(r, c, number, budget, depth + 1)? {
                     kids.push(s);
                 }

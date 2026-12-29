@@ -26,6 +26,12 @@
 //! The `icap` module, whose parsers read straight off the network, carries
 //! `#![forbid(unsafe_code)]` of its own.
 
+// Used by both listeners that take a body, so it stays a file of the
+// `icap` directory without being a part of that listener.
+#[cfg(any(feature = "icap", feature = "http-listen"))]
+#[path = "icap/chunked.rs"]
+mod chunked;
+mod coded;
 mod daemon;
 mod endpoint;
 // Compiled only by `fuzz/exav-cli`, which builds this file as a library for
@@ -33,11 +39,22 @@ mod endpoint;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 mod health;
+mod http_request;
 #[cfg(feature = "icap")]
 mod icap;
 mod metrics;
 mod perf;
 mod policy;
+// The architectures seccompiler builds a filter for.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+mod sandbox;
 #[cfg(unix)]
 mod signatures;
 mod spill;
@@ -49,6 +66,10 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 use daemon::SetResult;
+use exav_core::unpack::limit_args::{
+    FormatSetting, PerFormat, parse_count, parse_count_per_format, parse_size,
+    parse_size_per_format,
+};
 use exav_core::{ScanOptions, ScanReport, Scanner, Verdict, VerdictCategory, loader, scan_path};
 
 /// Categories the daemon names before the closing ` ERROR` when a verdict is
@@ -82,15 +103,36 @@ use walkdir::WalkDir;
 macro_rules! outln {
     ($($arg:tt)*) => {{
         let line = format!($($arg)*);
+        let line = exav_core::unpack::tree::shown_text(&line);
         println!("{line}");
         log_line(line.as_bytes());
     }};
 }
 
+/// One output line with the characters that would add a line, drive a terminal
+/// or reorder the text written as codes, as `exav-unpack` and `exav-grep` show a
+/// name (`shown_text`). Bytes that are not UTF-8 pass as they are.
+pub(crate) fn shown_line(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use exav_core::unpack::tree::{shown_text, unsafe_to_show};
+    if line
+        .utf8_chunks()
+        .all(|c| !c.valid().contains(unsafe_to_show))
+    {
+        return line.into();
+    }
+    let mut out = Vec::with_capacity(line.len());
+    for chunk in line.utf8_chunks() {
+        out.extend_from_slice(shown_text(chunk.valid()).as_bytes());
+        out.extend_from_slice(chunk.invalid());
+    }
+    out.into()
+}
+
 /// [`outln!`] for a line that is bytes: a file name that is not UTF-8 reaches
-/// stdout and `--log` as it is.
+/// stdout and `--log` with those bytes as they are.
 fn out_bytes(line: &[u8]) {
     use std::io::Write;
+    let line = &*shown_line(line);
     let mut out = io::stdout().lock();
     out.write_all(line)
         .and_then(|()| out.write_all(b"\n"))
@@ -387,12 +429,65 @@ struct Cli {
     )]
     update_interval_secs: Option<u64>,
 
+    /// The largest file the updater downloads (--auto-update), counted after
+    /// gzip is decoded. A larger one is refused and the copy on disk is kept.
+    /// The download is held in memory. K/M/G/T suffixes; `off` or `0` means
+    /// no limit. [default: 4G]
+    #[arg(
+        long = "update-max-bytes",
+        value_name = "SIZE|off",
+        env = "EXAV_UPDATE_MAX_BYTES",
+        value_parser = parse_size
+    )]
+    update_max_bytes: Option<u64>,
+
+    /// Seconds one request of the updater (--auto-update) may take, from
+    /// connecting to the last byte; a name lookup is bounded by the system's
+    /// resolver instead. `off` or `0` means no limit. [default: 300]
+    #[arg(
+        long = "update-timeout-secs",
+        value_name = "SECS|off",
+        env = "EXAV_UPDATE_TIMEOUT_SECS",
+        value_parser = parse_limit_secs
+    )]
+    update_timeout_secs: Option<u64>,
+
+    /// The longest the updater (--auto-update) leaves a server alone after it
+    /// refused a check, whatever its `Retry-After` asks. `off` or `0` means no
+    /// limit. [default: 86400]
+    #[arg(
+        long = "update-max-backoff-secs",
+        value_name = "SECS|off",
+        env = "EXAV_UPDATE_MAX_BACKOFF_SECS",
+        value_parser = parse_limit_secs
+    )]
+    update_max_backoff_secs: Option<u64>,
+
+    /// The most one signature file may take: the file read, and what a
+    /// `.cvd`/`.cld` unpacks to. A database past it is not loaded. A prebuilt
+    /// `.exavdb` is not bounded by it. K/M/G/T suffixes; `off` or `0` means no
+    /// limit. [default: 2G]
+    #[arg(
+        long = "max-database-bytes",
+        value_name = "SIZE|off",
+        env = "EXAV_MAX_DATABASE_BYTES",
+        value_parser = parse_size
+    )]
+    max_database_bytes: Option<u64>,
+
     /// Run with only the built-in EICAR-only baseline when no real signature
     /// database is present. **Testing and CI only**: a scanner with near-zero
     /// coverage reports real malware as clean, so exav otherwise refuses to
     /// scan or serve without signatures.
     #[arg(long = "allow-no-db", env = "EXAV_ALLOW_NO_DB", value_parser = env_switch())]
     allow_no_db: bool,
+
+    /// Linux on x86-64, AArch64 and RISC-V 64: do not give up the right to
+    /// start a program and to load new machine code. exav does neither, and by
+    /// default has the kernel refuse both for good, to it and to its workers.
+    /// Elsewhere the flag does nothing.
+    #[arg(long = "no-sandbox", env = "EXAV_NO_SANDBOX", value_parser = env_switch())]
+    no_sandbox: bool,
 
     /// Compile the loaded signatures into a prebuilt `.exavdb` database, write it
     /// to FILE (making its directory if needed), and exit. The file loads
@@ -410,6 +505,9 @@ struct Cli {
     ///   clamd:///var/run/exav.sock  the clamd protocol over a Unix socket
     ///   icap://0.0.0.0:1344         ICAP (RFC 3507), for a proxy's hook
     ///   icap://0.0.0.0:1344/avscan  ICAP answering on that service only
+    ///   http://127.0.0.1:8080       HTTP: `POST /v1/scan` with the file as the
+    ///                               body, answered with its verdict in JSON
+    ///   http:///run/exav/http.sock  HTTP over a Unix socket
     ///   0.0.0.0:3310                no scheme: clamd
     ///   /var/run/exav.sock          no scheme, a path: clamd over a socket
     ///
@@ -425,14 +523,15 @@ struct Cli {
     ///   mode=660             permission bits for a Unix socket. Default 0600,
     ///                        owner only. Every user the mode admits can submit
     ///                        scans and read the verdicts.
-    ///   max-connections=200  concurrent connections accepted here. Default 128
-    ///                        for clamd, 100 for ICAP (which also advertises it
-    ///                        as `Max-Connections`, and answers a connection
-    ///                        past it 503). Bounds a clamd address only under
-    ///                        `--workers threads`, each address on its own
-    ///                        count; the prefork pool bounds the scans of
-    ///                        clamd by its worker count, over all its
-    ///                        addresses. Each ICAP connection that is
+    ///   max-connections=200  concurrent connections held here, each address on
+    ///                        its own count. Default 128 for clamd, 100 for
+    ///                        ICAP (which also advertises it as
+    ///                        `Max-Connections`, and answers a connection past
+    ///                        it 503) and 100 for HTTP (503 too). Past it a
+    ///                        clamd connection waits
+    ///                        `?queue-secs=` for one to close, with at most as
+    ///                        many waiting as are held; further ones stay in
+    ///                        the listen queue. Each connection that is
     ///                        receiving an object holds up to
     ///                        `--spill-threshold-bytes` of it in memory.
     ///   idle-secs=120        the most seconds a connection waits for its client
@@ -455,11 +554,14 @@ struct Cli {
     ///   max-requests=100     ICAP: requests served on one connection before it
     ///                        is closed (c-icap's MaxKeepAliveRequests). Default
     ///                        100; `off` for none.
-    ///   queue-secs=30        ICAP: the most seconds a request waits for a scan
-    ///                        worker when every one is busy. Past it the request
-    ///                        is answered 503, and the connection stays open.
-    ///                        Default 30; `off` waits as long as it takes. Read
-    ///                        under the worker pool only.
+    ///   queue-secs=30        The most seconds a scan waits its turn. ICAP: a
+    ///                        request waits for a scan worker, then is answered
+    ///                        503 (worker pool only). clamd: a command waits for
+    ///                        a worker, then is answered ERROR (worker pool
+    ///                        only), and a connection past max-connections waits
+    ///                        for one to close, then is told the daemon is full
+    ///                        and closed. Default 30; `off` waits as long as it
+    ///                        takes.
     ///   max-header-bytes=64K ICAP: the largest ICAP head plus encapsulated HTTP
     ///                        headers of one request. At least 1K, no `off`.
     ///                        Default 64K.
@@ -490,6 +592,12 @@ struct Cli {
     /// database, which is what replaces a `c-icap` + `clamav` container pair.
     /// The database is loaded once, so callers pay no per-scan startup cost.
     ///
+    /// HTTP has no password: anyone who reaches the address can have files
+    /// scanned, and a web page of any origin may call it. It takes
+    /// `max-connections`, `idle-secs` (default 120), `request-secs`,
+    /// `reply-secs`, `queue-secs` and, on a Unix socket, `mode`. Every
+    /// connection carries one request.
+    ///
     /// A protocol can be named more than once, a Unix socket and a TCP port for
     /// clamd (clamd's `LocalSocket` with `TCPSocket`) or two ICAP ports with
     /// their own services. Each address is served with the options on it. The
@@ -517,14 +625,13 @@ struct Cli {
     ///                          Prometheus text format; any other path gets
     ///                          404
     ///
-    /// The scan listeners answer a `PING` when a worker is free, and under
-    /// load that can be a while: a health check that times out restarts a
-    /// daemon that is only busy. This address does no scanning and waits for
-    /// no worker, so it answers whatever the rest is doing: point the health
-    /// check at it. `exav --ping` does so on its own when the same
-    /// configuration names one. It takes `?max-connections=` like --listen
-    /// (default 64), and `?idle-secs=`, the seconds a client has to send its
-    /// request and take the reply (default 5).
+    /// A scan listener holds no more than its `?max-connections=`, so under
+    /// load a `PING` to it can wait, and a health check that times out restarts
+    /// a daemon that is only busy. This address does no scanning and has
+    /// connections of its own: point the health check at it. `exav --ping` does
+    /// so on its own when the same configuration names one. It takes
+    /// `?max-connections=` like --listen (default 64), and `?idle-secs=`, the
+    /// seconds a client has to send its request and take the reply (default 5).
     #[arg(
         long = "listen-health",
         value_name = "ADDR",
@@ -589,6 +696,92 @@ struct Cli {
     #[arg(long = "allow-shutdown", env = "EXAV_ALLOW_SHUTDOWN", value_parser = env_switch())]
     allow_shutdown: bool,
 
+    /// Offer thumbnails: `EXINSTREAM THUMBNAIL=N|WxH` and `EXTHUMBNAIL N|WxH`
+    /// on clamd, `?thumbnail=` and `/v1/thumbnail` on HTTP. A picture is drawn
+    /// in the worker that scanned, after its verdict, and never for a
+    /// detection. Needs the worker pool and a build with `--features
+    /// thumbnail`. Off by default.
+    #[arg(long = "thumbnail", env = "EXAV_THUMBNAIL", value_parser = env_switch())]
+    thumbnail: bool,
+
+    /// The time one drawing may take (`off` or `0` = none): past it the
+    /// answer says `timeout` and the worker is replaced. [default: 10]
+    #[arg(
+        long = "thumbnail-secs",
+        value_name = "SECS|off",
+        env = "EXAV_THUMBNAIL_SECS",
+        value_parser = parse_limit_secs
+    )]
+    thumbnail_secs: Option<u64>,
+
+    /// The longest side of a thumbnail; a larger box asked for is reduced, with
+    /// its proportions. `off` or `0` = none. [default: 512]
+    #[arg(
+        long = "thumbnail-max-edge",
+        value_name = "PIXELS|off",
+        env = "EXAV_THUMBNAIL_MAX_EDGE",
+        value_parser = parse_count
+    )]
+    thumbnail_max_edge: Option<u64>,
+
+    /// The address space a drawing may add to its worker, and the largest
+    /// object drawn. Only lowers --max-process-bytes. K/M/G/T suffixes; `off`
+    /// or `0` = none. [default: 512M]
+    #[arg(
+        long = "thumbnail-max-bytes",
+        value_name = "SIZE|off",
+        env = "EXAV_THUMBNAIL_MAX_BYTES",
+        value_parser = parse_size
+    )]
+    thumbnail_max_bytes: Option<u64>,
+
+    /// The pixels of a picture decoded for drawing, and of the thumbnail.
+    /// `off` or `0` = none. [default: 50000000]
+    #[arg(
+        long = "thumbnail-max-pixels",
+        value_name = "N|off",
+        env = "EXAV_THUMBNAIL_MAX_PIXELS",
+        value_parser = parse_count
+    )]
+    thumbnail_max_pixels: Option<u64>,
+
+    /// Folders of fonts for thumbnails, beside the built-in ones.
+    #[arg(
+        long = "thumbnail-fonts",
+        value_name = "DIR",
+        env = "EXAV_THUMBNAIL_FONTS",
+        value_delimiter = ','
+    )]
+    thumbnail_fonts: Vec<PathBuf>,
+
+    /// Honour the clamd `RELOAD` command. [default: on]
+    ///
+    /// `off` answers it `COMMAND UNAVAILABLE`, as clamd does. A `SIGUSR2`, a
+    /// change to the database and the updater still reload.
+    #[arg(
+        long = "allow-reload",
+        value_name = "on|off",
+        env = "EXAV_ALLOW_RELOAD",
+        value_parser = env_switch()
+    )]
+    allow_reload: Option<bool>,
+
+    /// The longest a stopping daemon waits for what it is serving. `0` or
+    /// `off` does not wait. [default: 8]
+    ///
+    /// The first `SIGTERM`, `SIGINT` or `SHUTDOWN` takes no new work, finishes
+    /// the scans in progress and exits 0. What is not finished after this long
+    /// is answered with `ERROR` (ICAP: `503`). A second signal stops at once
+    /// and exits 128 plus the signal. Keep it under the time the orchestrator
+    /// gives before `SIGKILL` (Docker: 10 seconds). Unix only.
+    #[arg(
+        long = "shutdown-wait-secs",
+        value_name = "SECS|off",
+        env = "EXAV_SHUTDOWN_WAIT_SECS",
+        value_parser = parse_limit_secs
+    )]
+    shutdown_wait: Option<u64>,
+
     /// Fetch `http(s)://` scan targets and honour the daemon `SCANURL`
     /// command. Off by default.
     ///
@@ -599,9 +792,15 @@ struct Cli {
     #[arg(long = "allow-http-scan", env = "EXAV_ALLOW_HTTP_SCAN", value_parser = env_switch())]
     allow_http_scan: bool,
 
-    /// Daemon worker model (Unix): a worker count, or `threads`.
-    /// [default: CPU cores]
+    /// How many scans at once: a worker count, or `threads` for a listener.
+    /// [default: CPU cores for a listener, 1 for a scan]
     ///
+    /// Scanning a folder, the number of files scanned at once, each on a core of
+    /// its own (1 when not given). The output, its order and the exit code are
+    /// those of one at a time; the limits stay per file, and
+    /// --max-process-bytes is multiplied by the count.
+    ///
+    /// A listener takes a count or `threads`.
     /// A count runs a prefork pool: worker processes, each scanning one job at
     /// a time under kernel-enforced per-job limits (see --max-scan-secs and
     /// --max-process-bytes) and recycled per --max-jobs-per-worker, so a
@@ -620,14 +819,15 @@ struct Cli {
     /// Hard wall-clock budget, in seconds (`off` or `0` = none). Unix only. In
     /// the prefork pool it is per scan job: on expiry the job is answered
     /// LIMITS-EXCEEDED and its worker replaced; it also caps CPU time
-    /// (RLIMIT_CPU). The clock starts when the command is read, so the time a
-    /// client takes to send an INSTREAM counts: a slow client is answered
-    /// LIMITS-EXCEEDED. An ICAP object is received before its scan starts, so
-    /// its upload is not counted. In a one-shot run it bounds the whole run, which then
-    /// says so and exits as for what it found: 1 for a detection, else 2 for
+    /// (RLIMIT_CPU). The clock starts when a worker takes the job: a clamd
+    /// command and its data, or an ICAP object, are received first. In a
+    /// one-shot run it bounds the whole run, which then says so and exits as for
+    /// what it found: 1 for a detection, else 2 for
     /// an error, else as `--partial-as` sets for a scan that stopped short
-    /// (3 by default). The deterministic in-core caps still apply first in
-    /// every mode.
+    /// (3 by default). A folder scan of several files at once (--workers)
+    /// first prints the results that are done and names each file of the folder
+    /// not scanned. The deterministic in-core caps still apply first in every
+    /// mode.
     /// [default in the pool: 120; unset otherwise]
     #[arg(
         long = "max-scan-secs",
@@ -658,7 +858,7 @@ struct Cli {
 
     /// Prefork only (not with `--workers threads`): recycle a worker process
     /// after this many jobs to bound slow leaks/fragmentation; `off` or `0`
-    /// never recycles. A job is a clamd connection or one ICAP scan. Mirrors
+    /// never recycles. A job is a clamd command that scans or one ICAP scan. Mirrors
     /// Apache MaxRequestsPerChild. [default: 1000]
     #[arg(
         long = "max-jobs-per-worker",
@@ -742,8 +942,9 @@ struct Cli {
     /// 2G each is a 200G worst case, and filling the temp filesystem is a denial
     /// of service against the host that outlives the connection causing it.
     /// Size it against the free space on --spill-dir, not against the object
-    /// size you expect. Under the worker pool each worker and the ICAP child
-    /// counts separately, so the pool as a whole may use this much per process.
+    /// size you expect. Under the worker pool each worker, the clamd front and
+    /// the ICAP child count separately, so the pool as a whole may use this much
+    /// per process.
     /// An archive member the budget has no room for is decoded again where a
     /// read needs it, as under `--spill-dir off`.
     #[arg(
@@ -753,6 +954,19 @@ struct Cli {
         value_parser = parse_size
     )]
     max_total_spill_bytes: Option<u64>,
+
+    /// The most files one `EXINSTREAM MULTI` request may carry; a request with
+    /// more is answered with an error and none of its files is scanned. `off`
+    /// or `0` means no limit. The files of a request keep
+    /// --spill-threshold-bytes of memory between them and the rest spills.
+    /// [default: 1024]
+    #[arg(
+        long = "max-request-files",
+        value_name = "N|off",
+        env = "EXAV_MAX_REQUEST_FILES",
+        value_parser = parse_count
+    )]
+    max_request_files: Option<u64>,
 
     /// The most memory one object may take when it is held whole: a file, a
     /// decompressed member, a decoder's window, a decrypted blob. Several can be
@@ -778,13 +992,16 @@ struct Cli {
     /// picture of a PDF read for its text, and in a drawing the entities, the
     /// items of one entity, one string and the warnings kept. One that is
     /// reached ends the scan LIMITS-EXCEEDED, naming this flag.
+    ///
+    /// A format can have a value of its own, in force while a container of it
+    /// is read: `256M,ntfs=1G`. The names are those of --max-members.
     #[arg(
         long = "max-object-bytes",
         env = "EXAV_MAX_OBJECT_BYTES",
-        value_name = "SIZE|off",
-        value_parser = parse_size
+        value_name = "SIZE|off[,FORMAT=SIZE]",
+        value_parser = parse_size_per_format
     )]
-    max_buffer_bytes: Option<u64>,
+    max_buffer_bytes: Option<PerFormat>,
 
     /// The most bytes of members that a format decodes into memory itself
     /// before handing them over (OLE streams, PDF streams, RTF objects,
@@ -821,6 +1038,21 @@ struct Cli {
         value_parser = parse_size
     )]
     max_bytecode_memory_bytes: Option<u64>,
+
+    /// Entries of one list of an office document read for its text (the cells
+    /// of a table row, the comments of a sheet, the drawings of a slide), in a
+    /// build with `visible-text-office`. `off` or `0` means no limit.
+    /// [default: 1048576, growing with --max-object-bytes]
+    ///
+    /// Further entries are left out and the file is LIMITS-EXCEEDED unless
+    /// something is found.
+    #[arg(
+        long = "max-list-items",
+        env = "EXAV_MAX_LIST_ITEMS",
+        value_name = "N|off",
+        value_parser = parse_count
+    )]
+    max_list_items: Option<u64>,
 
     /// Memory of the block cache held for an object read in place instead of
     /// held whole: a file past --max-object-bytes, a member or view spilled to
@@ -1083,26 +1315,33 @@ struct Cli {
     /// `off` or `0` means no limit. Higher than ClamAV's 10000 by default,
     /// because exav descends into nested archives ClamAV does not, so the same
     /// file yields more members. [default: 100000; 10000 with --clamav-compat]
+    ///
+    /// A format can have a value of its own: `10000,ntfs=1000000`. Its members
+    /// are then counted apart. FORMAT is the name of a format exav reads as a
+    /// container: zip, 7z, ntfs, ole, email and so on (a .docx is a zip).
     #[arg(
         long = "max-members",
         env = "EXAV_MAX_MEMBERS",
-        value_name = "N|off",
-        value_parser = parse_count
+        value_name = "N|off[,FORMAT=N]",
+        value_parser = parse_count_per_format
     )]
-    max_members: Option<u64>,
+    max_members: Option<PerFormat>,
 
     /// Leave out a member that decodes to more than N times its size, once it
     /// is past --max-object-bytes: the other members are still scanned, and the
     /// file is LIMITS-EXCEEDED unless something is found. Below that a member is
     /// held in memory and the memory limits bound it, and with --max-object-bytes
     /// off the ratio never acts. `off` or `0` means no limit. [default: 1000]
+    ///
+    /// A format can have a value of its own: `1000,zip=200`. The names are
+    /// those of --max-members.
     #[arg(
         long = "max-compression-ratio",
         env = "EXAV_MAX_COMPRESSION_RATIO",
-        value_name = "N|off",
-        value_parser = parse_count
+        value_name = "N|off[,FORMAT=N]",
+        value_parser = parse_count_per_format
     )]
-    max_compression_ratio: Option<u64>,
+    max_compression_ratio: Option<PerFormat>,
 
     /// Most PE, ELF or Mach-O images carving takes from one object, of each
     /// kind. A further one that validates is left out, and the file is
@@ -1116,9 +1355,10 @@ struct Cli {
     )]
     max_carved_executables: Option<u64>,
 
-    /// Most archives carving takes from one object. A further one that
-    /// validates is left out, and the file is LIMITS-EXCEEDED unless something
-    /// is found. `off` or `0` means no limit. [default: 32]
+    /// Most archives carving takes from one object. A ZIP signature with
+    /// nothing to read behind it does not count. A further archive is left out,
+    /// and the file is LIMITS-EXCEEDED unless something is found. `off` or `0`
+    /// means no limit. [default: 32]
     #[arg(
         long = "max-carved-archives",
         env = "EXAV_MAX_CARVED_ARCHIVES",
@@ -1154,7 +1394,7 @@ struct Cli {
     /// of HTML or flat-XML Office, and most Script Encoder scripts decoded
     /// from one text. A further one is left out, and the object is
     /// LIMITS-EXCEEDED unless something is found. `off` or `0` means no limit.
-    /// [default: 16]
+    /// [default: 256]
     #[arg(
         long = "max-page-assets",
         env = "EXAV_MAX_PAGE_ASSETS",
@@ -1165,7 +1405,8 @@ struct Cli {
 
     /// Most links whose label differs from their target kept from one document
     /// (a page, a PDF, an Office file) for the phishing check. A further one is
-    /// left out, and the object is LIMITS-EXCEEDED unless something is found.
+    /// left out, and with that check on the object is LIMITS-EXCEEDED unless
+    /// something is found.
     /// It is also the most links of a document that are looked up in the
     /// phishing allow-list (`.wdb`), one lookup for each link that would
     /// otherwise be reported. `off` or `0` means no limit. [default: 4096]
@@ -1278,15 +1519,15 @@ struct Cli {
     /// every picture a file stores: a thumbnail, a preview, a page): each
     /// payload is matched as text, and a link in one is judged by `--detect
     /// phishing`. A build that also has the `visible-text-pdf` feature reads
-    /// the codes the pages of a PDF draw (shapes, glyphs, inline pictures);
+    /// the codes the pages of a PDF draw (shapes, glyphs, inline pictures),
+    /// and those of a DWG or DXF drawing, each layout counting as a page;
     /// what it cannot examine (an encrypted PDF that does not open with the
     /// empty password, a page past a limit, a soft mask or a shading over what
-    /// may be a code, a layer, form or picture hidden by default, an inline
-    /// picture whose filter is not decoded) makes the scan PARTIAL. So do the
-    /// frames of a JPEG XL animation and the
-    /// pages of a JBIG2 file past the first, and an inline image of a PDF in a
-    /// build without that feature. Off by default and under --clamav-compat.
-    /// A build made without the `qr` feature refuses it.
+    /// may be a code, an inline picture whose filter is not decoded) makes
+    /// the scan PARTIAL. So do the frames of a JPEG XL animation and the pages
+    /// of a JBIG2 file past the first, and an inline image of a PDF in a build
+    /// without that feature. Off by default and under --clamav-compat. A build
+    /// made without the `qr` feature refuses it.
     #[arg(long = "qr", env = "EXAV_QR", value_parser = env_switch())]
     qr_codes: bool,
 
@@ -1356,9 +1597,8 @@ struct Cli {
     )]
     max_qr_frames: Option<u64>,
 
-    /// Shapes --qr may keep of one page of a PDF it reads for the codes the
-    /// page draws (each polygon a shape is made of counts, and each dictionary
-    /// looked at for a form or picture hidden by default); `off` or `0` means
+    /// Shapes --qr may keep of one page of a PDF or drawing it reads for the codes the
+    /// page draws (each polygon a shape is made of counts); `off` or `0` means
     /// all. A page with more makes the scan PARTIAL. [default: 2000000]
     #[arg(
         long = "max-qr-draw-ops",
@@ -1650,14 +1890,39 @@ impl Filters {
     }
 }
 
-/// What walking a tree found: the regular files to scan, and the paths nobody
-/// could reach.
+/// What walking a tree found: the regular files to scan, the entries that are
+/// not scanned, and the paths nobody could reach.
 pub(crate) struct Walk {
     pub files: Vec<PathBuf>,
+    /// Links and special files met below `root`.
+    pub skipped: Vec<Skipped>,
     /// One entry per unreachable path.
     pub errors: Vec<WalkError>,
     /// Directories descended into, including `root` when it is one.
     pub dirs: u64,
+}
+
+/// An entry a walk passes over, and why, in `clamscan`'s words.
+pub(crate) struct Skipped {
+    pub path: PathBuf,
+    pub why: &'static str,
+}
+
+/// Name what a walk passed over: not an error, and in no count, as in
+/// `clamscan`. `--quiet` drops the lines as it drops `OK`. Under `--json`
+/// they go to stderr, stdout holding one record per scanned object.
+fn report_skipped(skipped: &[Skipped], cli: &Cli) {
+    if cli.quiet {
+        return;
+    }
+    for s in skipped {
+        let line = format!("{}: {}", s.path.display(), s.why);
+        if cli.json {
+            errln(&line);
+        } else {
+            outln!("{line}");
+        }
+    }
 }
 
 /// A path a walk could not reach. The path is kept as it is on disk, so a
@@ -1717,6 +1982,7 @@ pub(crate) fn descent(cli: &Cli) -> Descent {
 pub(crate) fn walk_tree(root: &Path, filters: Option<&Filters>, descent: Descent) -> Walk {
     let mut out = Walk {
         files: Vec::new(),
+        skipped: Vec::new(),
         errors: Vec::new(),
         dirs: 0,
     };
@@ -1745,12 +2011,25 @@ pub(crate) fn walk_tree(root: &Path, filters: Option<&Filters>, descent: Descent
             // Only the named directory counts without recursion: a subdirectory
             // that was listed and never opened is not a directory the scan
             // looked at, and clamscan's summary counts the same one.
-            Ok(e) if e.file_type().is_dir() => {
+            // `root` is followed when it is a link, and is then listed as one.
+            Ok(e) if e.file_type().is_dir() || e.depth() == 0 => {
                 if descent == Descent::Recursive || e.depth() == 0 {
                     out.dirs += 1;
                 }
             }
-            Ok(_) => {}
+            Ok(e) => {
+                if filters.is_none_or(|f| !f.file_skipped(e.path())) {
+                    let why = if e.file_type().is_symlink() {
+                        "Symbolic link"
+                    } else {
+                        "Not supported file type"
+                    };
+                    out.skipped.push(Skipped {
+                        path: e.into_path(),
+                        why,
+                    });
+                }
+            }
             Err(e) => {
                 out.errors.push(WalkError {
                     path: e.path().unwrap_or(root).to_path_buf(),
@@ -1832,10 +2111,22 @@ fn serves(cli: &Cli) -> bool {
 /// Whether this run has a listener that scans, of either protocol: what the
 /// worker pool is for.
 fn scan_listener(cli: &Cli) -> bool {
+    listeners(cli).unwrap_or_default().iter().any(|e| {
+        matches!(
+            e.proto,
+            endpoint::Proto::Clamd | endpoint::Proto::Icap | endpoint::Proto::Http
+        )
+    })
+}
+
+/// The HTTP scan addresses asked for, in the order given.
+#[cfg(feature = "http-listen")]
+fn http_endpoints(cli: &Cli) -> Vec<endpoint::Endpoint> {
     listeners(cli)
         .unwrap_or_default()
-        .iter()
-        .any(|e| matches!(e.proto, endpoint::Proto::Clamd | endpoint::Proto::Icap))
+        .into_iter()
+        .filter(|e| e.proto == endpoint::Proto::Http)
+        .collect()
 }
 
 /// Whether this run is the updater half of a two-container deployment: keep the
@@ -1847,6 +2138,96 @@ fn scan_listener(cli: &Cli) -> bool {
 /// asking to listen says the same thing and has no second half to disagree with.
 fn updater_only(cli: &Cli) -> bool {
     cli.auto_update && !serves(cli) && cli.paths.is_empty() && cli.build_db.is_none()
+}
+
+/// The files of a folder scanned at once: `--workers`, else one.
+fn folder_scans(cli: &Cli) -> usize {
+    cli.workers.unwrap_or(1).max(1)
+}
+
+/// The stack of a folder scan's thread: what the main thread has, which is what
+/// a one-at-a-time scan runs on.
+const SCAN_STACK: usize = 8 << 20;
+
+/// `work` on each of `files`, `threads` at once, and `report` on each result in
+/// the order of `files`.
+///
+/// With several threads, once `up` answers true no further result is taken:
+/// `report` gets those that were done, `None` for the others, in the same
+/// order, and `end` is called while the other threads may still be scanning.
+/// It is meant not to return.
+fn in_order<T: Send>(
+    files: &[PathBuf],
+    threads: usize,
+    up: impl Fn() -> bool + Sync,
+    work: impl Fn(&Path) -> T + Sync,
+    mut report: impl FnMut(&Path, Option<T>),
+    end: impl FnOnce(),
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    if threads <= 1 || files.len() <= 1 {
+        for file in files {
+            report(file, Some(work(file)));
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(threads);
+        let mut started = 0;
+        for _ in 0..threads.min(files.len()) {
+            let (tx, next, work, up) = (tx.clone(), &next, &work, &up);
+            let spawned = std::thread::Builder::new()
+                .stack_size(SCAN_STACK)
+                .spawn_scoped(scope, move || {
+                    while !up() {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(file) = files.get(index) else {
+                            break;
+                        };
+                        let done = work(file);
+                        // A scan the alarm interrupted may have failed for it.
+                        if up() || tx.send((index, done)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            started += usize::from(spawned.is_ok());
+        }
+        drop(tx);
+        if started == 0 {
+            for file in files {
+                report(file, Some(work(file)));
+            }
+            return;
+        }
+        let _deferred = daemon::defer_alarm();
+        let mut early = std::collections::BTreeMap::new();
+        let mut due = 0;
+        while !up() {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok((index, done)) => {
+                    early.insert(index, done);
+                    while let Some(done) = early.remove(&due) {
+                        report(&files[due], Some(done));
+                        daemon::note_reported();
+                        due += 1;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if up() {
+            early.extend(rx.try_iter());
+            for (index, file) in files.iter().enumerate().skip(due) {
+                report(file, early.remove(&index));
+                daemon::note_reported();
+            }
+            end();
+        }
+    });
 }
 
 /// Default daemon worker count: one per CPU core on Unix (the prefork pool),
@@ -2087,10 +2468,12 @@ fn main() -> ExitCode {
     restore_default_sigpipe();
     // Before `Cli::parse`, which exits the process on an unknown argument and
     // would never reach this.
-    // Only flags are looked up in it, so a path that is not UTF-8 may be lossy.
+    // Only flags are looked up in it, so a path that is not UTF-8 may be lossy,
+    // and what follows a bare `--` is left out: paths, whatever they start with.
     let argv: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
+        .take_while(|a| a != "--")
         .collect();
     if let Some(msg) = removed_flag(&argv) {
         eprintln!("exav: {msg}");
@@ -2104,6 +2487,22 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let (mut cli, matches) = parse_cli(std::env::args_os());
+
+    // Before anything is read: what it holds for this process holds for every
+    // thread and worker after.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    if !cli.no_sandbox
+        && let Err(e) = sandbox::install()
+    {
+        eprintln!("exav: the sandbox could not be set up, going on without it: {e}");
+    }
 
     // `--listen` from the ENVIRONMENT is a default, not an instruction, and the
     // documented precedence is that a flag on the command line wins over the
@@ -2210,6 +2609,13 @@ fn main() -> ExitCode {
         eprintln!("exav: {msg}");
         return ExitCode::from(2);
     }
+    // Before any listener starts.
+    if let Some(n) = cli.max_request_files {
+        daemon::set_max_request_files(match n {
+            0 => usize::MAX,
+            n => usize::try_from(n).unwrap_or(usize::MAX),
+        });
+    }
 
     // Same reason, same place: every scan on every surface asks these before it
     // reports anything, so they have to be installed before the first one runs.
@@ -2271,12 +2677,13 @@ fn main() -> ExitCode {
         && let Some(list) = cli.passwords_from.clone()
     {
         // The file is bounded by --max-object-bytes, as an object is.
-        let max_bytes = cli.max_buffer_bytes.map_or(
-            exav_core::unpack::Limits::default().max_buffer_bytes,
-            |n| {
+        let max_bytes = cli
+            .max_buffer_bytes
+            .as_ref()
+            .and_then(|p| p.general)
+            .map_or(exav_core::unpack::Limits::default().max_buffer_bytes, |n| {
                 if n == 0 { u64::MAX } else { n }
-            },
-        );
+            });
         match read_password_list(&list, max_bytes) {
             Ok(mut extra) => cli.password.append(&mut extra),
             Err(e) => {
@@ -2318,6 +2725,23 @@ fn main() -> ExitCode {
     } else {
         0
     };
+
+    if cli.thumbnail {
+        if !cfg!(feature = "thumbnail") {
+            eprintln!(
+                "exav: --thumbnail: this build draws no thumbnails; build with \
+                 `--features thumbnail`"
+            );
+            return ExitCode::from(2);
+        }
+        if pool_workers == 0 || cfg!(not(unix)) {
+            eprintln!(
+                "exav: --thumbnail needs the worker pool (--workers N, Unix): a drawing runs \
+                 in a worker that can be stopped when its time is up or its client leaves"
+            );
+            return ExitCode::from(2);
+        }
+    }
 
     // Signatures first: `--auto-update` creates the directory, fetches every
     // configured source (or waits for a sidecar to write one) and settles where
@@ -2435,7 +2859,11 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         daemon::apply_oneshot_limits(
             if serves { None } else { cli.max_scan_time },
-            cli.max_scan_memory,
+            // The cap is for one scan: a folder scan runs several at once.
+            cli.max_scan_memory.map(|bytes| {
+                let scans = if serves { 1 } else { folder_scans(&cli) };
+                bytes.saturating_mul(scans as u64)
+            }),
             cli.clamav_compat && cli.partial_as.is_none(),
         );
         #[cfg(not(unix))]
@@ -2445,6 +2873,12 @@ fn main() -> ExitCode {
                  exav only sets on Unix; the in-core budgets still apply"
             );
         }
+    }
+
+    // Before any fork, so that every process of the daemon has it.
+    #[cfg(unix)]
+    if serves {
+        daemon::raise_open_files();
     }
 
     // A pool's periodic re-check is a child of its own, forked here, while this
@@ -2617,14 +3051,19 @@ fn main() -> ExitCode {
 /// An error outranks a partial file for the opposite reason: it casts doubt
 /// on the whole run, where a partial file is a fact *about that file*.
 fn exit_code(totals: &Totals) -> ExitCode {
+    ExitCode::from(exit_number(totals))
+}
+
+/// The number of [`exit_code`].
+fn exit_number(totals: &Totals) -> u8 {
     if totals.infected > 0 {
-        ExitCode::from(1)
+        1
     } else if totals.errors > 0 {
-        ExitCode::from(2)
+        2
     } else if totals.limits > 0 {
-        ExitCode::from(3)
+        3
     } else {
-        ExitCode::SUCCESS
+        0
     }
 }
 
@@ -2652,8 +3091,8 @@ fn reload_watch_dir(cli: &Cli) -> Option<PathBuf> {
 /// their own that hands each scan to a worker.
 ///
 /// Under the pool the supervisor therefore binds every listener, forks the
-/// scan workers (each waits on all the clamd addresses and on a private socket
-/// that ICAP's scans arrive on), and forks one more child for each ICAP
+/// scan workers (which wait on a private socket for their jobs), one child that
+/// holds the connections of all the clamd addresses, and one more for each ICAP
 /// address. Every child shares the warmed database copy-on-write, and a reload
 /// re-forks all of them from the new one.
 fn run_listeners(
@@ -2732,20 +3171,45 @@ fn run_listeners(
         }
     };
 
+    #[cfg(feature = "http-listen")]
+    let http_servers = {
+        let mut servers = Vec::new();
+        for endpoint in http_endpoints(cli) {
+            match daemon::http::Server::bind(daemon::http::Config::new(&endpoint)) {
+                Ok(s) => servers.push(s),
+                Err(e) => {
+                    eprintln!("exav: {endpoint}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        servers
+    };
+
+    // Before anything is forked, so that every process has the settings.
+    #[cfg(feature = "thumbnail")]
+    if cli.thumbnail {
+        let settings = thumbnail_settings(cli);
+        // Read here to fail at start; each worker builds its own.
+        let fonts = exav_render::thumbnail::Fonts::load(&settings.fonts, &settings.limits());
+        if let Err(e) = fonts {
+            eprintln!("exav: --thumbnail-fonts: {e}");
+            return ExitCode::from(2);
+        }
+        daemon::thumbnail::enable(settings);
+    }
+
     let db = std::sync::Arc::new(db);
     let opts = std::sync::Arc::new(opts);
 
     let clamd = clamd_endpoints(cli);
 
-    // ICAP alone without a pool (`--workers threads`, or no fork): a listener
-    // thread for each address, and this thread becomes the supervisor that
-    // reloads the database. With a pool, ICAP alone is served as below.
-    #[cfg(feature = "icap")]
+    // ICAP and HTTP with no clamd address and no pool (`--workers threads`, or
+    // no fork): a listener thread for each address, and this thread becomes the
+    // supervisor that reloads the database. With a pool they are served as
+    // below.
+    #[cfg(any(feature = "icap", feature = "http-listen"))]
     if clamd.is_empty() && (pool_workers == 0 || cfg!(not(unix))) {
-        assert!(
-            !icap_servers.is_empty(),
-            "an icap:// address is the only listener asked for"
-        );
         #[cfg(not(unix))]
         if pool_workers > 0 {
             eprintln!("exav: --workers is only supported on Unix; using in-process threads");
@@ -2760,9 +3224,22 @@ fn run_listeners(
         // totals have.
         metrics::spawn_reporter(metrics_interval(cli));
         let shared = std::sync::Arc::new(daemon::SharedDb::new(db));
+        if let Err(e) = start_stop_handling(cli) {
+            eprintln!("exav: cannot handle a stop: {e}");
+            return ExitCode::from(2);
+        }
         health::spawn(health, shared_version(&shared));
+        #[cfg(feature = "icap")]
         for server in icap_servers {
             icap::spawn(
+                server,
+                std::sync::Arc::clone(&shared),
+                std::sync::Arc::clone(&opts),
+            );
+        }
+        #[cfg(feature = "http-listen")]
+        for server in http_servers {
+            daemon::http::spawn(
                 server,
                 std::sync::Arc::clone(&shared),
                 std::sync::Arc::clone(&opts),
@@ -2771,12 +3248,12 @@ fn run_listeners(
         daemon::supervise(signals, &shared, watch, &reload);
     }
 
-    // Each clamd address with the settings on it. `?max-connections=` is only
-    // consulted by the thread model: the prefork pool bounds concurrency by its
-    // worker count, across all the addresses, so a second cap there would be a
-    // setting with nothing to do. `?idle-secs=` bounds each read and write,
-    // `?request-secs=` a command, `?session-secs=` the connection and
-    // `?reply-secs=` the writes of one reply, in either model.
+    daemon::set_allow_reload(cli.allow_reload.unwrap_or(true));
+
+    // Each clamd address with the settings on it. `?max-connections=` bounds
+    // the connections held, `?idle-secs=` each read and write, `?request-secs=`
+    // a command, `?session-secs=` the connection and `?reply-secs=` the writes
+    // of one reply, in either model.
     let mut clamd_listeners = Vec::new();
     for e in clamd {
         let addr = match e.addr {
@@ -2795,6 +3272,7 @@ fn run_listeners(
         clamd_listeners.push(daemon::ClamdListener {
             addr,
             max_connections: e.max_connections.unwrap_or(daemon::DEFAULT_MAX_CONNECTIONS),
+            queue: endpoint::queue_limit(e.queue_secs),
             reads: daemon::Reads {
                 idle: e
                     .idle_secs
@@ -2824,6 +3302,7 @@ fn run_listeners(
             allow_shutdown: shutdown_allowed(cli.allow_shutdown),
             allow_http_scan: cli.allow_http_scan,
             metrics_interval: metrics_interval(cli),
+            shutdown_wait: shutdown_wait(cli),
         };
         // One child each, forked and re-forked with the workers: every ICAP
         // address for its long-lived connections, and the health listeners,
@@ -2831,6 +3310,8 @@ fn run_listeners(
         let mut side: Vec<daemon::SideListener> = Vec::new();
         #[cfg(feature = "icap")]
         side.extend(icap_servers.into_iter().map(icap::forked_child));
+        #[cfg(feature = "http-listen")]
+        side.extend(http_servers.into_iter().map(daemon::http::forked_child));
         if !health.is_empty() {
             side.push(health::side_listener(health));
         }
@@ -2844,7 +3325,7 @@ fn run_listeners(
             &side,
             updater,
         ) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(code) => ExitCode::from(code),
             Err(e) => {
                 eprintln!("exav: daemon error: {e}");
                 ExitCode::from(2)
@@ -2858,6 +3339,7 @@ fn run_listeners(
     #[cfg(not(unix))]
     let _ = updater;
 
+    daemon::bound_upload_memory(cli.max_scan_memory.unwrap_or(0));
     // Thread model: one process, so one reporter covers every listener it runs.
     metrics::spawn_reporter(metrics_interval(cli));
 
@@ -2869,10 +3351,22 @@ fn run_listeners(
     // `SIG_DFL` until that thread got there: a window in which a proxy hanging
     // up mid-response kills the whole process.
     ignore_sigpipe();
+    if let Err(e) = start_stop_handling(cli) {
+        eprintln!("exav: cannot handle a stop: {e}");
+        return ExitCode::from(2);
+    }
     health::spawn(health, shared_version(&shared));
     #[cfg(feature = "icap")]
     for server in icap_servers {
         icap::spawn(
+            server,
+            std::sync::Arc::clone(&shared),
+            std::sync::Arc::clone(&opts),
+        );
+    }
+    #[cfg(feature = "http-listen")]
+    for server in http_servers {
+        daemon::http::spawn(
             server,
             std::sync::Arc::clone(&shared),
             std::sync::Arc::clone(&opts),
@@ -2896,6 +3390,42 @@ fn run_listeners(
         std::process::exit(2);
     });
     daemon::supervise(signals, &shared, watch, &reload)
+}
+
+/// The `--thumbnail-*` settings, `0` being no limit.
+#[cfg(feature = "thumbnail")]
+fn thumbnail_settings(cli: &Cli) -> daemon::thumbnail::Settings {
+    let limit =
+        |given: Option<u64>, default: u64| Some(given.unwrap_or(default)).filter(|&n| n > 0);
+    daemon::thumbnail::Settings {
+        time: limit(cli.thumbnail_secs, 10).map(std::time::Duration::from_secs),
+        max_edge: limit(cli.thumbnail_max_edge, 512).map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        max_bytes: limit(cli.thumbnail_max_bytes, 512 << 20),
+        max_pixels: limit(cli.thumbnail_max_pixels, 50_000_000),
+        fonts: cli.thumbnail_fonts.clone(),
+    }
+}
+
+/// The stop of the in-process model. Without signals (not Unix) the process
+/// ends as it always did.
+fn start_stop_handling(cli: &Cli) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return daemon::stop::start_in_process(shutdown_wait(cli));
+    #[cfg(not(unix))]
+    {
+        let _ = cli;
+        Ok(())
+    }
+}
+
+/// `--shutdown-wait-secs` when not given: under the 10 seconds Docker leaves
+/// between `SIGTERM` and `SIGKILL`.
+#[cfg(unix)]
+const DEFAULT_SHUTDOWN_WAIT_SECS: u64 = 8;
+
+#[cfg(unix)]
+fn shutdown_wait(cli: &Cli) -> std::time::Duration {
+    std::time::Duration::from_secs(cli.shutdown_wait.unwrap_or(DEFAULT_SHUTDOWN_WAIT_SECS))
 }
 
 /// Build the scan options from the CLI. `--clamav-compat` is a *preset*: it
@@ -2963,6 +3493,9 @@ fn build_scan_options(cli: &Cli) -> ScanOptions {
     if let Some(b) = cli.max_bytecode_memory_bytes.map(no_limit_at_zero) {
         opts.limits.max_bytecode_memory_bytes = b;
     }
+    if let Some(n) = cli.max_list_items.map(no_limit_at_zero) {
+        opts.limits.max_list_items = Some(n);
+    }
     if let Some(b) = cli.object_cache_bytes {
         opts.object_cache_bytes = b;
     }
@@ -2980,8 +3513,18 @@ fn build_scan_options(cli: &Cli) -> ScanOptions {
     }
     opts.http_redirect_private = cli.http_redirect_private;
     opts.http_spill = cli.http_spill;
-    if let Some(b) = cli.max_buffer_bytes.map(no_limit_at_zero) {
-        opts.limits.max_buffer_bytes = b;
+    // Under compat, ClamAV's 10000 members; the flag, below, wins.
+    if compat {
+        opts.limits.max_members = 10_000;
+    }
+    for (p, setting) in [
+        (&cli.max_buffer_bytes, FormatSetting::ObjectBytes),
+        (&cli.max_members, FormatSetting::Members),
+        (&cli.max_compression_ratio, FormatSetting::CompressionRatio),
+    ] {
+        if let Some(p) = p {
+            p.apply(setting, &mut opts.limits);
+        }
     }
     // --max-matcher-bytes: the cumulative scan-reach (CPU/time) limit. Decoupled
     // from memory: a streamed member is bounded by this, not by the buffer cap,
@@ -3024,14 +3567,6 @@ fn build_scan_options(cli: &Cli) -> ScanOptions {
     // --max-unpack-depth: nesting depth. exav default 16; compat 17.
     if let Some(r) = cli.max_recursion.or_else(|| compat.then_some(17)) {
         opts.limits.max_recursion = r;
-    }
-    // --max-members: members per recursive walk. exav default 100000 (see
-    // `Limits::max_members` for why it is higher than ClamAV's); compat 10000.
-    if let Some(f) = cli.max_members.or_else(|| compat.then_some(10_000)) {
-        opts.limits.max_members = no_limit_at_zero(f);
-    }
-    if let Some(n) = cli.max_compression_ratio.map(no_limit_at_zero) {
-        opts.limits.max_compression_ratio = n;
     }
     if let Some(n) = cli.max_carved_executables.map(no_limit_at_zero) {
         opts.limits.max_carved_executables = n;
@@ -3225,6 +3760,8 @@ fn configure_spill(cli: &Cli) -> Result<(), String> {
 /// client-side and adds it here, so the failure lands on whoever adds the flag
 /// instead of on an operator whose size cap was never applied.
 const CLIENT_HONOURS: &[&str] = &[
+    // This process's own.
+    "--no-sandbox",
     // Which daemon, and how the file gets there.
     "--connect",
     "--send-as",
@@ -3262,8 +3799,8 @@ const CLIENT_HONOURS: &[&str] = &[
 fn flags_the_client_cannot_honour(argv: &[String]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for a in argv {
-        // `-` is stdin, and a bare `--` ends the flags.
-        if a == "-" || a == "--" || !a.starts_with('-') {
+        // `-` is stdin.
+        if a == "-" || !a.starts_with('-') {
             continue;
         }
         let bare = a.split('=').next().unwrap_or(a);
@@ -3320,7 +3857,7 @@ where
 fn drop_unused_env_settings(cli: &mut Cli, matches: &clap::ArgMatches) -> Vec<String> {
     use clap::parser::ValueSource;
     const CLAMD: &str = "--listen clamd://…";
-    const SCANS: &str = "--listen clamd://… or icap://…";
+    const WORKERS: &str = "--listen clamd://… or icap://…, or a count and paths to scan";
     const POOL: &str = "the worker pool (--listen clamd://… or icap://…, with --workers N)";
     let clamd = !clamd_endpoints(cli).is_empty();
     let scans = scan_listener(cli);
@@ -3340,18 +3877,94 @@ fn drop_unused_env_settings(cli: &mut Cli, matches: &clap::ArgMatches) -> Vec<St
         Row(id, given, available, needs, drop)
     }
     let rows = vec![
-        row("workers", cli.workers.is_some(), scans, SCANS, |c| {
-            c.workers = None
-        }),
+        row(
+            "workers",
+            cli.workers.is_some(),
+            workers_apply(cli),
+            WORKERS,
+            |c| c.workers = None,
+        ),
         row("allow_shutdown", cli.allow_shutdown, clamd, CLAMD, |c| {
             c.allow_shutdown = false
         }),
+        // With a listener and no pool it is refused, not dropped.
+        row(
+            "thumbnail",
+            cli.thumbnail,
+            scans,
+            "--listen clamd://… or http://…",
+            |c| c.thumbnail = false,
+        ),
+        row(
+            "thumbnail_secs",
+            cli.thumbnail_secs.is_some(),
+            cli.thumbnail && scans,
+            "--thumbnail",
+            |c| c.thumbnail_secs = None,
+        ),
+        row(
+            "thumbnail_max_edge",
+            cli.thumbnail_max_edge.is_some(),
+            cli.thumbnail && scans,
+            "--thumbnail",
+            |c| c.thumbnail_max_edge = None,
+        ),
+        row(
+            "thumbnail_max_bytes",
+            cli.thumbnail_max_bytes.is_some(),
+            cli.thumbnail && scans,
+            "--thumbnail",
+            |c| c.thumbnail_max_bytes = None,
+        ),
+        row(
+            "thumbnail_max_pixels",
+            cli.thumbnail_max_pixels.is_some(),
+            cli.thumbnail && scans,
+            "--thumbnail",
+            |c| c.thumbnail_max_pixels = None,
+        ),
+        row(
+            "thumbnail_fonts",
+            !cli.thumbnail_fonts.is_empty(),
+            cli.thumbnail && scans,
+            "--thumbnail",
+            |c| c.thumbnail_fonts = Vec::new(),
+        ),
+        row(
+            "allow_reload",
+            cli.allow_reload.is_some(),
+            clamd,
+            CLAMD,
+            |c| c.allow_reload = None,
+        ),
+        row(
+            "shutdown_wait",
+            cli.shutdown_wait.is_some(),
+            scans,
+            "--listen clamd://… or icap://…",
+            |c| c.shutdown_wait = None,
+        ),
         row(
             "max_jobs_per_worker",
             cli.max_jobs_per_worker.is_some(),
             pool,
             POOL,
             |c| c.max_jobs_per_worker = None,
+        ),
+        // The daemon's own setting is the one in force for a client.
+        row(
+            "partial_as",
+            cli.partial_as.is_some(),
+            cli.connect.is_none(),
+            "a scan made here, not by the daemon at --connect",
+            |c| c.partial_as = None,
+        ),
+        row(
+            "send_as",
+            cli.send_as.is_some(),
+            cli.connect.is_some(),
+            "--connect ADDR",
+            |c| c.send_as = None,
         ),
     ];
 
@@ -3373,6 +3986,16 @@ fn drop_unused_env_settings(cli: &mut Cli, matches: &clap::ArgMatches) -> Vec<St
         ));
     }
     said
+}
+
+/// Whether this run has a use for `--workers`: a scan listener takes either
+/// worker model, a scan of paths a count.
+fn workers_apply(cli: &Cli) -> bool {
+    let scans_paths = !serves(cli)
+        && cli.connect.is_none()
+        && cli.build_db.is_none()
+        && (!cli.paths.is_empty() || cli.file_list.is_some());
+    scan_listener(cli) || (scans_paths && cli.workers != Some(0))
 }
 
 fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
@@ -3414,10 +4037,10 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
         );
     }
     let clamd = clamd_endpoints(cli);
-    if cli.workers.is_some() && !scan_listener(cli) {
+    if cli.workers.is_some() && !workers_apply(cli) {
         return Err(
-            "--workers is the worker model of the scan listeners; it needs --listen \
-             clamd://… or icap://…"
+            "--workers needs --listen clamd://… or icap://…, or paths to scan, where it \
+             takes a count"
                 .to_string(),
         );
     }
@@ -3425,6 +4048,38 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
         return Err(
             "--allow-shutdown answers the clamd SHUTDOWN command; it needs --listen clamd://… \
              (ICAP has no such request)"
+                .to_string(),
+        );
+    }
+    if cli.thumbnail && !scan_listener(cli) {
+        return Err(
+            "--thumbnail is offered by a listener; it needs --listen clamd://… or http://…"
+                .to_string(),
+        );
+    }
+    let of_thumbnails = [
+        ("--thumbnail-secs", cli.thumbnail_secs.is_some()),
+        ("--thumbnail-max-edge", cli.thumbnail_max_edge.is_some()),
+        ("--thumbnail-max-bytes", cli.thumbnail_max_bytes.is_some()),
+        ("--thumbnail-max-pixels", cli.thumbnail_max_pixels.is_some()),
+        ("--thumbnail-fonts", !cli.thumbnail_fonts.is_empty()),
+    ];
+    if !cli.thumbnail
+        && let Some((flag, _)) = of_thumbnails.iter().find(|(_, given)| *given)
+    {
+        return Err(format!("{flag} needs --thumbnail"));
+    }
+    if cli.allow_reload.is_some() && clamd.is_empty() {
+        return Err(
+            "--allow-reload is about the clamd RELOAD command; it needs --listen clamd://… \
+             (ICAP has no such request)"
+                .to_string(),
+        );
+    }
+    if cli.shutdown_wait.is_some() && !scan_listener(cli) {
+        return Err(
+            "--shutdown-wait-secs is how long a stopping daemon waits; it needs \
+             --listen clamd://… or icap://…"
                 .to_string(),
         );
     }
@@ -3473,13 +4128,12 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
     // tunables, so an address carrying any is refused rather than quietly
     // dropped: a pasted listen address the operator believes is tuned. Only
     // the marked options count; a future client-side key passes through.
-    if let Some(addr) = cli.connect.as_deref()
-        && let Ok(e) = endpoint::Endpoint::parse(addr)
-    {
+    if let Some(addr) = cli.connect.as_deref() {
+        let e = endpoint::Endpoint::parse(addr).map_err(|e| format!("--connect: {e}"))?;
         if e.proto == endpoint::Proto::Http {
             return Err(
-                "--connect hands files to a scanning daemon; an http address answers only \
-                 /healthz and /metrics (--listen-health)"
+                "--connect hands files to a daemon over the clamd or ICAP protocol, not \
+                 over HTTP"
                     .to_string(),
             );
         }
@@ -3498,6 +4152,25 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
     if cli.qr_codes {
         return Err("--qr needs a build with `--features qr`".to_string());
     }
+    // The same for a detector this build does not have.
+    #[cfg(not(feature = "phishing"))]
+    if detectors(cli).phishing() {
+        return Err(
+            "--detect phishing (or all) needs a build with `--features phishing`; \
+             --no-detect phishing leaves it out"
+                .to_string(),
+        );
+    }
+    #[cfg(not(feature = "dlp"))]
+    if let Some(flag) = [
+        ("--dlp-credit-cards", cli.structured_cc_count),
+        ("--dlp-ssns", cli.structured_ssn_count),
+    ]
+    .iter()
+    .find_map(|(flag, count)| count.map(|_| flag))
+    {
+        return Err(format!("{flag} needs a build with `--features dlp`"));
+    }
     // Serving is chosen before `--build-db` is ever looked at, so without this
     // the pair does not fail: it silently serves, builds nothing, and leaves
     // the operator waiting on a database that is never written.
@@ -3505,6 +4178,19 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
         return Err(
             "--listen starts a server and --build-db compiles a database; a run does one or \
              the other"
+                .to_string(),
+        );
+    }
+    // The build ends the run, so the files named beside it would go unscanned
+    // and the run would still exit 0. A `--connect` client with paths never
+    // gets to the build.
+    if cli.build_db.is_some()
+        && cli.connect.is_none()
+        && (!cli.paths.is_empty() || cli.file_list.is_some())
+    {
+        return Err(
+            "--build-db compiles the signatures of -d or --sig-dir and exits; it takes no paths \
+             to scan"
                 .to_string(),
         );
     }
@@ -3519,6 +4205,17 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
         .any(|e| e.proto == endpoint::Proto::Icap)
     {
         return Err("this build has no ICAP listener (build with `--features icap`)".to_string());
+    }
+    #[cfg(not(feature = "http-listen"))]
+    if listeners(cli)
+        .unwrap_or_default()
+        .iter()
+        .any(|e| e.proto == endpoint::Proto::Http)
+    {
+        return Err(
+            "this build has no HTTP scan listener (build with `--features http-listen`)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -3575,7 +4272,34 @@ fn guard_not_empty(db: Scanner, source: &str, allow_no_db: bool) -> Result<Scann
     Ok(db)
 }
 
+/// The load, then one warning naming what it had to leave out. Both the start
+/// and a reload come through here.
 fn load_db(cli: &Cli) -> Result<Scanner, String> {
+    let db = read_db(cli)?;
+    if let Some(line) = unread_warning(db.unread_files()) {
+        eprintln!("{line}");
+    }
+    Ok(db)
+}
+
+fn unread_warning(unread: &[String]) -> Option<String> {
+    const NAMED: usize = 3;
+    if unread.is_empty() {
+        return None;
+    }
+    let mut named = unread[..unread.len().min(NAMED)].join("; ");
+    if unread.len() > NAMED {
+        named.push_str(&format!("; and {} more", unread.len() - NAMED));
+    }
+    // One line, whatever a file name holds.
+    let named = named.replace(char::is_control, "?");
+    Some(format!(
+        "exav: WARNING: {} signature files or folders were not loaded: {named}",
+        unread.len()
+    ))
+}
+
+fn read_db(cli: &Cli) -> Result<Scanner, String> {
     // `--clamav-compat` selects exact ClamAV naming: the `.UNOFFICIAL` suffix on
     // signatures from an unofficial database. Provenance is
     // recorded per signature at load, always; the suffix itself is applied at
@@ -3583,8 +4307,13 @@ fn load_db(cli: &Cli) -> Result<Scanner, String> {
     // serves both compat and non-compat scans.
     let suffix = cli.clamav_compat;
     let pua = detectors(cli).pua();
+    let max_bytes = match cli.max_database_bytes {
+        Some(0) => u64::MAX,
+        Some(n) => n,
+        None => loader::DEFAULT_MAX_DATABASE_BYTES,
+    };
     if let Some(path) = &cli.database {
-        return loader::load_with_options(path, pua, suffix).map_err(|e| e.to_string());
+        return loader::load_with_limits(path, pua, suffix, max_bytes).map_err(|e| e.to_string());
     }
     if cli.sigs.is_dir() {
         // Use the data dir if it actually contains something loadable.
@@ -3592,7 +4321,8 @@ fn load_db(cli: &Cli) -> Result<Scanner, String> {
             .map(|mut d| d.next().is_some())
             .unwrap_or(false)
         {
-            return loader::load_with_options(&cli.sigs, pua, suffix).map_err(|e| e.to_string());
+            return loader::load_with_limits(&cli.sigs, pua, suffix, max_bytes)
+                .map_err(|e| e.to_string());
         }
     }
     Ok(Scanner::builtin())
@@ -3620,7 +4350,8 @@ fn scan_target(
             totals.errors += 1;
             errln(&e.line());
         }
-        daemon::note_run(totals.infected, totals.errors);
+        daemon::note_run(exit_number(totals));
+        report_skipped(&walk.skipped, cli);
         for file in &walk.files {
             if is_volume_part(file) {
                 parts.push(file.clone());
@@ -3628,8 +4359,18 @@ fn scan_target(
             if is_split_candidate(file) {
                 split.push(file.clone());
             }
-            scan_one(file, db, opts, cli, totals);
         }
+        in_order(
+            &walk.files,
+            folder_scans(cli),
+            daemon::time_up,
+            |file| examine_file(file, db, opts, cli),
+            |file, done| match done {
+                Some(done) => report_file(file, done, opts, cli, totals),
+                None => report_missing(file, cli, totals),
+            },
+            end_timed_out,
+        );
         // A set like `big.7z.001`, `.002`, `.003` is one archive cut into
         // pieces: no piece decodes on its own, so the `OK` lines above say
         // only that each fragment is not itself malware. Rejoin and scan the
@@ -3655,8 +4396,7 @@ fn is_set_part(path: &Path) -> bool {
     is_volume_part(path)
         || path
             .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(parse)
+            .and_then(|n| parse(&n.to_string_lossy()))
             .is_some_and(|v| {
                 matches!(
                     v.scheme,
@@ -3670,21 +4410,20 @@ fn is_set_part(path: &Path) -> bool {
 /// set) or a `.cab` (whose header says whether it has neighbours). Names only.
 fn is_split_candidate(path: &Path) -> bool {
     use exav_core::unpack::volume::{Scheme, parse};
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".zip")
         || lower.ends_with(".cab")
         || matches!(
-            parse(name).map(|v| v.scheme),
+            parse(&name).map(|v| v.scheme),
             Some(Scheme::RarPart { .. } | Scheme::RarOld | Scheme::ZipSplit)
         )
 }
 
 /// The regular files next to `path` that could be volumes of the same set
-/// (itself included), by name. A directory is read as far as 100,000 entries;
-/// a symbolic link is not a sibling.
+/// (itself included), by name. A symbolic link is not a sibling.
 fn split_siblings(path: &Path) -> Vec<PathBuf> {
     let Some(dir) = path.parent().map(|p| {
         if p.as_os_str().is_empty() {
@@ -3699,7 +4438,6 @@ fn split_siblings(path: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     entries
-        .take(100_000)
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| dir.join(e.file_name()))
@@ -3720,32 +4458,27 @@ fn scan_split_sets(
     cli: &Cli,
     totals: &mut Totals,
 ) {
-    use std::collections::BTreeMap;
-    let mut by_dir: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
-    for p in files {
-        let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else {
-            continue;
-        };
-        by_dir.entry(dir).or_default().push(name.to_string());
-    }
-    for (dir, names) in by_dir {
-        let open_part = |name: &str| std::fs::File::open(dir.join(name));
+    for group in daemon::SameDir::groups(files) {
+        let names = &group.names;
+        let open_part = |name: &str| group.open(name);
         // The sets `only` is a part of, or every set.
-        let wanted = only.and_then(|p| p.file_name()).and_then(|n| n.to_str());
+        let wanted = only
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy());
         let relevant = |parts: Vec<(&str, &str)>| -> std::collections::HashSet<String> {
             parts
                 .into_iter()
-                .filter(|(name, _)| wanted.is_none_or(|w| *name == w))
+                .filter(|(name, _)| wanted.as_ref().is_none_or(|w| name == w))
                 .map(|(_, set)| set.to_string())
                 .collect()
         };
         let sets: Vec<SetResult> = if cli.allmatch {
-            exav_core::analyze_split_sets_seekable_all(db, &names, opts, open_part)
+            exav_core::analyze_split_sets_seekable_all(db, names, opts, open_part)
                 .into_iter()
                 .map(SetResult::from)
                 .collect()
         } else {
-            exav_core::analyze_split_sets_seekable(db, &names, opts, open_part)
+            exav_core::analyze_split_sets_seekable(db, names, opts, open_part)
                 .into_iter()
                 .map(SetResult::from)
                 .collect()
@@ -3757,7 +4490,7 @@ fn scan_split_sets(
         );
         let mut seen = std::collections::HashSet::new();
         for s in sets.into_iter().filter(|s| relevant.contains(&s.set)) {
-            report_set(dir, s, &mut seen, cli, totals);
+            report_set(group.dir, s, &mut seen, cli, totals);
         }
     }
 }
@@ -3786,8 +4519,7 @@ fn report_set(
 /// Names only: nothing is opened to decide this.
 fn is_volume_part(path: &Path) -> bool {
     path.file_name()
-        .and_then(|n| n.to_str())
-        .and_then(exav_core::unpack::volume::parse)
+        .and_then(|n| exav_core::unpack::volume::parse(&n.to_string_lossy()))
         .is_some_and(|v| v.scheme.is_byte_split())
 }
 
@@ -3808,36 +4540,15 @@ fn scan_volume_sets(
     cli: &Cli,
     totals: &mut Totals,
 ) {
-    use std::collections::BTreeMap;
-    if parts.is_empty() {
-        return;
-    }
-    let mut by_dir: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
-    for p in parts {
-        let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else {
-            continue;
-        };
-        by_dir.entry(dir).or_default().push(name.to_string());
-    }
-    for (dir, names) in by_dir {
-        let read_part = |name: &str| {
-            let mut data = Vec::new();
-            exav_core::unpack::source::read_capped(
-                &mut std::fs::File::open(dir.join(name))?,
-                &mut data,
-                opts.limits.max_buffer_bytes.saturating_add(1),
-            )?;
-            Ok(data)
-        };
-        // One line per *archive*, not per part: every part of a set carries the
-        // same verdict, and repeating it once per fragment would be noise.
+    for group in daemon::SameDir::groups(parts) {
+        let open_part = |name: &str| group.open(name);
         let sets: Vec<SetResult> = if cli.allmatch {
-            exav_core::analyze_volume_sets_all(db, &names, opts, read_part)
+            exav_core::analyze_volume_sets_seekable_all(db, &group.names, opts, open_part)
                 .into_iter()
                 .map(SetResult::from)
                 .collect()
         } else {
-            exav_core::analyze_volume_sets(db, &names, opts, read_part)
+            exav_core::analyze_volume_sets_seekable(db, &group.names, opts, open_part)
                 .into_iter()
                 .map(SetResult::from)
                 .collect()
@@ -3846,7 +4557,7 @@ fn scan_volume_sets(
         // same verdict, and repeating it once per fragment would be noise.
         let mut seen = std::collections::HashSet::new();
         for s in sets {
-            report_set(dir, s, &mut seen, cli, totals);
+            report_set(group.dir, s, &mut seen, cli, totals);
         }
     }
 }
@@ -3924,8 +4635,18 @@ impl<'a> Input<'a> {
             Self::File(p) => exav_core::analyze_all_path(db, p, opts).map(Some),
             Self::Held(held, n, rest) if held.short.is_none() => {
                 let (found, mut outcome) = held.payload.all_matches(db, opts, *n)?;
-                if let exav_core::AllMatchOutcome::LimitsExceeded(reason) = &mut outcome {
-                    daemon::size_floor(reason, *n, *rest);
+                match &mut outcome {
+                    exav_core::AllMatchOutcome::LimitsExceeded(reason) => {
+                        daemon::size_floor(reason, *n, *rest);
+                    }
+                    exav_core::AllMatchOutcome::Several(verdicts) => {
+                        for verdict in verdicts {
+                            if let Verdict::LimitsExceeded { reason } = verdict {
+                                daemon::size_floor(reason, *n, *rest);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(Some((found, outcome)))
             }
@@ -3935,12 +4656,31 @@ impl<'a> Input<'a> {
 }
 
 fn scan_one(path: &Path, db: &Scanner, opts: &ScanOptions, cli: &Cli, totals: &mut Totals) {
+    let done = examine_file(path, db, opts, cli);
+    report_file(path, done, opts, cli, totals);
+}
+
+/// The scan of one object, before it is reported.
+enum Examined {
+    /// The file could not be opened.
+    Unopened(io::Error),
+    Scanned {
+        size: u64,
+        scanned: io::Result<ScanReport>,
+        /// The `--profile` row's figures, and the time the scan took.
+        profile: (Option<exav_core::profile::Profile>, std::time::Duration),
+    },
+    /// Every detection, under `--all-matches`.
+    All {
+        size: u64,
+        found: (Vec<(String, exav_core::Method)>, exav_core::AllMatchOutcome),
+    },
+}
+
+fn examine_file(path: &Path, db: &Scanner, opts: &ScanOptions, cli: &Cli) -> Examined {
     match Input::open(path, opts) {
-        Ok(input) => scan_input(path, &input, db, opts, cli, totals),
-        Err(e) => {
-            totals.scanned += 1;
-            report_error(&path.display().to_string(), &e.to_string(), cli, totals);
-        }
+        Ok(input) => examine(&input, db, opts, cli),
+        Err(e) => Examined::Unopened(e),
     }
 }
 
@@ -3959,21 +4699,70 @@ fn scan_input(
     cli: &Cli,
     totals: &mut Totals,
 ) {
-    if cli.allmatch {
-        return scan_one_allmatch(path, input, db, opts, cli, totals);
-    }
-    totals.scanned += 1;
+    let done = examine(input, db, opts, cli);
+    report_file(path, done, opts, cli, totals);
+}
+
+/// Scan one object. Nothing is written, so this runs on any thread.
+fn examine(input: &Input, db: &Scanner, opts: &ScanOptions, cli: &Cli) -> Examined {
     let size = input.size();
-    totals.data_scanned += scanned_of(size, opts);
+    if cli.allmatch {
+        // An input not held whole has no all-match walk, and gets the
+        // single-match scan, which scans the budgeted prefix before reporting
+        // the limit.
+        match daemon::contained(|| input.all_matches(db, opts)) {
+            Ok(Some(found)) => return Examined::All { size, found },
+            Ok(None) => {}
+            Err(e) => {
+                return Examined::Scanned {
+                    size,
+                    scanned: Err(e),
+                    profile: Default::default(),
+                };
+            }
+        }
+    }
     // Isolate each file: a parser panic on a crafted input must not abort
     // the whole run, and must count as an error, never a clean result.
     let t0 = std::time::Instant::now();
-    if cli.profile {
+    let profiled = cli.profile && !cli.allmatch;
+    if profiled {
         exav_core::profile::enable();
     }
-    let mut scanned = daemon::contained(|| input.scan(db, opts));
-    if cli.profile {
-        let prof = exav_core::profile::take();
+    let scanned = daemon::contained(|| input.scan(db, opts));
+    let prof = if profiled {
+        exav_core::profile::take()
+    } else {
+        None
+    };
+    Examined::Scanned {
+        size,
+        scanned,
+        profile: (prof, t0.elapsed()),
+    }
+}
+
+/// Write what the scan of the object named `path` gave, and count it.
+fn report_file(path: &Path, done: Examined, opts: &ScanOptions, cli: &Cli, totals: &mut Totals) {
+    totals.scanned += 1;
+    let name = path.display().to_string();
+    let (size, mut scanned, (prof, wall)) = match done {
+        Examined::Unopened(e) => return report_error(&name, &e.to_string(), cli, totals),
+        Examined::All { size, found } => {
+            // Counted here as well as on the single-match path: a summary
+            // reporting "Data scanned: 0.00 MB" for a multi-megabyte archive
+            // reads exactly like a scan that skipped its contents.
+            totals.data_scanned += scanned_of(size, opts);
+            return report_all(&name, found, cli, totals);
+        }
+        Examined::Scanned {
+            size,
+            scanned,
+            profile,
+        } => (size, scanned, profile),
+    };
+    totals.data_scanned += scanned_of(size, opts);
+    if cli.profile && !cli.allmatch {
         // `--profile` returns before `report_result`, so the partial policy has
         // to be applied here too. Without it `--partial-as` reaches every mode
         // except this one: the same files would exit 3 under `--profile` and 0
@@ -4027,16 +4816,52 @@ fn scan_input(
                 ("error", e.to_string())
             }
         };
+        daemon::note_run(exit_number(totals));
         println!(
             "{}",
-            perf::row(path, verdict, &sig, prof.as_ref(), t0.elapsed(), size)
+            perf::row(path, verdict, &sig, prof.as_ref(), wall, size)
         );
         return;
     }
     match scanned {
-        Ok(report) => report_result(&path.display().to_string(), report, cli, totals),
-        Err(e) => report_error(&path.display().to_string(), &e.to_string(), cli, totals),
+        Ok(report) => report_result(&name, report, cli, totals),
+        Err(e) => report_error(&name, &e.to_string(), cli, totals),
     }
+}
+
+/// Name a file of a folder scan that the time limit left unscanned. Never an
+/// `OK`, whatever `--partial-as` says; it says only which code the run ends
+/// with ([`daemon::oneshot_exit_code`]).
+fn report_missing(path: &Path, cli: &Cli, totals: &mut Totals) {
+    let name = path.display().to_string();
+    let reason = "not scanned, --max-scan-secs was reached";
+    if daemon::timeout_is_error() {
+        return report_error(&name, reason, cli, totals);
+    }
+    let line = format!("{name}: {reason} LIMITS-EXCEEDED PARTIAL");
+    if cli.profile {
+        errln(&line);
+    } else if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "file": name, "status": "PARTIAL", "category": "LIMITS-EXCEEDED",
+                "reason": reason
+            })
+        );
+    } else {
+        outln!("{line}");
+    }
+}
+
+/// End a run whose time was up while a folder scan was collecting results.
+fn end_timed_out() {
+    errln(
+        "exav: scan exceeded --max-scan-secs; the files listed as not scanned, and whatever \
+         came after the folder, were not scanned",
+    );
+    #[cfg(unix)]
+    std::process::exit(daemon::oneshot_exit_code());
 }
 
 /// Report a file that could not be scanned, and count it.
@@ -4048,7 +4873,7 @@ fn scan_input(
 /// difference between a consumer that can react and one that cannot tell.
 fn report_error(name: &str, message: &str, cli: &Cli, totals: &mut Totals) {
     totals.errors += 1;
-    daemon::note_run(totals.infected, totals.errors);
+    daemon::note_run(exit_number(totals));
     if cli.json {
         println!(
             "{}",
@@ -4077,6 +4902,7 @@ fn errln(line: &str) {
 /// [`errln`] for a line that is bytes.
 fn err_bytes(line: &[u8]) {
     use std::io::Write;
+    let line = &*shown_line(line);
     let mut err = io::stderr().lock();
     err.write_all(line)
         .and_then(|()| err.write_all(b"\n"))
@@ -4180,7 +5006,9 @@ fn ping_target(cli: &Cli) -> Result<endpoint::Endpoint, String> {
 /// clamd, `OPTIONS` on ICAP), because a TCP connect alone goes green on a daemon
 /// that accepts and then answers nothing, which is the failure a health check
 /// exists to catch.
-fn ping_once(target: &endpoint::Endpoint) -> io::Result<String> {
+///
+/// `scans`: an http `target` is a scan listener, not a health one.
+fn ping_once(target: &endpoint::Endpoint, scans: bool) -> io::Result<String> {
     use std::io::{Read as _, Write as _};
     let mut conn: Box<dyn ReadWrite> = match &target.addr {
         endpoint::Addr::Tcp(addr) => Box::new(std::net::TcpStream::connect(addr)?),
@@ -4200,6 +5028,10 @@ fn ping_once(target: &endpoint::Endpoint) -> io::Result<String> {
         endpoint::Proto::Icap => (
             b"OPTIONS icap://localhost/avscan ICAP/1.0\r\nHost: localhost\r\n\r\n",
             "ICAP/1.0 200",
+        ),
+        endpoint::Proto::Http if scans => (
+            b"GET /v1/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200",
         ),
         endpoint::Proto::Http => (
             b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -4242,7 +5074,8 @@ fn run_ping(cli: &Cli) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match ping_once(&target) {
+    let scans = listeners(cli).is_ok_and(|l| l.contains(&target));
+    match ping_once(&target, scans) {
         Ok(reply) => {
             println!("{target}: {reply}");
             ExitCode::SUCCESS
@@ -4318,7 +5151,7 @@ fn read_replies_until_close(r: &mut impl std::io::BufRead) -> (Vec<Vec<u8>>, Opt
 /// `--json` is a machine stream and gets none of it.
 fn client_verbose_cmd(cli: &Cli, verb: &str, target: &str) {
     if cli.verbose && !cli.json {
-        println!("  [{verb}] {target}");
+        println!("  [{verb}] {}", exav_core::unpack::tree::shown_text(target));
     }
 }
 
@@ -4573,8 +5406,9 @@ fn set_entry_line(target: &str, entry: &serde_json::Value) -> String {
 }
 
 /// Client mode: connect to a running daemon and scan the given paths via the
-/// clamd-compatible protocol (one `SCAN <abspath>` per file, reusing the
-/// connection). The daemon already holds the DB, so this pays no load cost.
+/// clamd-compatible protocol (one `SCAN <abspath>` per file, each on a
+/// connection of its own). The daemon already holds the DB, so this pays no
+/// load cost.
 ///
 /// A directory names a tree here whatever `--no-recursive` says: the daemon
 /// descends into any path it is handed, and the client walks the tree itself so
@@ -4627,6 +5461,7 @@ fn run_client(cli: &Cli) -> ExitCode {
         } else if p.is_dir() {
             let walk = walk_tree(p, Some(&filters), descent(cli));
             walk_errors.extend(walk.errors);
+            report_skipped(&walk.skipped, cli);
             // The directories holding a part of a set by its name; the `.zip`
             // that ends a ZIP set and the cabinets of one go with them.
             let set_dirs: std::collections::HashSet<&Path> = walk
@@ -4892,8 +5727,12 @@ fn print_daemon_reply(line: &[u8], cli: &Cli, totals: &mut Totals) {
             // them. Having read the category back, say what a local scan of the
             // same object says, or the status word depends on which end held
             // the database.
-            match line.strip_suffix(b"ERROR") {
-                Some(head) => out_bytes(&[head, b"PARTIAL"].concat()),
+            let set = &text.as_bytes()[verdict.len()..];
+            match line
+                .strip_suffix(set)
+                .and_then(|l| l.strip_suffix(b"ERROR"))
+            {
+                Some(head) => out_bytes(&[head, b"PARTIAL", set].concat()),
                 None => out_bytes(line),
             }
         } else {
@@ -4922,12 +5761,17 @@ fn clean_reply(line: &str) -> bool {
 /// The daemon appends that to a part's line when the verdict came from the
 /// rejoined archive rather than the part itself. It carries real information for
 /// a reader and nothing but noise for a classifier, which needs the status word
-/// to be last.
+/// to be last. The set's name can hold ` (in ` itself, so the annotation is
+/// looked for together with the status word before it.
 fn strip_set_annotation(line: &str) -> &str {
-    match line.rfind(" (in ") {
-        Some(i) if line.ends_with(')') => line[..i].trim_end(),
-        _ => line,
+    if !line.ends_with(')') {
+        return line;
     }
+    ["FOUND", "ERROR"]
+        .iter()
+        .filter_map(|word| Some(line.rfind(&format!(" {word} (in "))? + 1 + word.len()))
+        .max()
+        .map_or(line, |end| &line[..end])
 }
 
 /// The `--json` rendering of a daemon reply.
@@ -5004,44 +5848,6 @@ impl ReadWrite for std::net::TcpStream {
     }
 }
 
-/// `--all-matches` scan of one object: report every matching signature, at any
-/// size. A stream that could not be held whole gets the single-match scan
-/// instead, so it is never silently skipped.
-fn scan_one_allmatch(
-    path: &Path,
-    input: &Input,
-    db: &Scanner,
-    opts: &ScanOptions,
-    cli: &Cli,
-    totals: &mut Totals,
-) {
-    totals.scanned += 1;
-    // Counted here as well as on the single-match path: a summary reporting
-    // "Data scanned: 0.00 MB" for a multi-megabyte archive reads exactly like a
-    // scan that skipped its contents, and is expensive to tell apart from one.
-    totals.data_scanned += scanned_of(input.size(), opts);
-    let name = path.display().to_string();
-    // An input not held whole has no all-match walk, and gets the single-match
-    // scan.
-    let fall_back = |totals: &mut Totals| {
-        // The single-match scan scans the budgeted prefix before reporting the
-        // limit, so a detection in the part that did fit still wins.
-        match daemon::contained(|| input.scan(db, opts)) {
-            Ok(report) => report_result(&name, report, cli, totals),
-            Err(e) => report_error(&name, &e.to_string(), cli, totals),
-        }
-    };
-    let found = match daemon::contained(|| input.all_matches(db, opts)) {
-        Ok(Some(found)) => found,
-        Ok(None) => return fall_back(totals),
-        Err(e) => {
-            report_error(&name, &e.to_string(), cli, totals);
-            return;
-        }
-    };
-    report_all(&name, found, cli, totals);
-}
-
 /// Report the result of an all-match scan of `name`: every detection, and the
 /// search not having finished when it did not.
 fn report_all(
@@ -5053,6 +5859,7 @@ fn report_all(
     match found {
         (dets, outcome) if !dets.is_empty() => {
             totals.infected += 1;
+            daemon::note_run(exit_number(totals));
             // A detection does not mean the search finished. All-match exists to
             // report everything that matched, so "here is what matched" and "we
             // stopped early, there may be more" are different claims and the
@@ -5065,29 +5872,21 @@ fn report_all(
             // `status_tag`/`detail` then produce the same words as every other
             // line, and adding a fourth partial condition cannot leave this path
             // behind.
-            let partial = match outcome {
-                exav_core::AllMatchOutcome::Complete => None,
-                exav_core::AllMatchOutcome::LimitsExceeded(reason) => {
-                    Some(Verdict::LimitsExceeded { reason })
-                }
-                exav_core::AllMatchOutcome::Unscannable(reason) => {
-                    Some(Verdict::Unscannable { reason })
-                }
-                exav_core::AllMatchOutcome::PasswordProtected(reason) => {
-                    Some(Verdict::PasswordProtected { reason })
-                }
-            }
+            let mut report = outcome.report();
+            policy::current().decide(&mut report);
             // `--partial-as ok` asked for partials to pass and `--partial-as
             // found` for them to read as detections, which this object already
             // is. Either way the extra line would be noise the operator asked
             // not to get, so it is only emitted for the two statuses that mean
             // "tell me".
-            .filter(|v| {
-                matches!(
-                    policy::current().for_tag(v.status_tag()),
-                    policy::PartialStatus::Partial | policy::PartialStatus::Error
-                )
-            });
+            let partial = Some(report.verdict)
+                .filter(|v| v.category() == VerdictCategory::Partial)
+                .filter(|v| {
+                    matches!(
+                        policy::current().for_tag(v.status_tag()),
+                        policy::PartialStatus::Partial | policy::PartialStatus::Error
+                    )
+                });
             if cli.json {
                 let sigs: Vec<serde_json::Value> = dets
                     .iter()
@@ -5144,19 +5943,7 @@ fn report_all(
         // the counters, the exit code, the line grammar and the JSON schema all
         // come from one place: the same file must not answer differently for
         // having been passed `--all-matches`.
-        (_, outcome) => {
-            let verdict = match outcome {
-                exav_core::AllMatchOutcome::Complete => Verdict::Clean,
-                exav_core::AllMatchOutcome::LimitsExceeded(reason) => {
-                    Verdict::LimitsExceeded { reason }
-                }
-                exav_core::AllMatchOutcome::Unscannable(reason) => Verdict::Unscannable { reason },
-                exav_core::AllMatchOutcome::PasswordProtected(reason) => {
-                    Verdict::PasswordProtected { reason }
-                }
-            };
-            report_result(name, ScanReport::new(verdict, Vec::new()), cli, totals);
-        }
+        (_, outcome) => report_result(name, outcome.report(), cli, totals),
     }
 }
 
@@ -5207,7 +5994,7 @@ fn report_result(name: &str, mut report: ScanReport, cli: &Cli, totals: &mut Tot
         }
         VerdictCategory::Clean => {}
     }
-    daemon::note_run(totals.infected, totals.errors);
+    daemon::note_run(exit_number(totals));
     if cli.json {
         emit_json_result(name, &report, cli);
         return;
@@ -5259,7 +6046,8 @@ fn report_result(name: &str, mut report: ScanReport, cli: &Cli, totals: &mut Tot
     }
     if cli.verbose {
         for f in &report.findings {
-            println!("  [{}] {}", f.label, f.detail);
+            let detail = exav_core::unpack::tree::shown_text(&f.detail);
+            println!("  [{}] {detail}", f.label);
         }
     }
 }
@@ -5427,15 +6215,6 @@ fn parse_redirects(s: &str) -> Result<u32, String> {
     }
 }
 
-/// A count, or `off`, which reads as `0`.
-fn parse_count(s: &str) -> Result<u64, String> {
-    if s.eq_ignore_ascii_case("off") {
-        return Ok(0);
-    }
-    s.parse::<u64>()
-        .map_err(|_| format!("expected a number or `off`, got `{s}`"))
-}
-
 /// [`parse_limit_secs`] for a flag whose field is a `u32`.
 fn parse_limit_secs_u32(s: &str) -> Result<u32, String> {
     let n = parse_limit_secs(s)?;
@@ -5504,7 +6283,6 @@ fn parse_size_not_off(s: &str) -> Result<u64, String> {
     parse_size(s)
 }
 
-/// Parse a size with optional K/M/G/T suffix (base-1024), like clamscan.
 /// [`parse_size`] for a flag whose field is a `usize`.
 ///
 /// Every flag measured in bytes reads the same vocabulary, whatever the width of
@@ -5515,44 +6293,10 @@ fn parse_size_usize(s: &str) -> Result<usize, String> {
     usize::try_from(n).map_err(|_| format!("size too large for this platform: {s}"))
 }
 
-fn parse_size(s: &str) -> Result<u64, String> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Err("empty size".to_string());
-    }
-    // `0` is the documented way to say "no limit" and matches clamscan, which a
-    // migrated command line will already be using. `off` says the same thing,
-    // and is what the time flags say, so one word disables anything that can be
-    // disabled and nobody has to remember which family a flag belongs to.
-    if s.eq_ignore_ascii_case("off") {
-        return Ok(0);
-    }
-    // Match on the last byte (not char) so a multibyte trailing character
-    // can't cause a non-char-boundary slice panic.
-    let (num, mult) = match s.as_bytes()[s.len() - 1] {
-        b'K' | b'k' => (&s[..s.len() - 1], 1024u64),
-        b'M' | b'm' => (&s[..s.len() - 1], 1024 * 1024),
-        b'G' | b'g' => (&s[..s.len() - 1], 1024 * 1024 * 1024),
-        b'T' | b't' => (&s[..s.len() - 1], 1024u64 * 1024 * 1024 * 1024),
-        _ => (s, 1u64),
-    };
-    // `45MB` is the likeliest thing to be typed here and the likeliest to be
-    // wrong, so the error says what is accepted rather than only what was not.
-    // The suffixes are binary, and saying so is the difference between sizing a
-    // limit against a disk correctly and being 5% out at `G`.
-    let base: u64 = num.trim().parse().map_err(|_| {
-        format!(
-            "invalid size `{s}`: give bytes, a K/M/G/T suffix as in `45M`, or `off`. \
-             The suffixes are binary, so `45M` is 45 MiB. `MB`/`MiB` are not accepted."
-        )
-    })?;
-    base.checked_mul(mult)
-        .ok_or_else(|| format!("size overflow: {s}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exav_core::unpack::Format;
 
     /// The variable that tells a child [`with_env`] started which case it runs.
     const ENV_CASE: &str = "EXAV_TEST_ENV_CASE";
@@ -5560,6 +6304,20 @@ mod tests {
     /// Whether this is a child [`with_env`] started, where only its case runs.
     fn env_child() -> bool {
         std::env::var_os(ENV_CASE).is_some()
+    }
+
+    /// `off` and a value of the updater's two bounds reach its limits.
+    #[cfg(all(unix, feature = "http-update"))]
+    #[test]
+    fn the_updater_bounds_come_from_their_settings() {
+        let limits =
+            |args: &[&str]| signatures::fetch_limits(&Cli::parse_from([&["exav"], args].concat()));
+        assert_eq!(limits(&[]), exav_update::FetchLimits::default());
+        let set = limits(&["--update-max-bytes", "1K", "--update-timeout-secs", "7"]);
+        assert_eq!(set.max_bytes, 1024);
+        assert_eq!(set.timeout, Some(std::time::Duration::from_secs(7)));
+        let off = limits(&["--update-max-bytes", "off", "--update-timeout-secs", "off"]);
+        assert_eq!((off.max_bytes, off.timeout), (u64::MAX, None));
     }
 
     /// Every flag falls back to an environment variable, and a test that needs
@@ -5903,6 +6661,56 @@ mod tests {
         assert_eq!(opts.limits.max_buffer_bytes, 106, "{label}: buffer bytes");
     }
 
+    #[test]
+    fn a_format_takes_limits_of_its_own() {
+        let opts = build_scan_options(&Cli::parse_from([
+            "exav",
+            "--max-members",
+            "7,ntfs=1000000,zip=off",
+            "--max-object-bytes",
+            "ntfs=1G",
+            "--max-compression-ratio",
+            "20,compress=0",
+        ]));
+        let l = &opts.limits;
+        assert_eq!(l.max_members, 7);
+        assert_eq!(l.max_compression_ratio, 20);
+        assert_eq!(
+            l.max_buffer_bytes,
+            exav_core::unpack::Limits::default().max_buffer_bytes
+        );
+        let own = |f| l.per_format.get(&f).copied().unwrap();
+        assert_eq!(own(Format::Ntfs).max_members, Some(1_000_000));
+        assert_eq!(own(Format::Ntfs).max_buffer_bytes, Some(1 << 30));
+        assert_eq!(own(Format::Ntfs).max_compression_ratio, None);
+        assert_eq!(own(Format::Zip).max_members, Some(u64::MAX));
+        assert_eq!(own(Format::Lzw).max_compression_ratio, Some(u64::MAX));
+
+        // The general value of compat stands beside a format's own.
+        let opts = build_scan_options(&Cli::parse_from([
+            "exav",
+            "--clamav-compat",
+            "--max-members",
+            "ntfs=5",
+        ]));
+        assert_eq!(opts.limits.max_members, 10_000);
+
+        for (bad, says) in [
+            ("docx=5", "read as zip"),
+            ("ntfz=5", "unknown format"),
+            ("encrypted=5", "unknown format"),
+            ("ntfs=5,ntfs=6", "given twice"),
+            ("5,6", "two general values"),
+            ("ntfs=many", "expected a number"),
+            ("", "expected a number"),
+        ] {
+            let e = Cli::try_parse_from(["exav", "--max-members", bad])
+                .err()
+                .unwrap_or_else(|| panic!("{bad} was accepted"));
+            assert!(e.to_string().contains(says), "{bad}: {e}");
+        }
+    }
+
     /// Pins the flag→field mapping in [`build_scan_options`], for exav's own
     /// flag names and for every clamscan alias that has to keep working. Both
     /// tables are asserted against the same sentinels, so an alias silently
@@ -6071,12 +6879,55 @@ mod tests {
         assert_eq!((c.request_read, c.keepalive_requests), (None, u64::MAX));
     }
 
+    /// `EXAV_PARTIAL_AS` set for a container's daemon does not stop a client run
+    /// in the same container; `--partial-as` typed beside `--connect` does.
+    #[test]
+    fn a_partial_policy_from_the_environment_does_not_stop_a_client() {
+        with_env(
+            "tests::a_partial_policy_from_the_environment_does_not_stop_a_client",
+            "all",
+            &[("EXAV_PARTIAL_AS", Some("ok"))],
+            || {
+                let (mut cli, matches) = parse_cli(["exav", "--connect", "/s", "f"]);
+                let said = drop_unused_env_settings(&mut cli, &matches);
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert!(said[0].contains("EXAV_PARTIAL_AS"), "{said:?}");
+                assert_eq!(check_flag_conflicts(&cli), Ok(()));
+                // A scan made here keeps it.
+                let (mut cli, matches) = parse_cli(["exav", "f"]);
+                assert!(drop_unused_env_settings(&mut cli, &matches).is_empty());
+                assert!(cli.partial_as.is_some());
+                let typed = ["exav", "--connect", "/s", "--partial-as", "ok", "f"];
+                let (mut cli, matches) = parse_cli(typed);
+                assert!(drop_unused_env_settings(&mut cli, &matches).is_empty());
+                assert!(check_flag_conflicts(&cli).is_err());
+            },
+        );
+    }
+
+    /// Files named beside `--build-db` would not be scanned.
+    #[test]
+    fn a_database_build_takes_no_paths() {
+        for args in [&["f"][..], &["--files-from", "l"]] {
+            let all = ["exav", "--build-db", "out"].iter().chain(args);
+            let refused = check_flag_conflicts(&Cli::parse_from(all)).expect_err("refused");
+            assert!(refused.contains("no paths"), "{refused}");
+        }
+        let alone = Cli::parse_from(["exav", "--build-db", "out"]);
+        assert_eq!(check_flag_conflicts(&alone), Ok(()));
+    }
+
     /// The settings that tune a listener or the worker pool, as (flag, variable,
     /// a value, whether the flag takes it).
     fn listener_settings() -> Vec<(&'static str, &'static str, &'static str, bool)> {
         vec![
             ("--workers", "EXAV_WORKERS", "2", true),
+            ("--thumbnail", "EXAV_THUMBNAIL", "1", false),
+            ("--thumbnail-secs", "EXAV_THUMBNAIL_SECS", "3", true),
             ("--allow-shutdown", "EXAV_ALLOW_SHUTDOWN", "1", false),
+            ("--allow-reload", "EXAV_ALLOW_RELOAD", "off", true),
+            ("--send-as", "EXAV_SEND_AS", "contents", true),
+            ("--shutdown-wait-secs", "EXAV_SHUTDOWN_WAIT_SECS", "3", true),
             (
                 "--max-jobs-per-worker",
                 "EXAV_MAX_JOBS_PER_WORKER",
@@ -6111,7 +6962,9 @@ mod tests {
 
     fn dropped_without_its_listener() {
         let settings = listener_settings();
-        let (mut cli, matches) = parse_cli(["exav", "--allow-no-db", "/etc/hosts"]);
+        // A run that neither listens nor scans, so that `--workers` has no
+        // use either.
+        let (mut cli, matches) = parse_cli(["exav", "--allow-no-db", "--build-db", "out"]);
         assert!(
             check_flag_conflicts(&cli).is_err(),
             "the variables alone would be refused"
@@ -6141,11 +6994,11 @@ mod tests {
                 if takes_value {
                     args.push(value);
                 }
-                args.push("/etc/hosts");
+                args.extend(["--build-db", "out"]);
                 let (mut cli, matches) = parse_cli(args);
                 let said = drop_unused_env_settings(&mut cli, &matches);
                 assert!(
-                    !said.iter().any(|w| w.contains(var)),
+                    !said.iter().any(|w| w.contains(&format!("{var}:"))),
                     "{flag}, variables {with_vars}: {said:?}"
                 );
                 assert_eq!(
@@ -6306,7 +7159,7 @@ mod tests {
         let l = build_scan_options(&Cli::parse_from(["exav"])).limits;
         assert_eq!(
             (l.max_base64_payloads, l.max_base64_runs, l.max_page_assets),
-            (8, 64, 16)
+            (8, 64, 256)
         );
         for flag in [
             "--max-base64-payloads",
@@ -6775,6 +7628,11 @@ mod tests {
                 "{argv:?} carries listener tuning a client would drop"
             );
         }
+        let wrong = check_flag_conflicts(&cli(&["--connect", "ftp://h:1", "f"]));
+        assert!(
+            wrong.as_ref().is_err_and(|e| e.contains("ftp")),
+            "an address that does not parse is named: {wrong:?}"
+        );
         for argv in [
             &["--connect", "h:1", "f"][..],
             &["--connect", "/s", "f"][..],
@@ -7217,6 +8075,16 @@ mod tests {
             "a FOUND carrying a set annotation must count as infected; \
              otherwise the run exits 0 with the detection printed"
         );
+
+        // The name of the set can look like the annotation itself.
+        let line = "/x/r (in fr).zip.001: Exav.Test.EICAR FOUND (in r (in fr).zip)";
+        assert_eq!(
+            strip_set_annotation(line),
+            "/x/r (in fr).zip.001: Exav.Test.EICAR FOUND"
+        );
+        let mut totals = Totals::default();
+        print_daemon_reply(line.as_bytes(), &cli, &mut totals);
+        assert_eq!((totals.infected, totals.errors), (1, 0));
 
         // The plain form still works, and a clean line is still clean.
         let mut totals = Totals::default();

@@ -82,8 +82,9 @@ struct Cli {
     quiet_unreadable: bool,
 
     /// Search the text a reader sees rather than the bytes, for the files that
-    /// have one: Markdown, HTML, Office and OpenDocument XML parts, PDF and
-    /// drawings (DXF, DWG). Entities are decoded and each link is followed by
+    /// have one: Markdown, HTML, Office and OpenDocument XML parts, drawings
+    /// (DXF, DWG), and PDF in a build with the `text-pdf` feature (without it,
+    /// only its links). Entities are decoded and each link is followed by
     /// where it goes; matches are reported under `file.md!text`, with the
     /// text's line numbers.
     #[cfg(feature = "text")]
@@ -92,8 +93,8 @@ struct Cli {
 
     /// Search the payloads of the QR codes in images as well as their bytes,
     /// one to a line, under `image.png!qr`. A build with the `text-pdf`
-    /// feature also reads the codes the pages of a PDF draw, under
-    /// `file.pdf!qr`.
+    /// feature also reads the codes the pages of a PDF, and DWG and DXF
+    /// drawings, draw, under `file.pdf!qr`.
     #[cfg(feature = "qr")]
     #[arg(long)]
     qr: bool,

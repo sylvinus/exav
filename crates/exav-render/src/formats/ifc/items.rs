@@ -199,7 +199,7 @@ impl<'a> Reader<'a> {
                 solid: false,
             }]
         };
-        let out = match ty {
+        let mut out = match ty {
             b"IFCEXTRUDEDAREASOLID" | b"IFCEXTRUDEDAREASOLIDTAPERED" => {
                 let (m, closed) = self.extruded(&p, ty == b"IFCEXTRUDEDAREASOLIDTAPERED", depth)?;
                 vec![Piece {
@@ -287,6 +287,14 @@ impl<'a> Reader<'a> {
         };
         let triangles: usize = out.iter().map(|p| p.mesh.t.len()).sum();
         self.spend(triangles)?;
+        // The budget counts triangles: a shell mapped many times is not to
+        // keep points that none has.
+        for Mesh { p, t } in out.iter_mut().map(|piece| &mut piece.mesh) {
+            if p.len() > t.len() * 3 {
+                let used = Mesh::of(p, std::mem::take(t));
+                (*p, *t) = (used.p, used.t);
+            }
+        }
         Some(out)
     }
 
@@ -654,6 +662,24 @@ mod tests {
     }
 
     #[test]
+    fn faces_with_their_own_points_are_still_turned_one_way() {
+        // Each triangle of the cube on points of its own, one turned.
+        let cube = cube(0.0, 1.0);
+        let mut m = Mesh {
+            p: cube
+                .t
+                .iter()
+                .flatten()
+                .map(|&i| cube.p[i as usize])
+                .collect(),
+            t: (0..12).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
+        };
+        m.t[3].swap(1, 2);
+        m.orient_consistently();
+        assert!((m.volume6() / 6.0 - 1.0).abs() < 1e-9, "{}", m.volume6());
+    }
+
+    #[test]
     fn a_surface_that_is_not_closed_keeps_its_first_triangle_s_side() {
         let mut m = Mesh {
             p: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
@@ -739,6 +765,83 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(scene.warnings.booleans_skipped, 0);
         // A box is 12 triangles: with the hole through it, more.
         assert!(scene.triangles() > 12, "{}", scene.triangles());
+    }
+
+    /// A metre-unit model of `data`, with the placement, profile axis and
+    /// context its records share (`#90` to `#99`).
+    fn model(data: &str) -> crate::mesh::Scene {
+        let src = format!(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n{data}\n\
+#90=IFCAXIS2PLACEMENT3D(#91,#92,#94);\n#91=IFCCARTESIANPOINT((0.,0.,0.));\n\
+#92=IFCDIRECTION((0.,0.,1.));\n#94=IFCDIRECTION((1.,0.,0.));\n\
+#93=IFCLOCALPLACEMENT($,#90);\n#95=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n\
+#96=IFCUNITASSIGNMENT((#95));\n\
+#97=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#90,$);\n\
+#98=IFCPROJECT('p',$,$,$,$,$,$,(#97),#96);\nENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        crate::ifc::read(src.as_bytes(), &crate::ifc::Limits::default()).unwrap()
+    }
+
+    /// The volume the triangles of a model enclose.
+    fn volume(s: &crate::mesh::Scene) -> f64 {
+        s.batches
+            .iter()
+            .flat_map(|b| {
+                let p =
+                    |i: u32| std::array::from_fn(|k| f64::from(b.positions[i as usize * 3 + k]));
+                b.indices.as_chunks::<3>().0.iter().map(move |t| {
+                    let [a, b, c]: [[f64; 3]; 3] = t.map(p);
+                    math::dot(a, math::cross(b, c)) / 6.0
+                })
+            })
+            .sum()
+    }
+
+    /// A 5 x 0.25 x 3 slab of wall in records `#6` to `#11`.
+    const BODY: &str = "#6=IFCSHAPEREPRESENTATION(#97,'Body','SweptSolid',(#8));\n\
+#8=IFCEXTRUDEDAREASOLID(#9,#90,#92,3.);\n#9=IFCRECTANGLEPROFILEDEF(.AREA.,$,#10,5.,0.25);\n\
+#10=IFCAXIS2PLACEMENT2D(#11,$);\n#11=IFCCARTESIANPOINT((2.5,0.125));\n";
+
+    #[test]
+    fn a_shape_given_as_a_plain_product_representation_is_drawn() {
+        let s = model(&format!(
+            "{BODY}#1=IFCWALL('a',$,'w',$,$,#93,#7,$,$);\n\
+#7=IFCPRODUCTREPRESENTATION($,$,(#6));"
+        ));
+        assert!((volume(&s) - 3.75).abs() < 1e-4, "{}", volume(&s));
+    }
+
+    #[test]
+    fn the_openings_of_a_wall_are_cut_out_of_its_parts() {
+        let s = model(&format!(
+            "{BODY}#1=IFCWALL('a',$,'w',$,$,#93,$,$,$);\n\
+#2=IFCBUILDINGELEMENTPART('b',$,'layer',$,$,#93,#7,$,$);\n\
+#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));\n#3=IFCRELAGGREGATES('c',$,$,$,#1,(#2));\n\
+#39=IFCOPENINGELEMENT('d',$,$,$,$,#93,#41,$,$);\n#41=IFCPRODUCTDEFINITIONSHAPE($,$,(#40));\n\
+#40=IFCSHAPEREPRESENTATION(#97,'Body','SweptSolid',(#42));\n\
+#42=IFCEXTRUDEDAREASOLID(#43,#90,#92,1.);\n#43=IFCRECTANGLEPROFILEDEF(.AREA.,$,#44,1.,1.);\n\
+#44=IFCAXIS2PLACEMENT2D(#45,$);\n#45=IFCCARTESIANPOINT((2.,0.));\n\
+#70=IFCRELVOIDSELEMENT('e',$,$,$,#1,#39);"
+        ));
+        // The opening is 1 x 1 x 1 and half of it is in the wall's depth.
+        assert!((volume(&s) - 3.5).abs() < 1e-4, "{}", volume(&s));
+    }
+
+    #[test]
+    fn a_polyline_trimmed_at_points_is_cut_there() {
+        // A 4 x 2 rectangle's outline from (1, 0) round to (0, 1.5), which
+        // leaves a corner of 0.75 out.
+        let s = model(
+            "#1=IFCWALL('a',$,'w',$,$,#93,#7,$,$);\n#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));\n\
+#6=IFCSHAPEREPRESENTATION(#97,'Body','SweptSolid',(#8));\n\
+#8=IFCEXTRUDEDAREASOLID(#9,#90,#92,1.);\n#9=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#10);\n\
+#10=IFCTRIMMEDCURVE(#11,(#21),(#22),.T.,.CARTESIAN.);\n\
+#11=IFCPOLYLINE((#12,#13,#14,#15,#12));\n#12=IFCCARTESIANPOINT((0.,0.));\n\
+#13=IFCCARTESIANPOINT((4.,0.));\n#14=IFCCARTESIANPOINT((4.,2.));\n\
+#15=IFCCARTESIANPOINT((0.,2.));\n#21=IFCCARTESIANPOINT((1.,0.));\n\
+#22=IFCCARTESIANPOINT((0.,1.5));",
+        );
+        assert!((volume(&s) - 7.25).abs() < 1e-4, "{}", volume(&s));
     }
 
     #[test]

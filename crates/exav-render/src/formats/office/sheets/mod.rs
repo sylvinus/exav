@@ -31,8 +31,6 @@ mod sylk;
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
 mod text;
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
-pub(crate) mod textenc;
-#[cfg(any(feature = "office-sheets", feature = "office-slides"))]
 mod xls;
 mod xlsx;
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
@@ -151,8 +149,20 @@ pub struct Converted {
 /// Converts `input`, a document of `format`, to XLSX.
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
 pub fn convert(input: &[u8], format: Format, limits: &Limits) -> Result<Converted, Error> {
-    let (wb, used) = read(input, format, limits)?;
-    finish(wb, limits, used)
+    convert_with_passwords(input, format, limits, &[])
+}
+
+/// As [`convert`]; an encrypted XLS opens with one of `passwords` too, besides
+/// the default password.
+#[cfg(any(feature = "office-sheets", feature = "office-slides"))]
+pub fn convert_with_passwords(
+    input: &[u8],
+    format: Format,
+    limits: &Limits,
+    passwords: &[String],
+) -> Result<Converted, Error> {
+    let (wb, budget) = read(input, format, limits, passwords)?;
+    finish(wb, &budget)
 }
 
 /// The text of `input`, a workbook of `format`, cut at `cap` bytes: each
@@ -166,21 +176,26 @@ pub fn text(
     limits: &Limits,
     cap: usize,
 ) -> Result<crate::formats::office::text::Text, Error> {
-    Ok(text::of(
-        &read(input, format, limits)?.0,
-        cap,
-        limits.max_links,
-    ))
+    let (wb, budget) = read(input, format, limits, &[])?;
+    let out = crate::formats::office::text::Out::new(cap)
+        .with_max_links(limits.max_links)
+        .with_left_out(budget.left_out());
+    Ok(text::of(&wb, out))
 }
 
-/// Reads `input` into the model, within `limits`, and says how much of the
-/// memory limit the model took.
+/// Reads `input` into the model, within `limits`, and gives what it used of
+/// them.
 #[cfg(any(feature = "office-sheets", feature = "office-slides"))]
-fn read(input: &[u8], format: Format, limits: &Limits) -> Result<(model::Workbook, u64), Error> {
+fn read(
+    input: &[u8],
+    format: Format,
+    limits: &Limits,
+    passwords: &[String],
+) -> Result<(model::Workbook, limits::Budget), Error> {
     if input.len() as u64 > limits.max_input {
         return Err(Error::TooLarge("input"));
     }
-    let mut budget = limits::Budget::new(*limits);
+    let mut budget = limits::Budget::new(*limits).with_passwords(passwords);
     let wb = match format {
         Format::Xls => xls::read(input, &mut budget),
         Format::Ods => ods::read_ods(input, &mut budget),
@@ -190,7 +205,7 @@ fn read(input: &[u8], format: Format, limits: &Limits) -> Result<(model::Workboo
         Format::Html => html::read(input, &mut budget),
         Format::Sylk => sylk::read(input, &mut budget),
     }?;
-    Ok((wb, budget.used()))
+    Ok((wb, budget))
 }
 
 /// Converts an Apple Numbers document saved as a package directory, given
@@ -206,7 +221,7 @@ pub fn convert_numbers_package(
     }
     let mut budget = limits::Budget::new(*limits);
     let wb = numbers::read_package(files, &mut budget)?;
-    finish(wb, limits, budget.used())
+    finish(wb, &budget)
 }
 
 /// An ODF chart object's content (an office:chart holding its own data
@@ -241,13 +256,16 @@ pub fn convert_csv(input: &[u8], limits: &Limits) -> Result<Converted, Error> {
     }
     let mut budget = limits::Budget::new(*limits);
     let wb = csv::read(input, &mut budget)?;
-    finish(wb, limits, budget.used())
+    finish(wb, &budget)
 }
 
 /// Writes the workbook, in what the model left of the memory limit: the
 /// limit is for the model and the output together.
-fn finish(mut wb: model::Workbook, limits: &Limits, used: u64) -> Result<Converted, Error> {
-    let mut left = limits.max_memory.saturating_sub(used);
+fn finish(mut wb: model::Workbook, budget: &limits::Budget) -> Result<Converted, Error> {
+    if let Some(what) = budget.left_out() {
+        wb.warnings.insert(0, limits::not_read(what));
+    }
+    let mut left = budget.limits.max_memory.saturating_sub(budget.used());
     // The caches charts keep of the cells they draw are copies, one per series.
     let fits = charts::fill(&mut wb, &mut |bytes| {
         if bytes > left {

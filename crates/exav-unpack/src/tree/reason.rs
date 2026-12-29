@@ -85,13 +85,15 @@ pub struct Reason {
 impl Reason {
     /// Why a member's content could not be decoded, from what its reader says
     /// of it: `Password` for an encrypted member unless its reader says the
-    /// passwords were not all tried ([`ReasonKind::KDF_BOUND`]), the kind the
-    /// reader gave (`MemberMeta::reason_kind`) for any other, `Damaged` if it
+    /// passwords were not all tried ([`ReasonKind::KDF_BOUND`]) or that one
+    /// opened it and the member was not read all the same
+    /// ([`ReasonKind::NotExtracted`]), the kind the reader gave (`MemberMeta::reason_kind`) for any other, `Damaged` if it
     /// gave none. `None` for a member with nothing to report. `at` is empty.
     pub fn of_member(meta: &MemberMeta) -> Option<Reason> {
         let text = meta.unsupported?;
         let kind = match meta.reason_kind {
             Some(ReasonKind::KDF_BOUND) => ReasonKind::KDF_BOUND,
+            Some(ReasonKind::NotExtracted) => ReasonKind::NotExtracted,
             _ if meta.encrypted => ReasonKind::Password,
             kind => kind.unwrap_or(ReasonKind::Damaged),
         };
@@ -426,7 +428,7 @@ mod tests {
         r.add_at(placed, &root);
         assert_eq!(
             places(&r),
-            [Some("a.zip"), Some("elsewhere"), Some("a.zip/b_c")]
+            [Some("a.zip"), Some("elsewhere"), Some(r"a.zip/b\nc")]
         );
         assert_eq!(r.total, 4);
         // The root has no location.

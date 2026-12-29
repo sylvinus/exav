@@ -1,4 +1,6 @@
-//! The DWG reader: `exav_unpack::dwg`'s objects into a [`Drawing`].
+//! The DWG reader: `exav_unpack::dwg`'s objects into a [`Drawing`], and for
+//! a release before R13 [`pre_r13`], which reads the file itself. What
+//! follows is the first.
 //!
 //! The header variables name the table control objects; each control lists
 //! its entries, read into the model's tables, and the block control its
@@ -14,9 +16,11 @@ mod blocks;
 mod entities;
 mod header;
 mod objects;
+mod pre_r13;
 mod tables;
 
 pub(crate) use entities::lwpolyline_bits;
+pub(super) use pre_r13::reads as reads_before_r13;
 
 use std::collections::{HashMap, HashSet};
 
@@ -235,6 +239,9 @@ impl<'a> Ctx<'a, '_> {
 }
 
 pub(crate) fn read(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
+    if let Some(id) = dwg::pre_r13_version(bytes) {
+        return pre_r13::read(bytes, id, limits);
+    }
     let file = Dwg::open_with(bytes, limits.max_decompressed_bytes).map_err(|e| match e {
         dwg::Error::NotDwg => Error::NotDwg,
         dwg::Error::UnsupportedVersion(v) => Error::Unsupported(v),

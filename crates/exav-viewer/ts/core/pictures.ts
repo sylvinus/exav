@@ -206,6 +206,12 @@ export function planRect(options: RasterOptions, full: RasterRect, unit: { x: nu
   return { ...size, region: shaped, background };
 }
 
+/** `plan`, for a format whose pages are always drawn on their own paper. */
+export function onGround(plan: RectPlan): RectPlan {
+  if (plan.background === "transparent") throw new RasterError("unsupported", "this format is not drawn on a transparent ground");
+  return plan;
+}
+
 export interface Tile {
   x: number;
   y: number;
@@ -321,6 +327,10 @@ export function checkRasterOptions(v: unknown): Omit<RasterOptions, "signal"> | 
   if (o.lineweight !== undefined) {
     if (o.lineweight !== "screen" && o.lineweight !== "scaled") return null;
     out.lineweight = o.lineweight;
+  }
+  if (o.use !== undefined) {
+    if (o.use !== "screen" && o.use !== "print") return null;
+    out.use = o.use;
   }
   if (o.background !== undefined) {
     if (!isColor(o.background)) return null;

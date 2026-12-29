@@ -10,7 +10,7 @@ import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 
 import { checkModule, LISTS, MEMORY_CAPS, memoryLimits, moduleName } from "./check-wasm-imports.mjs";
-import { baseName, SHIPPED } from "./wasm-modules.mjs";
+import { baseName, MODULES } from "./wasm-modules.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const wasmDir = path.join(root, "wasm");
@@ -66,16 +66,16 @@ describe("the check", () => {
   });
 
   it("names a module as its file, without a bundler's hash", () => {
-    expect(moduleName("docx_parser_bg-Bv5LdJhP.wasm")).toBe("docx_parser_bg");
+    expect(moduleName("exav_viewer_office_docx_bg-Bv5LdJhP.wasm")).toBe("exav_viewer_office_docx_bg");
     expect(moduleName("exav_viewer_image_bg-C3-uQLyR.wasm")).toBe("exav_viewer_image_bg");
     expect(moduleName("exav_viewer_model_bg.wasm")).toBe("exav_viewer_model_bg");
-    expect(Object.keys(LISTS)).toContain(moduleName("qcms_bg.wasm"));
+    expect(Object.keys(LISTS)).toContain(moduleName("exav_unpack_wasm_bg.wasm"));
   });
 });
 
 describe("the modules built here", () => {
   it("carry the caps of wasm-modules.mjs, which build-wasm.sh sets", () => {
-    for (const name of SHIPPED.map((m) => `${baseName(m)}_bg`)) {
+    for (const name of MODULES.map((m) => `${baseName(m)}_bg`)) {
       expect(memoryLimits(fs.readFileSync(path.join(wasmDir, `${name}.wasm`)))?.max, name).toBe(MEMORY_CAPS[name]);
     }
   });

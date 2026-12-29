@@ -56,7 +56,7 @@ const notice = [
   `${examples.length} files: ${committed.length} are committed under \`files/\` (${kb(total(committed))}); ${examples.length - committed.length} are in the \`viewer/\` folder of github.com/sylvinus/exav-samples, from where \`npm run demo:examples\` takes them (${kb(total(examples.filter((e) => !e.committed)))}).`,
   "",
   "To rebuild: run the scripts of `generate/` (each lists what it needs; `python3 -I generate/make-images.py`, `make-cad.py`,",
-  "`make-models.py`, `make-ifc.py`, `make-text.py`, `make-archives.py`, `make-media.py`, `make-pdf.py`, `make-office.py`), then",
+  "`make-models.py`, `make-ifc.py`, `make-step.py`, `make-dicom.py`, `make-invoice.py`, `make-text.py`, `make-archives.py`, `make-media.py`, `make-pdf.py`, `make-office.py`), then",
   "`node generate/make-manifest.mjs` and `node generate/make-attributions.mjs`. `node check.mjs` checks the manifest and the",
   "files, `node verify-open.mjs` opens every example with the viewer's own engines, and `node generate/verify-evidence.mjs`",
   "reads the licence pages again. `catalog.json` is where each example is described by hand.",

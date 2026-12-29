@@ -36,7 +36,7 @@ async function inWorker<T extends string | Finding | OfficeFinding>(request: Sni
   const stop = () => host.destroy();
   signal?.addEventListener("abort", stop, { once: true });
   try {
-    return await host.call(request, transfer, timeoutMs || undefined);
+    return await host.call(request, transfer, timeoutMs);
   } finally {
     signal?.removeEventListener("abort", stop);
     host.destroy();

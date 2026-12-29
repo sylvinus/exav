@@ -270,7 +270,11 @@ fn open(v: &mut Vol) -> Option<Cram> {
         };
         cram.flags = cram.word(&b, 8);
         cram.root = cram.inode(b.get(64..76)?);
-        return (cram.root.mode & S_IFMT == S_IFDIR).then_some(cram);
+        // An empty root has no place; one of no size where the superblock
+        // (flag 1: its counts are set) says there are files is not one.
+        let lost = cram.root.size == 0
+            && (cram.root.offset != 0 || (cram.flags & 1 != 0 && cram.word(&b, 44) > 1));
+        return (cram.root.mode & S_IFMT == S_IFDIR && !lost).then_some(cram);
     }
     None
 }
@@ -320,11 +324,7 @@ pub(crate) fn walk_volume(
         let mut below = Vec::new();
         for (name, inode) in list {
             budget.count_entry()?;
-            let path = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
+            let path = super::vol::join(&prefix, &name);
             match inode.mode & S_IFMT {
                 S_IFDIR => {
                     if depth >= MAX_DEPTH {

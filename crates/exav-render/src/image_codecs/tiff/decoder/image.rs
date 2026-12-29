@@ -511,7 +511,7 @@ impl Image {
                 Ok(ColorType::Palette(self.bits_per_sample))
             }
             // exav: indices and an alpha, for the viewer's reader only (see
-            // `with_viewer_codecs`); what is hashed is refused, as ClamAV's is.
+            // `with_viewer_codecs`); the hashing decoder refuses them, as ClamAV's.
             PhotometricInterpretation::RGBPalette
                 if self.samples == 2 && super::viewer_codecs() =>
             {
@@ -622,8 +622,7 @@ impl Image {
                 )?
             }
             CompressionMethod::ThunderScan if super::viewer_codecs() => {
-                let mut data = Vec::new();
-                reader.take(compressed_length).read_to_end(&mut data)?;
+                let data = read_chunk(Vec::new(), reader, compressed_length)?;
                 Box::new(Cursor::new(super::stream::thunder_scan(
                     &data,
                     dimensions.0 as usize,
@@ -659,29 +658,26 @@ impl Image {
                 // bytes of the remaining JPEG data is removed because it follows `jpeg_tables`.
                 // Similary, `jpeg_tables` ends with a `EOI` (HEX: `0xFFD9`) or __end of image__ marker,
                 // this has to be removed as well (last two bytes of `jpeg_tables`).
-                let mut jpeg_reader = match jpeg_tables {
+                let jpeg_data = match jpeg_tables {
                     Some(jpeg_tables) => {
                         let mut reader = reader.take(compressed_length);
                         reader.read_exact(&mut [0; 2])?;
 
-                        Box::new(
-                            Cursor::new(&jpeg_tables[..jpeg_tables.len() - 2])
-                                .chain(reader.take(compressed_length)),
-                        ) as Box<dyn Read>
+                        read_chunk(
+                            jpeg_tables[..jpeg_tables.len() - 2].to_vec(),
+                            reader,
+                            compressed_length - 2,
+                        )?
                     }
-                    None => Box::new(reader.take(compressed_length)),
+                    None => read_chunk(Vec::new(), reader, compressed_length)?,
                 };
-
-                let mut jpeg_data = Vec::new();
-                jpeg_reader.read_to_end(&mut jpeg_data)?;
 
                 Self::decode_jpeg(jpeg_data, samples)?
             }
             // exav: old-style JPEG, for the viewer's reader only: the header was
             // made from the tags (`ojpeg`), and each strip is a JPEG with it.
             CompressionMethod::JPEG if super::viewer_codecs() && let Some(tables) = jpeg_tables => {
-                let mut strip = Vec::new();
-                reader.take(compressed_length).read_to_end(&mut strip)?;
+                let strip = read_chunk(Vec::new(), reader, compressed_length)?;
                 let jpeg = super::ojpeg::strip_jpeg(
                     tables,
                     strip,
@@ -848,13 +844,30 @@ impl Image {
                     && (9..=15).contains(&n)
                     && self.predictor == Predictor::None
                     && self.sample_format == SampleFormat::Uint => {}
+            // exav: likewise RGB of 1 to 7, 9 to 15 and 24 bits, and grey of
+            // 24.
+            ColorType::RGB(n) | ColorType::RGBA(n)
+                if super::viewer_codecs()
+                    && matches!(n, 1..=7 | 9..=15 | 24)
+                    && self.predictor == Predictor::None
+                    && self.sample_format == SampleFormat::Uint => {}
+            ColorType::Gray(24)
+                if super::viewer_codecs()
+                    && self.predictor == Predictor::None
+                    && self.sample_format == SampleFormat::Uint => {}
             type_ => {
                 return Err(TiffError::UnsupportedError(
                     TiffUnsupportedError::UnsupportedColorType(type_),
                 ));
             }
         }
-        let packed = super::viewer_codecs() && matches!(color_type, ColorType::Gray(9..=15));
+        let packed = super::viewer_codecs()
+            && matches!(
+                color_type,
+                ColorType::Gray(9..=15 | 24)
+                    | ColorType::RGB(9..=15 | 24)
+                    | ColorType::RGBA(9..=15 | 24)
+            );
 
         // Validate that the predictor is supported for the sample type.
         match (self.predictor, self.sample_format) {
@@ -1018,5 +1031,38 @@ impl Image {
         }
 
         Ok(())
+    }
+}
+
+/// `data` followed by the `len` bytes `reader` has, in a buffer made once at
+/// that size (`read_to_end` on a growing buffer ends with up to twice the
+/// bytes).
+fn read_chunk<R: Read>(mut data: Vec<u8>, reader: R, len: u64) -> io::Result<Vec<u8>> {
+    let too_large = || io::Error::new(io::ErrorKind::OutOfMemory, "a chunk too large to read");
+    data.try_reserve_exact(usize::try_from(len).map_err(|_| too_large())?)
+        .map_err(|_| too_large())?;
+    reader.take(len).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+#[cfg(test)]
+mod test {
+    use super::read_chunk;
+
+    #[test]
+    fn a_chunk_is_read_into_one_buffer_of_its_size() {
+        let bytes: Vec<u8> = (0..100_003u32).map(|i| i as u8).collect();
+        let at = |n: u64| read_chunk(Vec::new(), &bytes[..], n).unwrap();
+        for n in [0, 1, 4096, 4097, 65_536, 100_003] {
+            let chunk = at(n);
+            assert_eq!(chunk, bytes[..n as usize]);
+            assert_eq!(chunk.capacity(), n as usize);
+        }
+        // Declared past what the reader has: the bytes it has.
+        assert_eq!(at(200_000), bytes);
+        // After a prefix, which stays.
+        let chunk = read_chunk(vec![7; 5], &bytes[..], 70_000).unwrap();
+        assert_eq!((chunk[..5].to_vec(), chunk.len()), (vec![7; 5], 70_005));
+        assert_eq!(chunk.capacity(), 70_005);
     }
 }

@@ -1,27 +1,26 @@
 /**
- * PDF pages drawn off the main thread, for hosts that keep rasters of their
- * own (sheets for offline use, thumbnails, a `DetailSource`).
+ * PDF pages drawn into pictures, for hosts that keep rasters of their own
+ * (sheets for offline use, thumbnails, a `DetailSource`).
  *
- * Documents stay open in the worker by id, at most `maxOpen` of them (the
- * least recently used is forgotten). Where `OffscreenCanvas` is missing (iOS
- * before 16.4), the same calls run on the main thread.
+ * Documents stay open by id, at most `maxOpen` of them (the least recently used
+ * is forgotten). The engine draws off the main thread on its own, and a call
+ * not answered in `timeoutMs` closes its document.
  */
-import { createPdfEngine, type LoadedPdf } from "./engine.js";
+import { timeLimit } from "../core/time-limit.js";
+import { PdfEngineError, type LoadedPdf, type PdfEngine } from "./engine.js";
+
+export interface RasterizerParts {
+  createEngine(config: { assetBase: string }): PdfEngine;
+}
+
+export interface RasterizerConfig {
+  assetBase?: string;
+  maxOpen?: number;
+  /** Default 60_000. 0: no time limit. */
+  timeoutMs?: number;
+}
 
 type Region = { x: number; y: number; width: number; height: number };
-
-export type RasterRequest =
-  | { id: number; kind: "open"; document: string; data: ArrayBuffer; assetBase: string }
-  | { id: number; kind: "forget"; document: string }
-  | { id: number; kind: "draw"; document: string; page: number; longEdge: number }
-  | { id: number; kind: "region"; document: string; page: number; pageWidth: number; region: Region; slot: string }
-  | { id: number; kind: "shrink"; data: ArrayBuffer; longEdge: number };
-
-export type RasterResponse =
-  | { id: number; ok: true; bytes?: ArrayBuffer; bitmap?: ImageBitmap }
-  | { id: number; ok: false; error: string };
-
-type Distribute<T> = T extends unknown ? Omit<T, "id"> : never;
 
 export interface PdfRasterizer {
   /** Transfers the bytes. Resolves false when the file does not parse. */
@@ -33,122 +32,48 @@ export interface PdfRasterizer {
   region(id: string, page: number, pageWidth: number, region: Region, slot: string): Promise<ImageBitmap | null>;
   /** Downscales an already rasterised PNG, never up. */
   shrink(data: ArrayBuffer, longEdge: number): Promise<Blob | null>;
-  /** Ends the worker and every open document. */
+  /** Closes every open document. */
   destroy(): void;
   readonly maxOpen: number;
   readonly timeoutMs: number;
 }
 
-export function createPdfRasterizer(config: { assetBase?: string; maxOpen?: number; timeoutMs?: number } = {}): PdfRasterizer {
-  const assetBase = config.assetBase ?? "/exav-viewer/";
-  const maxOpen = config.maxOpen ?? 3;
-  const timeoutMs = config.timeoutMs ?? 60_000;
-  const recent: string[] = [];
-  const touch = (id: string) => {
-    const i = recent.indexOf(id);
-    if (i >= 0) recent.splice(i, 1);
-    recent.push(id);
-  };
+/** The ids of the open documents, the least recently used first. */
+interface Recent {
+  add(id: string): void;
+  /** Used: a no-op for a document that is not open. */
+  touch(id: string): void;
+  drop(id: string): void;
+  /** The one to forget when there are more than `max`. */
+  over(max: number): string | undefined;
+}
 
-  if (typeof OffscreenCanvas === "undefined" || typeof Worker === "undefined") {
-    return mainThread(assetBase, maxOpen, timeoutMs, recent, touch);
-  }
-
-  let worker: Worker | null = null;
-  let next = 1;
-  const pending = new Map<number, { resolve: (r: RasterResponse) => void; timer: ReturnType<typeof setTimeout> }>();
-
-  const failAll = (error: string) => {
-    for (const [id, p] of pending) {
-      clearTimeout(p.timer);
-      p.resolve({ id, ok: false, error });
-    }
-    pending.clear();
-    recent.length = 0;
-  };
-
-  const ensure = () => {
-    if (worker) return worker;
-    worker = new Worker(new URL("./rasterizer.worker.js", import.meta.url), { type: "module" });
-    worker.onmessage = (e: MessageEvent<RasterResponse>) => {
-      const p = typeof e.data?.id === "number" ? pending.get(e.data.id) : undefined;
-      if (!p) return;
-      clearTimeout(p.timer);
-      pending.delete(e.data.id);
-      p.resolve(e.data);
-    };
-    // A trapped or crashed worker loses its documents: every request in
-    // flight fails, and the next one starts a new worker.
-    worker.onerror = () => {
-      worker?.terminate();
-      worker = null;
-      failAll("the rasteriser stopped");
-    };
-    return worker;
-  };
-
-  const call = (r: Distribute<RasterRequest>, transfer: Transferable[] = []) =>
-    new Promise<RasterResponse>((resolve) => {
-      const id = next++;
-      // The worker answers in order: one that stopped answering would hold
-      // every later request too, so it is replaced, its documents with it.
-      const timer = setTimeout(() => {
-        worker?.terminate();
-        worker = null;
-        failAll("timed out");
-      }, timeoutMs);
-      pending.set(id, { resolve, timer });
-      ensure().postMessage({ ...r, id }, transfer);
-    });
-
-  const forget = (id: string) => {
-    const i = recent.indexOf(id);
-    if (i >= 0) recent.splice(i, 1);
-    void call({ kind: "forget", document: id });
-  };
-
+function createRecent(): Recent {
+  const ids = new Set<string>();
   return {
-    maxOpen,
-    timeoutMs,
-    async open(id, data) {
-      touch(id);
-      while (recent.length > maxOpen) forget(recent[0]!);
-      const r = await call({ kind: "open", document: id, data, assetBase }, [data]);
-      return r.ok;
+    add(id) {
+      ids.delete(id);
+      ids.add(id);
     },
-    forget,
-    async draw(id, page, longEdge) {
-      touch(id);
-      const r = await call({ kind: "draw", document: id, page, longEdge });
-      return r.ok && r.bytes ? new Blob([r.bytes], { type: "image/png" }) : null;
-    },
-    async region(id, page, pageWidth, region, slot) {
-      touch(id);
-      const r = await call({ kind: "region", document: id, page, pageWidth, region, slot });
-      return r.ok && r.bitmap ? r.bitmap : null;
-    },
-    async shrink(data, longEdge) {
-      const r = await call({ kind: "shrink", data, longEdge }, [data]);
-      return r.ok && r.bytes ? new Blob([r.bytes], { type: "image/png" }) : null;
-    },
-    destroy() {
-      worker?.terminate();
-      worker = null;
-      failAll("destroyed");
-    },
+    touch: (id) => void (ids.delete(id) && ids.add(id)),
+    drop: (id) => void ids.delete(id),
+    over: (max) => (ids.size > max ? ids.values().next().value : undefined),
   };
 }
 
-/** The same contract on the main thread, for browsers without OffscreenCanvas in workers. */
-function mainThread(
-  assetBase: string,
-  maxOpen: number,
-  timeoutMs: number,
-  recent: string[],
-  touch: (id: string) => void,
-): PdfRasterizer {
-  const engine = createPdfEngine({ assetBase });
-  const docs = new Map<string, Promise<LoadedPdf>>();
+/** A document open, or being opened. */
+interface Held {
+  doc: Promise<LoadedPdf>;
+  abort: AbortController;
+  opened: Promise<boolean>;
+}
+
+export function createRasterizer(parts: RasterizerParts, config: RasterizerConfig = {}): PdfRasterizer {
+  const maxOpen = config.maxOpen ?? 3;
+  const timeoutMs = config.timeoutMs ?? 60_000;
+  const engine = parts.createEngine({ assetBase: config.assetBase ?? "/exav-viewer/" });
+  const recent = createRecent();
+  const docs = new Map<string, Held>();
   const latest = new Map<string, number>();
   let n = 0;
   let queue: Promise<unknown> = Promise.resolve();
@@ -158,10 +83,24 @@ function mainThread(
     return run;
   };
   const forget = (id: string) => {
-    const i = recent.indexOf(id);
-    if (i >= 0) recent.splice(i, 1);
-    void docs.get(id)?.then((d) => d.destroy()).catch(() => undefined);
+    recent.drop(id);
+    const held = docs.get(id);
     docs.delete(id);
+    // One still being opened is stopped: the engine may never answer.
+    held?.abort.abort();
+    void held?.doc.then((d) => d.destroy()).catch(() => undefined);
+  };
+  /** `run`, or null and the document closed when it takes over `timeoutMs`. */
+  const within = <T>(id: string, run: Promise<T>): Promise<T | null> => {
+    const held = docs.get(id);
+    let stopTimer = () => {};
+    const late = new Promise<null>((resolve) => {
+      stopTimer = timeLimit(timeoutMs, () => {
+        if (docs.get(id) === held) forget(id);
+        resolve(null);
+      });
+    });
+    return Promise.race([run, late]).finally(() => stopTimer());
   };
   const canvasBlob = (canvas: HTMLCanvasElement) =>
     new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png")).finally(() => {
@@ -172,49 +111,56 @@ function mainThread(
     maxOpen,
     timeoutMs,
     async open(id, data) {
-      touch(id);
-      while (recent.length > maxOpen) forget(recent[0]!);
-      const p = engine.open({ data: new Uint8Array(data) });
-      docs.set(id, p);
-      return p.then(
+      // The document this one takes the place of.
+      forget(id);
+      recent.add(id);
+      for (let old = recent.over(maxOpen); old !== undefined; old = recent.over(maxOpen)) forget(old);
+      const abort = new AbortController();
+      const doc = engine.open({ data: new Uint8Array(data) }, abort.signal);
+      const opened = doc.then(
         () => true,
-        () => (docs.delete(id), false),
+        (error): boolean | Promise<boolean> => {
+          const now = docs.get(id);
+          // Opened again meanwhile: both calls are about the newer document.
+          if (now && now !== held) return now.opened;
+          docs.delete(id);
+          recent.drop(id);
+          if (error instanceof PdfEngineError) throw error;
+          return false;
+        },
       );
+      const held: Held = { doc, abort, opened };
+      docs.set(id, held);
+      return (await within(id, opened)) ?? false;
     },
     forget,
-    draw: (id, page, longEdge) =>
-      serial(async () => {
-        const doc = await docs.get(id);
+    draw(id, page, longEdge) {
+      recent.touch(id);
+      const draw = async () => {
+        const doc = await docs.get(id)?.doc;
         if (!doc || page < 1 || page > doc.numPages) return null;
         const size = await doc.pageSize(page);
         return doc.renderPageToBlob(page, longEdge / Math.max(size.width, size.height, 1));
-      }).catch(() => null),
+      };
+      return serial(() => within(id, draw())).catch(() => null);
+    },
     region(id, page, pageWidth, region, slot) {
+      recent.touch(id);
       const mine = ++n;
       latest.set(slot, mine);
-      return serial(async () => {
-        if (latest.get(slot) !== mine) return null;
-        const doc = await docs.get(id);
+      const draw = async () => {
+        const doc = await docs.get(id)?.doc;
         if (!doc || page < 1 || page > doc.numPages) return null;
         const size = await doc.pageSize(page);
-        // `renderPageTo` draws at renderDpr() device px per CSS px.
-        const dpr = engine.renderDpr();
-        const cssWidth = pageWidth / dpr;
-        const cssHeight = (cssWidth * size.height) / size.width;
-        const canvas = document.createElement("canvas");
-        await doc.renderPageTo(canvas, page, cssWidth, {
-          x: region.x * cssWidth,
-          y: region.y * cssHeight,
-          width: region.width * cssWidth,
-          height: region.height * cssHeight,
+        const pageHeight = (pageWidth * size.height) / size.width;
+        return doc.renderPageRegion(page, {
+          width: Math.max(1, Math.floor(region.width * pageWidth)),
+          height: Math.max(1, Math.floor(region.height * pageHeight)),
+          region,
+          background: "#ffffff",
         });
-        try {
-          return await createImageBitmap(canvas);
-        } finally {
-          canvas.width = 0;
-          canvas.height = 0;
-        }
-      }).catch(() => null);
+      };
+      return serial(async () => (latest.get(slot) === mine ? within(id, draw()) : null)).catch(() => null);
     },
     shrink: (data, longEdge) =>
       serial(async () => {

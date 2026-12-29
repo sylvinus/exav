@@ -68,7 +68,7 @@ async function inside(page: Page): Promise<Frame> {
   return frame;
 }
 
-/** The first page's bitmap, once pdf.js has drawn into it (300 x 150 is a new canvas's size). */
+/** The first page's bitmap, once the engine has drawn into it (300 x 150 is a new canvas's size). */
 async function firstPageDrawn(page: Page): Promise<void> {
   const frame = page.frameLocator(".demo-frame iframe.exav-viewer-sandbox");
   const canvas = frame.locator(".exav-viewer-pdf-bitmap").first();
@@ -199,10 +199,37 @@ test.describe("PDF", () => {
     const seen = record(page, "/e2e/big.pdf");
     await open(page, "url=/e2e/big.pdf");
     await firstPageDrawn(page);
-    // pdf.js asks for nothing it does not draw: still part of the file a moment later.
+    // Neither engine asks for what it does not draw: still part of the file a moment later.
     await page.waitForTimeout(1000);
     expect(seen.every((f) => !f.byFrame && f.status === 206 && /^bytes=\d+-\d+$/.test(f.range ?? ""))).toBe(true);
     expect(total(seen)).toBeLessThan(size("big.pdf") * 0.4);
+  });
+
+  test("by ranges: the document kept when the next one cannot be read still shows its other pages", async ({ page }) => {
+    const seen = record(page, "/e2e/big.pdf");
+    await open(page, "url=/e2e/big.pdf");
+    await firstPageDrawn(page);
+    const answered = await page.evaluate(() =>
+      (window as unknown as { exavDemo: { session(): { replace(f: unknown): Promise<boolean> } } }).exavDemo.session().replace({ id: "next", name: "next.pdf", source: { bytes: new TextEncoder().encode("%PDF-1.7\nnothing") } }),
+    );
+    expect(answered).toBe(true);
+    await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "error");
+    const frame = await inside(page);
+    const read = total(seen);
+    const last = frame.locator(".exav-viewer-pdf-page").last();
+    await last.evaluate((p) => p.scrollIntoView());
+    // The noise of its image, once its bytes were given.
+    await expect
+      .poll(() =>
+        last.locator(".exav-viewer-pdf-bitmap").evaluateAll(([c]) => {
+          if (!c) return 0;
+          const canvas = c as HTMLCanvasElement;
+          const at = canvas.getContext("2d")!.getImageData(canvas.width / 2, canvas.height / 2, 16, 16).data;
+          return new Set(at).size;
+        }),
+      )
+      .toBeGreaterThan(20);
+    expect(total(seen)).toBeGreaterThan(read);
   });
 
   test("from a server that answers no range request, the host downloads it whole and says so", async ({ page }) => {
@@ -217,7 +244,7 @@ test.describe("PDF", () => {
     await expect(page.locator(".demo-frame .exav-viewer-warnings")).toHaveText("The server does not send parts of the file: all of it was downloaded.");
   });
 
-  test('by "url": pdf.js in the frame fetches it from the connect origin', async ({ page }) => {
+  test('by "url": the engine in the frame fetches it from the connect origin', async ({ page }) => {
     const seen = record(page, "/e2e/big.pdf");
     await open(page, "url=/e2e/big.pdf&delivery=pdf:url");
     await firstPageDrawn(page);
@@ -323,6 +350,23 @@ test.describe("archives", () => {
     // its end, before the reader starts.
     expect(reads.length).toBeGreaterThanOrEqual(16);
     expect(rounds).toBeLessThanOrEqual(7);
+  });
+
+  // The demo must be built on an @exav/unpack-wasm with `testing-faults`.
+  test("by ranges: a member that traps the decoder leaves the others to open", async ({ page }) => {
+    test.skip(!process.env.EXAV_TESTING_FAULTS, "needs @exav/unpack-wasm built with testing-faults");
+    const warned: string[] = [];
+    page.on("console", (m) => m.type() === "warning" && warned.push(m.text()));
+    const seen = record(page, "/e2e/trap.zip");
+    await open(page, "url=/e2e/trap.zip");
+    const body = page.locator(".demo-frame");
+    await body.getByRole("button", { name: /__exav_panic__/ }).click();
+    await expect.poll(() => warned.some((w) => w.includes("trapped"))).toBe(true);
+    await body.getByRole("button", { name: /fine\.txt/ }).click();
+    await expect(page.locator(".demo-frame .exav-viewer-body").last()).toHaveAttribute("data-phase", "ready");
+    expect(warned.some((w) => w.includes("reload"))).toBe(false);
+    // Still by ranges: not read whole instead.
+    expect(seen.every((f) => !f.byFrame && f.status === 206)).toBe(true);
   });
 
   test("a ZIP the ranged reader cannot list is read whole instead, and listed", async ({ page }) => {

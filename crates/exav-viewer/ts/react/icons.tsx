@@ -54,6 +54,11 @@ export const LayersIcon = () => (
     <path d="m12 2 10 5-10 5L2 7l10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
   </Svg>
 );
+export const PaperclipIcon = () => (
+  <Svg>
+    <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 17.93 8.9l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+  </Svg>
+);
 export const ListIcon = () => (
   <Svg>
     <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
@@ -63,6 +68,12 @@ export const PanelClose = () => (
   <Svg>
     <rect x="3" y="3" width="18" height="18" rx="2" />
     <path d="M15 3v18M8 9l3 3-3 3" />
+  </Svg>
+);
+export const SearchIcon = () => (
+  <Svg>
+    <circle cx="11" cy="11" r="7" />
+    <path d="M21 21l-4.3-4.3" />
   </Svg>
 );
 export const Plus = () => (
@@ -89,6 +100,17 @@ export const FullscreenIcon = () => (
 export const FullscreenExitIcon = () => (
   <Svg size={18}>
     <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
+  </Svg>
+);
+export const Printer = () => (
+  <Svg size={18}>
+    <path d="M6 9V3h12v6M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v7H6z" />
+  </Svg>
+);
+/** A screen with a play mark. */
+export const Present = () => (
+  <Svg size={18}>
+    <path d="M3 4h18v12H3zM8 21h8M12 16v5M10.5 7.5v5l4-2.5z" />
   </Svg>
 );
 export const Hand = () => (

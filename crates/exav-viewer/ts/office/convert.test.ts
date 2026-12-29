@@ -141,8 +141,20 @@ describe("an external converter, loaded from a URL", () => {
     abort.abort(new Error("closed"));
     const error = await pending;
     // Not a conversion failure: the viewer ignores what ends with its own session.
-    expect(error).not.toBeInstanceOf(ExternalConversionError);
+    expect(error).toEqual(new Error("closed"));
     expect(nested).not.toHaveBeenCalled();
+  });
+
+  it("is not called for a file closed while the module was fetched", async () => {
+    const calls = () => (globalThis as { fakeConverterCalled?: number }).fakeConverterCalled;
+    const before = calls();
+    const abort = new AbortController();
+    const { ctx, statuses } = context(text("DEAF"), { externalConverter: FAKE, timeoutMs: 30 }, abort.signal);
+    const pending = mount("coreldraw", ctx);
+    abort.abort(new Error("closed"));
+    await expect(pending).rejects.toThrow("closed");
+    expect(calls()).toBe(before);
+    expect(statuses).toEqual([{ phase: "loading" }]);
   });
 
   it("ends after timeoutMs, with a timeout, even when the module never looks at its signal", async () => {

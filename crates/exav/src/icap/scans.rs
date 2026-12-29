@@ -8,9 +8,10 @@
 //! (`--max-scan-secs`, `--max-process-bytes`). The two answer through
 //! [`Scans`], so the request loop does not know which it has.
 
-use exav_core::{ScanOptions, Scanner, scan_seekable_located};
+use exav_core::{ScanOptions, Scanner};
 
 use super::response::Decision;
+use crate::coded::Coded;
 use crate::daemon::{Held, Rest, size_counted};
 
 /// No scan worker took the scan within `?queue-secs=`: the request is answered
@@ -18,19 +19,8 @@ use crate::daemon::{Held, Rest, size_counted};
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct NoWorker;
 
-/// Scans an object received in full, or the head of a preview.
+/// Scans an object received.
 pub(super) trait Scans: Send + Sync {
-    /// Scan the head of a preview: small by construction, held in RAM, and
-    /// scanned to see whether the rest of the object is worth asking for.
-    /// `name` is what the object is called, for rules that read the file name.
-    fn head(
-        &self,
-        scanner: &Scanner,
-        opts: &ScanOptions,
-        head: &[u8],
-        name: Option<&str>,
-    ) -> Result<Decision, NoWorker>;
-
     /// Scan an object received, as far as it was held.
     ///
     /// The scan every other entry point runs, through the daemon's own payload
@@ -43,7 +33,10 @@ pub(super) trait Scans: Send + Sync {
     /// it.
     ///
     /// `size` is the object's size as far as it was counted, which is a floor
-    /// when `rest` says the read of it stopped.
+    /// when `rest` says the read of it stopped. `name` is what the object is
+    /// called, for rules that read the file name. An object `coded` says is in
+    /// a content coding is also decoded, and its content scanned.
+    #[allow(clippy::too_many_arguments)]
     fn object(
         &self,
         scanner: &Scanner,
@@ -52,7 +45,24 @@ pub(super) trait Scans: Send + Sync {
         size: u64,
         rest: Rest,
         name: Option<&str>,
-    ) -> Result<Decision, NoWorker>;
+        coded: &Coded,
+    ) -> Result<Scanned, NoWorker>;
+}
+
+/// What a scan decided, and the member a detection is in when it is in one:
+/// the file of a form, or a member of an archive.
+pub(super) struct Scanned {
+    pub(super) decision: Decision,
+    pub(super) member: Option<String>,
+}
+
+impl From<Decision> for Scanned {
+    fn from(decision: Decision) -> Self {
+        Self {
+            decision,
+            member: None,
+        }
+    }
 }
 
 /// The options an object is scanned under, when the request names it
@@ -79,7 +89,10 @@ pub(super) fn decide(
     scanned: std::io::Result<(exav_core::ScanReport, Option<String>)>,
 ) -> Decision {
     let decision = match scanned {
-        Ok((report, _loc)) => Decision::from_report(&report),
+        Ok((mut report, _loc)) => {
+            crate::policy::current().decide(&mut report);
+            Decision::from_report(&report)
+        }
         Err(e) if crate::daemon::scan_panicked(&e) => Decision::Error(e.to_string()),
         // Not a partial: nothing was examined, and `--partial-as ok` must not
         // deliver it.
@@ -113,20 +126,6 @@ pub(super) fn apply_found_policy(decision: Decision) -> Decision {
 pub(super) struct InProcess;
 
 impl Scans for InProcess {
-    fn head(
-        &self,
-        scanner: &Scanner,
-        opts: &ScanOptions,
-        head: &[u8],
-        name: Option<&str>,
-    ) -> Result<Decision, NoWorker> {
-        let owned = named(opts, name);
-        let opts = owned.as_ref().unwrap_or(opts);
-        Ok(decide(crate::daemon::contained(|| {
-            scan_seekable_located(scanner, std::io::Cursor::new(head), head.len() as u64, opts)
-        })))
-    }
-
     fn object(
         &self,
         scanner: &Scanner,
@@ -135,7 +134,8 @@ impl Scans for InProcess {
         size: u64,
         rest: Rest,
         name: Option<&str>,
-    ) -> Result<Decision, NoWorker> {
+        coded: &Coded,
+    ) -> Result<Scanned, NoWorker> {
         let owned = named(opts, name);
         let opts = owned.as_ref().unwrap_or(opts);
 
@@ -144,16 +144,19 @@ impl Scans for InProcess {
         // slow-scan line nobody can trace back to an object says only that
         // something was slow.
         let timer = crate::metrics::ScanTimer::start();
+        let mut member = None;
         let decision = decide(crate::daemon::contained(|| {
-            crate::daemon::scan_held(scanner, opts, held, size)
-                .map(|(report, loc)| (size_counted(report, size, rest), loc))
+            crate::coded::scan(scanner, opts, held, size, coded).map(|(report, loc)| {
+                member = loc.clone();
+                (size_counted(report, size, rest), loc)
+            })
         }));
         timer.finish(
             opts.filename.as_deref().unwrap_or("<icap object>"),
             held.payload.len(),
             decision.category(),
         );
-        Ok(decision)
+        Ok(Scanned { decision, member })
     }
 }
 
@@ -172,36 +175,25 @@ impl Pooled {
         Self { socket, queue }
     }
 
-    fn run(&self, job: &crate::daemon::Job<'_>) -> Result<Decision, NoWorker> {
+    fn run(&self, job: &crate::daemon::Job<'_>) -> Result<Scanned, NoWorker> {
         use crate::daemon::JobAnswer;
         let answer = crate::daemon::run_job(&self.socket, job, self.queue).map_err(|_| NoWorker)?;
-        Ok(apply_found_policy(match answer {
+        let mut member = None;
+        let decision = apply_found_policy(match answer {
             JobAnswer::Clean => Decision::Clean,
-            JobAnswer::Found(name) => Decision::Infected(name),
+            JobAnswer::Found(name, location) => {
+                member = location;
+                Decision::Infected(name)
+            }
             JobAnswer::Partial { tag, reason } => Decision::Partial(tag, reason),
             JobAnswer::Error(reason) => Decision::Error(reason),
-        }))
+        });
+        Ok(Scanned { decision, member })
     }
 }
 
 #[cfg(unix)]
 impl Scans for Pooled {
-    fn head(
-        &self,
-        _scanner: &Scanner,
-        _opts: &ScanOptions,
-        head: &[u8],
-        name: Option<&str>,
-    ) -> Result<Decision, NoWorker> {
-        self.run(&crate::daemon::Job {
-            name,
-            size: head.len() as u64,
-            rest: Rest::Read,
-            early: true,
-            held: crate::daemon::HeldRef::Head(head),
-        })
-    }
-
     fn object(
         &self,
         _scanner: &Scanner,
@@ -210,13 +202,14 @@ impl Scans for Pooled {
         size: u64,
         rest: Rest,
         name: Option<&str>,
-    ) -> Result<Decision, NoWorker> {
+        coded: &Coded,
+    ) -> Result<Scanned, NoWorker> {
         self.run(&crate::daemon::Job {
             name,
             size,
             rest,
-            early: false,
-            held: crate::daemon::HeldRef::Object(held),
+            held,
+            coded,
         })
     }
 }
@@ -240,9 +233,22 @@ mod tests {
     fn a_panic_in_a_scan_is_an_error_worded_as_on_the_other_surfaces() {
         crate::daemon::before_scan::set(|| panic!("a scan that panics"));
         let scanner = Scanner::builtin();
+        let held = Held {
+            payload: crate::daemon::StreamPayload::Mem(b"abc".to_vec()),
+            short: None,
+        };
         let panicked = InProcess
-            .head(&scanner, &ScanOptions::default(), b"abc", None)
-            .unwrap();
+            .object(
+                &scanner,
+                &ScanOptions::default(),
+                &held,
+                3,
+                Rest::Read,
+                None,
+                &Coded::default(),
+            )
+            .unwrap()
+            .decision;
         assert!(
             matches!(&panicked, Decision::Error(why) if why == crate::daemon::SCAN_PANICKED),
             "{}",

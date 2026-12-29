@@ -11,18 +11,10 @@ no malware needed) and **detection accuracy** (needs real family/CVE samples).
 
 ## 1. Opcode/API conformance, no malware required
 
-ClamAV's own repository ships a benign bytecode test corpus that exercises the
-opcodes and host APIs directly. This is the first thing to differential-test
-against, before touching any live sample:
-
-- `Cisco-Talos/clamav` → `unit_tests/input/bytecode_sigs/*.cbc`
-  (e.g. `arith.cbc`, `apicalls.cbc`, `inflate.cbc`, `pdf.cbc`, `div0.cbc`)
-- scan target: `unit_tests/input/bytecode_scanfiles/apitestfile`
-- expected-results oracle: run the reference engine over the same `.cbc` and
-  scan target and compare its output with exav's
-- bytecode compiler (to build your own `.cbc`): `Cisco-Talos/clamav-bytecode-compiler`
-
-Extracting the real production programs (the 85 we target) from a DB:
+exav's own tests run small hand-built programs: the unit tests of
+`crates/exav-core/src/bytecode/` and `tests/suites/bytecode_gating.rs`. They
+cover part of the instruction set and of the host APIs. The rest is compared on
+the programs of the official `bytecode.cvd`:
 
 ```
 freshclam                       # fetch main/daily/bytecode.cvd
@@ -30,8 +22,12 @@ sigtool -u bytecode.cvd         # unpack the .cbc programs
 sigtool -l bytecode.cvd         # list signature (detection) names
 ```
 
-`EICAR` (https://secure.eicar.org/eicar.com.txt) is the trivial smoke test:
-its `.cbc` is our validated ground-truth anchor.
+`scripts/bc-difftest.sh` runs them on a corpus with `clamscan` as a program and
+with exav, and compares the verdicts (`BCDB` names the database, `CBC_DIR` the
+directory of the unpacked programs).
+
+`EICAR` (https://secure.eicar.org/eicar.com.txt) is the trivial smoke test: the
+official database has a program for it (`Eicar-Signature`).
 
 ## 2. Detection accuracy, real samples (handle in an isolated VM)
 
@@ -61,8 +57,8 @@ the ones that let you fetch **specific** families / CVEs, not random malware.
 2. **Contagio (for CVE exploit docs)**: where real CVE-2012-0158 RTF and
    malicious PDFs/SWF actually live (CVE-indexed). Email the author for the
    password scheme; expect some dead links.
-3. **ClamAV `unit_tests` + `sigtool`**: the opcode oracle (layer 1) and the
-   source of the real `.cbc` programs.
+3. **The official `bytecode.cvd`**: the programs of layer 1, unpacked with
+   `sigtool`.
 
 ### Safe handling
 

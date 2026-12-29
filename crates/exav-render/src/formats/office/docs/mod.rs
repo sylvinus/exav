@@ -166,8 +166,10 @@ pub fn text(
     limits: &Limits,
     cap: usize,
 ) -> Result<crate::formats::office::text::Text, Error> {
-    let (doc, _) = read(input, format, limits)?;
-    let mut out = crate::formats::office::text::Out::new(cap).with_max_links(limits.max_links);
+    let (doc, budget) = read(input, format, limits)?;
+    let mut out = crate::formats::office::text::Out::new(cap)
+        .with_max_links(limits.max_links)
+        .with_left_out(budget.left_out());
     text::lines(&doc, &mut out);
     Ok(out.finish())
 }
@@ -200,7 +202,10 @@ fn read(
     Ok((doc, budget))
 }
 
-fn finish(doc: model::Document, budget: &limits::Budget) -> Result<Converted, Error> {
+fn finish(mut doc: model::Document, budget: &limits::Budget) -> Result<Converted, Error> {
+    if let Some(what) = budget.left_out() {
+        doc.warnings.insert(0, limits::not_read(what));
+    }
     let left = budget.limits.max_memory.saturating_sub(budget.used());
     let docx = docx::write(&doc, left)?;
     Ok(Converted {

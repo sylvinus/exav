@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { builtinTranslate, loadLanguage } from "../core/messages.js";
 import type { LoadedPdf, PdfLink } from "./engine.js";
 import { createReader, READER_DEFAULTS, type Reader, type ReaderOptions } from "./reader.js";
 
@@ -32,11 +33,13 @@ function fakeDoc(pages: number, log: string[] = [], links: PdfLink[] = []): Load
     renderPageRegion: async () => ({}) as ImageBitmap,
     renderPageTo: async () => true,
     cancelRender: () => void log.push("cancel"),
+    setPriority: () => {},
     outline: async () => [],
     textLayer: () => ({ done: Promise.resolve(), cancel: () => {} }),
     links: async () => links,
     destination: async () => null,
     findText: async () => null,
+    labels: async () => null,
     destroy: () => void log.push("destroy"),
   };
 }
@@ -169,6 +172,94 @@ describe("dragging with the mouse", () => {
   });
 });
 
+describe("page labels", () => {
+  const labelled = (names: string[] | null): LoadedPdf => ({ ...fakeDoc(3), labels: async () => names });
+  const turn = () => new Promise((r) => setTimeout(r, 0));
+
+  it("are said with the page, and go to a page by its label before its number", async () => {
+    const { reader, scroller } = make(labelled(["i", "2", "A-1"]));
+    const scrollTo = vi.fn();
+    scroller.scrollTo = scrollTo;
+    await turn();
+    // jsdom lays nothing out: every box is at the top, and the last is the current one.
+    expect(reader.pages.get()).toEqual({ unit: "page", current: 3, total: 3, label: "A-1" });
+    const went = (text: string) => {
+      scrollTo.mockClear();
+      reader.pages.goToLabel!(text);
+      return scrollTo.mock.calls.length;
+    };
+    expect(went("a-1")).toBe(1);
+    expect(went("3")).toBe(1);
+    expect(went("nothing")).toBe(0);
+    expect(went("4")).toBe(0);
+    expect([reader.pages.goToLabel!("2"), reader.pages.goToLabel!("nothing"), reader.pages.goToLabel!(" ")]).toEqual([true, false, false]);
+  });
+
+  it("are not said where they are the pages' places", async () => {
+    const { reader } = make(labelled(["1", "2", "3"]));
+    await turn();
+    expect(reader.pages.get()).not.toHaveProperty("label");
+  });
+});
+
+describe("a link's named action", () => {
+  it("give a link to an address a name to read out", async () => {
+    const { host } = make(fakeDoc(1, [], [{ url: "https://example.test/", areas: [{ x: 0, y: 0, width: 1, height: 1 }] }]));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(host.querySelector(".exav-viewer-pdf-link")!.getAttribute("aria-label")).toBe("https://example.test/");
+  });
+
+  it("names a link to a page by that page, in the language given", async () => {
+    const areas = [{ x: 0, y: 0, width: 1, height: 1 }];
+    const doc = fakeDoc(12, [], [{ dest: "end", areas }, { dest: "gone", areas }, { action: "next", areas }]);
+    doc.destination = async (dest) => (dest === "end" ? { pageNumber: 12, offset: null } : null);
+    const { host, reader } = make(doc);
+    await new Promise((r) => setTimeout(r, 0));
+    const names = () => [...host.querySelector(".exav-viewer-pdf-page")!.querySelectorAll(".exav-viewer-pdf-link")].map((a) => a.getAttribute("aria-label"));
+    expect(names()).toEqual(["Page 12", null, "Page 2"]);
+    await loadLanguage("de");
+    reader.localize(builtinTranslate("de"), "de");
+    expect(names()).toEqual(["Seite 12", null, "Seite 2"]);
+  });
+
+  it("moves among the pages from the one in view, and stops at the ends", async () => {
+    const areas = [{ x: 0, y: 0, width: 1, height: 1 }];
+    const links: PdfLink[] = (["next", "prev", "first", "last"] as const).map((action) => ({ action, areas }));
+    const { host, scroller } = make(fakeDoc(3, [], links));
+    const scrollTo = vi.fn();
+    scroller.scrollTo = scrollTo;
+    // Pages 1,000 px apart, the view on the second.
+    scroller.scrollTop = 1000;
+    host.querySelectorAll<HTMLElement>(".exav-viewer-pdf-page").forEach((box, i) => {
+      box.getBoundingClientRect = () => ({ top: i * 1000 - scroller.scrollTop, height: 800 }) as DOMRect;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const found = host.querySelector(".exav-viewer-pdf-page")!.querySelectorAll<HTMLElement>(".exav-viewer-pdf-link");
+    const to = [...found].map((link) => {
+      link.click();
+      return (scrollTo.mock.lastCall![0] as ScrollToOptions).top;
+    });
+    expect(to).toEqual([2000, 0, 0, 2000]);
+  });
+});
+
+describe("the find's marks", () => {
+  it("are drawn on the pages near the view only, the current one outlined", () => {
+    const { reader, host } = make(fakeDoc(3));
+    const box = { x: 0.1, y: 0.2, width: 0.3, height: 0.05 };
+    reader.mark(
+      new Map([
+        [1, [[box], [box]]],
+        [3, [[box]]],
+      ]),
+      { page: 1, index: 1 },
+    );
+    const pages = [...host.querySelectorAll(".exav-viewer-pdf-page")];
+    expect(pages.map((p) => p.querySelectorAll(".exav-viewer-find-box").length)).toEqual([2, 0, 0]);
+    expect([...pages[0]!.querySelectorAll(".exav-viewer-find-match")].map((m) => m.classList.contains("exav-viewer-find-current"))).toEqual([false, true]);
+  });
+});
+
 describe("the viewport", () => {
   /**
    * A reader with page 1 scrolled up by 200 in an 800 x 600 viewer. jsdom lays
@@ -229,6 +320,103 @@ describe("the viewport", () => {
   });
 });
 
+describe("the order pages are drawn in", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("says which drawings are in view as the pages are scrolled", () => {
+    let report: (entries: { target: Element; isIntersecting: boolean }[]) => void = () => {};
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: typeof report) {
+          report = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const said = new Map<HTMLCanvasElement, string>();
+    const { host, scroller } = make({ ...fakeDoc(3), setPriority: (canvas, priority) => void said.set(canvas, priority) });
+    const rect = (top: number) => ({ left: 0, top, right: 600, bottom: top + 800, width: 600, height: 800 }) as DOMRect;
+    const boxes = [...host.querySelectorAll<HTMLElement>(".exav-viewer-pdf-page")];
+    let scrolled = 0;
+    scroller.getBoundingClientRect = () => rect(0);
+    boxes.forEach((box, i) => (box.getBoundingClientRect = () => rect((i - scrolled) * 812)));
+    report(boxes.map((target) => ({ target, isIntersecting: true })));
+    const priorities = () => boxes.map((box) => said.get(box.querySelector("canvas")!));
+    expect(priorities()).toEqual(["screen", "near", "near"]);
+    scrolled = 2;
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(priorities()).toEqual(["near", "near", "screen"]);
+  });
+
+  it("asks for the pages in view first, as on screen, then for those near", () => {
+    let report: (entries: { target: Element; isIntersecting: boolean }[]) => void = () => {};
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: typeof report) {
+          report = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const asked: [number, string | undefined][] = [];
+    const doc: LoadedPdf = {
+      ...fakeDoc(4),
+      renderPageTo: async (_canvas, page, _width, _region, priority) => (asked.push([page, priority]), true),
+    };
+    const { host, scroller, reader } = make(doc);
+    const rect = (top: number) => ({ left: 0, top, right: 600, bottom: top + 800, width: 600, height: 800 }) as DOMRect;
+    const boxes = [...host.querySelectorAll<HTMLElement>(".exav-viewer-pdf-page")];
+    // Scrolled to the third page: two above the view, one below.
+    scroller.getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }) as DOMRect;
+    boxes.forEach((box, i) => (box.getBoundingClientRect = () => rect((i - 2) * 812)));
+    reader.zoom.setScale(0.5);
+    asked.length = 0;
+    report(boxes.map((target) => ({ target, isIntersecting: true })));
+    // Page 1 was asked for at this width already.
+    expect(asked).toEqual([
+      [3, "screen"],
+      [2, "near"],
+      [4, "near"],
+    ]);
+  });
+});
+
+describe("the sharp picture of a page past its bitmap's limit", () => {
+  afterEach(() => void vi.useRealTimers());
+
+  it("is given back when it is no longer wanted before it is drawn", async () => {
+    vi.useFakeTimers();
+    const asked: HTMLCanvasElement[] = [];
+    const cancelled: HTMLCanvasElement[] = [];
+    const doc = fakeDoc(1);
+    doc.renderPageTo = (canvas, _page, _width, region) => (region && asked.push(canvas), new Promise(() => {}));
+    doc.cancelRender = (canvas) => void cancelled.push(canvas);
+    const { reader, host, scroller } = make(doc, { pageMaxPixels: 1_000_000 });
+    const page = host.querySelector(".exav-viewer-pdf-page")!;
+    const at = (el: Element, height: number) => vi.spyOn(el, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 800, height));
+    at(scroller, 600);
+    at(page, 1000);
+    // A first time, which leaves its canvas empty.
+    for (const scale of [4, 1]) {
+      reader.zoom.setScale(scale);
+      vi.advanceTimersByTime(1000);
+    }
+    asked.length = cancelled.length = 0;
+    reader.zoom.setScale(4);
+    vi.advanceTimersByTime(1000);
+    expect(asked).toHaveLength(1);
+    expect(cancelled).not.toContain(asked[0]);
+    // Its own bitmap is sharp again.
+    reader.zoom.setScale(1);
+    vi.advanceTimersByTime(1000);
+    expect(cancelled).toContain(asked[0]);
+  });
+});
+
 describe("replacing the document", () => {
   it("shows the new pages at the same zoom and scroll position, frees the old document's renders, and follows the new page count", () => {
     const log: string[] = [];
@@ -237,7 +425,7 @@ describe("replacing the document", () => {
     scrollTo(40, 500);
     const before = host.querySelectorAll(".exav-viewer-pdf-page").length;
     expect(before).toBe(3);
-    writes.x.length = writes.y.length = 0;
+    writes.x.length = writes.y.length = log.length = 0;
     reader.replace(fakeDoc(5), sizes(5));
     expect(host.querySelectorAll(".exav-viewer-pdf-page")).toHaveLength(5);
     expect(reader.zoom.get().scale).toBe(2);
@@ -249,6 +437,14 @@ describe("replacing the document", () => {
     expect(log).toContain("cancel");
     // The mode stays too.
     expect(reader.drag.get()).toEqual({ mode: "pan", available: true });
+  });
+
+  it("names the scrolled area after the file, and after the one that replaces it", () => {
+    const { reader, scroller } = make(fakeDoc(1), { name: "report.pdf" });
+    const named = () => [scroller.getAttribute("role"), scroller.getAttribute("aria-label")];
+    expect(named()).toEqual(["region", "report.pdf"]);
+    reader.replace(fakeDoc(1), sizes(1), "other.pdf");
+    expect(named()).toEqual(["region", "other.pdf"]);
   });
 
   it("reads the new document's outline, and the new pages' links", async () => {

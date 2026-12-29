@@ -4,25 +4,32 @@
 //! `KHR_materials_pbrSpecularGlossiness`, `diffuseFactor` and
 //! `diffuseTexture`), `alphaMode` and `alphaCutoff`, `emissiveFactor`
 //! (times `KHR_materials_emissive_strength`) and `emissiveTexture`,
-//! `normalTexture`, `occlusionTexture`, `metallicRoughnessTexture` with the
-//! metallic and roughness factors, `KHR_materials_unlit` and `doubleSided`:
-//! a material that is not double sided hides the back of its triangles, as
-//! the specification says, the default material of a primitive with none
-//! included. Each map's
+//! `normalTexture`, `occlusionTexture`, the metallic and roughness factors
+//! and `metallicRoughnessTexture`, `KHR_materials_ior`, `_specular`,
+//! `_clearcoat` and `_unlit`, and `doubleSided`: a material that is not
+//! double sided hides the back of its triangles, as the specification says,
+//! the default material of a primitive with none included. The factors and
+//! `specularGlossinessTexture` of a specular and glossiness material are
+//! converted to metal and rough, here when no map takes part and by the
+//! viewer when one does. A primitive with no material has no metal or rough
+//! factors: it looks as the renderer draws a plain model. Each map's
 //! `texCoord` (0 or 1), `KHR_texture_transform`, sampler (wrap modes and
 //! nearest sampling) and image (PNG, JPEG or WebP, from a buffer view, a
 //! `data:` URI or a file among those given).
 //!
-//! Not read: every other material extension (clearcoat, transmission,
-//! sheen, specular, volume, iridescence...), the specular and glossiness
-//! texture, `KHR_texture_basisu` and other formats of image, texture
+//! Not read: sheen, iridescence, anisotropy, transmission (and the volume
+//! and dispersion that go with it), counted in
+//! `warnings.materials_simplified`; `KHR_texture_basisu` and KTX2 images,
+//! counted in `warnings.textures_ktx2`; other formats of image, texture
 //! coordinates from the third set on, and vertex alpha.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Doc, Value, base64};
-use crate::formats::mesh::{AlphaMode, Map, Material, Materials, UV_SETS, Wrap};
+use crate::formats::mesh::{
+    AlphaMode, Clearcoat, Map, Material, Materials, SpecGloss, Specular, UV_SETS, Wrap,
+};
 
 /// Where an image's bytes are.
 #[derive(PartialEq, Eq, Hash)]
@@ -42,6 +49,8 @@ pub(super) struct Table {
     /// The materials and images, for the scene.
     pub all: Materials,
     sources: HashMap<Source, Option<u32>>,
+    /// The textures counted as KTX2 alone.
+    ktx2: HashSet<usize>,
     /// The material of a primitive with none, once it is made.
     default: Option<Resolved>,
 }
@@ -73,6 +82,56 @@ pub(super) struct Resolved {
 /// A finite number, else `default`.
 fn finite(v: Option<f64>, default: f64) -> f64 {
     v.filter(|v| v.is_finite()).unwrap_or(default)
+}
+
+/// The base colour and metallic factor of a specular and glossiness material
+/// (linear colours), by the conversion Khronos publishes with the extension.
+/// The viewer does the same for each texel of a material with maps.
+fn to_metal_rough(diffuse: [f64; 3], specular: [f64; 3]) -> ([f64; 3], f64) {
+    /// Reflectance of a non-metal.
+    const DIELECTRIC: f64 = 0.04;
+    const EPSILON: f64 = 1e-6;
+    let brightness =
+        |c: [f64; 3]| (0.299 * c[0] * c[0] + 0.587 * c[1] * c[1] + 0.114 * c[2] * c[2]).sqrt();
+    let one_minus_strength = 1.0 - specular[0].max(specular[1]).max(specular[2]);
+    let s = brightness(specular);
+    let metallic = if s < DIELECTRIC {
+        0.0
+    } else {
+        let b =
+            brightness(diffuse) * one_minus_strength / (1.0 - DIELECTRIC) + s - 2.0 * DIELECTRIC;
+        let c = DIELECTRIC - s;
+        let root = (b * b - 4.0 * DIELECTRIC * c).max(0.0).sqrt();
+        ((root - b) / (2.0 * DIELECTRIC)).clamp(0.0, 1.0)
+    };
+    let base = std::array::from_fn(|i| {
+        let from_diffuse =
+            diffuse[i] * one_minus_strength / (1.0 - DIELECTRIC) / (1.0 - metallic).max(EPSILON);
+        let from_specular = (specular[i] - DIELECTRIC * (1.0 - metallic)) / metallic.max(EPSILON);
+        (from_diffuse + (from_specular - from_diffuse) * metallic * metallic).clamp(0.0, 1.0)
+    });
+    (base, metallic)
+}
+
+/// Whether a material has an effect that is not drawn and changes its look.
+fn has_unread_effect(m: &Value) -> bool {
+    let over_zero = |name: &str, key: &str| {
+        m.get("extensions")
+            .and_then(|e| e.get(name))
+            .and_then(|e| e.get(key))
+            .is_some_and(|v| match v.f64() {
+                Some(v) => v > 0.0,
+                None => numbers(Some(v), [0.0; 3]).iter().any(|&v| v > 0.0),
+            })
+    };
+    over_zero("KHR_materials_sheen", "sheenColorFactor")
+        || over_zero("KHR_materials_iridescence", "iridescenceFactor")
+        || over_zero("KHR_materials_anisotropy", "anisotropyStrength")
+        || over_zero("KHR_materials_transmission", "transmissionFactor")
+        || over_zero(
+            "KHR_materials_diffuse_transmission",
+            "diffuseTransmissionFactor",
+        )
 }
 
 /// `N` numbers, each finite or else its `default`; all of them `default` for
@@ -125,6 +184,9 @@ impl<'a> Doc<'a> {
         // The specification says to use this in place of the metallic and
         // roughness model where both are given.
         let glossy = ext("KHR_materials_pbrSpecularGlossiness");
+        let factor = |v: Option<&Value>, default: f64| {
+            finite(v.and_then(Value::f64), default).clamp(0.0, 1.0) as f32
+        };
         let unlit = ext("KHR_materials_unlit").is_some();
         let (colour, base_map) = match glossy {
             Some(g) => (g.get("diffuseFactor"), g.get("diffuseTexture")),
@@ -133,7 +195,7 @@ impl<'a> Doc<'a> {
                 pbr.and_then(|p| p.get("baseColorTexture")),
             ),
         };
-        let colour = numbers(colour, [1.0; 4]);
+        let mut colour = numbers(colour, [1.0; 4]);
         let alpha = match m.get("alphaMode").and_then(Value::str) {
             Some("MASK") => AlphaMode::Mask(
                 finite(m.get("alphaCutoff").and_then(Value::f64), 0.5).clamp(0.0, 1.0) as f32,
@@ -166,17 +228,38 @@ impl<'a> Doc<'a> {
                 material.occlusion_strength =
                     finite(t.get("strength").and_then(Value::f64), 1.0).clamp(0.0, 1.0) as f32;
             }
-            if glossy.is_none()
-                && let Some(p) = pbr
-                && let Some(t) = p.get("metallicRoughnessTexture")
-            {
-                material.metal_rough = self.map(t, &mut sets);
-                if material.metal_rough.is_some() {
-                    material.metallic = finite(p.get("metallicFactor").and_then(Value::f64), 1.0)
-                        .clamp(0.0, 1.0) as f32;
-                    material.roughness = finite(p.get("roughnessFactor").and_then(Value::f64), 1.0)
-                        .clamp(0.0, 1.0) as f32;
+            material.pbr = true;
+            if let Some(g) = glossy {
+                let specular =
+                    numbers(g.get("specularFactor"), [1.0; 3]).map(|v| v.clamp(0.0, 1.0));
+                let glossiness = factor(g.get("glossinessFactor"), 1.0);
+                let map = g
+                    .get("specularGlossinessTexture")
+                    .and_then(|t| self.map(t, &mut sets));
+                if material.base.is_some() || map.is_some() {
+                    // Metal and rough differ from texel to texel.
+                    material.spec_gloss = Some(SpecGloss {
+                        specular: specular.map(|v| v as f32),
+                        glossiness,
+                        map,
+                    });
+                } else {
+                    let diffuse = [colour[0], colour[1], colour[2]];
+                    let (base, metallic) = to_metal_rough(diffuse, specular);
+                    colour = [base[0], base[1], base[2], colour[3]];
+                    material.metallic = metallic as f32;
+                    material.roughness = 1.0 - glossiness;
                 }
+            } else {
+                material.metallic = factor(pbr.and_then(|p| p.get("metallicFactor")), 1.0);
+                material.roughness = factor(pbr.and_then(|p| p.get("roughnessFactor")), 1.0);
+                if let Some(t) = pbr.and_then(|p| p.get("metallicRoughnessTexture")) {
+                    material.metal_rough = self.map(t, &mut sets);
+                }
+                self.layers(m, &mut material, &mut sets);
+            }
+            if has_unread_effect(m) {
+                self.table.all.simplified = self.table.all.simplified.saturating_add(1);
             }
         }
         // The emission, as glTF gives it, is not drawn by a lit material
@@ -222,10 +305,52 @@ impl<'a> Doc<'a> {
         resolved
     }
 
+    /// `KHR_materials_ior`, `_specular` and `_clearcoat`.
+    fn layers(&mut self, m: &'a Value, material: &mut Material, sets: &mut u8) {
+        let ext = |name: &str| m.get("extensions").and_then(|e| e.get(name));
+        let number = |e: &Value, key: &str, default: f64| {
+            finite(e.get(key).and_then(Value::f64), default).max(0.0) as f32
+        };
+        material.ior = ext("KHR_materials_ior")
+            .map(|e| number(e, "ior", 1.5))
+            .filter(|&ior| ior >= 1.0 && ior != 1.5);
+        if let Some(e) = ext("KHR_materials_specular") {
+            material.specular = Some(Specular {
+                factor: number(e, "specularFactor", 1.0).min(1.0),
+                color: numbers(e.get("specularColorFactor"), [1.0; 3]).map(|v| v.max(0.0) as f32),
+                map: e.get("specularTexture").and_then(|t| self.map(t, sets)),
+                color_map: e
+                    .get("specularColorTexture")
+                    .and_then(|t| self.map(t, sets)),
+            });
+        }
+        if let Some(e) = ext("KHR_materials_clearcoat") {
+            let factor = number(e, "clearcoatFactor", 0.0).min(1.0);
+            // A factor of zero is no layer, whatever the textures say.
+            if factor > 0.0 {
+                let normal = e.get("clearcoatNormalTexture");
+                material.clearcoat = Some(Clearcoat {
+                    factor,
+                    roughness: number(e, "clearcoatRoughnessFactor", 0.0).min(1.0),
+                    map: e.get("clearcoatTexture").and_then(|t| self.map(t, sets)),
+                    roughness_map: e
+                        .get("clearcoatRoughnessTexture")
+                        .and_then(|t| self.map(t, sets)),
+                    normal: normal.and_then(|t| self.map(t, sets)),
+                    normal_scale: finite(
+                        normal.and_then(|t| t.get("scale")).and_then(Value::f64),
+                        1.0,
+                    ) as f32,
+                });
+            }
+        }
+    }
+
     /// A texture reference (`textureInfo`) as a map, noting its set of
     /// coordinates in `sets`; `None` when it cannot be drawn here.
     fn map(&mut self, info: &Value, sets: &mut u8) -> Option<Map> {
-        let texture = self.list("textures").get(info.get("index")?.usize()?)?;
+        let number = info.get("index")?.usize()?;
+        let texture = self.list("textures").get(number)?;
         let mut coord = info.get("texCoord").and_then(Value::usize).unwrap_or(0);
         let mut transform = None;
         if let Some(t) = info
@@ -262,7 +387,17 @@ impl<'a> Doc<'a> {
             .or_else(|| texture.get("source"))
             .and_then(Value::usize);
         let Some(source) = source else {
-            self.unsupported("texture without a PNG, JPEG or WebP image");
+            // A KTX2 image is one that cannot be read, not a missing shape.
+            if texture
+                .get("extensions")
+                .is_some_and(|e| e.get("KHR_texture_basisu").is_some())
+            {
+                if self.table.ktx2.insert(number) {
+                    self.table.all.ktx2 = self.table.all.ktx2.saturating_add(1);
+                }
+            } else {
+                self.unsupported("texture without a PNG, JPEG or WebP image");
+            }
             return None;
         };
         let image = self.image(source)?;

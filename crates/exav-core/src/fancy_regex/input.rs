@@ -149,9 +149,9 @@ impl<'h, S: Input + ?Sized> RegexInput<'h, S> {
     /// Return a copy of this input whose search draws from `work`, in place
     /// of the backtrack limit the regex was built with.
     ///
-    /// `work` holds the room left, counted as [`STEP_BYTES`](crate::fancy_regex::STEP_BYTES)
-    /// for a backtrack and one for each byte that a delegated search or a
-    /// back reference reads. A search leaves in it what it did not use, so
+    /// `work` holds the room left, counted as
+    /// [`STEP_BYTES`](crate::fancy_regex::STEP_BYTES) for a backtrack and one
+    /// for each byte read. A search leaves in it what it did not use, so
     /// searches that share a cell share the room; one that runs out of it
     /// fails with a backtrack-limit error and leaves it empty.
     pub fn work(mut self, work: &'h core::cell::Cell<usize>) -> Self {
@@ -164,8 +164,9 @@ impl<'h, S: Input + ?Sized> RegexInput<'h, S> {
     }
 
     /// Return a copy of this input whose search holds at most `entries`
-    /// backtrack branches, in place of [`MAX_STACK`](crate::fancy_regex::MAX_STACK).
-    /// A search that needs more fails with a stack overflow error.
+    /// backtrack branches, in place of
+    /// [`MAX_STACK`](crate::fancy_regex::MAX_STACK). A search that needs more
+    /// fails with a stack overflow error.
     pub fn max_stack(mut self, entries: usize) -> Self {
         self.max_stack = Some(entries);
         self

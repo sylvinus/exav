@@ -497,6 +497,33 @@ def load_register():
     return tomllib.loads(REGISTER.read_text())
 
 
+def tag_key(repo, tag):
+    """Sort key of a tag's version. NSIS writes no dots: v30 is 3.0, v313 is
+    3.13 and v3061 is 3.06.1."""
+    if repo == "kichik/nsis":
+        tag = re.sub(r"^v(\d)(\d{1,2})(\d?)(?!\d)", lambda m: ".".join(filter(None, m.groups())), tag)
+    m = re.search(r"(\d+(?:\.\d+)*)(.*)", tag)
+    if not m:
+        return [0, 0, 0], False, tag
+    return vkey(f"{m[1]}-{m[2].lstrip('-')}" if m[2] else m[1])
+
+
+def highest_tag(net, repo):
+    """The tag of the highest version, a release before any pre-release.
+    GitHub lists tags by name, so every page is read."""
+    names, page = [], 1
+    while True:
+        d = net.get(f"https://api.github.com/repos/{repo}/tags?per_page=100&page={page}")
+        if not isinstance(d, list):
+            return None
+        names += [t["name"] for t in d]
+        if len(d) < 100:
+            break
+        page += 1
+    keys = {n: tag_key(repo, n) for n in names}
+    return max(names, key=lambda n: (keys[n][1], keys[n]), default=None)
+
+
 def upstream_latest(net, entry):
     """The newest upstream release of a vendored source, as text."""
     kind = entry.get("track", "none")
@@ -510,9 +537,7 @@ def upstream_latest(net, entry):
         d = net.get(f"https://api.github.com/repos/{ref}/releases/latest")
         if d and d.get("tag_name"):
             return f"{d['tag_name']} ({d['published_at'][:10]})"
-        d = net.get(f"https://api.github.com/repos/{ref}/tags?per_page=1")
-        if isinstance(d, list) and d:
-            return d[0]["name"]
+        return highest_tag(net, ref)
     elif kind == "pypi":
         d = net.get(f"https://pypi.org/pypi/{ref}/json")
         if d and "info" in d:
@@ -521,7 +546,7 @@ def upstream_latest(net, entry):
 
 
 def declared_pins(manifests):
-    """Every `=` requirement or upper bound (`<`) in a manifest: {(crate): {manifests}}."""
+    """Every `=` or `~` requirement or upper bound (`<`) in a manifest: {(crate): {manifests}}."""
     pins = {}
     for path in manifests:
         t = tomllib.loads(path.read_text())
@@ -532,7 +557,7 @@ def declared_pins(manifests):
         for tab in tables:
             for key, spec in tab.items():
                 req = spec if isinstance(spec, str) else spec.get("version", "")
-                if isinstance(req, str) and (req.startswith("=") or "<" in req):
+                if isinstance(req, str) and (req.startswith(("=", "~")) or "<" in req):
                     name = spec.get("package", key) if isinstance(spec, dict) else key
                     pins.setdefault(name, set()).add(str(path.relative_to(ROOT)))
     return pins
@@ -594,7 +619,7 @@ def report_register(net, reg, flags):
         else:
             status = "ok"
         rows.append((f"`{name}`", where, status))
-    print("### Pins (`=` requirements and upper bounds)\n")
+    print("### Pins (`=` and `~` requirements, and upper bounds)\n")
     print(table(["crate", "manifests", "register"], [r for r in rows if r[2] != "ok"] or [("all pins are in the register", "", "")]))
 
     print("### Patches (`[patch]`)\n")
@@ -621,7 +646,7 @@ def report_register(net, reg, flags):
             flag = "record the upstream version"
         elif reviewed and up_release == reviewed.lstrip("v"):
             flag = f"reviewed at {reviewed}: nothing to take"
-        elif up and not up.lstrip("v").startswith(ours):
+        elif up and not up.lstrip("v").startswith(ours.lstrip("v")):
             flag = "upstream moved" + (f" past the review at {reviewed}" if reviewed else "")
         rows.append((f"`{v['path']}`", v["upstream"], ours, up or "not tracked", v["kind"], flag))
     print(table(["where", "upstream", "vendored", "upstream now", "kind", "flag"], rows))

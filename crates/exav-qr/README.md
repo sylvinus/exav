@@ -28,10 +28,9 @@ The API is rqrr's, with the crate named `exav_qr`.
 
 ## License
 
-Under rqrr's license, `(MIT OR Apache-2.0) AND ISC` (see `LICENSE-MIT`,
-`LICENSE-APACHE` and `LICENSE-ISC`): the ISC part is quirc's, copyright
-2010-2012 Daniel Beer. The files written for exav (`src/gf.rs`,
-`src/limits.rs`) are under the same terms.
+MIT, as exav. The crate holds rqrr, offered under MIT or Apache-2.0
+(`LICENSE-MIT`, `LICENSE-APACHE`), and the parts of quirc it ports, under ISC
+(`LICENSE-ISC`, copyright 2010-2012 Daniel Beer); see `NOTICE`.
 
 [rqrr]: https://github.com/WanzenBug/rqrr
 [quirc]: https://github.com/dlbeer/quirc

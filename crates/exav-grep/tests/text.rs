@@ -168,6 +168,30 @@ fn a_pdf_is_searched_as_its_text_besides_its_streams() {
     assert_eq!(code(&run(&["-F", "Pay to evil.example"], &f)), 1);
 }
 
+/// A text cut for another cause than the cap says that cause: here the page
+/// names a font the file does not have.
+#[cfg(feature = "text-pdf")]
+#[test]
+fn a_text_cut_by_its_reader_says_why() {
+    let s = Scratch::new("why");
+    let content = "BT /F9 12 Tf 72 700 Td (stand-in) Tj ET";
+    let pdf = format!(
+        "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+         3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R>>endobj\n\
+         4 0 obj<</Length {}>>\nstream\n{content}\nendstream\nendobj\ntrailer<</Root 1 0 R>>\n%%EOF\n",
+        content.len()
+    );
+    let f = s.write("doc.pdf", pdf.as_bytes());
+    let o = run(&["--text", "-F", "words the file lacks"], &f);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(code(&o), 3, "{err}");
+    assert!(
+        err.contains("visible text: a font of page 1 of the PDF could not be read"),
+        "{err}"
+    );
+    assert!(!err.contains("visible text cut at"), "{err}");
+}
+
 /// The text made of a document is cut at four times the document and a share
 /// of `--max-object-bytes` (64 KiB at the default), which the file is reported
 /// unreadable for, naming the flag; with the limit off it is not cut.

@@ -14,7 +14,9 @@ export function safeFileName(name: string, fallback = "file"): string {
     // bidirectional characters), and what Windows refuses in a name.
     .replace(UNSAFE, "_")
     .replace(/^[.\s]+|[.\s]+$/g, "")
-    .slice(0, 200);
+    .slice(0, 200)
+    // Again after the cut: a name that went through is left as it is.
+    .replace(/[.\s]+$/, "");
   return cleaned || fallback;
 }
 

@@ -127,6 +127,9 @@ struct Fs<'a, 'd> {
     /// with every format: a checksum that is wrong must not keep a file from
     /// being scanned.
     strict: bool,
+    /// The bytes of the extent records read for the files so far, for the walk
+    /// to charge: any number of names can have the extents of one stream.
+    mapped: u64,
 }
 
 impl Fs<'_, '_> {
@@ -498,6 +501,9 @@ impl Volume<'_> {
             if out.len() >= MAX_EXTENTS {
                 return Err(Bad);
             }
+            fs.mapped = fs
+                .mapped
+                .saturating_add(k.len().saturating_add(v.len()) as u64);
             // The key: the id and type, then the offset in the file. The
             // value: the length (and flags above 56 bits), the first block,
             // the crypto id.
@@ -858,6 +864,7 @@ pub(crate) fn walk_volume(
         block: 4096,
         cache: HashMap::new(),
         strict: budget.should_verify_checksums(),
+        mapped: 0,
     };
     let Some(container) = open(&mut fs) else {
         return Err(LimitHit::corrupt(
@@ -1003,6 +1010,7 @@ fn walk_one(
         if let Some(r) = hand(budget, &mut *visit, path, VolAttrs::default(), got) {
             return Ok(Some(r));
         }
+        budget.charge_scan(std::mem::take(&mut fs.mapped))?;
     }
     if capped {
         return Err(LimitHit::of_kind(
@@ -1010,7 +1018,8 @@ fn walk_one(
             format!("file count > {limit}"),
         ));
     }
-    if !intact {
+    // A volume holds the records of its root directory's two entries at least.
+    if !intact || (names.files.is_empty() && names.folders.is_empty()) {
         return Err(LimitHit::corrupt(
             "apfs walk: file-system tree damaged; the files before the damage were scanned".into(),
         ));
@@ -1632,6 +1641,27 @@ mod tests {
         }
     }
 
+    /// The extents of a stream are charged for each name that has them.
+    #[test]
+    fn the_extents_of_a_shared_stream_are_charged_for_each_name() {
+        let used = |names: usize| {
+            let mut c = Cont::new();
+            // No room in the volume for the blocks: the file is given up on.
+            let mut recs: Vec<_> = (0..names)
+                .map(|i| drec(2, &format!("f{i}"), 20, DT_REG))
+                .collect();
+            recs.push(inode(20, 2, 20, 0, 9 * BS as u64));
+            recs.extend((0..9).map(|i| extent(20, i * BS as u64, BS as u64, 1 << 40)));
+            let v = c.volume("V", FS_UNENCRYPTED, &sorted(recs));
+            let mut budget = Budget::new(Limits::default());
+            let before = budget.remaining_scan();
+            let mut disk = Cursor::new(c.finish(&[v]));
+            walk_volume(&mut disk, &mut budget, &mut |_, _| None).unwrap();
+            before - budget.remaining_scan()
+        };
+        assert_eq!(used(2) - used(1), 9 * (16 + 24));
+    }
+
     #[test]
     fn a_tree_larger_than_the_member_limit_is_walked_to_it_and_then_stops() {
         let limits = Limits {
@@ -1651,6 +1681,18 @@ mod tests {
         img.chunks(BS)
             .rposition(|b| le16(b, 32) == ROOT_NODE && le16(b, 34) == 1)
             .unwrap()
+    }
+
+    /// A tree with no directory record, not even the root directory's, is no
+    /// empty volume.
+    #[test]
+    fn a_tree_with_no_directory_record_is_reported() {
+        let mut c = Cont::new();
+        let inodes = [inode(20, 2, 20, 0, 0), inode(21, 2, 21, 0, 0)];
+        let v = c.volume("V", FS_UNENCRYPTED, &inodes);
+        let (entries, end) = run(&c.finish(&[v]), Limits::default());
+        assert!(entries.is_empty());
+        assert!(end.expect_err("no root").is_corrupt());
     }
 
     #[test]
@@ -1841,6 +1883,7 @@ mod tests {
             block: BS as u64,
             cache: HashMap::new(),
             strict: false,
+            mapped: 0,
         };
         let m = load_omap(&mut fs, omap, 6).unwrap();
         // 7: the newest not past 6 is 5. 8: its newest, 6, is a deletion.

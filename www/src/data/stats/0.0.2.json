@@ -19,14 +19,14 @@
       "crates": 148,
       "direct": 69,
       "lines": 887228,
-      "unsafe": 5394,
+      "unsafe": 5281,
       "unsafe_crates": 83
     },
     "exav-unpack": {
       "crates": 83,
       "direct": 42,
       "lines": 494731,
-      "unsafe": 3073,
+      "unsafe": 3056,
       "unsafe_crates": 46
     }
   },

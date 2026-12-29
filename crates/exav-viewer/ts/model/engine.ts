@@ -1,14 +1,16 @@
 /**
- * The model engine: exav-render's IFC, STL, OBJ, PLY and glTF readers in a
- * worker (`exav_viewer_model.wasm`), and its 3MF reader in another
+ * The model engine: exav-render's IFC, STEP, STL, OBJ, PLY and glTF readers in
+ * a worker (`exav_viewer_model.wasm`), and its 3MF reader in another
  * (`exav_viewer_threemf.wasm`), which send back finished vertex buffers,
- * transferred rather than copied. Shared by `@exav/viewer/ifc` and
- * `@exav/viewer/model`.
+ * transferred rather than copied. Shared by `@exav/viewer/ifc`,
+ * `@exav/viewer/step` and `@exav/viewer/model`.
  */
 import { createWorkerHost, type WorkerHost } from "../core/worker-host.js";
 
 /** exav-render's `DEFAULT_MAX_TRIANGLES`: about 330 MB of buffers. */
 export const DEFAULT_MAX_TRIANGLES = 6_000_000;
+/** exav-render's `step::DEFAULT_MAX_PARTS`: occurrences of parts and assemblies. */
+export const DEFAULT_MAX_PARTS = 100_000;
 /** exav-render's `ply::DEFAULT_MAX_POINTS`: 12 bytes a point, and as many more with colours. */
 export const DEFAULT_MAX_POINTS = 20_000_000;
 /** exav-render's `DEFAULT_MAX_TEXTURE_BYTES`: the decoded RGBA of all a model's textures, 256 MiB. */
@@ -23,7 +25,7 @@ export const DEFAULT_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_PROPERTY_BYTES = 262_144;
 
 /** What the engine reads. */
-export type ModelKind = "ifc" | "stl" | "obj" | "ply" | "gltf" | "3mf";
+export type ModelKind = "ifc" | "step" | "stl" | "obj" | "ply" | "gltf" | "3mf";
 
 /** What the model's textures may take (`ModelOptions`): each 0 for no limit. Required for glTF, OBJ and 3MF. */
 export interface TextureLimits {
@@ -48,6 +50,8 @@ export interface ModelRequest {
    * 3MF.
    */
   maxImageBytes?: number;
+  /** STEP: the most occurrences of parts and assemblies placed, 0 for no limit. Required for STEP. */
+  maxParts?: number;
   /** PLY: the most points of a cloud, 0 for no limit. Required for PLY. */
   maxPoints?: number;
   /** glTF, OBJ and 3MF: the limits of the images, checked from their headers. Required for them. */
@@ -158,9 +162,16 @@ export interface MaterialMeta {
   /** Whether both sides of a triangle are drawn; else the back is hidden. */
   doubleSided: boolean;
   emissive: [number, number, number];
-  /** Factors of the metal and rough map, which is the only place they apply. */
+  /** Whether `metallic` and `roughness` are the file's; else the viewer has a look of its own. */
+  pbr: boolean;
+  /** Factors, which a metal and rough map is multiplied by. */
   metallic: number;
   roughness: number;
+  /** A specular and glossiness material with maps, converted to metal and rough texel by texel. */
+  specGloss: { specular: [number, number, number]; glossiness: number; map: MapMeta | null } | null;
+  ior: number | null;
+  specular: { factor: number; color: [number, number, number]; map: MapMeta | null; colorMap: MapMeta | null } | null;
+  clearcoat: { factor: number; roughness: number; map: MapMeta | null; roughnessMap: MapMeta | null; normal: MapMeta | null; normalScale: number } | null;
   base: MapMeta | null;
   emissiveMap: MapMeta | null;
   normal: MapMeta | null;
@@ -244,11 +255,15 @@ export interface ModelMeta {
     invalid: number;
     booleansSkipped: number;
     truncated: number;
+    /** STEP and IFC: faces too intricate to draw exactly. */
+    inexactFaces?: number;
     damaged: boolean;
     /** OBJ: the material libraries the file names that were not found, in a file that uses materials. */
     libraries?: number;
     /** glTF, OBJ and 3MF: images that cannot be used, scaled down to `maxTextureSize`, and left out for `maxTextureBytes` and `maxTextures`. */
-    textures?: { unreadable: number; scaled: number; overBytes: number; overCount: number };
+    textures?: { unreadable: number; ktx2: number; scaled: number; overBytes: number; overCount: number };
+    /** glTF: materials with an effect that is not drawn. */
+    simplified?: number;
   };
 }
 
@@ -310,6 +325,8 @@ export function createModelEngine(start: () => Worker): WorkerHost<ModelCall, Mo
 
 /** exav-render's `threemf::OTHER_OBJECT`: the key, in a 3MF's `warnings.unsupported`, of the objects of type "other" that a component names. */
 const OTHER_OBJECT = "other-object";
+/** exav-render's `step::ANNOTATIONS`: the key, in a STEP's `warnings.unsupported`, of its dimensions, tolerances and notes. */
+const ANNOTATIONS = "annotations";
 
 /**
  * What is missing from the picture, for the `warnings` controller.
@@ -320,13 +337,19 @@ export function modelWarnings(meta: ModelMeta, kind: ModelKind, undecoded = 0): 
   const w = meta.warnings;
   // The objects of type "other" are said apart: they are not geometry of a kind this reader cannot draw.
   const others = w.unsupported[OTHER_OBJECT] ?? 0;
-  const unsupported = Object.values(w.unsupported).reduce((a, b) => a + b, 0) - others;
+  const annotations = w.unsupported[ANNOTATIONS] ?? 0;
+  const unsupported = Object.values(w.unsupported).reduce((a, b) => a + b, 0) - others - annotations;
   const t = w.textures;
   const unreadable = (t?.unreadable ?? 0) + undecoded;
   const libraries = w.libraries ?? 0;
+  const inexact = w.inexactFaces ?? 0;
+  const ktx2 = t?.ktx2 ?? 0;
+  const simplified = w.simplified ?? 0;
   return [
-    ...(w.truncated > 0 ? [kind === "ifc" ? { key: "model_truncated", count: w.truncated } : { key: "model_partial", count: 1 }] : []),
+    ...(w.truncated > 0 ? [kind === "ifc" || kind === "step" ? { key: "model_truncated", count: w.truncated } : { key: "model_partial", count: 1 }] : []),
+    ...(inexact > 0 ? [{ key: "model_inexact_faces", count: inexact }] : []),
     ...(unsupported > 0 ? [{ key: "model_unsupported", count: unsupported }] : []),
+    ...(annotations > 0 ? [{ key: "model_annotations", count: 1 }] : []),
     ...(others > 0 ? [{ key: "model_other_objects", count: others }] : []),
     ...(w.damaged ? [{ key: "model_damaged", count: 1 }] : []),
     ...(libraries > 0 ? [{ key: "model_library_missing", count: libraries }] : []),
@@ -334,5 +357,7 @@ export function modelWarnings(meta: ModelMeta, kind: ModelKind, undecoded = 0): 
     ...(t && t.overBytes > 0 ? [{ key: "model_textures_bytes", count: t.overBytes }] : []),
     ...(t && t.overCount > 0 ? [{ key: "model_textures_count", count: t.overCount }] : []),
     ...(unreadable > 0 ? [{ key: "model_textures_unreadable", count: unreadable }] : []),
+    ...(ktx2 > 0 ? [{ key: "model_textures_ktx2", count: ktx2 }] : []),
+    ...(simplified > 0 ? [{ key: "model_materials_simplified", count: simplified }] : []),
   ];
 }

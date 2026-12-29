@@ -15,7 +15,8 @@ member is reported as unsupported, never silently dropped.
 zstd, XZ, PPMd and the PKZIP 1.x ones), gzip, tar, xz, bzip2, zstd, lzip, LZ4,
 Unix `compress`, CAB, 7z, RAR (RAR3 LZ+PPMd, RAR5 LZ), ARJ, LHA, ZOO, ARC, EGG,
 ALZ, ISO 9660 and UDF, ar, cpio, xar, WIM, OLE2, PDF, MIME email and TNEF, Apple
-DMG (UDIF + HFS+/APFS), virtual disks (VHD, VHDX, QCOW2, VMDK), and the
+DMG (UDIF + HFS+/APFS), virtual disks (VHD, VHDX, QCOW2, VMDK, VDI), Android
+sparse images, Electron's asar, signed S/MIME envelopes (`.p7m`), and the
 filesystems of disks and partitions (NTFS, FAT, exFAT, ext2/3/4, HFS+, APFS,
 SquashFS, cramfs, romfs, EROFS), Inno Setup installers (read as the zlib-licensed
 innoextract reads them) and InstallShield cabinets (a port of the MIT
@@ -52,12 +53,16 @@ its modification time, Unix mode and link target where the format records
 them. A split archive reads as one: `span::ZipSpan` for a `zip -s` set, and
 `join_rar_volumes` for a RAR set.
 
+With the `text-pdf` feature, the `pdf` module reads what a PDF says about
+itself as data: links, outline, page labels, layers, notes, form fields, the
+structure tree and document properties.
+
 The crate also ships the `exav-unpack` command (the `cli` feature, on by
 default): an extractor for every format above, whose command line is a subset
 of `unzip`'s.
 
 ```sh
-cargo install exav-unpack
+cargo install exav-unpack --locked
 exav-unpack archive.7z -d out/
 exav-unpack -l set.part1.rar
 ```

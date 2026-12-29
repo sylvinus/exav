@@ -1,13 +1,12 @@
 ---
 title: exav-render
-description: Memory-safe decoders that turn a file into something to draw, raster images into pixels, DWG and DXF drawings and IFC, STL, OBJ, PLY, glTF and 3MF models into GPU-ready buffers, and spreadsheets, presentations and text documents into XLSX, PPTX and DOCX, behind @exav/viewer and exav-imagehash.
+description: Memory-safe decoders that turn a file into something to draw, raster and DICOM images into pixels, PDF pages into pictures, DWG and DXF drawings and IFC, STEP, STL, OBJ, PLY, glTF and 3MF models into GPU-ready buffers, electronic invoices into the values of a page, Word, Excel and PowerPoint files into pages, and older and open office documents into XLSX, PPTX and DOCX, behind @exav/viewer and exav-imagehash.
 ---
 
 **Memory-safe decoders that turn a file into something to draw.** The Rust
 library under [@exav/viewer](/viewer/)'s WebAssembly
 modules, and the decoding half of [exav-imagehash](/subprojects/exav-imagehash/),
-which hashes the pixels it returns. The crate is `forbid(unsafe_code)`, and
-so is the DWG reader it vendors.
+which hashes the pixels it returns. The crate is `forbid(unsafe_code)`.
 
 ```toml
 [dependencies]
@@ -46,7 +45,16 @@ implementation sees.
 The decoders are the versions libclamav 1.5.4 links: that is what lets
 exav-imagehash reproduce `sigtool --fuzzy-img` to the bit. JPEG and TIFF go
 through `src/image_codecs/`, the `image` crate's own decoders over a
-zune-jpeg built without its SIMD code, its only `unsafe`.
+zune-jpeg without its SIMD code, its only `unsafe`. A JPEG is hashed with the
+rounding the databases' hashes have, and shown with libjpeg's. An image that
+libclamav's decoders refuse is given to the hash as `decode_any` reads it.
+
+With the `icc` feature (default), `decode_any` and a RAW preview give sRGB for a
+TIFF, BMP, JPEG 2000 or JPEG XL that carries a colour profile or names another
+colour space, and for a RAW preview in Display P3 or Adobe RGB. A damaged
+profile, or one of another space than the file's samples, is ignored. `decode`,
+which hashes, applies none. PNG, JPEG and the other formats are given as
+stored.
 
 JPEG 2000 (feature `jp2`: JP2 and JPX files, and bare codestreams) and
 JBIG2 (feature `jbig2`: single-page files, sequential or random-access),
@@ -165,10 +173,33 @@ the bounds and the JSON.
 
 ## Office documents
 
+Word, Excel and PowerPoint files (DOCX, XLSX, PPTX) are drawn into pixels by
+exav's own Office engine, `exav-office`: a changed, render-only copy of the
+drawing part of [BetterOffice](https://github.com/openooxml/betteroffice)
+(Rust, Apache-2.0), with no unsafe code. It draws for `exav-render` and for
+[@exav/viewer](/viewer/), so a server and a browser place the same text in the
+same way. Older and open formats are converted to DOCX, XLSX or PPTX first, by
+the converters below.
+
+```sh
+exav-render report.docx -o page.png
+exav-render report.pptx --thumbnail 320x180 -o small.png
+```
+
+The pages of a Word file, the slides of a presentation and the sheets of a
+workbook are drawn, with no office suite and no system font. Nothing is
+recalculated and no macro runs. Fonts come from the program or from `--fonts`:
+Exav Sans C (Carlito renamed) and Caladea stand for Calibri and Cambria, with
+the same widths, and emoji are drawn in one colour. Drawing is bounded; what is left out at a limit,
+or cannot be drawn, is reported and the rest of the file is still drawn. SVG
+pictures are drawn from the PNG copy that Office stores beside them.
+
+### Converters
+
 Features `office-sheets`, `office-slides` and `office-docs`, or `office` for
 the three; none is a default. The modules `exav_render::sheets`, `slides` and
-`docs` turn a document that an Open XML renderer cannot read into the Open XML
-package it can: a spreadsheet into XLSX, a presentation or a drawing into
+`docs` turn a document that the Office engine does not read into the Open XML
+package it does: a spreadsheet into XLSX, a presentation or a drawing into
 PPTX, a text document into DOCX. This is how `@exav/viewer` opens them: the
 three modules run in workers, one wasm module each. They are written from
 published specifications and from what other converters do with sample files
@@ -247,27 +278,8 @@ gives); the viewer's entry points take their own.
 The `sheets_*`, `slides_*` and `docs_*` fuzz targets run the readers and the
 writers (`docs/FUZZING.md`).
 
-### How close the pages come
-
-`@silurus/ooxml` draws the converted file, and the page is compared with the
-same page of a reference rendering (a PDF of the original made by an office suite), by structural similarity
-(SSIM). A page is **close** or **near** when its score is in the upper bands;
-close is the stricter. These are results on the project's own collections of
-public sample files, which are not part of the repository, and the figures
-move with the drawing engine.
-
-| Format | Files | Pages close | Pages near | Documents close | Median SSIM |
-|---|---|---|---|---|---|
-| ODG | 63, of which 61 convert (two are not drawings) | 43 of 73 (58.9%) | 51 of 73 (69.9%) | 36 of 60 | 0.981 |
-| FODG | | 28 of 52 (53.8%) | | | 0.951 |
-| VSDX | 48, all convert | 58 of 71 (81.7%) | 66 of 71 (93.0%) | 36 of 45 (80%) | 0.983 |
-| DOC | | 32% of pages | | | |
-
-The ODG and VSDX rows were measured with @silurus/ooxml 0.88.0; the ODG
-results are the same with 0.89.1, which `@exav/viewer` uses now, and FODG
-with 0.89.1 is 28 of 52 pages close (27 with 0.88.0). For comparison, a DOCX
-file drawn natively comes out close on 50% of its pages: the `docs` converter
-is a prototype.
+The `docs` converter is a prototype: the pages of a converted DOC, for one, can
+break differently from the original's.
 
 ### Speed
 
@@ -321,7 +333,8 @@ decoded. An IFC model or another STEP file gives the strings of each instance
 (names, descriptions, property values) without GlobalIds. DXF and DWG
 drawings give their TEXT and MTEXT, attributes with their tags and prompts,
 dimension overrides, multileaders' text, and block and layer names. PDF
-(`text-pdf`) is read by [hayro](https://crates.io/crates/hayro-interpret): each
+(`text-pdf`) is read by exav-unpack's copy of
+[hayro](https://github.com/LaurenzV/hayro) (see below): each
 page is interpreted, its glyphs come with their Unicode, and they are put back
 in lines and words from where they sit. In all of them a link is its label
 followed by its target, `label (target)`, whatever the target is, and
@@ -357,10 +370,8 @@ those kinds whose text could not be taken out (encrypted, past a limit,
 damaged) is never an empty text: `Visible::unreadable` says why, and a scanner
 marks the scan incomplete. A compound file that holds several documents (a
 Word document, a workbook, a presentation) has the text of each, one after
-the other; `office::kinds::compound_kinds` names them. The speaker notes of
-PPT and FODP files and the text of animations are left out, as the converters
-leave them out (a PPTX's notes are a part of their own, and an ODP's are in
-its content, both read).
+the other. The speaker notes of a presentation come after their slide
+(`notes of slide 2`); the text of animations is left out.
 
 ## QR codes
 
@@ -383,10 +394,13 @@ unwind, a panic of the reader on a crafted image is caught and reported in
 caller that holds its limits as options (`Settings` also has `max_frames`,
 `max_draw_ops`, `max_pages` and `max_grid_cells`, and `unpack_limits` is the
 `exav_unpack::Limits` that bound what the streams of a PDF decompress to):
-`name` is the object's name, and `raster` is `Some` for a PDF image, which
+The pages, sheets and slides of Office files are drawn and read for codes in the
+same way, so codes made of cells, shapes or cropped pictures are found. `name`
+is the object's name, and `raster` is `Some` for a PDF image, which
 exav-unpack describes (its raw samples, or the CCITT or JBIG2 codec still on
 the bytes, `RasterCodec::Jbig2` carrying the globals shared by the images of a
-document). `qr::wants(name, src, raster)`, with `src` a `ByteSource`, says
+document). For a PDF, a DWG or a DXF it reads the pages or layouts the file
+draws. `qr::wants(name, src, raster)`, with `src` a `ByteSource`, says
 whether to read an object at all, from its first 64 bytes and its name. It
 returns `Some(Found { payloads, cut, unread })` for any image `wants`
 accepts: `cut` is a limit, `unread` an image no setting makes readable (it does
@@ -408,12 +422,251 @@ for payload in &found.payloads {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-hayro puts no bound on what a PDF stream decompresses to (a 1 MB file took
-2.1 GB), so a PDF is handed to it only after exav-unpack's reader has taken
-every stream within `Limits`; one that goes past them is cut, not read. A
-panic in hayro is contained. `hayro-interpret` turns on `hayro-syntax`'s
-`unsafe` feature itself, which switches every `flate2` in the build to zlib-rs;
-that is why `text-pdf` is not a default of the crates that use it.
+The PDF reader is a copy of hayro-syntax, hayro-font and hayro-interpret in
+exav-unpack, edited as exav's own code (safe Rust). A stream that decodes to
+more than `--max-object-bytes` is cut, and the page is reported as not
+read whole. A panic in it is contained. `text-pdf` is not a default of the
+crates that use it because it adds the crates for fonts, curves, colours and
+the image decoders.
+
+## PDF pages
+
+The `exav-render` command draws pages of a PDF into PNG files. The
+[releases](https://github.com/sylvinus/exav/releases) carry it, as
+`exav-render-<tag>-<target>`, or it is built with the `cli` feature:
+
+```sh
+cargo install exav-render --features cli --locked
+
+exav-render report.pdf -o page.png                      # the first page
+exav-render report.pdf --page 1,4-6 -o page-%d.png      # several pages
+exav-render report.pdf --width 1600 -o - > page.png     # to standard output
+```
+
+| Option | Meaning |
+|---|---|
+| `-o`, `--output FILE.png` | The file to write; `-` is standard output (one page). Several pages need `%d` in the name. |
+| `--page LIST` | Pages from 1, as `3`, `1,4` or `2-5` (default 1). |
+| `--scale N`, `--dpi N`, `--width PIXELS` | The size, one of them (default `--scale 1`, 72 pixels an inch). |
+| `--view JSON` | What to draw, as JSON (below); `@FILE` reads it from a file, `-` from standard input. |
+| `--fonts DIR` | Fonts to draw with before the built-in ones (`EXAV_RENDER_FONTS`); for a drawing, after them. |
+| `--thumbnail N\|WxH` | A [thumbnail](#thumbnails) in place of the page, of an image too. |
+| `--max-font-files N` | Most font files read from the `--fonts` directories, `1000` by default (`EXAV_RENDER_MAX_FONT_FILES`). |
+| `--compression LEVEL` | How hard the PNG files are compressed, from `0` (not at all) to `9` (`EXAV_RENDER_COMPRESSION`). The default, `1`, takes about 40% less time than `6` for files about 16% larger. The pixels are the same at each. |
+| `-f`, `--force` | Overwrite an output file that exists; without it the run is refused. |
+| `--passwords-from FILE` | Passwords for an encrypted PDF, one a line (`EXAV_PASSWORDS_FROM`). |
+
+### A view as JSON
+
+`--view` takes the options of [@exav/viewer](/viewer/)'s
+`pictures.raster(page, options)`, with the same meanings:
+
+```sh
+exav-render report.pdf -o top.png \
+  --view '{"region":{"x":0,"y":0,"width":1,"height":0.5},"longEdge":1200}'
+```
+
+| Key | Meaning |
+|---|---|
+| `longEdge`, or `width` and `height` | The size in pixels. One of `width` and `height` alone takes the other from the region's shape. A `longEdge` is brought down to `--max-output-pixels`. |
+| `region` | `{"x", "y", "width", "height"}` in fractions of the page, from its top left. The whole page without it. |
+| `fit` | With `width` and `height`: `contain` (default) shows more than the region, `cover` less. The picture is never stretched. |
+| `use` | `screen` (default), or `print` for what the file means for paper. |
+| `background` | A hex colour, `rgb()`, `rgba()` or `transparent` (default white). |
+| `pages` | As `--page` takes them, such as `"1-3,7"`. |
+| `layers` | Layers to show or hide by name, such as `{"Electricity": false}`. A name on several layers means all of them; one the file does not have is an error. |
+
+A view without a size is drawn at 72 pixels an inch. `--scale`, `--dpi`,
+`--width` and `--page` win over the view. An unknown name is an error, and so is one a PDF
+has no use for (`layout`, `lineweight`, a camera).
+
+The command holds Arimo, Tinos, Cousine, Exav Sans C (Carlito renamed) and
+Caladea (SIL Open Font License), for Latin, Greek and Cyrillic text whose font
+the file does not hold. Calibri and Cambria are drawn with Exav Sans C and
+Caladea, which have their widths.
+
+`FILE` may be `-` to read standard input. A page is drawn in bands and written
+as it is drawn, beside the output, and takes its name once it is whole.
+
+Exit status: 0 every page drawn whole; 1 drawn with something missing, each
+said on stderr with its page number; 2 a page or the file not drawn, or a usage
+or IO error.
+
+Each limit takes `off`:
+
+| Flag | Variable | Default | Past it |
+|---|---|---|---|
+| `--max-output-pixels` | `EXAV_RENDER_MAX_OUTPUT_PIXELS` | 100000000 | the page is not drawn |
+| `--max-picture-pixels` | `EXAV_RENDER_MAX_PICTURE_PIXELS` | 1000000000 | the picture is left out |
+| `--max-object-bytes` | `EXAV_RENDER_MAX_OBJECT_BYTES` | 256M | the stream is cut |
+| `--max-scene-bytes` | `EXAV_RENDER_MAX_SCENE_BYTES` | 512M | the page is cut |
+| `--max-page-secs` | `EXAV_RENDER_MAX_PAGE_SECS` | 20 | the page is written as far as it got |
+| `--max-extracted-bytes` | `EXAV_RENDER_MAX_EXTRACTED_BYTES` | 1G | the file is not read |
+
+The command reads untrusted files; run it under the memory and time limits of a
+container as well.
+
+In the library (features `draw` and `pdf`), `pdf::load` and `pdf::Document`
+give a page as a `draw::Scene`; `draw::draw` draws a part of it and
+`draw::draw_bands` a whole page of any size. Only PDF's 14 standard fonts are
+built in: text of another font that the file does not hold is drawn with a
+substitute or left out.
+
+For a few Windows fonts that a file names and does not hold, text written as
+glyph numbers without a map to characters is read by the glyph order of the
+font. For SimSun this gives ASCII and some Chinese punctuation, and the page
+still says that a font is missing. SimSun-ExtB, NSimSun and other Chinese,
+Japanese and Korean fonts are not guessed. The Apple logo (U+F8FF) draws
+nothing where no font has it. Any other character no font has is drawn as an
+empty box.
+
+A line thinner than a pixel is drawn one pixel wide and paler by its width,
+never under three quarters of full strength. A width of 0 and dotted lines keep
+full strength.
+
+A page that the page tree lists and that cannot be read keeps its number and is
+empty. It is said (`the page is lost: the file is damaged`), and the exit status
+is 1. A node of the tree that cannot be read takes one such page, whatever it
+held.
+
+Overprint is simulated only in a file that claims PDF/X, by the key
+`GTS_PDFXVersion` in its information dictionary or its XMP metadata. Elsewhere
+it is ignored, as pdf.js and PDFium do.
+
+Where overprint keeps an ink already on the page, the areas concerned are
+composited in cyan, magenta, yellow, black and spot inks, and what overprint
+changes there is shown through the colour profile of DeviceCMYK. On a page whose
+transparency group is in CMYK and that is painted in inks and grays only, the
+areas with transparency are composited in inks too. A page with RGB or Lab
+colours is composited in RGB, whatever its group says, so that they keep their
+colours. Areas drawn in inks take more time and memory. Where they do not fit in
+the limits, spot inks are painted in their alternate colour spaces and the page
+says so.
+
+## Drawings as PNG
+
+`exav-render` also draws a DWG or DXF, told by its first bytes: model space,
+or the paper layout the view names.
+
+```sh
+exav-render plan.dwg -o plan.png                        # model space
+exav-render plan.dwg --width 4000 -o plan.png
+exav-render plan.dwg --view '{"layout":"A3 Plan"}' --dpi 150 -o sheet.png
+```
+
+The picture is the one [@exav/viewer](/viewer/) draws: the same tessellation,
+line weights and types, hatches, colours against the background, letter shapes
+of the fonts and layers off or frozen. `--view` takes its `RasterOptions`:
+
+| Key | Meaning |
+|---|---|
+| `layout` | A layout's name; model space without it. |
+| `region` | `{"x", "y", "width", "height"}` in drawing units, y up. The extents with a margin without it. Text does not count in the extents. |
+| `longEdge`, `width`, `height`, `fit` | As for a PDF. |
+| `lineweight` | `screen` (default) or `scaled`. |
+| `layers` | Layers to show or hide, such as `{"A-GRID":false}`. |
+| `background` | As for a PDF. |
+
+Without a size, model space is 2048 pixels on its longer side and a paper
+layout is drawn at 72 pixels an inch. `--scale` and `--dpi` are for paper
+layouts only, as model space has no physical size.
+
+A font named by the drawing is drawn with Arimo, Tinos or Cousine, whichever
+stands for it, and a stroke (SHX) font with stroke letters. `--fonts DIR` gives
+fonts for the characters those lack (Chinese, for one); no system font is used.
+A character no font has is drawn as a frame and said.
+
+Where the picture differs from the viewer's: a viewer on a system with fonts
+for more scripts draws characters the command frames. `--page`
+and `--passwords-from` are for PDFs.
+
+The drawings a plan refers to are read from the folder given with `--xrefs DIR`,
+and not at all without it. Each is found by the last part of the path the plan
+holds, case ignored, and only a file inside that folder is opened. One that is
+not there is left out and reported.
+
+The exit status is that of a PDF's: 1 for a drawing drawn with something
+missing (a character, an entity type not drawn, an external reference, a custom
+object saved without graphics, or anything left out at a limit).
+
+A drawing has these limits, and `--max-output-pixels`, `--max-object-bytes`,
+`--max-scene-bytes`, `--max-page-secs` and `--max-extracted-bytes` as above:
+
+| Flag | Variable | Default | Past it |
+|---|---|---|---|
+| `--max-entities` | `EXAV_RENDER_MAX_ENTITIES` | 1000000 | the rest is left out |
+| `--max-primitives` | `EXAV_RENDER_MAX_PRIMITIVES` | 8000000 | the rest of the layout is left out |
+| `--max-decompressed-bytes` | `EXAV_RENDER_MAX_DECOMPRESSED_BYTES` | 512M | the file is not drawn |
+| `--max-xrefs` | `EXAV_RENDER_MAX_XREFS` | 64 | the other drawings referred to are not read |
+
+`--max-page-secs` cuts the drawing of the picture, not the reading of the file.
+In the library (feature `cad-draw`), `cad::draw::scene` turns a
+`dwg::Drawing` into a `draw::Scene`; the caller gives the fonts.
+
+## Thumbnails
+
+`--thumbnail` writes a small PNG of an image, the first page of a PDF, the model
+space of a DWG or DXF, or the first page of an Office document, told by its
+content.
+
+```sh
+exav-render photo.jpg --thumbnail 256 -o small.png
+exav-render report.pdf --thumbnail 320x180 -o small.png
+```
+
+The size is one number, or a box `WxH`. The picture keeps its proportions and
+fits inside, with no cropping and no bars: an A4 page asked at `320x180` is
+127 by 180 pixels. An image is never enlarged, keeps its transparency and is
+turned as its Exif orientation says; pages and drawings are drawn at the final
+size on white. It is scaled by averaging the area of each pixel in linear light,
+and holds sRGB pixels only, with no metadata. A camera RAW file is shown by its
+preview, as above. No other embedded preview is used.
+
+An encrypted PDF is opened with the empty password, then with those of
+`--passwords-from`.
+
+Office documents are drawn too: the first page of a Word file, the first sheet
+of a workbook from cell A1, the first slide of a presentation. The older and
+open formats (DOC, XLS, PPT, RTF, OpenDocument and the others the converters
+read) are converted first. A file that one of the passwords opens is drawn.
+
+The [daemon](/scanner/guides/daemon/#thumbnails) makes the same thumbnails with
+this code, once it has the verdict.
+
+The other limits of this page apply. `--max-picture-pixels` bounds the image
+decoded, `--max-output-pixels` the box, and `--max-page-secs` the whole
+thumbnail. A run that makes none says why (`unsupported`, `password`,
+`timeout`, `too-large` or `failed`) and exits 2; 1 means something is missing
+from the picture. `--view`, `--page`, `--xrefs` and the other size options do
+not go with `--thumbnail`.
+
+In the library (feature `thumbnail`):
+
+```rust
+use exav_render::thumbnail::{Fonts, Limits, render};
+
+let data = std::fs::read("report.pdf")?;
+let limits = Limits::default();
+let mut fonts = Fonts::load(&[], &limits)?;
+let made = render(&data, "320x180".parse()?, &limits, &mut fonts, &[])?;
+std::fs::write("small.png", &made.png)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+| `Limits` field | Default |
+|---|---|
+| `time` | 10 seconds |
+| `max_edge` (a larger box is reduced) | 512 |
+| `max_pixels` | 50,000,000 |
+| `max_bytes`, `max_scene_bytes`, `max_decompressed_bytes` | 256 MiB each |
+| `max_input_bytes` | 1 GiB |
+| `max_entities` | 1,000,000 |
+| `max_primitives` | 8,000,000 |
+| `max_font_files` | 1,000 |
+
+`None` is no limit. Feature `builtin-fonts` builds in the fonts of the command:
+Arimo, Tinos and Cousine, and Exav Sans C and Caladea, which have the widths of
+Calibri and Cambria (2.7 MB); `Fonts::load` adds those of folders.
 
 ## PDF images
 
@@ -423,16 +676,15 @@ CCITTFaxDecode (feature `ccitt`, default, through
 into the buffers pdf.js reads from its own decoders: the layout for each
 `/ColorSpace` (`/Indexed` included) and `/SMaskInData`, the components and
 colour conversions, the rows of bits, and the failures, as observed on
-pdf.js's OpenJPEG and PDFium builds. @exav/viewer gives them to pdf.js in
-their place. Lossless JPEG 2000, JBIG2 and fax images decode to the same
-bytes as pdf.js's; lossy JPEG 2000 one level apart on a few samples, and
+pdf.js's OpenJPEG and PDFium builds. Lossless JPEG 2000, JBIG2 and fax
+images decode to the same bytes as pdf.js's; lossy JPEG 2000 one level apart on a few samples, and
 16-bit JPEG 2000 one level apart at most.
 
 ## DWG and DXF
 
 Feature `dwg`. DXF, ASCII or binary, R12 to 2018, is read into the
 drawing model below, and the tessellator draws from that model. DWG, from
-R13 to the 2018 format, is read into the
+AutoCAD 2.1 to the 2018 format, is read into the
 same model.
 
 ```rust
@@ -511,9 +763,10 @@ of the file and by `cad::Limits`; a damaged file gives an error or a partial
 drawing with warnings. `cad::to_json` prints the model, which the tests
 compare with ezdxf's reading of the same files.
 
-`cad::read_dwg` reads a DWG file, R13 to 2018, into the
+`cad::read_dwg` reads a DWG file, AutoCAD 2.1 to 2018, into the
 same model (what the compressed sections of a 2004 to 2018 file may expand
-to is bounded by `cad::Limits::max_decompressed_bytes`),
+to is bounded by `cad::Limits::max_decompressed_bytes`). A file before R13
+is read from its tables and entity records. From R13 on it is read
 from the objects [exav-unpack](/unpack/rust/)'s `dwg` module
 reads, following the Open Design Specification for .dwg files: the header
 variables, the tables, every block with its entities, each type the model
@@ -635,6 +888,78 @@ stops it, and opens the file in another.
 with "solid" included), the VisCAM and Materialise facet colours, and
 checks a binary file's declared count against its size.
 
+## STEP parts and assemblies
+
+Feature `step`. `step::read` takes AP203, AP214 and AP242 files and gives the
+same `mesh::Scene` as `ifc::read`: one element per occurrence of a product
+that has a shape, its `class` the path of names in the assembly, its `node`
+the assembly that holds it. It reads with IFC's Part 21 reader and meshes with
+IFC's faces.
+
+- Solids (`MANIFOLD_SOLID_BREP`, with voids, faceted) and surface models, with
+  planar, cylindrical, conical, spherical, toroidal, B-spline, extruded and
+  revolved faces.
+- Assemblies placed by their representation relationships and by mapped
+  items.
+- Length and angle units from each representation's context; the output is in
+  metres.
+- Colours of solids, shells, faces and occurrences.
+- Tessellated solids, shells and surface sets (AP242). One that stands for an
+  exact shape is left out when that shape is drawn: the one its link names,
+  or without a link one of the same part with the same box (within 2%).
+
+Dimensions, tolerances and notes, and wireframes are not drawn:
+`warnings.unsupported` counts them. `step::Limits` bounds the
+triangles (`max_triangles`) and the occurrences placed (`max_parts`, 100,000;
+`usize::MAX` for no limit).
+
+```rust
+use exav_render::step::{read, Limits};
+
+let scene = read(&std::fs::read("part.stp")?, &Limits::default())?;
+println!("{} parts, {} triangles", scene.elements.len(), scene.triangles());
+```
+
+## DICOM
+
+Feature `dicom`. `Dicom::open` reads the data elements of a DICOM file,
+`Dicom::frame` decodes one frame of its picture to stored values or RGB,
+`Dicom::render` maps it to RGBA through a window, and `Dicom::document` gives
+an encapsulated document. `Limits` bounds the inflated data set, the memory of
+a frame, the elements read and the elements listed, each `0` for off. A
+compression or a layout that is not read is a `Why` that names it. Not made or
+checked for diagnosis.
+
+```rust
+use exav_render::dicom::{Dicom, Limits};
+
+let file = Dicom::open(std::fs::read("scan.dcm")?, Limits::default())?;
+let frame = file.frame(0)?;
+let picture = file.render(&frame, 0, None);
+println!("{}x{}", picture.width, picture.height);
+```
+
+## Electronic invoices
+
+Feature `invoice`. `invoice::read` takes an OASIS UBL 2 `Invoice`,
+`CreditNote`, `SelfBilledInvoice`, `SelfBilledCreditNote` or `FreightInvoice`,
+a UN/CEFACT Cross Industry Invoice, a ZUGFeRD 1.0 document or a FatturaPA
+file, told by the root element and its namespace (`invoice::is_invoice` tells them from the
+first bytes), and gives the parts of a readable page: sections of values,
+tables and packed files, every value as the file writes it. `unshown` counts
+the elements that hold text and are on none of them. The XML is read by
+exav-unpack's reader, without DTDs or entities. `Limits` bounds the file
+(`max_bytes`, 32 MiB) and the XML tree (`max_memory`, 512 MiB); `0` turns
+either off. `Invoice::to_json` is what the viewer draws from.
+
+```rust,no_run
+use exav_render::invoice::{read, Limits};
+
+let invoice = read(&std::fs::read("invoice.xml")?, &Limits::default())?;
+println!("{}", invoice.to_json());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## OBJ, PLY and glTF meshes
 
 Features `obj`, `ply` and `gltf`; `obj::read`, `ply::read` and `gltf::read`
@@ -666,23 +991,32 @@ reader of its own.
   `matrix` or TRS; triangle primitives with 8, 16 or 32-bit indices,
   `POSITION`, `NORMAL`, `COLOR_0`, strides and sparse accessors; the
   material's `baseColorFactor` (linear, converted to sRGB), or the
-  `diffuseFactor` of `KHR_materials_pbrSpecularGlossiness`, plus the
+  `diffuseFactor` of `KHR_materials_pbrSpecularGlossiness` (converted to a
+  base colour, metallic and roughness when the material has no texture), plus the
   `emissiveFactor` (times `KHR_materials_emissive_strength`) of a material
   with no emissive texture. A node hidden by `KHR_node_visibility` is left
   out with the nodes below it. A skinned mesh is placed by its joints in the
   pose the file gives them, two sets of four weights a vertex, the mesh node's
   own transform ignored, as the specification says; a skin that names a joint
   which is not a node drops its primitive (`warnings.invalid`). Buffers in
-  other files or at a URL are `Error::External`. Points, lines, strips, fans,
-  Draco and meshopt primitives are counted as unsupported. Materials are
+  other files or at a URL are `Error::External`. Triangle strips and fans are
+  drawn, the default morph weights are applied, and the instances of
+  `EXT_mesh_gpu_instancing` are placed. Points, lines, Draco and meshopt
+  primitives are counted as unsupported; a file of which nothing can be drawn
+  and that requires an extension not read is `Error::Requires`, which names
+  them. Materials are
   read: base colour, emissive, normal, occlusion and metallic-roughness maps
-  (PNG, JPEG, WebP, from the file, a `data:` URI or `external_images`), two
-  texture coordinate sets and `KHR_texture_transform`, the alpha modes,
-  `KHR_materials_unlit` and `doubleSided` (`Material::double_sided`: a
-  material that is not double sided, the default one included, hides the
-  back of its triangles); each image's size is read from its header and
-  checked against `TextureLimits` before it is kept (`read_with_limits`).
-  Animations and morph targets are ignored.
+  (PNG, JPEG, WebP, from the file, a `data:` URI or `external_images`), the
+  metallic and roughness factors, specular and glossiness textures (the
+  renderer converts those texel by texel), `KHR_materials_ior`, `_specular`
+  and `_clearcoat`, two texture coordinate sets and `KHR_texture_transform`,
+  the alpha modes, `KHR_materials_unlit` and `doubleSided`
+  (`Material::double_sided`: a material that is not double sided, the default
+  one included, hides the back of its triangles); each image's size is read
+  from its header and checked against `TextureLimits` before it is kept
+  (`read_with_limits`). Sheen, iridescence, anisotropy and transmission are
+  not drawn and are counted in `warnings.materials_simplified`; KTX2 textures
+  in `warnings.textures_ktx2`. Animations are ignored.
 
 `mesh::measure(&scene)` (also `scene.stats()`) gives a part's figures: its
 area, its volume when every edge is shared by two facets that agree on the
@@ -716,7 +1050,9 @@ refused.
 
 - **Core**: the objects the build items reach, their transforms (a mirror
   keeps the faces outward), components, base materials and the unit. A
-  component names only an object defined before it, so no file loops.
+  component names only an object defined before it, so no file loops (the
+  models of old Cura versions, which name later ones, are read with a check
+  for loops).
 - **Materials extension**: colour groups, a colour per triangle corner; and
   textures (`texture2d`, `texture2dgroup`): an image that is a part of the
   package (PNG, JPEG or WebP), its tile styles and filter, and the
@@ -732,7 +1068,10 @@ refused.
   properties, slices, beam lattices and the other extensions, support
   objects, and objects of type `other` that a component names (under
   `threemf::OTHER_OBJECT`; one that a build item names is invalid, as the
-  specification says).
+  specification says). A model of nothing but beam lattices, boolean shapes
+  or displacement meshes is `Error::Unsupported`, which names them. A part
+  encrypted as the secure content extension says is `Error::Encrypted` for
+  the model part, and counted as `encrypted` for another.
 
 Limits: `Limits::max_part_bytes` (the viewer's `maxExtractedBytes`, 512 MiB
 by default) is what all the model parts may inflate to together;

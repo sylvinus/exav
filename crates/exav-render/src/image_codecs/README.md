@@ -7,20 +7,23 @@ for JPEG-compressed TIFF, `image` and `tiff` decode with zune-jpeg 0.5.8 and
 code (IDCT, upsampling and colour conversion for AVX2 and NEON), all of its
 `unsafe`, chosen at run time. Nothing downstream can turn those features off.
 
-The JPEG path here runs zune-jpeg **0.5.15**, not 0.5.8: ClamAV is not a
-reference to track version by version, and 0.5.8 panics on damaged files
-(sampling factors that do not nest, in its upsampler) that 0.5.15 decodes. On
-532 JPEGs (every chroma subsampling, quality 10 to 100, progressive, restart
-markers, odd sizes, grey, and the fixtures and wild files) the two give the same
-hash for all but the files below. Where they differ, 0.5.8 gives
-`8000000000000000`, the hash of a flat image: a baseline JPEG with a scan for
-each component instead of one for all (libjxl's `*_non_interleaved` and
-`*_partially_interleaved` samples; `tests/fixtures/images/make.py` writes
-one), which 0.5.15 decodes, so the hash is its pixels' and no longer what
-`sigtool --fuzzy-img` gives. The 0.4.21 of JPEG-compressed TIFF is unchanged.
+The JPEG path here runs exav-unpack's copy of zune-jpeg 0.5.19
+(`exav-unpack/src/zune_jpeg/`, `exav_unpack::jpeg`). What is hashed is decoded
+with `Rounding::Fingerprint`, the pixels of 0.5.15, which are those of 0.5.8 for a
+whole picture, and damaged data as 0.5.8 reads it. What is shown is decoded with
+`Rounding::Libjpeg`, libjpeg's pixels. The 0.4.21 of JPEG-compressed TIFF is
+unchanged.
+
+The rule for hashes: where libclamav gives a hash, ours is the same. Where it gives
+none (its decoder refuses the picture or panics) and the picture can be shown,
+the hash is that of the picture as shown (`formats/image.rs`, `decode`). The one
+exception is a baseline JPEG with a scan for each component instead of one for
+all (libjxl's `*_non_interleaved` and `*_partially_interleaved` samples;
+`tests/fixtures/images/make.py` writes one): 0.5.8 draws it flat
+(`8000000000000000`) when whole and wrong when damaged, and we hash what it shows.
 
 So `image` is built without its `jpeg` and `tiff` features, and this module
-holds what it would have run, over zune-jpeg built with `std` only, where it
+holds what it would have run, over decoders without SIMD code, where this crate
 applies `forbid(unsafe_code)`:
 
 - `jpeg.rs` is `image`'s JPEG decoder (`src/codecs/jpeg/decoder.rs`).
@@ -39,7 +42,8 @@ applies `forbid(unsafe_code)`:
 or orientation accessors, which `ImageReader::decode` does not call), turn
 `image`'s private helpers (`ImageError::from_jpeg`, `ImageError::from_tiff_decode`,
 `ColorType::from_jpeg`, `utils::expand_bits`) into functions of their own, and
-`JpegDecoder` borrows its input where upstream copies it.
+`JpegDecoder` borrows its input where upstream copies it, and reads its headers
+once.
 
 `tiff/` is upstream's `src/` without the encoder, and otherwise:
 
@@ -47,10 +51,13 @@ or orientation accessors, which `ImageReader::decode` does not call), turn
 - The features are fixed at what `image` enables: `deflate`, `fax`, `jpeg` and
   `lzw` are `true`, `zstd` is `false`: Zstandard strips are read through
   ruzstd only inside `decoder::with_viewer_codecs`, which `tiff_view.rs`
-  (`decode_any`) sets, so that `decode`, and what is hashed, refuses them as
-  ClamAV's decoder does.
+  sets. The hashing decoder refuses them, as ClamAV's does, and `decode` then
+  hashes what `tiff_view.rs` reads.
 - zune-jpeg 0.4 is the dependency `zune-jpeg-04`, so `zune_jpeg::` is
   `zune_jpeg_04::`.
+- `error.rs` writes out the error enums and their `Display`, `Error` and `From`
+  impls instead of making them with `quick_error!`: same variants, texts and
+  sources.
 - `bytecast.rs` casts through `bytemuck` instead of two `unsafe` slice casts,
   which this crate forbids.
 - `half::f16` is `u16`, its bits (`decoder/mod.rs`), which drops `half` and
@@ -63,11 +70,11 @@ or orientation accessors, which `ImageReader::decode` does not call), turn
 
 - `decoder/image.rs`: a one-sample `RGBPalette` is `ColorType::Palette`, not an
   error, as in later versions of `tiff`. `tiff_image.rs` refuses a palette
-  either way, so what `image` decodes, and what is hashed, is unchanged.
+  either way, so what `image` decodes is unchanged.
   `formats/image/tiff_view.rs` reads such files, and signed, wide and
-  floating-point grey ones, for `decode_any` (the viewer) only.
-- `decoder/image.rs`, each for `with_viewer_codecs` only so that what is
-  hashed is unchanged: a palette with an alpha sample, CMYK with 6 to 8
+  floating-point grey ones.
+- `decoder/image.rs`, each for `with_viewer_codecs` only, so that the hashes
+  libclamav gives are unchanged: a palette with an alpha sample, CMYK with 6 to 8
   samples and 8-bit CIELab are `Multiband`; a file with TileWidth,
   TileLength and no TileOffsets is read as tiles named by StripOffsets and
   StripByteCounts (libtiff keeps both in one field); strips with no
@@ -101,8 +108,8 @@ or orientation accessors, which `ImageReader::decode` does not call), turn
   `with_viewer_codecs` it also decodes a block of 64 KiB at a time and hands
   that out: asked for a row's data and then its padding, a few bytes each,
   `weezl` (0.1.10 as well as 0.1.12) can end a valid stream short, and the
-  hash must keep ClamAV's reading of such a tile, which is none. In the same
-  reader, a stream that starts 0x00 and an odd byte is old-style LZW (least
+  hashing decoder must keep ClamAV's reading of such a tile, which is none. In
+  the same reader, a stream that starts 0x00 and an odd byte is old-style LZW (least
   significant bit first, a code late) and is read as such.
 
 `tiff/` skips rustfmt and the lints.
@@ -110,8 +117,7 @@ or orientation accessors, which `ImageReader::decode` does not call), turn
 Checked: over 9,751 JPEGs and 372 TIFFs in 31 encodings (none, LZW, Deflate
 and PackBits, with and without predictors, strips and tiles, JPEG as RGB, grey
 and CMYK, fax, 1, 8, 16 and 32-bit, alpha, CMYK, big-endian), every hash
-equals `sigtool --fuzzy-img`'s from ClamAV 1.5.4, and the images it cannot
-hash have none here either.
+equals `sigtool --fuzzy-img`'s from ClamAV 1.5.4, where that gives one.
 
 ## Going back to `image`'s own decoders
 
@@ -119,4 +125,5 @@ If `image` and `tiff` come to depend on zune-jpeg without its default
 features, or zune-jpeg makes its SIMD code opt-in: delete this directory and
 `mod image_codecs` in `lib.rs`, put `jpeg` and `tiff` back in `image`'s
 features in `Cargo.toml` and drop the dependencies listed under it, and decode
-JPEG and TIFF through `image::ImageReader` in `lib.rs`'s `decode`.
+JPEG and TIFF through `image::ImageReader` in `lib.rs`'s `decode`. JPEG can only
+go back if the crate can round as 0.5.15 did for what is hashed.

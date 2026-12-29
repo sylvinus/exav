@@ -89,7 +89,7 @@ Grouped in the order `clamscan --help` prints them.
 | `--allmatch[=yes/no]`, `-z` | Keep scanning after a match | `--all-matches` | renamed | **`-z` is absent.** |
 | `--cross-fs[=yes/no]` | Scan across filesystems | none | absent | exav's walk descends across mount points, matching `clamscan`'s default; the `=no` setting has no equivalent. |
 | `--follow-dir-symlinks[=0/1/2]` | Follow directory symlinks | none | absent | exav follows a symlink named directly on the command line and does not descend into one found inside a tree, `clamscan`'s default (`1`). Modes `0` and `2` have no equivalent. |
-| `--follow-file-symlinks[=0/1/2]` | Follow file symlinks | none | absent | Same default behaviour, same lack of a knob. A symlink found inside a directory is skipped by both; `clamscan` prints a `<path>: Symbolic link` line for it and exav passes over it in silence. |
+| `--follow-file-symlinks[=0/1/2]` | Follow file symlinks | none | absent | Same default behaviour, same lack of a knob. A symlink found inside a directory is skipped by both, and named with a `<path>: Symbolic link` line. |
 | `--file-list=FILE`, `-f` | Scan files listed in FILE | `--files-from` | renamed | The spelling `tar` and `rsync` use for the same idea. exav also skips blank lines and `#` comments, and merges the list with paths on the command line. **`-f` is absent.** |
 | `--exclude=REGEX` | Skip file names matching REGEX | same spelling | same | Unanchored match against the whole path in both. Repeatable in exav. |
 | `--exclude-dir=REGEX` | Skip directories matching REGEX | same spelling | same | Repeatable in exav; the directory is pruned before descent. |
@@ -180,7 +180,7 @@ examine.
 
 | `clamscan` | What it does | exav | Status | Notes |
 |---|---|---|---|---|
-| `--max-scantime=#n` | Skip a scan longer than this (ms) | `--max-scan-secs` | renamed | Seconds, Unix only, and a kernel-enforced wall-clock plus CPU budget per job rather than an in-engine check. In the pool it counts the time a client takes to send an `INSTREAM`. In a one-shot run it bounds the whole run, not each file. An ICAP object's upload is not counted. Refused under `--workers threads`. |
+| `--max-scantime=#n` | Skip a scan longer than this (ms) | `--max-scan-secs` | renamed | Seconds, Unix only, and a kernel-enforced wall-clock plus CPU budget per job rather than an in-engine check. In the pool the time a client takes to send an `INSTREAM` or an ICAP object is not counted. In a one-shot run it bounds the whole run, not each file. Refused under `--workers threads`. |
 | `--max-filesize=#n` | Skip files larger than this | `--max-input-bytes` | renamed | exav's default is **no limit**; ClamAV's is 100M. `--clamav-compat` sets 100M. Over the limit exav reports `LIMITS-EXCEEDED`, not a clean `OK`, unless `--partial-as ok` (which `--clamav-compat` sets). |
 | `--max-scansize=#n` | Max data scanned per container | `--max-matcher-bytes` | renamed | exav's default is 10G, ClamAV's 400M. exav scans a streamed member without holding it, so this bounds CPU time rather than memory. What a scan holds is `--max-extracted-bytes`, 1 GiB by default and 400M under `--clamav-compat`; `--max-process-bytes` and the daemon's worker pool lower it to what fits the memory a scan gets. |
 | `--max-files=#n` | Max files scanned per container | `--max-members` | renamed | exav's default is 100000 against ClamAV's 10000, because exav descends into nested archives ClamAV does not and so counts more members for the same file. `--clamav-compat` sets 10000. |
@@ -237,9 +237,10 @@ gives the flag or environment variable that does the same job, or "none".
 | `FixStaleSocket` | Remove a leftover socket at startup | default | exav removes a stale socket before binding. |
 | `TCPSocket` | TCP port to listen on | `--listen ADDR` | One value carries protocol, host and port. With a Unix socket, as clamd allows `LocalSocket` with `TCPSocket`, name each: `--listen PATH --listen HOST:PORT`. |
 | `TCPAddr` | Address to bind | `--listen ADDR` | Repeat the flag for several addresses, as clamd repeats `TCPAddr`. |
-| `MaxConnectionQueueLength` | Listen backlog | `?max-connections=` on the address | Concurrent connections rather than a backlog. Default 128 (100 on ICAP). On a clamd address it is read only under `--workers threads`, per address: the prefork pool bounds concurrency by its worker count. ICAP always reads it, and answers a connection past it `503`. |
+| `MaxConnectionQueueLength` | Listen backlog | `?max-connections=` on the address | Concurrent connections rather than a backlog. Default 128 (100 on ICAP). Counted per address. A clamd connection past it waits `?queue-secs=` for one to close; ICAP answers it `503`. |
 | `MaxThreads` | Worker thread count | `--workers N` | exav's default is one prefork **process** per CPU core; `--workers threads` selects the in-process thread model. |
-| `MaxQueue` | Max queued scan jobs | none | |
+| `MaxQueue` | Max queued scan jobs | none | As many connections as `?max-connections=` wait for a place, each for at most `?queue-secs=`. |
+| `EnableReloadCommand` | Honour `RELOAD` | `--allow-reload on\|off` | On by default, as clamd's. |
 | `IdleTimeout` | Idle thread timeout | none | |
 | `ReadTimeout` | Per-read socket timeout | `?idle-secs=` on the clamd address | Each read waits at most this (default 120 s, as clamd's); the whole command is bounded by `?request-secs=`. (ICAP's wait is `?idle-secs=` on its own address.) |
 | `CommandReadTimeout` | Command read timeout | `?request-secs=` on the address | The whole command, from its first byte to the end of its `INSTREAM` data (default 600 s); clamd's bounds the wait for the first command only. |
@@ -285,7 +286,7 @@ gives the flag or environment variable that does the same job, or "none".
 | `MaxFileSize` | Max file size scanned | `--max-input-bytes` | |
 | `MaxRecursion` | Max archive recursion | `--max-unpack-depth` | |
 | `MaxFiles` | Max files per container | `--max-members` | |
-| `MaxScanTime` | Max scan time | `--max-scan-secs`, `--max-pe-emulation-steps`, `--max-pe-stub-steps`, `--max-pe-idle-steps` | `--max-scan-secs` is kernel-enforced per job (seconds, Unix), not an in-engine check, and only in the worker pool, clamd's and ICAP's (under `--workers threads` a scan has no time bound). Its clock starts when the command is read, so the time a client takes to send an `INSTREAM` counts, which ClamAV's does not (an ICAP object is received before its scan starts, and its upload is not counted): a slow client is answered `LIMITS-EXCEEDED`, and a stream reaches `--max-spill-bytes` (2G) in 120 s only at about 17 MiB a second. The in-engine CPU bounds are `--max-matcher-bytes`, `--max-yara-steps`, `--max-bytecode-steps` and the three PE emulation step budgets; the PE ones report as `Heuristics.Limits.Exceeded.MaxScanTime`. |
+| `MaxScanTime` | Max scan time | `--max-scan-secs`, `--max-pe-emulation-steps`, `--max-pe-stub-steps`, `--max-pe-idle-steps` | `--max-scan-secs` is kernel-enforced per job (seconds, Unix), not an in-engine check, and only in the worker pool, clamd's and ICAP's (under `--workers threads` a scan has no time bound). Its clock starts when a worker takes the job, after the command and its data have arrived, so the time a client takes to send them does not count, as in ClamAV. The in-engine CPU bounds are `--max-matcher-bytes`, `--max-yara-steps`, `--max-bytecode-steps` and the three PE emulation step budgets; the PE ones report as `Heuristics.Limits.Exceeded.MaxScanTime`. |
 | `MaxDirectoryRecursion` | Max directory depth | none | |
 | `MaxEmbeddedPE`, `MaxHTMLNormalize`, `MaxHTMLNoTags`, `MaxScriptNormalize`, `MaxZipTypeRcg`, `MaxPartitions`, `MaxIconsPE`, `MaxRecHWP3` | Per-subsystem caps | none | exav applies its global budgets instead. |
 | `PCREMaxFileSize` | Max object size for PCRE subsignatures | `--max-pcre-bytes` | |
@@ -330,7 +331,7 @@ gives the flag or environment variable that does the same job, or "none".
 
 | Directive group | What it does | exav |
 |---|---|---|
-| `OnAccessMountPath`, `OnAccessIncludePath`, `OnAccessExcludePath`, `OnAccessExcludeUID`, `OnAccessExcludeUname`, `OnAccessExcludeRootUID`, `OnAccessMaxFileSize`, `OnAccessMaxThreads`, `OnAccessDisableDDD`, `OnAccessPrevention`, `OnAccessExtraScanning`, `OnAccessDenyOnError`, `OnAccessRetryAttempts` | Real-time on-access scanning (fanotify) | Not supported. Keep ClamAV if you depend on it. |
+| `OnAccessMountPath`, `OnAccessIncludePath`, `OnAccessExcludePath`, `OnAccessExcludeUID`, `OnAccessExcludeUname`, `OnAccessExcludeRootUID`, `OnAccessMaxFileSize`, `OnAccessMaxThreads`, `OnAccessDisableDDD`, `OnAccessPrevention`, `OnAccessExtraScanning`, `OnAccessDenyOnError`, `OnAccessRetryAttempts` | Real-time on-access scanning (fanotify) | Not read by exav. ClamAV's `clamonacc` reads them and [works with the exav daemon](/scanner/guides/on-access/). |
 | `VirusEvent` | Run a command on detection | Not supported. Drive it from the daemon's reply or the scan output. |
 | `PreludeEnable`, `PreludeAnalyzerName` | Prelude SIEM integration | Not supported. |
 
@@ -388,12 +389,21 @@ Two client-mode behaviours have no flag:
 | `--auto-update` | Bootstrap, refresh and hot-reload the signature source for as long as the process runs. With no `--listen` and no paths it is an updater and nothing else. |
 | `--startup-wait-secs <SECS\|off>` | How long to wait for a sidecar to populate an empty signature directory. |
 | `--update-interval-secs <SECS\|off>` | Seconds between signature source re-checks. |
+| `--update-max-bytes <SIZE\|off>`, `--update-timeout-secs <SECS\|off>`, `--update-max-backoff-secs <SECS\|off>` | The largest download of the updater, the time one of its requests may take, and the longest it leaves a server that refused it alone. |
+| `--max-database-bytes <SIZE\|off>` | The most one signature file may take, read or unpacked. |
+| `--max-request-files <N\|off>` | The most files of one `EXINSTREAM MULTI` request, a command clamd does not have. |
 | `--allow-no-db` | Run against the built-in EICAR-only baseline instead of refusing. Testing only. |
-| `--workers <N\|threads>` | Prefork worker processes, or the in-process thread model. |
+| `--workers <N\|threads>` | On a listener, prefork worker processes, or the in-process thread model. Scanning paths, how many files are scanned at once (one unless given). |
+| `--no-sandbox` | On Linux, keep the right to start programs and to load new machine code, which exav gives up otherwise. |
 | `--max-jobs-per-worker <N\|off>` | Recycle a worker process after this many jobs. |
 | `--max-process-bytes <SIZE\|off>` | Address-space cap (`RLIMIT_AS`): per worker in the pool, the whole process otherwise. |
 | `--allow-shutdown` | Honour the clamd `SHUTDOWN` command. Off by default. |
+| `--shutdown-wait-secs <SECS\|off>` | The longest a stopping daemon waits for the scans in progress (8 by default). |
 | `--allow-http-scan` | Fetch `http(s)://` scan targets, one-shot or through `SCANURL`. Off by default. |
+| `--http-timeout-secs`, `--http-max-redirects`, `--http-redirect-private`, `--http-request-bytes`, `--http-spill` | How those targets are fetched. |
+| `--object-cache-bytes <SIZE>`, `--object-cache-block-bytes <SIZE>` | The memory of the block cache an object read in place is scanned through, and its unit. |
+| `--min-scan-bytes <SIZE>` | Objects smaller than this are not scanned (6 bytes). |
+| `--max-hole-bytes <SIZE\|off>`, `--max-bytecode-memory-bytes <SIZE\|off>` | The most bytes read out of the holes of sparse files, and the most one run of a bytecode signature may hold. |
 | `--max-object-bytes <SIZE\|off>` | The most memory a single decoded object may use. |
 | `--max-matcher-bytes <SIZE\|off>` | Cumulative bytes fed to the matcher: a CPU bound, not a memory one. |
 | `--max-pe-emulation-steps <N\|off>` | Instructions the PE unpacking emulator may run across one top-level file. |
@@ -414,8 +424,8 @@ Two client-mode behaviours have no flag:
 | `--decode <LIST>` / `--no-decode <LIST>` | Encodings to recover a payload from before scanning it: `base64` today, meaning both a run long enough to hold an executable and the base64 assets a markup document embeds. On by default, unlike `--detect`. |
 | `--detect packed` | Report `Heuristics.Packed.*`, naming the packer wrapping an executable exav could not unpack. |
 | `--detect phishing` | Report `Heuristics.Phishing.Email.*` for display-versus-href link spoofing. Covers the checks ClamAV splits across `--alert-phishing-ssl` and `--alert-phishing-cloak`, and judges the links of every document with a [text view](/scanner/reference/formats/#the-text-a-reader-sees) (Markdown, PDF, a DOCX's hyperlinks and the others), not only HTML. |
-| `--qr` | Read the [QR codes](/scanner/reference/formats/#qr-codes) in images, match their payloads and judge their links with `--detect phishing`. Feature `qr` (a default); the flag is off unless given. |
-| `--detect exav-heuristics` | Enable exav-exclusive structural / fuzzy / ML analysis. |
+| `--qr` | Read the [QR codes](/scanner/reference/formats/#qr-codes) in images, match their payloads and judge their links with `--detect phishing`. Feature `qr` (a default); the flag is off unless given. The `--max-qr-…` flags [bound it](/scanner/reference/limits/#qr-codes). |
+| `--detect exav-heuristics` | Enable exav's own heuristics: TLSH fuzzy matching, a hand-weighted static score, and packed executables with injection imports. |
 | `--no-detect <LIST>` | Detectors to leave off, subtracted from `--detect`. |
 | `--passwords <PW>` | Password to try for encrypted members. Repeatable. |
 | `--passwords-from <FILE>` | Passwords from a file, one per line, kept out of process listings. |

@@ -35,9 +35,10 @@ pub fn pt(s: &str) -> Option<f64> {
     Some(p.clamp(-1e9, 1e9))
 }
 
-/// A length in twips (1/20 point).
+/// A length in twips (1/20 point), of at most 10^8 (1.7 km) either way: callers
+/// negate and add them.
 pub fn twips(s: &str) -> Option<i32> {
-    pt(s).map(|p| (p * 20.0).round() as i32)
+    pt(s).map(|p| (p * 20.0).round().clamp(-1e8, 1e8) as i32)
 }
 
 /// A length in EMU.

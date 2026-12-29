@@ -5,7 +5,7 @@
 //! crate's `unpack29`, and compares the output's CRC-32 against the
 //! FILE_CRC stored in the file header.
 //!
-//! Run with: `cargo run -q -p exav-unpack --features rar5-crc-check --example rar3_check`
+//! Run with: `cargo run -q -p exav-unpack --example rar3_check`
 //!
 //! These samples are LIVE MALWARE: they are only ever read and decompressed,
 //! never executed.

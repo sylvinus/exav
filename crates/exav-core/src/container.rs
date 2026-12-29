@@ -49,38 +49,21 @@ enum CType {
     Any,
     /// A type we model.
     Is(FileType),
-    /// A specific container type we don't produce: never matches.
+    /// A type exav has no [`FileType`] for: never matches. Only from a stored
+    /// database: such a signature is not loaded.
     Unmodeled,
 }
 
 impl CType {
-    fn parse(s: &str) -> CType {
-        let s = s.trim();
-        if s.is_empty() || s == "*" {
-            return CType::Any;
-        }
-        match s {
-            "CL_TYPE_ZIP" => CType::Is(FileType::Zip),
-            "CL_TYPE_RAR" => CType::Is(FileType::Rar),
-            "CL_TYPE_7Z" => CType::Is(FileType::SevenZip),
-            "CL_TYPE_MSCAB" => CType::Is(FileType::Cab),
-            "CL_TYPE_MAIL" => CType::Is(FileType::Email),
-            "CL_TYPE_GZ" => CType::Is(FileType::Gzip),
-            "CL_TYPE_BZ" => CType::Is(FileType::Bzip2),
-            "CL_TYPE_XZ" => CType::Is(FileType::Xz),
+    /// `None` for a type exav has no [`FileType`] for.
+    fn parse(s: &str) -> Option<CType> {
+        Some(match s.trim() {
+            "" | "*" | "CL_TYPE_ANY" => CType::Any,
+            // Not names ClamAV has.
             "CL_TYPE_OLE2" => CType::Is(FileType::Ole),
-            "CL_TYPE_PDF" => CType::Is(FileType::Pdf),
-            "CL_TYPE_ISO9660" => CType::Is(FileType::Iso),
-            "CL_TYPE_LHA_LZH" => CType::Is(FileType::Lha),
-            "CL_TYPE_ARJ" => CType::Is(FileType::Arj),
-            "CL_TYPE_CPIO_OLD" | "CL_TYPE_CPIO_ODC" | "CL_TYPE_CPIO_NEWC" | "CL_TYPE_CPIO_CRC" => {
-                CType::Is(FileType::Cpio)
-            }
             "CL_TYPE_AR" => CType::Is(FileType::Ar),
-            "CL_TYPE_XAR" => CType::Is(FileType::Xar),
-            "CL_TYPE_POSIX_TAR" | "CL_TYPE_OLD_TAR" | "CL_TYPE_GNU_TAR" => CType::Is(FileType::Tar),
-            _ => CType::Unmodeled,
-        }
+            t => CType::Is(crate::filetype::cl_type_to_filetype(t)?),
+        })
     }
     fn matches(&self, ft: FileType) -> bool {
         match self {
@@ -178,19 +161,28 @@ impl CdbDb {
     /// Return the first signature that matches the given member of a container
     /// of type `ct`/size `csize`, as `(clean_name, unofficial)`.
     pub fn matches(&self, ct: FileType, csize: u64, m: &Member) -> Option<(String, bool)> {
-        for s in &self.sigs {
-            if s.ctype.matches(ct)
-                && s.csize.matches(csize)
-                && s.size_in.matches(m.size_in_container)
-                && s.size_real.matches(m.size_real)
-                && s.pos.matches(m.pos)
-                && s.encrypted.map(|e| e == m.encrypted).unwrap_or(true)
-                && s.name_matches(m.name.as_bytes())
-            {
-                return Some((s.name.clone(), s.unofficial));
-            }
-        }
-        None
+        self.all_matches(ct, csize, m).next()
+    }
+
+    /// Every signature that matches, as [`Self::matches`].
+    pub(crate) fn all_matches<'a>(
+        &'a self,
+        ct: FileType,
+        csize: u64,
+        m: &'a Member,
+    ) -> impl Iterator<Item = (String, bool)> + 'a {
+        self.sigs
+            .iter()
+            .filter(move |s| {
+                s.ctype.matches(ct)
+                    && s.csize.matches(csize)
+                    && s.size_in.matches(m.size_in_container)
+                    && s.size_real.matches(m.size_real)
+                    && s.pos.matches(m.pos)
+                    && s.encrypted.is_none_or(|e| e == m.encrypted)
+                    && s.name_matches(m.name.as_bytes())
+            })
+            .map(|s| (s.name.clone(), s.unofficial))
     }
 }
 
@@ -221,19 +213,13 @@ fn parse_cdb(line: &str) -> Option<CdbSig> {
     // `.ndb`/`.ldb`, ClamAV loads a `.cdb` sig only when the running flevel is in
     // range; skip out-of-range sigs so a rule targeting a different engine can't
     // fire here. A blank/absent bound is unbounded on that side.
-    let min_fl = f.get(10).map(|s| s.trim()).filter(|s| !s.is_empty());
-    let max_fl = f.get(11).map(|s| s.trim()).filter(|s| !s.is_empty());
-    if min_fl.is_some() || max_fl.is_some() {
-        let min = min_fl.and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let max = max_fl.and_then(|s| s.parse::<u32>().ok()).unwrap_or(u32::MAX);
-        if !crate::engine::flevel_ok(min, max) {
-            return None;
-        }
+    if !crate::engine::flevel_fields_ok(f.get(10).copied(), f.get(11).copied()) {
+        return None;
     }
     Some(CdbSig {
         name: f[0].to_string(),
         unofficial: false,
-        ctype: CType::parse(f[1]),
+        ctype: CType::parse(f[1])?,
         csize: Range::parse(f[2])?,
         name_pat,
         name_re: std::sync::OnceLock::new(),
@@ -269,6 +255,26 @@ mod tests {
             db.matches(FileType::Zip, 100, &m).map(|(n, _)| n).as_deref(),
             Some("Cur.Cdb"),
         );
+    }
+
+    /// `CL_TYPE_ANY` is any container, and a type exav does not know leaves the
+    /// signature out and counted.
+    #[test]
+    fn the_container_type_is_any_known_or_refused() {
+        let mut db = CdbDb::new();
+        let text = "Any:CL_TYPE_ANY:*:f:*:*:*:*:*:*\nOffice:CL_TYPE_MSOLE2:*:f:*:*:*:*:*:*\n\
+                    Unknown:CL_TYPE_BOGUS:*:f:*:*:*:*:*:*\n";
+        assert_eq!(db.extend_from_text(text), 1);
+        let m = Member {
+            name: "f",
+            size_in_container: 1,
+            size_real: 1,
+            encrypted: false,
+            pos: 1,
+        };
+        let names = |ft| db.all_matches(ft, 1, &m).map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(FileType::Zip), ["Any"]);
+        assert_eq!(names(FileType::Ole), ["Any", "Office"]);
     }
 
     #[test]

@@ -43,7 +43,8 @@ export interface CadOptions {
   /**
    * How long parsing or drawing a layout may take before the engine is
    * stopped and the file reported unreadable. Default 120_000 (ms): a damaged
-   * file can declare counts that keep the reader busy for minutes.
+   * file can declare counts that keep the reader busy for minutes. 0: no
+   * time limit.
    */
   timeoutMs?: number;
   /**

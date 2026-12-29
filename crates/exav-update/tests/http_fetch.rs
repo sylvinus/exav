@@ -8,7 +8,8 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 use exav_update::{
-    Fetch, fetch_db_if_changed, fetch_signature_if_changed, prune_env_sources, sig_dest,
+    Fetch, FetchLimits, fetch_db_if_changed, fetch_db_with_limits, fetch_signature_if_changed,
+    fetch_signature_with_limits, prune_env_sources, sig_dest,
 };
 
 struct State {
@@ -22,6 +23,11 @@ struct State {
     /// length. A declaration far past the cap must be refused before the body is
     /// read, not after it has been buffered.
     lie_content_length: Option<u64>,
+    /// When set, a GET that accepts `gzip` is answered with the body in gzip,
+    /// as a server set to compress answers.
+    compresses: bool,
+    /// The bytes of body the last GET was sent.
+    sent: usize,
 }
 
 impl Default for State {
@@ -34,6 +40,8 @@ impl Default for State {
             head_etag: true,
             redirect_to: None,
             lie_content_length: None,
+            compresses: false,
+            sent: 0,
         }
     }
 }
@@ -53,6 +61,7 @@ fn spawn(state: Arc<Mutex<State>>) -> String {
             }
             let method = request_line.split(' ').next().unwrap_or("").to_string();
             let mut inm: Option<String> = None;
+            let mut accepts_gzip = false;
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -64,9 +73,13 @@ fn spawn(state: Arc<Mutex<State>>) -> String {
                 if let Some(v) = line.strip_prefix("If-None-Match:") {
                     inm = Some(v.trim().to_string());
                 }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("accept-encoding:") {
+                    accepts_gzip = v.contains("gzip");
+                }
             }
 
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
             let etag_hdr = format!("ETag: {}\r\n", st.etag);
             let resp = if method == "HEAD" {
                 let e = if st.head_etag {
@@ -89,13 +102,19 @@ fn spawn(state: Arc<Mutex<State>>) -> String {
                 format!("HTTP/1.1 304 Not Modified\r\n{etag_hdr}Connection: close\r\n\r\n")
                     .into_bytes()
             } else {
-                let declared = st.lie_content_length.unwrap_or(st.body.len() as u64);
+                let (body, coding) = if st.compresses && accepts_gzip {
+                    (gzip(&st.body), "Content-Encoding: gzip\r\n")
+                } else {
+                    (st.body.clone(), "")
+                };
+                st.sent = body.len();
+                let declared = st.lie_content_length.unwrap_or(body.len() as u64);
                 let mut r = format!(
-                    "HTTP/1.1 200 OK\r\n{etag_hdr}Content-Length: {declared}\r\n\
+                    "HTTP/1.1 200 OK\r\n{etag_hdr}{coding}Content-Length: {declared}\r\n\
                      Connection: close\r\n\r\n"
                 )
                 .into_bytes();
-                r.extend_from_slice(&st.body);
+                r.extend_from_slice(&body);
                 r
             };
             drop(st);
@@ -106,12 +125,46 @@ fn spawn(state: Arc<Mutex<State>>) -> String {
     format!("http://{addr}")
 }
 
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+/// A server that compresses sends the database in gzip, and the file installed
+/// is the database: what crosses the network is no larger than the gzip.
+#[test]
+fn a_compressed_database_travels_compressed_and_is_installed_plain() {
+    let body = exavdb_of(&b"a payload that repeats. ".repeat(4000));
+    let state = Arc::new(Mutex::new(State {
+        body: body.clone(),
+        compresses: true,
+        ..Default::default()
+    }));
+    let base = spawn(state.clone());
+    let dir = tempdir("gzip");
+    let dest = dir.join("packed.exavdb");
+
+    let got = fetch_db_if_changed(&format!("{base}/packed.exavdb"), &dest, None);
+    let sent = state.lock().unwrap().sent;
+    assert!(
+        matches!(got, Ok(Fetch::Updated { .. })),
+        "{got:?} ({sent} bytes sent)"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(sent, gzip(&body).len(), "of {} bytes", body.len());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The `.exavdb` format version this build loads.
 const EXAVDB_VERSION: u32 = 5;
 
 /// A valid `.exavdb`: magic + version + payload + trailing CRC-32.
 fn exavdb_body() -> Vec<u8> {
-    let payload = b"exav test database payload";
+    exavdb_of(b"exav test database payload")
+}
+
+fn exavdb_of(payload: &[u8]) -> Vec<u8> {
     let mut v = b"EXAVDB\x00\x01".to_vec();
     v.extend_from_slice(&EXAVDB_VERSION.to_le_bytes());
     v.extend_from_slice(payload);
@@ -143,7 +196,7 @@ fn an_oversized_declaration_is_refused_before_the_body_is_read() {
     let state = Arc::new(Mutex::new(State {
         etag: "\"big\"".into(),
         body: exavdb_body(),
-        // Far past MAX_FETCH. The body actually sent is small, so if the check
+        // Far past the size limit. The body actually sent is small, so if the check
         // ran after the read this would succeed and the test would pass for the
         // wrong reason.
         lie_content_length: Some(64 * 1024 * 1024 * 1024),
@@ -156,14 +209,69 @@ fn an_oversized_declaration_is_refused_before_the_body_is_read() {
     let err = fetch_db_if_changed(&format!("{base}/big.exavdb"), &dest, None)
         .expect_err("a response declaring 64 GiB must be refused");
     assert!(
-        err.to_string().contains("cap"),
-        "the error should name the cap, got {err}"
+        err.to_string().contains("--update-max-bytes"),
+        "the error should name the setting, got {err}"
     );
     assert!(
         !dest.exists(),
         "nothing may be installed from a refused fetch"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The size limit is over what is installed: a gzip whose sent length is under
+/// it is refused when it decodes past it.
+#[test]
+fn a_body_that_decodes_past_the_size_limit_is_refused() {
+    let body = exavdb_of(&b"a payload that repeats. ".repeat(4000));
+    let state = Arc::new(Mutex::new(State {
+        body: body.clone(),
+        compresses: true,
+        ..Default::default()
+    }));
+    let base = spawn(state);
+    let dir = tempdir("maxbytes");
+    let dest = dir.join("big.exavdb");
+    let url = format!("{base}/big.exavdb");
+
+    let mut limits = FetchLimits::default();
+    limits.max_bytes = body.len() as u64 - 1;
+    let err = fetch_db_with_limits(&url, &dest, None, &limits).expect_err("over the limit");
+    assert!(err.to_string().contains("--update-max-bytes"), "{err}");
+    assert!(!dest.exists());
+
+    limits.max_bytes = u64::MAX;
+    fetch_db_with_limits(&url, &dest, None, &limits).expect("no limit");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A server that stops sending is given up on at the time limit, whether it has
+/// answered or is in the middle of the body.
+#[test]
+fn a_server_that_stalls_is_given_up_on_at_the_time_limit() {
+    for head in ["", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/slow.ndb", listener.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = std::io::Read::read(&mut conn, &mut request);
+            conn.write_all(head.as_bytes()).unwrap();
+            // Held open until the fetch gave up.
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(20));
+        });
+        let dir = tempdir("stall");
+        let mut limits = FetchLimits::default();
+        limits.timeout = Some(std::time::Duration::from_secs(1));
+        let err =
+            fetch_signature_with_limits(&url, &dir, None, &limits).expect_err("nothing more comes");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{head:?}: {err}");
+        assert!(err.to_string().contains("--update-timeout-secs"), "{err}");
+        done.send(()).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// A redirect is followed, and the temp file does not survive the round trip.

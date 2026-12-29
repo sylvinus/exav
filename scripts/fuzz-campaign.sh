@@ -66,6 +66,8 @@ dict_for() {
     icap) echo icap ;;
     clamd) echo clamd ;;
     markdown) echo markdown ;;
+    pdf_draw | pdf_readers | qr_drawn) echo pdf ;;
+    office_docx | office_xlsx | office_pptx) echo office ;;
     full_pipeline | ndb_compile | sigs | cvd) echo signatures ;;
   esac
 }
@@ -90,6 +92,33 @@ scripts/fuzz-seeds.sh "$SEEDS" || exit 1
 # Artifacts from earlier campaigns would be reported as this run's findings.
 before="$(find fuzz/artifacts -type f 2>/dev/null | sort)"
 
+# Runs the first REPLAYS of what target $1 found again, for what each says: the
+# log of fork mode does not have it. ASAN_OPTIONS is $2.
+REPLAYS="${REPLAYS:-20}"
+FINDINGS="$WORK/findings.tsv"
+: >"$FINDINGS"
+rm -f "$LOGS"/findings_*.log
+replay() {
+  local t="$1" f kind out says n=0
+  find "$ROOT/fuzz/artifacts/$t" -type f -newer "$QUEUE/$t/started" \
+    \( -name 'crash-*' -o -name 'timeout-*' -o -name 'oom-*' -o -name 'leak-*' \) | sort >"$QUEUE/$t/new"
+  : >"$LOGS/findings_$t.log"
+  while read -r f; do
+    kind="$(basename "$f" | cut -d- -f1)"
+    n=$((n + 1))
+    says="not run again"
+    if [ "$n" -le "$REPLAYS" ]; then
+      out="$(ASAN_OPTIONS="$2" RUST_BACKTRACE=1 timeout 60 "$BIN/$t" -runs=1 -timeout=10 -rss_limit_mb=2048 "$f" 2>&1 </dev/null)"
+      printf '=== %s\n%s\n' "$f" "$out" >>"$LOGS/findings_$t.log"
+      # A panic's place and message, or else libFuzzer's or the sanitizer's line.
+      says="$(printf '%s\n' "$out" | grep -a -m1 -A1 'panicked at' | sed 's/.*panicked at //' | tr '\n\t' '  ')"
+      [ -n "$says" ] || says="$(printf '%s\n' "$out" | grep -a -m1 '^SUMMARY:')"
+      [ -n "$says" ] || says="does not fail when run alone"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$t" "$kind" "${f#"$ROOT/"}" "$(printf '%s' "$says" | cut -c1-300)" >>"$FINDINGS"
+  done <"$QUEUE/$t/new"
+}
+
 worker() {
   local w="$1" t left remaining slice corpus seeds dict d asan code
   for t in $TARGETS; do
@@ -103,6 +132,7 @@ worker() {
     [ "$slice" -lt 30 ] && slice=30
     if [ "$remaining" -lt 120 ]; then
       echo "[$w] $t skipped: out of time"
+      echo "skipped" >"$QUEUE/$t/result"
       continue
     fi
     printf '[%s] building %s ... ' "$w" "$t"
@@ -131,6 +161,7 @@ worker() {
     [ "$t" = x86_decode ] && asan="detect_leaks=0"
     mkdir -p "$ROOT/fuzz/artifacts/$t" "$LOGS/cwd_$t"
     had="$(find "$ROOT/fuzz/artifacts/$t" -type f | wc -l)"
+    : >"$QUEUE/$t/started"
     echo "[$w] === $t (${slice}s, corpus $(find "$corpus" -type f | wc -l) inputs) ==="
     # In a directory of its own: fork mode writes `fuzz-N.log` files to the
     # working directory.
@@ -146,6 +177,7 @@ worker() {
     # whose log is not this one.
     found=$(($(find "$ROOT/fuzz/artifacts/$t" -type f | wc -l) - had))
     echo "[$w] $t done (exit $code): $found new artifacts, $(tail -1 "$LOGS/run_$t.log" | cut -c1-120)"
+    replay "$t" "$asan"
     [ "$KEEP_BINARIES" = 1 ] || rm -f "$BIN/$t" "$BIN"/deps/"$t"-* 2>/dev/null
   done
 }
@@ -159,9 +191,36 @@ echo
 echo "=== artifacts found by THIS campaign ==="
 comm -13 <(printf '%s\n' "$before") <(find fuzz/artifacts -type f 2>/dev/null | sort) || true
 echo "(pre-existing artifacts are excluded; see fuzz/artifacts for all)"
+ended() { grep -l "$1" "$QUEUE"/*/result 2>/dev/null | sed 's|.*/fuzzqueue/||; s|/result||'; }
 echo "=== targets that did not build ==="
-failed="$(grep -l "build failed" "$QUEUE"/*/result 2>/dev/null | sed 's|.*/fuzzqueue/||; s|/result||')"
+failed="$(ended "build failed")"
 printf '%s\n' "$failed"
+echo "=== targets skipped, out of time ==="
+skipped="$(ended skipped)"
+printf '%s\n' "$skipped"
+# One line for what differs by its numbers only: how many, target, kind, what
+# the first says, and its file.
+echo "=== what they say ==="
+grouped="$(awk -F'\t' '{ k = $1 FS $2 FS $4; gsub(/[0-9]+/, "N", k); if (!(k in n)) { o[++m] = k; l[k] = $0 } n[k]++ }
+  END { for (i = 1; i <= m; i++) print n[o[i]] "\t" l[o[i]] }' "$FINDINGS")"
+printf '%s\n' "$grouped"
+# On GitHub, the same where it is read without the log.
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo "### Fuzzing: $n targets"
+    echo
+    echo "Did not build: ${failed:-none}"
+    echo
+    echo "Skipped, out of time: ${skipped:-none}"
+    if [ -n "$grouped" ]; then
+      printf '\n| Found | Target | Kind | Says | First input |\n|---|---|---|---|---|\n'
+      printf '%s\n' "$grouped" | head -100 | tr '|`<>' '/   ' | awk -F'\t' '{ print "| " $1 " | " $2 " | " $3 " | `" $5 "` | " $4 " |" }'
+    fi
+  } >>"$GITHUB_STEP_SUMMARY"
+  if [ -n "$grouped" ]; then
+    printf '%s\n' "$grouped" | tr -d '\r%' | awk -F'\t' '{ print "::error title=" $2 " " $3 " (" $1 ")::" $5 }'
+  fi
+fi
 echo "logs: $LOGS"
 # A target that did not build was not fuzzed: that is a failed campaign.
 [ -z "$failed" ]

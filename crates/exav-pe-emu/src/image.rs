@@ -18,9 +18,9 @@
 //! in **memory layout**, with `PointerToRawData == VirtualAddress` and the file
 //! alignment raised to the section alignment. That is what makes the dump a
 //! valid PE that the scanner's own parser and every signature can read, without
-//! having to reconstruct the packer's original section table. The imports still
-//! point at the emulator's trap addresses, which is irrelevant for scanning: no
-//! one runs this file, it is matched against.
+//! having to reconstruct the packer's original section table. The import slots
+//! hold the emulator's trap addresses; [`crate::rebuild`] then writes an import
+//! table that names what they stand for.
 
 use crate::mem::Mem;
 use crate::pe::{LOADER_MAX_SECTIONS, PE32, Pe, field};
@@ -176,11 +176,7 @@ impl PeImage {
             // FSG declares a 4 KiB file alignment with a section at 0xe00 that
             // must *not* be rounded to 4 KiB. An image whose file alignment is
             // below 512 is mapped exactly as it lies.
-            let start = if self.file_align >= 0x200 {
-                (s.raw_ptr & !0x1ffu32) as usize
-            } else {
-                s.raw_ptr as usize
-            };
+            let start = self.raw_start(s);
             let end = start.saturating_add(s.raw_size as usize).min(data.len());
             if start < end {
                 let bytes = &data[start..end];
@@ -194,6 +190,39 @@ impl PeImage {
         mem.clear_dirty(self.base, self.size_of_image);
         mem.watch(self.base, self.size_of_image);
         Ok(())
+    }
+
+    /// Where the loader reads the bytes of `s` from in the file.
+    fn raw_start(&self, s: &Section) -> usize {
+        if self.file_align >= 0x200 {
+            (s.raw_ptr & !0x1ffu32) as usize
+        } else {
+            s.raw_ptr as usize
+        }
+    }
+
+    /// The four bytes at `rva` as [`Self::map_into`] loads them, before the
+    /// stub runs: from the section's raw data, zero where it has none.
+    pub(crate) fn loaded_bytes(&self, file: &[u8], rva: u32) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        for (i, byte) in out.iter_mut().enumerate() {
+            let Some(at) = rva.checked_add(i as u32) else {
+                break;
+            };
+            // The section mapped last is the one whose bytes are there.
+            for s in self.sections.iter().rev() {
+                let vlen = s.vsize.max(s.raw_size);
+                let Some(off) = at.checked_sub(s.vaddr).filter(|&o| o < vlen) else {
+                    continue;
+                };
+                if off < s.raw_size {
+                    let from = self.raw_start(s).saturating_add(off as usize);
+                    *byte = file.get(from).copied().unwrap_or(0);
+                }
+                break;
+            }
+        }
+        out
     }
 
     /// Make the pages holding the headers read-only, as the Windows loader maps
@@ -220,16 +249,21 @@ impl PeImage {
         end
     }
 
+    /// How long the dump of the image is.
+    ///
+    /// Only the part of the image that holds content is written out. A packed
+    /// file routinely declares a `SizeOfImage` far larger than anything it
+    /// fills, and copying tens of megabytes of never-touched zeros costs memory
+    /// and buys the scanner nothing.
+    pub fn dump_len(&self) -> usize {
+        self.content_end().min(self.size_of_image) as usize
+    }
+
     /// Rebuild a PE file from the emulated memory, with `oep_rva` as the entry
     /// point. Sections are written at their virtual addresses, so the result is
     /// a memory-layout dump: the same shape a debugger's "dump process" gives.
     pub fn dump(&self, mem: &mut Mem, file: &[u8], oep_rva: u32, cap: usize) -> Option<Vec<u8>> {
-        // Only the part of the image that holds content is written out. A
-        // packed file routinely declares a `SizeOfImage` far larger than
-        // anything it fills (the destination section is reserved at its
-        // uncompressed size), and copying tens of megabytes of never-touched
-        // zeros costs memory and buys the scanner nothing.
-        let total = self.content_end().min(self.size_of_image) as usize;
+        let total = self.dump_len();
         if total > cap || total < 0x40 {
             return None;
         }

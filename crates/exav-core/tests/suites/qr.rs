@@ -802,21 +802,31 @@ mod drawn {
             panic!("{v:?}");
         };
         assert!(reason.contains("a soft mask"), "{reason}");
-        // Encrypted with a version of the standard handler (`/V 3`) that the
-        // scanner opens with the empty password and the PDF reader does not.
-        let mut encrypted = std::fs::read(format!(
+        // An encrypted file that no password opens: one digit of its `/U`
+        // check value is changed.
+        let mut locked = std::fs::read(format!(
             "{}/../exav-unpack/tests/fixtures/pdf/page_rc4_128.pdf",
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        let at = encrypted.windows(5).position(|w| w == b"/V 2 ").unwrap();
-        encrypted[at + 3] = b'3';
-        let v = verdict(&db, &encrypted, |o| o.qr_codes = true);
-        let Verdict::Unscannable { reason } = &v else {
-            panic!("{v:?}");
+        let at = locked.windows(4).position(|w| w == b"/U <").unwrap() + 4;
+        locked[at] = if locked[at] == b'0' { b'1' } else { b'0' };
+        let unread = |qr| {
+            let mut options = ScanOptions::default();
+            options.qr_codes = qr;
+            let report = analyze(&db, &locked, &options);
+            assert!(
+                matches!(report.verdict, Verdict::PasswordProtected { .. }),
+                "{report:?}"
+            );
+            report.also_partial.iter().any(|v| {
+                matches!(v, Verdict::Unscannable { reason } if reason.contains("an encrypted PDF"))
+            })
         };
-        assert!(reason.contains("an encrypted PDF"), "{reason}");
-        // Without --qr nothing of the kind is said of the page.
+        // The page is said not examined with --qr, and without it nothing of
+        // the kind is said of either file.
+        assert!(unread(true));
+        assert!(!unread(false));
         assert!(matches!(verdict(&db, &masked, |_| {}), Verdict::Clean));
     }
 

@@ -11,6 +11,7 @@
 //! 5.3 for why substitution is unavoidable here.
 
 use super::font::{Face, Metrics};
+use std::sync::Arc;
 
 /// Horizontal alignment, matching the DXF codes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,7 +126,7 @@ pub fn generated_frame(
 /// SHX fonts, whose usual one (txt.shx: 2 below 6 above) is a third.
 pub fn descent(face: Face) -> f64 {
     match face {
-        Face::Stroke => 1.0 / 3.0,
+        Face::Stroke(_) => 1.0 / 3.0,
         Face::TrueType(f) => match f.family {
             super::font::Family::Sans => 434.0 / 1409.0,
             super::font::Family::Serif => 442.0 / 1341.0,
@@ -164,41 +165,81 @@ pub const MTEXT_LINE_SPACING: f64 = 1.66;
 /// AutoCAD keeps whole moves everything below it.
 const WRAP_SLACK: f64 = 1.1;
 
-/// Break one MTEXT paragraph to a box `max_cap` cap heights wide.
+/// The slack where the advances are the drawing's font's own: the rounding of
+/// the width tables.
+const EXACT_SLACK: f64 = 1.01;
+
+/// Where the tab after `cursor` lands: the paragraph's next stop, else the
+/// next multiple of four text heights.
+pub fn next_tab_stop(cursor: f64, paragraph: &Paragraph, height: f64) -> f64 {
+    let unit = paragraph.unit(height);
+    let at = paragraph
+        .tabs
+        .partition_point(|s| *s * unit <= cursor + 1e-9);
+    if let Some(stop) = paragraph.tabs.get(at) {
+        return *stop * unit;
+    }
+    let step = (height * 4.0).max(1e-9);
+    ((cursor / step).floor() + 1.0) * step
+}
+
+/// What a paragraph's lines are broken against.
+pub struct Setting<'a> {
+    pub paragraph: &'a Paragraph,
+    /// The entity's text height.
+    pub height: f64,
+    /// Drawing units per cap height of measured text.
+    pub size: f64,
+    /// The text begins the paragraph.
+    pub first: bool,
+}
+
+/// Break one MTEXT paragraph to a box `width` drawing units wide.
 ///
-/// Breaks at spaces only. A word wider than the box overflows it rather than
-/// being split, which is what AutoCAD does, and is what keeps a scale bar's
-/// "10m" label on one line when the substituted font is wider than the
-/// drawing's own. Trailing spaces do not push a line over the edge.
-pub fn wrap_line(line: &str, max_cap: f64, f: &Metrics) -> Vec<String> {
-    if !(max_cap > 0.0) || line.is_empty() {
+/// Breaks at spaces and tabs only. A word wider than the box overflows it
+/// rather than being split, which is what AutoCAD does, and is what keeps a
+/// scale bar's "10m" label on one line when the substituted font is wider than
+/// the drawing's own. Trailing blanks do not push a line over the edge.
+pub fn wrap_line(line: &str, width: f64, f: &Metrics, setting: &Setting) -> Vec<String> {
+    if !(width > 0.0) || line.is_empty() {
         return vec![line.to_string()];
     }
-    let limit = max_cap * WRAP_SLACK;
+    let p = setting.paragraph;
+    let unit = p.unit(setting.height);
+    let slack = if f.exact() { EXACT_SLACK } else { WRAP_SLACK };
+    let limit = width * slack - p.right * unit;
+    let rest = p.indent * unit;
 
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut width = 0.0f64;
+    let mut cursor = rest
+        + if setting.first {
+            p.first_indent * unit
+        } else {
+            0.0
+        };
+    // Tabs alone do not make a line to break after.
+    let mut has_text = false;
 
-    for word in split_keeping_spaces(line) {
-        let w = f.measure(word);
+    for word in split_keeping_blanks(line) {
+        if word == "\t" {
+            current.push('\t');
+            cursor = next_tab_stop(cursor, p, setting.height);
+            continue;
+        }
+        let w = f.measure(word) * setting.size;
 
         // A run of spaces never forces a break: it would only hang past the
         // edge, where AutoCAD lets it sit.
-        if word.starts_with(' ') {
-            current.push_str(word);
-            width += w;
-            continue;
-        }
-
-        if !current.is_empty() && width + w > limit {
-            out.push(current.trim_end_matches(' ').to_string());
+        if !word.starts_with(' ') && has_text && cursor + w > limit {
+            out.push(current.trim_end_matches([' ', '\t']).to_string());
             current.clear();
-            width = 0.0;
+            cursor = rest;
         }
 
         current.push_str(word);
-        width += w;
+        cursor += w;
+        has_text = true;
     }
 
     out.push(current);
@@ -215,14 +256,22 @@ fn char_at(chars: &[char], at: usize) -> Option<char> {
     chars.get(at).copied()
 }
 
-/// Break a line of styled runs to a box `max_cap` cap heights wide.
+/// Break a line of styled runs to a box `width` drawing units wide, with
+/// text of the entity's `height` drawn at `size` units per cap height.
 ///
 /// The break points are decided on the line as a whole, then the runs are cut
 /// to match: a colour change in the middle of a sentence must not change where
 /// the sentence wraps.
-pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
+pub fn wrap_spans(line: &Line, width: f64, height: f64, size: f64, f: &Metrics) -> Vec<Line> {
+    let setting = Setting {
+        paragraph: &line.paragraph,
+        height,
+        size,
+        first: line.first,
+    };
     let spans = &line.spans;
     let as_lines = |runs: Vec<Vec<Span>>| -> Vec<Line> {
+        let count = runs.len();
         runs.into_iter()
             .enumerate()
             .map(|(i, spans)| Line {
@@ -230,6 +279,7 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
                 paragraph: line.paragraph.clone(),
                 // Only the first line of a wrapped paragraph is its first line.
                 first: line.first && i == 0,
+                continued: i + 1 < count,
             })
             .collect()
     };
@@ -239,7 +289,7 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
     }
     if spans.len() == 1 {
         return as_lines(
-            wrap_line(&spans[0].text, max_cap, f)
+            wrap_line(&spans[0].text, width, f, &setting)
                 .into_iter()
                 .map(|text| vec![spans[0].restyled(text)])
                 .collect(),
@@ -252,7 +302,12 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
     let mut flat = String::new();
     for (i, s) in spans.iter().enumerate() {
         for c in s.text.chars() {
-            flat.push(c);
+            // A stack is one word, whatever blanks it holds.
+            flat.push(if s.stack.is_some() && c == ' ' {
+                '_'
+            } else {
+                c
+            });
             owner.push(i);
         }
     }
@@ -262,20 +317,28 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
     // Indexed by position: `chars().nth` from the start for every line is
     // quadratic in a long text.
     let flat_chars: Vec<char> = flat.chars().collect();
-    for wrapped in wrap_line(&flat, max_cap, f) {
+    for (n, wrapped) in wrap_line(&flat, width, f, &setting).into_iter().enumerate() {
         let count = wrapped.chars().count();
-        // wrap_line only ever drops spaces at a break, so walk past them.
-        while at < owner.len() && char_at(&flat_chars, at) == Some(' ') && !wrapped.starts_with(' ')
-        {
+        // wrap_line only ever drops blanks at a break, so walk past them.
+        while n > 0 && at < owner.len() && matches!(char_at(&flat_chars, at), Some(' ' | '\t')) {
             at += 1;
         }
         let mut runs: Vec<Span> = Vec::new();
+        let mut previous = None;
         for (k, c) in wrapped.chars().enumerate() {
             let i = owner.get(at + k).copied().unwrap_or(spans.len() - 1);
-            match runs.last_mut() {
-                Some(last) if last.same_style(&spans[i]) => last.text.push(c),
-                _ => runs.push(spans[i].restyled(c.to_string())),
+            // A stack is drawn from its parts, so it is one run, once.
+            if spans[i].stack.is_some() {
+                if previous != Some(i) {
+                    runs.push(spans[i].restyled(spans[i].text.clone()));
+                }
+            } else {
+                match runs.last_mut() {
+                    Some(last) if last.same_style(&spans[i]) => last.text.push(c),
+                    _ => runs.push(spans[i].restyled(c.to_string())),
+                }
             }
+            previous = Some(i);
         }
         at += count;
         out.push(runs);
@@ -283,18 +346,18 @@ pub fn wrap_spans(line: &Line, max_cap: f64, f: &Metrics) -> Vec<Line> {
     as_lines(out)
 }
 
-/// Split into words, with each run of spaces attached to the word before it.
-fn split_keeping_spaces(line: &str) -> Vec<&str> {
+/// Split into words, runs of spaces and single tabs.
+fn split_keeping_blanks(line: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
-    let mut in_space = line.starts_with(' ');
+    let mut previous = None;
     for (i, c) in line.char_indices() {
-        let is_space = c == ' ';
-        if is_space != in_space {
+        let kind = (c == ' ', c == '\t');
+        if previous.is_some_and(|p| p != kind || c == '\t') {
             parts.push(&line[start..i]);
             start = i;
-            in_space = is_space;
         }
+        previous = Some(kind);
     }
     if start < line.len() {
         parts.push(&line[start..]);
@@ -391,20 +454,57 @@ pub enum SpanHeight {
     Absolute(f64),
 }
 
-/// Paragraph settings from an MTEXT `\p` code, in drawing units.
+/// Paragraph settings from an MTEXT `\p` code.
 ///
-/// The code is not documented by Autodesk; this follows the arguments the
-/// format is widely understood to use: `l` a left indent applying to every
-/// line, `i` an extra indent on the first line only, `t` a list of tab stops
-/// and `q` the justification. `x` line spacing is ignored.
-#[derive(Clone, Debug, PartialEq, Default)]
+/// `l` is a left indent applying to every line, `i` an extra indent on the
+/// first line, `r` a right margin, `t` a list of tab stops, `q` the
+/// justification, `sm`/`se` the line spacing and `b`/`a` the space between
+/// paragraphs. Distances are drawing units,
+/// or multiples of the entity's text height when `scaled` (the `x` flag).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Paragraph {
     pub indent: f64,
     pub first_indent: f64,
-    pub tabs: Vec<f64>,
+    pub right: f64,
+    /// Ascending. Shared: every line of the paragraph carries it.
+    pub tabs: Arc<[f64]>,
     /// `q`: the lines aligned in the box this way rather than by the
     /// attachment point (justified and distributed taken as left).
     pub align: Option<HAlign>,
+    /// `qj`: wrapped lines are spread to the box.
+    pub justified: bool,
+    pub scaled: bool,
+    /// Line advance in multiples of single spacing, in place of the
+    /// entity's line spacing factor.
+    pub spacing: Option<f64>,
+    /// `b` and `a`: space above and below the paragraph, on top of the line
+    /// advance.
+    pub before: f64,
+    pub after: f64,
+}
+
+impl Paragraph {
+    /// Drawing units per unit of `indent`, `right` and `tabs`.
+    pub fn unit(&self, height: f64) -> f64 {
+        if self.scaled { height } else { 1.0 }
+    }
+}
+
+impl Default for Paragraph {
+    fn default() -> Paragraph {
+        Paragraph {
+            indent: 0.0,
+            first_indent: 0.0,
+            right: 0.0,
+            tabs: Arc::new([]),
+            align: None,
+            justified: false,
+            scaled: false,
+            spacing: None,
+            before: 0.0,
+            after: 0.0,
+        }
+    }
 }
 
 /// A stacked fraction from `\S`.
@@ -433,6 +533,8 @@ pub struct Line {
     pub paragraph: Paragraph,
     /// This line begins a paragraph, so the first-line indent applies.
     pub first: bool,
+    /// Broken here by wrapping: the paragraph goes on in the next line.
+    pub continued: bool,
 }
 
 /// A run of MTEXT with uniform styling.
@@ -527,6 +629,7 @@ pub fn mtext_spans(raw: &str) -> Vec<Line> {
     // Braces scope a style change; the stack restores what was in force.
     let mut stack: Vec<Span> = Vec::new();
     let mut chars = raw.chars().peekable();
+    let mut scaled = false;
 
     // Collect the characters up to the ';' that closes a setting.
     let argument = |chars: &mut std::iter::Peekable<std::str::Chars>| {
@@ -653,7 +756,8 @@ pub fn mtext_spans(raw: &str) -> Vec<Line> {
                     }
                     'p' => {
                         let body = argument(&mut chars);
-                        lines.last_mut().unwrap().paragraph = parse_paragraph(&body);
+                        scaled |= body.starts_with(['x', 'X']);
+                        parse_paragraph(&mut lines.last_mut().unwrap().paragraph, &body);
                     }
                     // A font change. `\f` names a typeface, `\F` a font file;
                     // AutoCAD exports the first and parses both. The name
@@ -719,11 +823,23 @@ pub fn mtext_spans(raw: &str) -> Vec<Line> {
                     other => push_char(&mut lines, &style, other),
                 }
             }
+            // A raw line feed is a soft line break; the carriage return of a
+            // CR LF pair says nothing.
+            '\n' => {
+                let paragraph = lines.last().unwrap().paragraph.clone();
+                lines.push(Line {
+                    paragraph,
+                    ..Line::default()
+                });
+            }
+            '\r' => {}
             c => push_char(&mut lines, &style, c),
         }
     }
 
     for line in &mut lines {
+        // Once `x` is used anywhere, every paragraph's values are scaled.
+        line.paragraph.scaled = scaled;
         for span in line.spans.iter_mut() {
             span.text = decode_special(&span.text);
             if let Some(s) = &mut span.stack {
@@ -736,23 +852,41 @@ pub fn mtext_spans(raw: &str) -> Vec<Line> {
     lines
 }
 
-/// Read an MTEXT `\p` argument list: `xi-3,l4,t4` and the like.
+/// Apply an MTEXT `\p` argument list, `xi-3,l4,t4` and the like, on top of
+/// the settings in force. The leading `x` is read by the caller. Anything
+/// unrecognised is skipped.
 ///
-/// Values are in drawing units. A leading `x` is consumed and ignored;
-/// anything unrecognised is skipped rather than guessed at, since the code is
-/// not documented by Autodesk.
-fn parse_paragraph(body: &str) -> Paragraph {
-    let mut p = Paragraph::default();
+/// After `t`, further numbers are further stops; `r`, `c` and `d` before one
+/// make it a right, centre or decimal stop, which are not laid out.
+fn parse_paragraph(p: &mut Paragraph, body: &str) {
+    let number = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let mut tabs: Option<Vec<f64>> = None;
+    let mut in_tabs = false;
     for part in body.trim_start_matches(['x', 'X']).split(',') {
         let part = part.trim();
         let Some(key) = part.chars().next() else {
             continue;
         };
         let value = part[key.len_utf8()..].trim();
+        if in_tabs {
+            if let Some(v) = number(part) {
+                tabs.get_or_insert_default().push(v);
+                continue;
+            }
+            if matches!(key, 'r' | 'c' | 'd' | 'D') && number(value).is_some() {
+                continue;
+            }
+            in_tabs = false;
+        }
         match key {
-            'i' => p.first_indent = value.parse().unwrap_or(0.0),
-            'l' => p.indent = value.parse().unwrap_or(0.0),
+            'i' => p.first_indent = number(value).unwrap_or(0.0),
+            'l' => p.indent = number(value).unwrap_or(0.0),
+            'r' => p.right = number(value).unwrap_or(0.0),
+            // A `*` resets, as anything that is no number does.
+            'b' => p.before = number(value).unwrap_or(0.0).max(0.0),
+            'a' => p.after = number(value).unwrap_or(0.0).max(0.0),
             'q' => {
+                p.justified = value == "j";
                 p.align = match value {
                     "c" => Some(HAlign::Center),
                     "r" => Some(HAlign::Right),
@@ -760,39 +894,49 @@ fn parse_paragraph(body: &str) -> Paragraph {
                     _ => None,
                 }
             }
+            // `s*` resets; "at least" (`sa`) is left as it is.
+            's' => match value.chars().next() {
+                // The range the values are held to.
+                Some('m' | 'e') => {
+                    p.spacing = number(&value[1..]).map(|v| v.clamp(0.25, 4.0));
+                }
+                Some('*') => p.spacing = None,
+                _ => {}
+            },
             't' => {
-                // Each stop can carry a trailing alignment letter.
-                let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-                if let Ok(v) = number.parse::<f64>()
-                    && v.is_finite()
-                {
-                    p.tabs.push(v);
+                in_tabs = true;
+                let list = tabs.get_or_insert_default();
+                // A stop can carry a trailing alignment letter.
+                let value = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                if let Some(v) = number(value) {
+                    list.push(v);
                 }
             }
             _ => {}
         }
     }
-    p.tabs
-        .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    p
+    if let Some(mut list) = tabs {
+        list.sort_by(f64::total_cmp);
+        p.tabs = list.into();
+    }
 }
 
 /// Vertical offset of the first baseline from the attachment point, and the
 /// horizontal alignment implied by an MTEXT attachment code (1..=9).
 ///
-/// Returns `(h_align, first_baseline_dy)` where dy is added to the anchor's y.
-pub fn mtext_layout(attachment: u8, line_count: usize, height: f64, spacing: f64) -> (HAlign, f64) {
+/// `below` is how far the last baseline is under the first. Returns
+/// `(h_align, first_baseline_dy)` where dy is added to the anchor's y.
+pub fn mtext_layout(attachment: u8, height: f64, below: f64) -> (HAlign, f64) {
     let h = match attachment {
         1 | 4 | 7 => HAlign::Left,
         2 | 5 | 8 => HAlign::Center,
         _ => HAlign::Right,
     };
-    let n = line_count.max(1) as f64;
     // Text grows downward from the first baseline.
     let dy = match attachment {
-        1..=3 => -height,                                  // top row
-        4..=6 => (n - 1.0) * spacing / 2.0 - height / 2.0, // middle row
-        _ => (n - 1.0) * spacing,                          // bottom row
+        1..=3 => -height,                    // top row
+        4..=6 => below / 2.0 - height / 2.0, // middle row
+        _ => below,                          // bottom row
     };
     (h, dy)
 }
@@ -888,6 +1032,16 @@ mod spans {
         assert!(s[0].underline);
     }
 
+    /// `\F` carries a code page, and may name a big font, after the file.
+    #[test]
+    fn a_font_file_override_is_read_up_to_its_code_page() {
+        use super::super::font::ShapeFont;
+        for raw in ["\\Fsimplex|c0;A", "\\Fsimplex.shx,bigfont.shx|c0;A"] {
+            let s = one(raw);
+            assert_eq!(s[0].face, Some(Face::Stroke(ShapeFont::Simplex)), "{raw}");
+        }
+    }
+
     #[test]
     fn a_brace_scopes_the_style_it_sets() {
         let s = one("garage {\\H0.75x;(existant)} suite");
@@ -945,7 +1099,7 @@ mod spans {
         let line = one_line("\\pxi-3,l4,t4;-\tsomething");
         assert_eq!(line.paragraph.first_indent, -3.0);
         assert_eq!(line.paragraph.indent, 4.0);
-        assert_eq!(line.paragraph.tabs, vec![4.0]);
+        assert_eq!(*line.paragraph.tabs, [4.0]);
         // The tab itself stays in the text for the layout to act on.
         let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
         assert!(text.contains('\t'), "{text:?}");
@@ -954,7 +1108,7 @@ mod spans {
     #[test]
     fn several_tab_stops_are_read_in_order() {
         let line = one_line("\\pt10,t30,t20;a");
-        assert_eq!(line.paragraph.tabs, vec![10.0, 20.0, 30.0]);
+        assert_eq!(*line.paragraph.tabs, [10.0, 20.0, 30.0]);
     }
 
     #[test]
@@ -1025,7 +1179,7 @@ mod spans {
         }));
         let line = one_line("{\\C7;aaaa }bbbb cccc");
         // "aaaa bbbb" is 9 characters, "aaaa bbbb cccc" is 14.
-        let wrapped = wrap_spans(&line, 10.0 * f.advance('a') / WRAP_SLACK, &f);
+        let wrapped = wrap_spans(&line, 10.0 * f.advance('a') / WRAP_SLACK, 1.0, 1.0, &f);
         assert_eq!(wrapped.len(), 2, "{wrapped:?}");
         let text: String = wrapped[0].spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(text, "aaaa bbbb");
@@ -1042,6 +1196,21 @@ mod spans {
 mod wrapping {
     use super::super::font::{Family, TrueTypeFace};
     use super::*;
+
+    /// A paragraph with no settings, in text one unit tall.
+    fn wrap_line(line: &str, width: f64, f: &Metrics) -> Vec<String> {
+        let setting = Setting {
+            paragraph: &Paragraph::default(),
+            height: 1.0,
+            size: 1.0,
+            first: true,
+        };
+        super::wrap_line(line, width, f, &setting)
+    }
+
+    fn wrap_spans(line: &Line, width: f64, f: &Metrics) -> Vec<Line> {
+        super::wrap_spans(line, width, 1.0, 1.0, f)
+    }
 
     /// The bundled monospaced face, so a box width can be stated in characters.
     fn fixed() -> Metrics {
@@ -1134,6 +1303,20 @@ mod wrapping {
         assert_eq!(wrap_line("aaaa bbb", 5.0 * w, &f), vec!["aaaa", "bbb"]);
     }
 
+    /// Where the widths are the font's own, a line over the box breaks.
+    #[test]
+    fn a_line_over_the_box_in_its_own_font_breaks() {
+        let font = super::super::font::ShapeFont::Romans;
+        let f = Metrics::for_face(Face::Stroke(font));
+        let width = f.measure("aaaa bbb");
+        assert_eq!(wrap_line("aaaa bbb", width, &f), vec!["aaaa bbb"]);
+        assert_eq!(wrap_line("aaaa bbb", width * 0.97, &f), vec!["aaaa", "bbb"]);
+        // A stroke font of unknown widths keeps the slack.
+        let other = Metrics::for_face(Face::Stroke(Default::default()));
+        let width = other.measure("aaaa bbb") * 0.97;
+        assert_eq!(wrap_line("aaaa bbb", width, &other), vec!["aaaa bbb"]);
+    }
+
     #[test]
     fn trailing_spaces_do_not_push_a_line_over() {
         let f = fixed();
@@ -1160,7 +1343,7 @@ mod wrapping {
     fn wrapping_needs_nothing_from_the_host() {
         let text = "PLANCHER HAUT SOUS-SOL - ISOLATION THERMIQUE 120mm";
         for face in [
-            Face::Stroke,
+            Face::Stroke(Default::default()),
             Face::default(),
             Face::TrueType(TrueTypeFace {
                 family: Family::Serif,
@@ -1301,35 +1484,32 @@ mod tests {
 
     #[test]
     fn attachment_maps_to_horizontal_alignment() {
-        assert_eq!(mtext_layout(1, 1, 1.0, 1.66).0, HAlign::Left);
-        assert_eq!(mtext_layout(5, 1, 1.0, 1.66).0, HAlign::Center);
-        assert_eq!(mtext_layout(9, 1, 1.0, 1.66).0, HAlign::Right);
+        assert_eq!(mtext_layout(1, 1.0, 0.0).0, HAlign::Left);
+        assert_eq!(mtext_layout(5, 1.0, 0.0).0, HAlign::Center);
+        assert_eq!(mtext_layout(9, 1.0, 0.0).0, HAlign::Right);
     }
 
     #[test]
     fn top_attachment_puts_the_first_baseline_below_the_anchor() {
-        let (_, dy) = mtext_layout(2, 3, 2.0, 3.32);
+        let (_, dy) = mtext_layout(2, 2.0, 6.64);
         assert!((dy + 2.0).abs() < 1e-9, "dy {dy}");
     }
 
     #[test]
     fn bottom_attachment_puts_the_last_baseline_on_the_anchor() {
-        let n = 3;
-        let spacing = 3.32;
-        let (_, dy) = mtext_layout(8, n, 2.0, spacing);
-        // Last baseline sits at dy - (n-1)*spacing, which must land on 0.
-        let last = dy - (n as f64 - 1.0) * spacing;
+        let below = 6.64;
+        let (_, dy) = mtext_layout(8, 2.0, below);
+        let last = dy - below;
         assert!(last.abs() < 1e-9, "last baseline {last}");
     }
 
     #[test]
     fn middle_attachment_centres_the_block() {
-        let n = 4;
-        let spacing = 3.32;
+        let below = 9.96;
         let height = 2.0;
-        let (_, dy) = mtext_layout(5, n, height, spacing);
+        let (_, dy) = mtext_layout(5, height, below);
         let first = dy;
-        let last = dy - (n as f64 - 1.0) * spacing;
+        let last = dy - below;
         // Cap-top of the first line and baseline of the last straddle the anchor.
         let centre = ((first + height) + last) / 2.0;
         assert!(centre.abs() < 1e-9, "block centre {centre}");

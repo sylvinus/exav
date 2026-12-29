@@ -133,10 +133,10 @@ test.describe("the keyboard moves the view", () => {
       await moved("Shift+ArrowLeft");
       const near = await size();
       await moved("+");
-      expect(await size()).toBeLessThan(near);
+      await expect.poll(size).toBeLessThan(near);
       await moved("-");
       await moved("-");
-      expect(await size()).toBeGreaterThan(near);
+      await expect.poll(size).toBeGreaterThan(near);
       await moved("0");
       // Back where it opened.
       await expect.poll(async () => numbers(await region(page)).map((v, i) => Math.abs(v - numbers(start)[i]!))).toEqual(numbers(start).map(() => expect.closeTo(0, 5)));

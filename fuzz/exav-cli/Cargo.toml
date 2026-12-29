@@ -15,12 +15,16 @@ doc = false
 test = false
 
 # `fuzzing` adds `exav_cli::fuzzing` (src/fuzzing.rs) and makes the clamd verbs
-# that take a path answer an error. `icap` is the ICAP server.
+# that take a path answer an error. `icap` is the ICAP server, `http-listen` the
+# HTTP scan listener.
 [features]
-default = ["icap", "fuzzing"]
+default = ["icap", "http-listen", "fuzzing"]
 fuzzing = []
 icap = []
-# Declared so the source's `cfg`s name known features; never on (no TLS stack).
+http-listen = ["dep:sha2"]
+# Declared so the source's `cfg`s name known features; never on (no TLS stack,
+# and the thumbnails' dependency is not declared here).
+thumbnail = []
 http-scan = []
 http-update = []
 qr = []
@@ -36,6 +40,10 @@ walkdir = "2.5"
 libc = "0.2.191"
 regex = "1.13.1"
 serde_json = "1"
+sha2 = { version = "0.11", optional = true }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))'.dependencies]
+seccompiler = { version = "0.5", default-features = false }
 
 [lints.rust]
 dead_code = "allow"

@@ -13,6 +13,7 @@
 //! unjoined, and the bytes add up; a set it cannot rejoin is never silently
 //! dropped (the verdict's third invariant). The RAR joiner and the extraction
 //! of what it joins neither panic nor overrun the budget.
+use exav_fuzz_support::alloc::bounded;
 use exav_fuzz_support::frame;
 use exav_unpack::volume::{Collector, Offer};
 use exav_unpack::{Budget, Format, Limits, extract, join_rar_volumes};
@@ -48,7 +49,13 @@ fn tight() -> Limits {
     l
 }
 
-fuzz_target!(|data: &[u8]| {
+/// The collector, the joined volumes and the members, each a few MiB at most,
+/// and the dictionary of a RAR member.
+const HELD: usize = 96 << 20;
+
+fuzz_target!(|data: &[u8]| bounded(HELD, || run(data)));
+
+fn run(data: &[u8]) {
     let Some(f) = frame::parse(data) else {
         return;
     };
@@ -117,4 +124,4 @@ fuzz_target!(|data: &[u8]| {
         let mut budget = Budget::new(tight());
         let _ = extract(Format::Rar, &joined.as_slice(), &mut budget);
     }
-});
+}

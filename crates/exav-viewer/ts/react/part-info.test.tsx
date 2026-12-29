@@ -32,6 +32,31 @@ afterEach(() => {
 
 const CLOSED = { triangles: 12, sizeX: 2, sizeY: 3, sizeZ: 4, figures: 1, noArea: 0, vertices: 8, shells: 1, area: 52, volume: 24, openEdges: 0, nonManifoldEdges: 0, flippedEdges: 0, partial: 0 };
 
+describe("the list of a model's kinds in the default rail", () => {
+  it("is headed Parts for STEP and Categories for a building", async () => {
+    const layers = {
+      ...writable({ kind: "categories" as const, items: [{ id: "a", name: "Bolt", color: "#fff", visible: true }] }),
+      setVisible: () => {},
+      setAll: () => {},
+    };
+    const heading = async (format: string) => {
+      const host = document.createElement("div");
+      document.body.append(host);
+      hosts.push(host);
+      await act(async () =>
+        createRoot(host).render(
+          <ViewerProvider plugins={[]}>
+            <Piece name="DrawingRail" props={{ layers, format }} />
+          </ViewerProvider>,
+        ),
+      );
+      return host.querySelector(".exav-viewer-rail-label")?.textContent;
+    };
+    expect(await heading("step")).toBe("Parts");
+    expect(await heading("ifc")).toBe("Categories");
+  });
+});
+
 describe("a part's figures in the default rail", () => {
   it("are in millimetres for an STL, with the convention said", async () => {
     const text = await rail(CLOSED, "stl");

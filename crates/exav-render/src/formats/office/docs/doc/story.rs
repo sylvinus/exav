@@ -3,7 +3,7 @@
 
 use super::fib::{self, idx};
 use super::props::*;
-use super::sprm::parse;
+use super::sprm::{parse, size};
 use super::tables::{Tap, parse_tap};
 use super::{Reader, Run as FkpRun, SectionEnds};
 use crate::formats::office::common::bytes::u16_at;
@@ -92,6 +92,36 @@ struct Atom {
     cp: u32,
     ch: u16,
     span: usize,
+    /// Of the begin mark of a field: how many atoms after it its separator
+    /// and its end are, 0 for none in the paragraph.
+    sep: u32,
+    end: u32,
+}
+
+/// Fields inside each other's results past which they are not nested.
+const MAX_FIELD_DEPTH: u32 = 32;
+
+/// Finds the separator and the end of every field, in one pass.
+fn match_fields(atoms: &mut [Atom]) {
+    let mut open: Vec<usize> = vec![];
+    for k in 0..atoms.len() {
+        match atoms[k].ch {
+            0x13 => open.push(k),
+            0x14 => {
+                if let Some(&b) = open.last()
+                    && atoms[b].sep == 0
+                {
+                    atoms[b].sep = (k - b) as u32;
+                }
+            }
+            0x15 => {
+                if let Some(b) = open.pop() {
+                    atoms[b].end = (k - b) as u32;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A paragraph found in the text.
@@ -440,14 +470,14 @@ impl Reader<'_> {
 
     fn read_note_stories(&mut self) -> Result<()> {
         let limit_ftn = (self.fib.ccp_text + self.fib.ccp_ftn) as u32;
+        // Where the text of note `i` is. One without text is written empty: the
+        // body refers to it.
+        let range = |txt: &[u32], i: usize, limit: u32| match txt.get(i..i + 2) {
+            Some(&[a, b]) => (a, b.min(limit)),
+            _ => (0, 0),
+        };
         for i in 0..self.ftn_ref.len() {
-            let (Some(&a), Some(&b)) = (self.ftn_txt.get(i), self.ftn_txt.get(i + 1)) else {
-                break;
-            };
-            let b = b.min(limit_ftn).min(self.text.len() as u32);
-            if a >= b {
-                continue;
-            }
+            let (a, b) = range(&self.ftn_txt, i, limit_ftn);
             let content = self.story_blocks(a, b, Story::Footnote)?;
             self.doc.footnotes.push(Note {
                 id: Key::new(i as u32 + 1),
@@ -458,13 +488,7 @@ impl Reader<'_> {
         let limit_edn = fib::cp(f.ccp_text + f.ccp_ftn + f.ccp_hdd + f.ccp_atn + f.ccp_edn);
         let limit_atn = fib::cp(f.ccp_text + f.ccp_ftn + f.ccp_hdd + f.ccp_atn);
         for i in 0..self.edn_ref.len() {
-            let (Some(&a), Some(&b)) = (self.edn_txt.get(i), self.edn_txt.get(i + 1)) else {
-                break;
-            };
-            let b = b.min(limit_edn).min(self.text.len() as u32);
-            if a >= b {
-                continue;
-            }
+            let (a, b) = range(&self.edn_txt, i, limit_edn);
             let content = self.story_blocks(a, b, Story::Endnote)?;
             self.doc.endnotes.push(Note {
                 id: Key::new(i as u32 + 1),
@@ -472,13 +496,7 @@ impl Reader<'_> {
             });
         }
         for i in 0..self.atn_ref.len() {
-            let (Some(&a), Some(&b)) = (self.atn_txt.get(i), self.atn_txt.get(i + 1)) else {
-                break;
-            };
-            let b = b.min(limit_atn).min(self.text.len() as u32);
-            if a >= b {
-                continue;
-            }
+            let (a, b) = range(&self.atn_txt, i, limit_atn);
             let content = self.story_blocks(a, b, Story::Comment)?;
             let (_, initials, ibst) = self.atn_ref[i].clone();
             self.doc.comments.push(Comment {
@@ -548,7 +566,8 @@ impl Reader<'_> {
         {
             let b = &self.wd[r.off as usize..r.off as usize + usize::from(r.len)];
             istd = u16_at(b, 0);
-            g.extend_from_slice(&b[2..]);
+            // The piece's modifiers, or those of the data stream, follow.
+            g.extend_from_slice(&b[2..2 + size(&b[2..])]);
         }
         if let Some(pi) = self.piece_index(cp) {
             g.extend(self.prm_grpprl(pi));
@@ -601,6 +620,7 @@ impl Reader<'_> {
     /// The blocks of the text `lo..hi` of one part of the document.
     pub(crate) fn story_blocks(&mut self, lo: u32, hi: u32, story: Story) -> Result<Vec<Block>> {
         if self.depth > 8 {
+            self.b.cut_deep("text boxes", 8);
             return Ok(vec![]);
         }
         self.depth += 1;
@@ -691,7 +711,7 @@ impl Reader<'_> {
     }
 
     fn para_rec(&mut self, ps: u32, pe: u32, story: Story) -> Result<ParaRec> {
-        let (istd_papx, g) = self.para_grpprl(pe);
+        let (istd_papx, mut g) = self.para_grpprl(pe);
         let mut pp = ParaProps::default();
         let mut aux = PapAux::default();
         apply_pap_list(&mut pp, &mut aux, &g);
@@ -699,9 +719,12 @@ impl Reader<'_> {
         if let Some(off) = aux.huge {
             let o = off as usize;
             let n = usize::from(u16_at(&self.data, o));
-            if let Some(extra) = self.data.get(o + 2..o + 2 + n) {
-                let extra = extra.to_vec();
-                apply_pap_list(&mut pp, &mut aux, &extra);
+            if let Some(extra) = o
+                .checked_add(2)
+                .and_then(|a| self.data.get(a..a.checked_add(n)?))
+            {
+                apply_pap_list(&mut pp, &mut aux, extra);
+                g.extend_from_slice(extra);
             }
         }
         let istd = aux.istd.unwrap_or(istd_papx);
@@ -866,9 +889,12 @@ impl Reader<'_> {
                     cp,
                     ch: self.text[cp as usize],
                     span: si,
+                    sep: 0,
+                    end: 0,
                 });
             }
         }
+        match_fields(&mut atoms);
         let mut out = vec![];
         let mut mark = self.marks.partition_point(|m| m.0 < ps);
         self.emit(&atoms, &spans, story, &mut out, &mut mark, pe)?;
@@ -1069,23 +1095,8 @@ impl Reader<'_> {
         pe: u32,
     ) -> Result<(usize, Vec<Inline>)> {
         // The matching separator and end.
-        let mut depth = 0i32;
-        let mut sep = None;
-        let mut end = None;
-        for (k, a) in atoms.iter().enumerate() {
-            match a.ch {
-                0x13 => depth += 1,
-                0x14 if depth == 1 && sep.is_none() => sep = Some(k),
-                0x15 => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(k);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let at = |k: u32| (k > 0).then_some(k as usize);
+        let (sep, end) = (at(atoms[0].sep), at(atoms[0].end));
         let props = spans[atoms[0].span].rp.clone();
         let instr_end = sep.or(end).unwrap_or(atoms.len());
         let mut instr = String::new();
@@ -1103,9 +1114,9 @@ impl Reader<'_> {
                 _ => {}
             }
         }
-        let Some(end) = end else {
-            // The field ends in a later paragraph: its marks are kept as they
-            // are.
+        let Some(end) = end.filter(|_| self.field_depth < MAX_FIELD_DEPTH) else {
+            // The field ends in a later paragraph, or is in too many others:
+            // its marks are kept as they are.
             let mut v = vec![Inline::FieldChar(FieldCharKind::Begin)];
             v.push(Inline::InstrText(instr));
             if sep.is_some() {
@@ -1119,7 +1130,10 @@ impl Reader<'_> {
         };
         let mut result = vec![];
         let mut m = usize::MAX;
-        self.emit(result_atoms, spans, story, &mut result, &mut m, pe)?;
+        self.field_depth += 1;
+        let r = self.emit(result_atoms, spans, story, &mut result, &mut m, pe);
+        self.field_depth -= 1;
+        r?;
         let instr_trim = instr.trim();
         let word = instr_trim
             .split_whitespace()

@@ -17,6 +17,12 @@ function labels(nodes: LayerTreeNode[]): string[] {
   return nodes.map((n) => (n.kind === 'group' ? `${n.label}/` : n.label))
 }
 
+/** The children of a node that must be a group. */
+function childrenOf(node: LayerTreeNode): LayerTreeNode[] {
+  if (node.kind !== 'group') throw new Error(`${node.label} is no group`)
+  return node.children
+}
+
 function allLeafNames(nodes: LayerTreeNode[], layers: Layer[]): string[] {
   return nodes.flatMap(layerIndicesIn).map((i) => layers[i].name)
 }
@@ -47,11 +53,7 @@ describe('buildLayerTree', () => {
     const layers = mk(['03_GO_BOIS', '03_GO_MACONNERIE', '03_GO_METAL'])
     const tree = buildLayerTree(layers)
     expect(tree).toHaveLength(1)
-    expect(tree[0].kind).toBe('group')
-    if (tree[0].kind === 'group') {
-      expect(tree[0].children).toHaveLength(3)
-      expect(labels(tree[0].children).sort()).toEqual(['BOIS', 'MACONNERIE', 'METAL'])
-    }
+    expect(labels(childrenOf(tree[0])).sort()).toEqual(['BOIS', 'MACONNERIE', 'METAL'])
   })
 
   it('collapses a single-child chain into one row', () => {
@@ -60,10 +62,8 @@ describe('buildLayerTree', () => {
     const layers = mk(['03_GO_BOIS', '03_GO_METAL'])
     const tree = buildLayerTree(layers)
     expect(tree).toHaveLength(1)
-    if (tree[0].kind === 'group') {
-      expect(tree[0].path).toBe('03_GO_')
-      expect(tree[0].children.every((c) => c.kind === 'layer')).toBe(true)
-    }
+    expect(tree[0]).toMatchObject({ kind: 'group', path: '03_GO_' })
+    expect(childrenOf(tree[0]).map((c) => c.kind)).toEqual(['layer', 'layer'])
   })
 
   it('leaves an unprefixed layer at the top level', () => {
@@ -92,27 +92,21 @@ describe('buildLayerTree', () => {
     const tree = buildLayerTree(layers, { separators: ['|'], maxDepth: 1 })
     expect(tree).toHaveLength(2)
     const a1 = tree.find((n) => n.kind === 'group' && n.label.endsWith('A1'))
-    expect(a1).toBeDefined()
-    if (a1 && a1.kind === 'group') expect(a1.children).toHaveLength(2)
+    expect(childrenOf(a1!)).toHaveLength(2)
   })
 
   it('strips the group prefix from child labels', () => {
     const layers = mk(['15_TX_100', '15_TX_200', '15_TX_500'])
     const tree = buildLayerTree(layers)
-    if (tree[0].kind === 'group') {
-      expect(labels(tree[0].children).sort()).toEqual(['100', '200', '500'])
-    }
+    expect(labels(childrenOf(tree[0])).sort()).toEqual(['100', '200', '500'])
   })
 
   it('honours maxDepth', () => {
     const layers = mk(['01_PM_BATI', '01_PM_VOIRIE', '01_XX_OTHER', '01_XX_MORE'])
     const flat = buildLayerTree(layers, { maxDepth: 1 })
     expect(flat).toHaveLength(1)
-    if (flat[0].kind === 'group') {
-      // Depth 1 stops at `01`, so all four sit directly underneath.
-      expect(flat[0].children.every((c) => c.kind === 'layer')).toBe(true)
-      expect(flat[0].children).toHaveLength(4)
-    }
+    // Depth 1 stops at `01`, so all four sit directly underneath.
+    expect(childrenOf(flat[0]).map((c) => c.kind)).toEqual(['layer', 'layer', 'layer', 'layer'])
   })
 
   it('returns a flat list when given no separators', () => {
@@ -164,11 +158,10 @@ describe('ordering', () => {
   })
 
   it('sorts numeric suffixes naturally', () => {
-    const layers = mk(['15_TX_020', '15_TX_100', '15_TX_010'])
+    // As text, 100 would come first.
+    const layers = mk(['15_TX_20', '15_TX_100', '15_TX_9'])
     const tree = buildLayerTree(layers)
-    if (tree[0].kind === 'group') {
-      expect(tree[0].children.map((c) => c.label)).toEqual(['010', '020', '100'])
-    }
+    expect(labels(childrenOf(tree[0]))).toEqual(['9', '20', '100'])
   })
 
   it('sorts groups among themselves', () => {

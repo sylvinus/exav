@@ -1486,7 +1486,7 @@ fn viewport(parts: &Parts<'_>, data: &[Tag<'_>], ctx: &mut Ctx<'_>) -> Viewport 
 /// The view of an R12 viewport, kept in its `ACAD` extended data after
 /// `1000 MVIEW`: a version, the target, the direction, then numbered reals
 /// and integers, and the frozen layers by name (1003).
-fn r12_viewport(v: &mut Viewport, x: &[Tag<'_>], ctx: &mut Ctx<'_>) {
+pub(crate) fn r12_viewport(v: &mut Viewport, x: &[Tag<'_>], ctx: &mut Ctx<'_>) {
     let Some(start) = x.iter().position(|t| t.code == 1000 && t.is("MVIEW")) else {
         return;
     };

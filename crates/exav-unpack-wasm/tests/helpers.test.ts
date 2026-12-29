@@ -1,6 +1,20 @@
-import { describe, it, expect } from 'vitest';
+// A ZIP written here byte by byte, read by the module as built
+// (`wasm-pack build`) through each way in: its own bytes, `unpack`, a reader.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// Extract pure JS helpers from test.html for unit testing
+import { beforeAll, describe, it, expect } from 'vitest';
+
+// @ts-expect-error the facade is plain JS beside its own declarations
+import init, { Archive, detectFormat, unpack } from '../js/index.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+beforeAll(async () => {
+  await init({ module_or_path: fs.readFileSync(path.join(here, '..', 'pkg', 'exav_unpack_wasm_bg.wasm')) });
+});
+
 function crc32(bytes: Uint8Array): number {
   let crc = 0xFFFFFFFF;
   for (let i = 0; i < bytes.length; i++) {
@@ -108,32 +122,46 @@ describe('crc32', () => {
     expect(crc32(data)).toBe(0x0d4a1185);
   });
 
-  it('returns 0xFFFFFFFF for empty input', () => {
-    expect(crc32(new Uint8Array(0))).toBe(0x00000000);
+  it('returns 0 for empty input', () => {
+    expect(crc32(new Uint8Array(0))).toBe(0);
   });
 });
 
-describe('buildTinyZip', () => {
-  it('produces a valid ZIP with PK signatures', () => {
-    const zip = buildTinyZip([{ name: 'a.txt', data: 'hello' }]);
-    // Local file header signature
-    expect(zip[0]).toBe(0x50);
-    expect(zip[1]).toBe(0x4b);
-    expect(zip[2]).toBe(0x03);
-    expect(zip[3]).toBe(0x04);
-  });
-
-  it('produces a ZIP detectable by magic bytes', () => {
-    const zip = buildTinyZip([{ name: 'x.txt', data: 'data' }]);
-    const isValidPk = zip[0] === 0x50 && zip[1] === 0x4b;
-    expect(isValidPk).toBe(true);
-  });
-
-  it('supports multiple entries', () => {
-    const zip = buildTinyZip([
+describe('a ZIP of stored members', () => {
+  const zip = () =>
+    buildTinyZip([
       { name: 'a.txt', data: 'aaa' },
-      { name: 'b.txt', data: 'bbb' },
+      { name: 'dir/é.bin', data: new Uint8Array([0, 255, 1]) },
     ]);
-    expect(zip.length).toBeGreaterThan(0);
+  const contents = [
+    ['a.txt', [97, 97, 97], ''],
+    ['dir/é.bin', [0, 255, 1], ''],
+  ];
+  const read = (entries: { name: string; bytes: Uint8Array; unsupported: string }[]) => entries.map((e) => [e.name, [...e.bytes], e.unsupported]);
+
+  it('is detected, and other bytes are not', () => {
+    expect(detectFormat(zip())).toBe('Zip');
+    expect(detectFormat(new TextEncoder().encode('plain text'))).toBeUndefined();
+  });
+
+  it('is unpacked whole', async () => {
+    expect(read(await unpack(zip()))).toEqual(contents);
+  });
+
+  it('is listed and extracted, from its bytes and through a reader', async () => {
+    const bytes = zip();
+    const reader = { size: bytes.length, read: (offset: number, length: number) => bytes.slice(offset, offset + length) };
+    for (const source of [bytes, bytes.slice().buffer, reader]) {
+      const archive = await Archive.open(source);
+      expect(archive.format()).toBe('Zip');
+      expect((await archive.list()).map((m: { index: number; name: string; uncompressedSize: number }) => [m.index, m.name, m.uncompressedSize])).toEqual([
+        [0, 'a.txt', 3],
+        [1, 'dir/é.bin', 3],
+      ]);
+      expect(read([await archive.extract(1)])).toEqual([contents[1]]);
+      expect(read(await archive.extractAll())).toEqual(contents);
+      await archive.close();
+      await expect(archive.list()).rejects.toThrow('closed');
+    }
   });
 });

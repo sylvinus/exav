@@ -24,14 +24,13 @@ mod package;
 #[cfg(feature = "text-pdf")]
 mod pdf;
 #[cfg(feature = "text-pdf")]
-mod pdf_draw;
-#[cfg(feature = "text-pdf")]
 mod pdf_screen;
 mod xml;
 
-use std::borrow::Cow;
 #[cfg(feature = "text-pdf")]
-use std::time::Duration;
+pub use pdf::{PageLacks, PdfDraw, PdfPages, PdfUnread};
+
+use std::borrow::Cow;
 
 /// What a document is, for reading its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,23 +168,48 @@ pub fn looks_text(head: &[u8]) -> bool {
     !head.is_empty() && !head.contains(&0) && controls * 20 <= head.len()
 }
 
-/// The text of `data`, a document of `kind`, cut at `cap` bytes. `limits` bound
-/// what a PDF's streams decompress to.
-pub fn extract(kind: Kind, data: &[u8], cap: usize, limits: &crate::Limits) -> Extracted {
+/// How a document is read: the limits on what its streams decompress to, and
+/// the passwords tried on an encrypted PDF after the empty one. Made from
+/// [`Limits`](crate::Limits) alone, with no password.
+#[derive(Clone, Copy, Debug)]
+pub struct Access<'a> {
+    pub limits: &'a crate::Limits,
+    pub passwords: &'a [String],
+}
+
+impl<'a> From<&'a crate::Limits> for Access<'a> {
+    fn from(limits: &'a crate::Limits) -> Self {
+        Self {
+            limits,
+            passwords: &[],
+        }
+    }
+}
+
+/// The text of `data`, a document of `kind`, cut at `cap` bytes.
+pub fn extract<'a>(
+    kind: Kind,
+    data: &[u8],
+    cap: usize,
+    access: impl Into<Access<'a>>,
+) -> Extracted {
+    extract_with(kind, data, cap, access.into())
+}
+
+fn extract_with(kind: Kind, data: &[u8], cap: usize, access: Access<'_>) -> Extracted {
+    let limits = access.limits;
     let mut out = Out::new(cap, limits.max_page_links);
     match kind {
         Kind::Html => html::read(&crate::html::decode(data), &mut out),
         #[cfg(feature = "text-pdf")]
-        Kind::Pdf => pdf::read(data, limits, &mut out, None),
+        Kind::Pdf => pdf::read(data, access, &mut out, None),
         #[cfg(not(feature = "text-pdf"))]
-        Kind::Pdf => {
-            let _ = limits;
-        }
+        Kind::Pdf => {}
         Kind::Xml(part) => xml::read(&decode(data), part, &mut out),
         #[cfg(feature = "zip")]
         Kind::Package => package::read(data, limits, &mut out),
         #[cfg(feature = "email")]
-        Kind::Email => email::read(data, &mut out),
+        Kind::Email => email::read(data, limits, &mut out),
         Kind::Targets => {
             for line in decode(data).lines() {
                 if out.full() {
@@ -202,65 +226,18 @@ pub fn extract(kind: Kind, data: &[u8], cap: usize, limits: &crate::Limits) -> E
     out.finish()
 }
 
-/// What a reading of a PDF keeps of what its pages paint, besides their text:
-/// one [`Scene`](crate::Scene) a page, from the same interpretation as the
-/// text. Feature `text-pdf`.
+/// [`extract`] for a PDF, which also hands what each page paints to
+/// `pages`, from the same interpretation. A `cap` of 0 reads no text.
 #[cfg(feature = "text-pdf")]
-pub struct Drawing<'a> {
-    /// Called with each page's number (from 1) and drawing as soon as the page
-    /// is read. `false`: no more drawings are wanted (the text goes on).
-    pub page: &'a mut dyn FnMut(usize, crate::Scene) -> bool,
-    /// Contours (the polygons shapes are made of) kept for a page; `None`:
-    /// all. A page with more says so in its [`Scene::gaps`](crate::Scene::gaps).
-    pub max_shapes: Option<u64>,
-    /// Pages whose drawing is kept; `None`: all. [`Gap::Pages`](crate::Gap::Pages)
-    /// says when there were more.
-    pub max_pages: Option<u64>,
-    /// Pixels of the inline pictures decoded on a page; `None`: any a picture
-    /// declares.
-    pub max_picture_pixels: Option<u64>,
-    /// Time the shapes of a page may take to be kept; `None`: any.
-    pub max_time: Option<Duration>,
-    /// What is not drawn of the file as a whole, once it is read.
-    pub gaps: Vec<crate::Gap>,
-}
-
-#[cfg(feature = "text-pdf")]
-impl<'a> Drawing<'a> {
-    /// A drawing with no limit, which hands each page to `page`.
-    pub fn new(page: &'a mut dyn FnMut(usize, crate::Scene) -> bool) -> Self {
-        Drawing {
-            page,
-            max_shapes: None,
-            max_pages: None,
-            max_picture_pixels: None,
-            max_time: None,
-            gaps: Vec::new(),
-        }
-    }
-
-    fn gap(&mut self, gap: crate::Gap) {
-        if !self.gaps.contains(&gap) {
-            self.gaps.push(gap);
-        }
-    }
-}
-
-/// [`extract`] for a PDF, which also hands each page's drawing to `drawing`
-/// from the same interpretation. Any other kind of document has no drawing.
-#[cfg(feature = "text-pdf")]
-pub fn extract_drawn(
-    kind: Kind,
+pub fn extract_pdf<'a>(
     data: &[u8],
     cap: usize,
-    limits: &crate::Limits,
-    drawing: &mut Drawing<'_>,
+    access: impl Into<Access<'a>>,
+    pages: &mut dyn PdfPages,
 ) -> Extracted {
-    if kind != Kind::Pdf {
-        return extract(kind, data, cap, limits);
-    }
-    let mut out = Out::new(cap, limits.max_page_links);
-    pdf::read(data, limits, &mut out, Some(drawing));
+    let access = access.into();
+    let mut out = Out::new(cap, access.limits.max_page_links);
+    pdf::read(data, access, &mut out, Some(pages));
     out.finish()
 }
 
@@ -692,7 +669,8 @@ fn stopped(what: &str, hit: &crate::LimitHit, limits: &crate::Limits) -> String 
         LimitKind::MaxFileSize => Some("--max-object-bytes or --max-extracted-bytes"),
         LimitKind::MaxScanSize => Some(limits.scanned_bytes_flag),
         LimitKind::MaxRecursion => Some("--max-unpack-depth"),
-        LimitKind::MaxScanTime | LimitKind::Corrupt => None,
+        LimitKind::MaxScanTime => None,
+        LimitKind::Corrupt => return format!("{what} is not read whole: {}", hit.reason),
     };
     match flag {
         Some(flag) if !hit.reason.contains("--") => {

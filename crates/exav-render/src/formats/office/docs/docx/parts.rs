@@ -4,9 +4,21 @@ use super::body::{Rels, W, root};
 use super::props::*;
 use crate::formats::office::common::xmlout::XML_HEAD;
 use crate::formats::office::docs::model::*;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 const NS_W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+/// The list instances written.
+pub fn num_ids(doc: &Document) -> HashSet<u32> {
+    doc.numbering.nums.iter().map(|n| n.id).collect()
+}
+
+/// Whether the list instance `p` names, if any, is one of `nums`; 0 takes a
+/// paragraph out of its style's list.
+pub fn in_list(p: &ParaProps, nums: &HashSet<u32>) -> bool {
+    p.num_id.is_none_or(|n| n == 0 || nums.contains(&n))
+}
 
 pub fn styles(doc: &Document) -> String {
     let mut o = String::from(XML_HEAD);
@@ -31,10 +43,18 @@ pub fn styles(doc: &Document) -> String {
             .iter()
             .any(|s| s.kind == kind && s.default == default)
     };
+    // An id no style of the document has: nothing refers to the ones added.
+    let free = |id: &str| {
+        let mut id = id.to_string();
+        while doc.styles.iter().any(|s| s.id == id) {
+            id.push('_');
+        }
+        id
+    };
     if !has(StyleKind::Paragraph, true) {
         let n = Style {
             default: true,
-            ..Style::new("Normal", "Normal", StyleKind::Paragraph)
+            ..Style::new(&free("Normal"), "Normal", StyleKind::Paragraph)
         };
         style(&mut o, &n);
     }
@@ -42,7 +62,7 @@ pub fn styles(doc: &Document) -> String {
         let n = Style {
             default: true,
             ..Style::new(
-                "DefaultParagraphFont",
+                &free("DefaultParagraphFont"),
                 "Default Paragraph Font",
                 StyleKind::Character,
             )
@@ -52,7 +72,7 @@ pub fn styles(doc: &Document) -> String {
     if !has(StyleKind::Table, true) {
         let mut n = Style {
             default: true,
-            ..Style::new("TableNormal", "Normal Table", StyleKind::Table)
+            ..Style::new(&free("TableNormal"), "Normal Table", StyleKind::Table)
         };
         n.tbl = Some(TableProps {
             cell_margins: Margins {
@@ -65,8 +85,18 @@ pub fn styles(doc: &Document) -> String {
         });
         style(&mut o, &n);
     }
-    for s in &doc.styles {
-        style(&mut o, s);
+    // Of the styles of one id, the first.
+    let mut seen = HashSet::new();
+    let nums = num_ids(doc);
+    for s in doc.styles.iter().filter(|s| seen.insert(s.id.as_str())) {
+        if in_list(&s.ppr, &nums) {
+            style(&mut o, s);
+        } else {
+            let mut s = s.clone();
+            s.ppr.num_id = None;
+            s.ppr.num_level = None;
+            style(&mut o, &s);
+        }
     }
     o.push_str("</w:styles>");
     o
@@ -194,7 +224,7 @@ pub fn numbering(n: &Numbering) -> Option<String> {
             "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/>",
             m.id, m.abstract_id
         );
-        for (lvl, start, def) in &m.overrides {
+        for (lvl, start, def) in m.overrides.iter().filter(|o| o.0 < 9) {
             let _ = write!(o, "<w:lvlOverride w:ilvl=\"{lvl}\">");
             if let Some(s) = start {
                 let _ = write!(o, "<w:startOverride w:val=\"{s}\"/>");

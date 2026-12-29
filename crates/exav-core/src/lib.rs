@@ -101,6 +101,7 @@ engine_internals!(
 
 mod byte_source;
 mod bytes;
+mod carve_limit;
 // For the vendored fancy-regex, written against `alloc`.
 extern crate alloc;
 /// fancy-regex with fixes it has not released yet, vendored as upstream wrote
@@ -111,7 +112,9 @@ mod fancy_regex;
 mod grams;
 mod mail_inside;
 mod pass;
+mod pdf_by_end;
 mod stream_regex;
+mod tlsh;
 
 // YARA rule support. The native engine (compiler/scanner/modules) lives in-tree
 // under `src/yara/`. This module is `pub` (not an `engine_internals!` member) so
@@ -260,6 +263,9 @@ pub(crate) struct Facts<'a> {
     /// A PE's bytes for the checks that parse its structure, once asked: see
     /// [`Facts::image`].
     image: std::cell::OnceCell<Option<std::borrow::Cow<'a, [u8]>>>,
+    /// Whether a signature ClamAV types HTML by is anywhere in it: see
+    /// [`Facts::has_html_signature`].
+    html: std::cell::OnceCell<bool>,
     /// Whether any stretch of it is text: see [`text_anywhere`].
     #[cfg(feature = "base64scan")]
     text: std::cell::OnceCell<bool>,
@@ -321,11 +327,20 @@ impl<'a> Facts<'a> {
             counts: std::cell::OnceCell::new(),
             views: std::cell::RefCell::new(Vec::new()),
             image: std::cell::OnceCell::new(),
+            html: std::cell::OnceCell::new(),
             #[cfg(feature = "base64scan")]
             text: std::cell::OnceCell::new(),
             #[cfg(feature = "base64scan")]
             carried: std::cell::RefCell::new(Carried::default()),
         }
+    }
+
+    /// [`unpack::has_html_signature`] of the object, worked out once: by the
+    /// one read of it, or else when asked.
+    fn has_html_signature(&self) -> bool {
+        *self
+            .html
+            .get_or_init(|| unpack::has_html_signature(self.data))
     }
 
     /// Whether any stretch of the object is text, worked out once.
@@ -551,7 +566,8 @@ fn markup_cltype(ft: FileType, data: &[u8]) -> Option<engine::ClType> {
         Some(unpack::FlatOffice::Excel) => return Some(ClType::XmlXl),
         None => {}
     }
-    if ft == FileType::Html {
+    // An SVG or another XML document is no page, and carries images as one.
+    if ft == FileType::Html || unpack::is_markup_document(data) {
         return Some(ClType::Html);
     }
     None
@@ -778,59 +794,100 @@ pub(crate) type PhishingPartsOwned = (Vec<String>, Vec<(String, String)>, Vec<(S
 pub struct ScanReport {
     pub verdict: Verdict,
     pub findings: Vec<Finding>,
+    /// With a partial `verdict`, the other ways the object was not fully
+    /// examined: at most one verdict of each category, none of `verdict`'s,
+    /// in the order password, limits, unscannable. A caller that lets one
+    /// category through must still go by these.
+    #[serde(default)]
+    pub also_partial: Vec<Verdict>,
 }
 
 impl ScanReport {
     /// A report from a verdict and its findings.
     pub fn new(verdict: Verdict, findings: Vec<Finding>) -> Self {
-        Self { verdict, findings }
+        Self {
+            verdict,
+            findings,
+            also_partial: Vec::new(),
+        }
+    }
+
+    /// Add `other` to [`Self::also_partial`], if `verdict` and it are partial
+    /// and nothing of its category is named yet.
+    pub fn add_partial(&mut self, other: Verdict) {
+        let tag = other.status_tag();
+        if self.verdict.category() != VerdictCategory::Partial
+            || other.category() != VerdictCategory::Partial
+            || self.verdict.status_tag() == tag
+            || self.also_partial.iter().any(|v| v.status_tag() == tag)
+        {
+            return;
+        }
+        self.also_partial.push(other);
+        self.also_partial.sort_by_key(|v| match v {
+            Verdict::PasswordProtected { .. } => 0,
+            Verdict::LimitsExceeded { .. } => 1,
+            _ => 2,
+        });
+    }
+
+    /// [`Self::add_partial`] for what a walk or a check ended in.
+    fn add_partial_reason(&mut self, outcome: DeepOutcome) {
+        self.add_partial(match outcome {
+            DeepOutcome::Limits(reason) => Verdict::LimitsExceeded {
+                reason: one_line(reason),
+            },
+            DeepOutcome::Unscannable(reason) => Verdict::Unscannable {
+                reason: one_line(reason.text),
+            },
+            DeepOutcome::PasswordProtected(reason) => Verdict::PasswordProtected {
+                reason: one_line(reason.text),
+            },
+            DeepOutcome::Clean | DeepOutcome::Infected { .. } => return,
+        });
+    }
+
+    /// Everything `other` was not fully examined for, added to this report.
+    fn add_partials_of(&mut self, other: ScanReport) {
+        for verdict in std::iter::once(other.verdict).chain(other.also_partial) {
+            self.add_partial(verdict);
+        }
     }
 
     fn clean(findings: Vec<Finding>) -> Self {
-        Self {
-            verdict: Verdict::Clean,
-            findings,
-        }
+        Self::new(Verdict::Clean, findings)
     }
     fn infected(signature: String, offset: u64, method: Method, findings: Vec<Finding>) -> Self {
-        Self {
-            verdict: Verdict::Infected {
+        Self::new(
+            Verdict::Infected {
                 signature,
                 offset,
                 method,
             },
             findings,
-        }
+        )
     }
 
     fn limits(reason: String, findings: Vec<Finding>) -> Self {
-        Self {
-            verdict: Verdict::LimitsExceeded {
+        Self::new(
+            Verdict::LimitsExceeded {
                 reason: one_line(reason),
             },
             findings,
-        }
+        )
     }
     fn unscannable(reason: String, findings: Vec<Finding>) -> Self {
-        Self {
-            verdict: Verdict::Unscannable {
+        Self::new(
+            Verdict::Unscannable {
                 reason: one_line(reason),
             },
             findings,
-        }
-    }
-    fn password_protected(reason: String, findings: Vec<Finding>) -> Self {
-        Self {
-            verdict: Verdict::PasswordProtected {
-                reason: one_line(reason),
-            },
-            findings,
-        }
+        )
     }
 }
 
 /// A verdict reason with its control characters, bidirectional controls and
-/// line separators replaced, as in a location ([`tree::shown_text`]).
+/// line separators written as codes, as in a location ([`tree::shown_text`]).
 ///
 /// Reasons quote container member names, which come from the file being
 /// scanned. Every front-end prints the reason inside a line-framed reply (the
@@ -1137,6 +1194,10 @@ pub struct ScanOptions {
     /// where a read needs it, and a text view is not made: the scan is
     /// reported as not fully scanned. See [`spill`].
     pub spill: Option<std::sync::Arc<dyn spill::Spill>>,
+    /// The input is a `multipart/form-data` body of this boundary, as its
+    /// HTTP headers say: each part is also scanned as a member of it. Read by
+    /// the first-match scans, not by the ones that list every match.
+    pub form_boundary: Option<Vec<u8>>,
 }
 
 impl ScanOptions {
@@ -1258,11 +1319,76 @@ impl Default for ScanOptions {
             alert_broken_authenticode: false,
             filename: None,
             spill: None,
+            form_boundary: None,
         }
     }
 }
 
 impl ScanOptions {
+    /// Every setting that can change a verdict, as text: two sets of options
+    /// that give the same text answer the same. Left out: what names one
+    /// object (`filename`, `form_boundary`) and where it spills (`spill`).
+    /// The text is told to clients as a hash, so of `passwords` only the number
+    /// is in it: a hash of one could be tried against guesses.
+    pub fn answer_settings(&self) -> String {
+        use std::fmt::Write as _;
+        // Named one by one, so that a new field does not compile until it is
+        // put here or left out.
+        macro_rules! settings {
+            ($($field:ident),*) => {{
+                let Self { $($field,)* passwords, filename: _, form_boundary: _, spill: _ } =
+                    self;
+                let mut out = format!("passwords={};", passwords.len());
+                $(let _ = write!(out, "{}={:?};", stringify!($field), $field);)*
+                out
+            }};
+        }
+        settings!(
+            max_scan_size,
+            object_cache_bytes,
+            object_cache_block_bytes,
+            http_request_bytes,
+            http_timeout_secs,
+            http_max_redirects,
+            http_redirect_private,
+            http_spill,
+            max_pcre_bytes,
+            max_regex_steps,
+            max_yara_steps,
+            max_matcher_steps,
+            min_scan_bytes,
+            heuristics,
+            clamav_heuristics,
+            clamav_compat,
+            limits,
+            restrict_extractors,
+            decode_base64,
+            unofficial_suffix,
+            verify_checksums,
+            structured_cc_count,
+            structured_ssn_count,
+            alert_encrypted,
+            alert_macros,
+            alert_exceeds_max,
+            alert_partition_intersection,
+            alert_broken,
+            alert_broken_media,
+            alert_packed,
+            alert_phishing,
+            qr_codes,
+            max_qr_pixels,
+            max_qr_millis,
+            max_qr_codes,
+            max_qr_finders,
+            max_qr_grids,
+            max_qr_frames,
+            max_qr_draw_ops,
+            max_qr_pages,
+            max_qr_grid_cells,
+            alert_broken_authenticode
+        )
+    }
+
     /// Preset matching a stock ClamAV build's default limits and capabilities,
     /// for apples-to-apples differential testing against `clamscan`. Sets the
     /// documented ClamAV defaults (max-filesize 100M, max-scansize 400M,
@@ -1326,6 +1452,7 @@ impl ScanOptions {
             alert_broken_authenticode: false,
             filename: None,
             spill: None,
+            form_boundary: None,
         }
     }
 }
@@ -1374,6 +1501,10 @@ pub struct Scanner {
     /// dir), for the clamd-compatible daemon `VERSION`/`VERSIONCOMMANDS` replies.
     /// `None` when only loose signatures or the built-in baseline were loaded.
     pub(crate) db_version: Option<(u32, String)>,
+    /// What the database was loaded from, hashed: [`Scanner::fingerprint`].
+    pub(crate) fingerprint: [u8; 32],
+    /// [`Scanner::unread_files`].
+    pub(crate) unread: Vec<String>,
     /// `.pdb`/`.gdb` domain-list + `.wdb` allow-list, consulted by the opt-in
     /// phishing heuristic (`--alert-phishing`) for scoping / FP suppression.
     #[cfg(feature = "phishing")]
@@ -1444,9 +1575,20 @@ impl Scanner {
             crb: authenticode::CrbDb::default(),
             passwords: Vec::new(),
             db_version: None,
+            fingerprint: [0; 32],
+            unread: Vec::new(),
             #[cfg(feature = "phishing")]
             phishing: phishing::PhishingDb::default(),
         }
+    }
+
+    /// A hash of the signature files loaded, their names and whether PUA ones
+    /// were: the same files give the same value whatever their order or folder.
+    /// For a prebuilt database, of that file. Archive passwords are left out
+    /// but for their number, as the value is told to clients. All zeros for the
+    /// built-in baseline and a database assembled by hand.
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
     }
 
     /// Version number and build-time of the newest loaded signature container
@@ -1487,11 +1629,20 @@ impl Scanner {
         data: &dyn ByteSource,
         format: &dyn Fn() -> Option<unpack::Format>,
     ) -> FileType {
-        let mut ft = filetype::identify_source_with(data, format);
-        if ft == FileType::Unknown
-            && let Some(f) = self.ftm.identify_source(data)
-        {
-            ft = f;
+        let typed = filetype::identify_source_with(data, format);
+        let mut ft = typed.unwrap_or(FileType::Unknown);
+        if ft == FileType::Unknown {
+            // The database's magics first: what no magic claims is typed by
+            // what it holds only after them.
+            let held = || {
+                typed
+                    .is_none()
+                    .then(|| filetype::text_without_magic(data))
+                    .flatten()
+            };
+            if let Some(f) = self.ftm.identify_source(data).or_else(held) {
+                ft = f;
+            }
         }
         // The bzip2 (`BZh`), CAB (`MSCF`), gzip (`1f 8b`) and ARJ (`60 ea`)
         // file-type magics are short and collide with ordinary binary data; a
@@ -1546,8 +1697,16 @@ impl Scanner {
     /// wildcards, PCRE/bytecode subsignatures). A database written by
     /// [`database::write`] also counts the logical signatures with a PCRE
     /// that neither regex engine builds; one loaded from source files does not.
+    /// The entries of a signature folder that [`loader::Builder::add_path`]
+    /// could not read are counted too, one each.
     pub fn unsupported_count(&self) -> usize {
         self.engine.unsupported
+    }
+
+    /// The files and folders of a signature folder that were not loaded, each
+    /// as `path: reason`. Empty for a prebuilt database.
+    pub fn unread_files(&self) -> &[String] {
+        &self.unread
     }
 }
 
@@ -1691,6 +1850,25 @@ fn allowlisted(db: &Scanner, facts: &Facts) -> bool {
             .is_some()
 }
 
+/// Whether the hash of the second layout of an unpacked program is on the
+/// allowlist: an entry made from the file clamscan unpacks. The layout is built
+/// and hashed, which the scan is charged for, only when an entry has its size.
+/// With no budget left for it the program is not vouched for, and is scanned.
+fn relaid_allowlisted(
+    db: &Scanner,
+    relaid: &unpack::Relaid,
+    member: &[u8],
+    budget: &mut Budget,
+) -> bool {
+    let len = relaid.len as u64;
+    let want = db.allow.wants(len);
+    if want == hashes::Want::default() || budget.charge_scan(len).is_err() {
+        return false;
+    }
+    let digests = hashes::digests_wanted(&relaid.build(member).as_slice(), want);
+    db.allow.lookup(&digests, len).is_some()
+}
+
 /// Build every structure a scan initialises lazily (compiled YARA rules and
 /// their automata), so a process that forks workers after loading shares them
 /// copy-on-write instead of each worker building its own.
@@ -1751,8 +1929,16 @@ pub(crate) fn scan_held(db: &Scanner, data: &[u8], size: u64, opts: &ScanOptions
     let head = &data[..data.len().min(usize::try_from(max).unwrap_or(usize::MAX))];
     let report = analyze_source_at(db, &head, opts, &mut None);
     if size > max && report.verdict.category() != VerdictCategory::Infected {
-        return max_file_size_report(size, max, opts);
+        return over_size_report(report, size, max, opts);
     }
+    report
+}
+
+/// [`max_file_size_report`], also naming what the scan of the first bytes,
+/// `head`, did not examine.
+fn over_size_report(head: ScanReport, size: u64, max: u64, opts: &ScanOptions) -> ScanReport {
+    let mut report = max_file_size_report(size, max, opts);
+    report.add_partials_of(head);
     report
 }
 
@@ -1783,7 +1969,7 @@ fn scan_seekable_addressing<R: Read + Seek>(
         if head.verdict.category() == VerdictCategory::Infected {
             return Ok(head);
         }
-        return Ok(max_file_size_report(size, max, opts));
+        return Ok(over_size_report(head, size, max, opts));
     }
     scan_within(db, reader, size, opts, first_at)
 }
@@ -1897,13 +2083,7 @@ impl<R: Seek> Seek for Window<R> {
 /// caller responding to a `PasswordProtected` verdict wins), then the `.pwdb`
 /// pool; duplicates are dropped, preserving order.
 fn scan_budget(db: &Scanner, opts: &ScanOptions) -> Budget {
-    let mut pool: Vec<String> = Vec::with_capacity(opts.passwords.len() + db.passwords.len());
-    for pw in opts.passwords.iter().chain(db.passwords.iter()) {
-        if !pool.contains(pw) {
-            pool.push(pw.clone());
-        }
-    }
-    let mut b = Budget::with_passwords(opts.limits.clone(), pool);
+    let mut b = Budget::with_passwords(opts.limits.clone(), password_pool(db, opts));
     b.set_verify_checksums(opts.verify_checksums);
     b.set_object_cache_bytes(opts.object_cache_bytes);
     // Only the QR search reads the pixels of a PDF image, and, in a build that
@@ -1912,6 +2092,17 @@ fn scan_budget(db: &Scanner, opts: &ScanOptions) -> Budget {
     b.set_rasters(qr);
     b.set_inline_images_read(qr && reads_drawn_pages());
     b
+}
+
+/// The caller's passwords, then those of the database, each once.
+fn password_pool(db: &Scanner, opts: &ScanOptions) -> Vec<String> {
+    let mut pool: Vec<String> = Vec::with_capacity(opts.passwords.len() + db.passwords.len());
+    for pw in opts.passwords.iter().chain(db.passwords.iter()) {
+        if !pool.contains(pw) {
+            pool.push(pw.clone());
+        }
+    }
+    pool
 }
 
 /// Whether this build reads the codes the pages of a PDF draw.
@@ -2323,6 +2514,14 @@ fn members_outcome(
         tree::Ended::Stopped(outcome) => Some(outcome),
         tree::Ended::Limit(hit) => Some(outcome_for_hit(hit, opts, sink)),
     };
+    // One of these is reported. The policy may go by another.
+    sink.met.merge(reasons.clone());
+    if let Some(outcome) = &terminal {
+        sink.meet(outcome);
+    }
+    if let Some(text) = &limit {
+        sink.meet(&DeepOutcome::Limits(text.clone()));
+    }
     if let Some(name) = encrypted
         && !matches!(terminal, Some(DeepOutcome::Infected { .. }))
         && let Some(o) = sink.hit(name.to_string(), 0, Method::Heuristic)
@@ -2453,6 +2652,53 @@ where
     F: FnMut(&str) -> io::Result<Vec<u8>>,
 {
     all_matches(byte_split_sets(db, names, opts, true, &mut fetch))
+}
+
+/// As [`analyze_volume_sets`], reading each part where it lies, as
+/// [`analyze_split_sets_seekable`] does: `open(name)` is the file, and the
+/// memory a set takes does not grow with its size.
+#[inline]
+pub fn analyze_volume_sets_seekable<R, F>(
+    db: &Scanner,
+    names: &[String],
+    opts: &ScanOptions,
+    mut open: F,
+) -> Vec<VolumeSetVerdict>
+where
+    R: Read + Seek + 'static,
+    F: FnMut(&str) -> io::Result<R>,
+{
+    let mut part = cached_part(opts, &mut open);
+    first_verdicts(scan_planned(
+        db,
+        unpack::volume::plan_byte_split(names),
+        opts,
+        false,
+        &mut unpack::volume::Parts::Files(&mut part),
+    ))
+}
+
+/// As [`analyze_volume_sets_seekable`], listing every detection of each set as
+/// [`analyze_all_with_outcome`] does, in place of the first.
+#[inline]
+pub fn analyze_volume_sets_seekable_all<R, F>(
+    db: &Scanner,
+    names: &[String],
+    opts: &ScanOptions,
+    mut open: F,
+) -> Vec<VolumeSetMatches>
+where
+    R: Read + Seek + 'static,
+    F: FnMut(&str) -> io::Result<R>,
+{
+    let mut part = cached_part(opts, &mut open);
+    all_matches(scan_planned(
+        db,
+        unpack::volume::plan_byte_split(names),
+        opts,
+        true,
+        &mut unpack::volume::Parts::Files(&mut part),
+    ))
 }
 
 /// A set scanned: its parts, its name and what the scan found.
@@ -2651,7 +2897,6 @@ where
 
 /// Each part of a set opened through a block cache, the caches of a set sharing
 /// `object_cache_bytes`.
-#[cfg(feature = "all-formats")]
 fn cached_part<'a, R, F>(
     opts: &'a ScanOptions,
     open: &'a mut F,
@@ -2684,9 +2929,21 @@ fn split_sets(
     all: bool,
     files: &mut unpack::volume::Parts<'_>,
 ) -> Vec<ScannedSet> {
+    let sets = unpack::volume::plan(names, files);
+    scan_planned(db, sets, opts, all, files)
+}
+
+/// Join each of `sets` and scan it with [`scan_set`].
+fn scan_planned(
+    db: &Scanner,
+    sets: Vec<unpack::volume::SetPlan>,
+    opts: &ScanOptions,
+    all: bool,
+    files: &mut unpack::volume::Parts<'_>,
+) -> Vec<ScannedSet> {
     let mut held_total = 0usize;
     let mut out = Vec::new();
-    for set in unpack::volume::plan(names, files) {
+    for set in sets {
         let joined = unpack::volume::join(&set, files, opts.hold_limit(), &mut held_total);
         out.push(ScannedSet {
             scan: scan_set(db, opts, all, joined.as_deref().map_err(String::clone)),
@@ -2706,30 +2963,40 @@ fn analyze_all_joined(
     opts: &ScanOptions,
 ) -> (Vec<(String, Method)>, AllMatchOutcome) {
     let (found, outcome) = analyze_all_source(db, joined, opts);
-    match (&outcome, joined.read_error()) {
-        (AllMatchOutcome::Complete, Some(_)) => (
-            found,
-            AllMatchOutcome::Unscannable(
-                "part of a multi-volume set one of whose volumes could not be read".to_string(),
-            ),
-        ),
-        _ => (found, outcome),
+    if joined.read_error().is_none() {
+        return (found, outcome);
     }
+    let unread = AllMatchOutcome::Unscannable(VOLUME_UNREAD.to_string());
+    let outcome = match outcome {
+        AllMatchOutcome::Complete => unread,
+        outcome => {
+            let mut report = outcome.report();
+            report.add_partials_of(unread.report());
+            AllMatchOutcome::of(report)
+        }
+    };
+    (found, outcome)
 }
 
 /// [`analyze_source`] over the parts of a set read as one archive. A part that
 /// could not be read leaves bytes the scan never saw, so a scan that found
 /// nothing is not clean.
 fn analyze_joined(db: &Scanner, joined: &dyn ByteSource, opts: &ScanOptions) -> ScanReport {
-    let report = analyze_source(db, joined, opts);
-    match (&report.verdict, joined.read_error()) {
-        (Verdict::Clean, Some(_)) => ScanReport::unscannable(
-            "part of a multi-volume set one of whose volumes could not be read".to_string(),
-            report.findings,
-        ),
-        _ => report,
+    let mut report = analyze_source(db, joined, opts);
+    if joined.read_error().is_none() {
+        return report;
     }
+    let unread = ScanReport::unscannable(VOLUME_UNREAD.to_string(), Vec::new()).verdict;
+    if report.verdict == Verdict::Clean {
+        report.verdict = unread;
+    } else {
+        report.add_partial(unread);
+    }
+    report
 }
+
+/// The reason of a set one of whose volumes could not be read.
+const VOLUME_UNREAD: &str = "part of a multi-volume set one of whose volumes could not be read";
 
 /// Without `all-formats` no archive format is read, so no part of a set of
 /// volumes is known to belong to one: nothing is joined.
@@ -2800,16 +3067,72 @@ fn analyze_source_at(
     engine::reset_scan_truncated();
     let mut findings = Vec::new();
     let mut budget = scan_budget(db, opts);
-    let outcome = scan_object(
+    let mut met = tree::Reasons::default();
+    // The files of a form before the whole of it, so that a detection both
+    // would make is located in its file.
+    let mut parts = DeepOutcome::Clean;
+    if let Some(boundary) = &opts.form_boundary {
+        let mut sink = Sink::first(&db.ignored, first_at, &mut met);
+        parts = scan_form(db, data, boundary, opts, &mut findings, &mut sink);
+        if matches!(parts, DeepOutcome::Infected { .. }) {
+            return report_of_outcome(parts, met, findings, opts);
+        }
+    }
+    let mut sink = Sink::first(&db.ignored, first_at, &mut met);
+    let mut outcome = scan_object(
         db,
         data,
         Obj::top(opts),
         opts,
         &mut budget,
         &mut findings,
-        &mut Sink::first(&db.ignored, first_at),
+        &mut sink,
     );
-    report_of_outcome(outcome, findings, opts)
+    defer(&mut sink, &mut outcome, parts);
+    report_of_outcome(outcome, met, findings, opts)
+}
+
+/// The parts of a `multipart/form-data` body of `boundary`, each scanned as a
+/// member of `data`, under the limits of a container's members and a scan
+/// budget of their own.
+fn scan_form(
+    db: &Scanner,
+    data: &dyn ByteSource,
+    boundary: &[u8],
+    opts: &ScanOptions,
+    findings: &mut Vec<Finding>,
+    sink: &mut Sink,
+) -> DeepOutcome {
+    let obj = Obj::top(opts);
+    let mut budget = scan_budget(db, opts);
+    let walk = opts.walk();
+    let mut cx = tree::Cx::new(&walk, &mut budget);
+    let link = engine::Link::new(obj.ancestry, None);
+    let mctx = MemberCtx {
+        db,
+        opts,
+        container_size: data.len() as u64,
+        container_is_ole: false,
+        member_container: None,
+        ancestry: engine::Ancestors::of(&link),
+        ft: FileType::Unknown,
+        // The mail reader is what splits a form.
+        fmt: unpack::Format::Email,
+        depth: obj.depth,
+        message_inside: false,
+    };
+    let mut ranges = Vec::new();
+    let mut members = Members {
+        cx: &mctx,
+        findings,
+        sink: &mut *sink,
+        encrypted: None,
+        limit: None,
+        ranges: &mut ranges,
+    };
+    let below = cx.form_members(&obj.path, obj.depth, data, boundary, &mut members);
+    let limit = members.limit.take();
+    members_outcome(opts, sink, true, below, None, limit)
 }
 
 /// Turn a walk's outcome into the report a caller sees.
@@ -2822,51 +3145,85 @@ fn analyze_source_at(
 /// compat matches clam's capabilities and naming, not this. (A diff harness
 /// should bucket exav-`UNSCANNABLE` vs clam-`OK` as an expected capability
 /// difference, not have exav lie.)
+///
+/// `met` is what else the walk was found not to have examined: a partial
+/// report names those categories in [`ScanReport::also_partial`].
 fn report_of_outcome(
     outcome: DeepOutcome,
+    met: tree::Reasons,
     findings: Vec<Finding>,
     opts: &ScanOptions,
 ) -> ScanReport {
-    match outcome {
+    let mut unfinished = unfinished(opts).into_iter();
+    let outcome = match outcome {
+        DeepOutcome::Clean => unfinished.next().unwrap_or(DeepOutcome::Clean),
+        outcome => outcome,
+    };
+    let verdict = match outcome {
         DeepOutcome::Infected {
             signature,
             offset,
             method,
-        } => ScanReport::infected(signature, offset, method, findings),
-        DeepOutcome::Limits(reason) => ScanReport::limits(reason, findings),
-        DeepOutcome::Unscannable(reason) => ScanReport::unscannable(reason.text, findings),
-        DeepOutcome::PasswordProtected(reason) => {
-            ScanReport::password_protected(reason.text, findings)
-        }
-        DeepOutcome::Clean => match unfinished(opts) {
-            Some(outcome) => report_of_outcome(outcome, findings, opts),
-            None => ScanReport::clean(findings),
+        } => return ScanReport::infected(signature, offset, method, findings),
+        DeepOutcome::Clean => return ScanReport::clean(findings),
+        DeepOutcome::Limits(reason) => Verdict::LimitsExceeded {
+            reason: one_line(reason),
         },
+        DeepOutcome::Unscannable(reason) => Verdict::Unscannable {
+            reason: one_line(reason.text),
+        },
+        DeepOutcome::PasswordProtected(reason) => Verdict::PasswordProtected {
+            reason: one_line(reason.text),
+        },
+    };
+    let mut report = ScanReport::new(verdict, findings);
+    // A check that did not finish counts whatever else the walk found, and
+    // the alert for one is a detection.
+    for reason in met.kept() {
+        report.add_partial_reason(reason_outcome(reason.clone()));
     }
+    for outcome in unfinished {
+        if let DeepOutcome::Infected {
+            signature,
+            offset,
+            method,
+        } = outcome
+        {
+            return ScanReport::infected(signature, offset, method, report.findings);
+        }
+        report.add_partial_reason(outcome);
+    }
+    report
 }
 
-/// What a walk that found nothing amounts to when a check did not finish:
-/// the size limit, when an object too large to hold kept one from running,
-/// else a malformed part of the object that a check could not read, else an
-/// incomplete search (a per-buffer bound ran out). `None` when the walk was
-/// complete and `Clean` is the true answer.
-fn unfinished(opts: &ScanOptions) -> Option<DeepOutcome> {
+/// What a walk amounts to when a check did not finish: the size limit, when an
+/// object too large to hold kept one from running, a cap, a malformed part of
+/// the object that a check could not read, an incomplete search (a per-buffer
+/// bound ran out), each that happened, in that order. None when the walk was
+/// complete.
+fn unfinished(opts: &ScanOptions) -> Vec<DeepOutcome> {
+    let mut out = Vec::new();
     if let Some(reason) = engine::scan_over_size() {
-        return Some(limits_outcome(opts, unpack::LimitKind::MaxFileSize, reason));
+        out.push(limits_outcome(opts, unpack::LimitKind::MaxFileSize, reason));
     }
     if let Some(reason) = engine::scan_capped() {
-        return Some(limits_outcome(opts, unpack::LimitKind::MaxFiles, reason));
+        out.push(limits_outcome(opts, unpack::LimitKind::MaxFiles, reason));
     }
     if let Some(reason) = engine::scan_unreadable() {
-        return Some(DeepOutcome::Unscannable(tree::Reason {
+        out.push(DeepOutcome::Unscannable(tree::Reason {
             kind: tree::ReasonKind::Damaged,
             text: reason,
             at: String::new(),
         }));
     }
-    engine::scan_was_truncated().then(|| {
-        DeepOutcome::Limits(engine::scan_search_cut().unwrap_or_else(|| SEARCH_INCOMPLETE.into()))
-    })
+    // Every mark above sets the truncation flag too: it speaks for a search
+    // only when a search set it.
+    if engine::search_stopped_short() || (out.is_empty() && engine::scan_was_truncated()) {
+        out.push(DeepOutcome::Limits(
+            engine::scan_search_cut().unwrap_or_else(|| SEARCH_INCOMPLETE.into()),
+        ));
+    }
+    out
 }
 
 /// Every detection on `data` or its (recursively unpacked) members,
@@ -2926,7 +3283,11 @@ fn analyze_all_addressing<R: Read + Seek>(
                 names.push((name.to_string(), Method::Heuristic));
                 (names, outcome)
             }
-            Err(reason) => (names, AllMatchOutcome::LimitsExceeded(reason)),
+            Err(reason) => {
+                let mut report = ScanReport::limits(reason, Vec::new());
+                report.add_partials_of(outcome.report());
+                (names, AllMatchOutcome::of(report))
+            }
         });
     }
     all_within(db, reader, size, opts)
@@ -2952,7 +3313,11 @@ fn all_within<R: Read + Seek>(
         .any(|(_, m)| matches!(m, Method::Pattern | Method::Hash));
     match cache.read_error() {
         Some(e) if !matched => Err(io::Error::other(e)),
-        Some(e) => Ok((names, AllMatchOutcome::Unscannable(e))),
+        Some(e) => {
+            let mut report = ScanReport::unscannable(e, Vec::new());
+            report.add_partials_of(outcome.report());
+            Ok((names, AllMatchOutcome::of(report)))
+        }
         None => Ok((names, outcome)),
     }
 }
@@ -2967,56 +3332,33 @@ fn analyze_all_source(
     // invisible; with the read below, a stale `true` from an earlier scan on
     // this thread would report a complete search as truncated.
     engine::reset_scan_truncated();
-    let (mut names, outcome) = analyze_all_raw(db, data, opts);
-    let outcome = match outcome {
-        Some(DeepOutcome::Limits(r)) => AllMatchOutcome::LimitsExceeded(one_line(r)),
-        Some(DeepOutcome::Unscannable(r)) => AllMatchOutcome::Unscannable(one_line(r.text)),
-        Some(DeepOutcome::PasswordProtected(r)) => {
-            AllMatchOutcome::PasswordProtected(one_line(r.text))
-        }
-        // A walk stopped by a budget under `--alert-exceeds-max` ends as the
-        // alert (`limits_outcome`): a detection by name, as the unfinished
-        // search below is, and not a clean end.
-        Some(DeepOutcome::Infected {
-            signature, method, ..
-        }) => {
-            if !names.iter().any(|(n, _)| *n == signature) {
-                names.push((signature, method));
-            }
-            AllMatchOutcome::Complete
-        }
-        // The same cardinal rule the single-verdict paths apply, which this one
-        // was missing: a search that did not finish must not be presented as a
-        // complete one. There it downgrades a would-be `Clean`; here there is no
-        // verdict to downgrade (the detections stand), so it becomes the
-        // outcome that travels alongside them, and the caller reports both.
-        _ => match unfinished(opts) {
-            Some(DeepOutcome::Infected {
-                signature, method, ..
-            }) => {
-                if !names.iter().any(|(n, _)| *n == signature) {
-                    names.push((signature, method));
-                }
-                AllMatchOutcome::Complete
-            }
-            Some(DeepOutcome::Limits(r)) => AllMatchOutcome::LimitsExceeded(one_line(r)),
-            Some(DeepOutcome::Unscannable(r)) => AllMatchOutcome::Unscannable(one_line(r.text)),
-            _ => AllMatchOutcome::Complete,
-        },
-    };
-    (names, outcome)
+    let (mut names, outcome, met) = analyze_all_raw(db, data, opts);
+    // The same report as a single-verdict scan's, so that a search that did
+    // not finish is not presented as a complete one.
+    let report = report_of_outcome(outcome, met, Vec::new(), opts);
+    // A walk stopped by a budget under `--alert-exceeds-max` ends as the
+    // alert (`limits_outcome`): a detection by name.
+    if let Verdict::Infected {
+        signature, method, ..
+    } = &report.verdict
+        && !names.iter().any(|(n, _)| n == signature)
+    {
+        names.push((signature.clone(), *method));
+    }
+    (names, AllMatchOutcome::of(report))
 }
 
 fn analyze_all_raw(
     db: &Scanner,
     data: &dyn ByteSource,
     opts: &ScanOptions,
-) -> (Vec<(String, Method)>, Option<DeepOutcome>) {
+) -> (Vec<(String, Method)>, DeepOutcome, tree::Reasons) {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut findings = Vec::new();
     let mut budget = scan_budget(db, opts);
     let mut first_at = None;
+    let mut met = tree::Reasons::default();
     let mut sink = Sink {
         mode: SinkMode::All {
             out: &mut out,
@@ -3025,6 +3367,7 @@ fn analyze_all_raw(
         },
         at: root_path(),
         first_at: &mut first_at,
+        met: &mut met,
     };
     let outcome = scan_object(
         db,
@@ -3035,7 +3378,7 @@ fn analyze_all_raw(
         &mut findings,
         &mut sink,
     );
-    (out, Some(outcome))
+    (out, outcome, met)
 }
 
 /// Every detection on `data`, as [`analyze_all_with_outcome`], discarding the
@@ -3064,6 +3407,47 @@ pub enum AllMatchOutcome {
     Unscannable(String),
     /// Content was encrypted and no password worked.
     PasswordProtected(String),
+    /// More than one of the three above: the partial verdicts, one of each
+    /// category, first the one a scan stopping at the first detection reports.
+    Several(Vec<Verdict>),
+}
+
+impl AllMatchOutcome {
+    /// The outcome as the report of a scan that found nothing: `Clean` when
+    /// complete, else partial, with [`ScanReport::also_partial`].
+    pub fn report(self) -> ScanReport {
+        let verdict = match self {
+            Self::Complete => Verdict::Clean,
+            Self::LimitsExceeded(reason) => Verdict::LimitsExceeded { reason },
+            Self::Unscannable(reason) => Verdict::Unscannable { reason },
+            Self::PasswordProtected(reason) => Verdict::PasswordProtected { reason },
+            Self::Several(verdicts) => {
+                let mut verdicts = verdicts.into_iter();
+                let first = verdicts.next().unwrap_or(Verdict::Clean);
+                let mut report = ScanReport::new(first, Vec::new());
+                for verdict in verdicts {
+                    report.add_partial(verdict);
+                }
+                return report;
+            }
+        };
+        ScanReport::new(verdict, Vec::new())
+    }
+
+    /// What of `report` is partial.
+    fn of(report: ScanReport) -> Self {
+        if !report.also_partial.is_empty() {
+            let mut all = vec![report.verdict];
+            all.extend(report.also_partial);
+            return Self::Several(all);
+        }
+        match report.verdict {
+            Verdict::Clean | Verdict::Infected { .. } => Self::Complete,
+            Verdict::LimitsExceeded { reason } => Self::LimitsExceeded(reason),
+            Verdict::Unscannable { reason } => Self::Unscannable(reason),
+            Verdict::PasswordProtected { reason } => Self::PasswordProtected(reason),
+        }
+    }
 }
 
 /// The structural checks on an object as a whole, rather than on what is
@@ -3251,6 +3635,10 @@ struct Sink<'a> {
     /// Where the first detection was, when it was inside a container: a path
     /// of member names, as [`tree::PathStyle::Located`] writes it.
     first_at: &'a mut Option<String>,
+    /// Every way the walk was found not to have examined something, the
+    /// first of each class, whichever of them it ends in:
+    /// [`ScanReport::also_partial`].
+    met: &'a mut tree::Reasons,
 }
 
 enum SinkMode<'a> {
@@ -3263,9 +3651,7 @@ enum SinkMode<'a> {
     All {
         out: &'a mut Vec<(String, Method)>,
         seen: &'a mut std::collections::HashSet<String>,
-        /// `.ign`/`.ign2` names. Checked here because the name is already
-        /// `.UNOFFICIAL`-suffixed by this point, which is what an ignore entry
-        /// names.
+        /// `.ign`/`.ign2` names ([`lists_name`]).
         ignored: &'a std::collections::HashSet<String>,
     },
 }
@@ -3280,11 +3666,20 @@ impl<'a> Sink<'a> {
     fn first(
         ignored: &'a std::collections::HashSet<String>,
         first_at: &'a mut Option<String>,
+        met: &'a mut tree::Reasons,
     ) -> Self {
         Sink {
             mode: SinkMode::First(ignored),
             at: root_path(),
             first_at,
+            met,
+        }
+    }
+
+    /// Note an outcome that another may be reported over.
+    fn meet(&mut self, outcome: &DeepOutcome) {
+        if let Some(reason) = reason_of(outcome) {
+            self.met.add(reason);
         }
     }
 
@@ -3298,6 +3693,7 @@ impl<'a> Sink<'a> {
             },
             at,
             first_at: &mut *self.first_at,
+            met: &mut *self.met,
         }
     }
 
@@ -3324,7 +3720,7 @@ impl<'a> Sink<'a> {
     fn hit(&mut self, signature: String, offset: u64, method: Method) -> Option<DeepOutcome> {
         match &mut self.mode {
             SinkMode::First(ignored) => {
-                if ignored.contains(&signature) {
+                if lists_name(ignored, &signature) {
                     return None;
                 }
                 self.record();
@@ -3335,7 +3731,7 @@ impl<'a> Sink<'a> {
                 })
             }
             SinkMode::All { out, seen, ignored } => {
-                if !ignored.contains(&signature) && seen.insert(signature.clone()) {
+                if !lists_name(ignored, &signature) && seen.insert(signature.clone()) {
                     out.push((signature, method));
                 }
                 self.record();
@@ -3393,6 +3789,20 @@ struct MemberCtx<'a> {
     /// The container is a message found inside a text ([`Obj::message_inside`]).
     #[cfg_attr(not(feature = "email"), allow(dead_code))]
     message_inside: bool,
+}
+
+/// The reason of an outcome that is one: a container's class and words for it.
+fn reason_of(outcome: &DeepOutcome) -> Option<tree::Reason> {
+    match outcome {
+        DeepOutcome::Clean | DeepOutcome::Infected { .. } => None,
+        DeepOutcome::Limits(text) => Some(tree::Reason {
+            // Which bound does not matter to what keeps it: its class does.
+            kind: tree::ReasonKind::OVER_SIZE,
+            text: text.clone(),
+            at: String::new(),
+        }),
+        DeepOutcome::Unscannable(r) | DeepOutcome::PasswordProtected(r) => Some(r.clone()),
+    }
 }
 
 /// What a reason ends a container with: password protection, a bound reached,
@@ -3523,7 +3933,7 @@ fn member_metadata_scan(
         // header each, so the encryption field matches either one's bit 0.
         let local = e.zip_local_flags.map(|f| f & 0x0001 != 0);
         let records = std::iter::once(e.encrypted).chain(local.filter(|&l| l != e.encrypted));
-        let mut reported = None;
+        let mut reported: Vec<String> = Vec::new();
         for encrypted in records {
             let member = container::Member {
                 name: &e.name,
@@ -3532,22 +3942,19 @@ fn member_metadata_scan(
                 encrypted,
                 pos: member_pos,
             };
-            let Some((sig, unofficial)) = profile::timed("cdb", 0, || {
-                cx.db.cdb.matches(cx.ft, cx.container_size, &member)
-            }) else {
-                continue;
-            };
-            if reported.as_ref() == Some(&sig) {
-                continue;
+            // Every match: the first may be on the `.ign`/`.ign2` list.
+            for (sig, unofficial) in profile::timed("cdb", 0, || {
+                cx.db.cdb.all_matches(cx.ft, cx.container_size, &member)
+            }) {
+                let name = report_name(&sig, unofficial, cx.opts.unofficial_suffix);
+                if reported.contains(&name) {
+                    continue;
+                }
+                if let Some(o) = sink.hit(name.clone(), 0, Method::Hash) {
+                    return Some(o);
+                }
+                reported.push(name);
             }
-            if let Some(o) = sink.hit(
-                report_name(&sig, unofficial, cx.opts.unofficial_suffix),
-                0,
-                Method::Hash,
-            ) {
-                return Some(o);
-            }
-            reported = Some(sig);
         }
     }
     None
@@ -3657,6 +4064,7 @@ fn member_content_scan(
     let name = path.name().raw;
     let raster = meta.and_then(|m| m.raster.as_ref());
     let object_stream = meta.is_some_and(|m| m.object_stream);
+    let relaid = meta.and_then(|m| m.relaid.as_deref());
     // Textual content extracted from an OLE2 document is matched in OLE
     // context: its type is forced to MSOLE2 so `Target:2` macro sigs apply and
     // `Target:7` (ascii-text) sigs do NOT. Without this a generic text macro
@@ -3681,6 +4089,7 @@ fn member_content_scan(
         name: Some(name),
         raster,
         object_stream,
+        relaid,
         path,
         core: true,
         carve: true,
@@ -3691,7 +4100,12 @@ fn member_content_scan(
     // The same bytes in the same place, already scanned clean at this depth or
     // shallower, cannot give a different answer, and a document that holds
     // copies of itself would otherwise be scanned once per copy.
-    let seen = clean_memo_key(cx, name, core_type, raster, object_stream, data);
+    // Not for a member with a second layout: that comes from the packed file
+    // as well, which the key does not cover.
+    let seen = match relaid {
+        Some(_) => None,
+        None => clean_memo_key(cx, name, core_type, raster, object_stream, data),
+    };
     if seen
         .as_ref()
         .is_some_and(|k| engine::clean_seen(k, obj.depth))
@@ -3720,7 +4134,9 @@ fn member_content_scan(
         // remaining members unscanned on the strength of a match the operator
         // asked to be ignored, so a real detection later in the container would
         // never be reached.
-        DeepOutcome::Infected { ref signature, .. } if cx.db.ignored.contains(signature) => None,
+        DeepOutcome::Infected { ref signature, .. } if lists_name(&cx.db.ignored, signature) => {
+            None
+        }
         other => Some(other),
     }
 }
@@ -3756,6 +4172,9 @@ struct Obj<'a> {
     /// Whether its container says it is a PDF object stream, decoded; nothing
     /// carved or decoded out of an object is one.
     object_stream: bool,
+    /// A second layout of its bytes that hash signatures are matched against
+    /// too (see [`unpack::Relaid`]).
+    relaid: Option<&'a unpack::Relaid>,
     /// The names of the containers above it, and its own: where a detection in
     /// it is located. What is carved or read a second way from an object has
     /// its path, and what is decoded out of its text a name of its own.
@@ -3794,6 +4213,7 @@ impl<'a> Obj<'a> {
             name: opts.filename.as_deref(),
             raster: None,
             object_stream: false,
+            relaid: None,
             path: root_path(),
             core: true,
             carve: true,
@@ -3815,6 +4235,7 @@ impl<'a> Obj<'a> {
             name: None,
             raster: None,
             object_stream: false,
+            relaid: None,
             path: self.path,
             core: true,
             carve: true,
@@ -3865,10 +4286,18 @@ fn scan_object(
     if allowlisted(db, &facts) {
         return DeepOutcome::Clean;
     }
+    if let Some(relaid) = obj.relaid
+        && !db.allow.is_empty()
+        && let Some(image) = facts.image(opts)
+        && relaid_allowlisted(db, relaid, image, budget)
+    {
+        return DeepOutcome::Clean;
+    }
     let ft = db.identify_facts(&facts);
     let fmt = container_of(&facts, &obj, opts, None);
+    let ft = pdf_by_end::file_type(ft, fmt, data);
     match fmt {
-        Some(fmt) if !ft.is_executable() && !fmt.is_picture() => {
+        Some(fmt) if !ft.is_executable() && !is_any_file_too(ft, fmt) => {
             scan_archive(db, &facts, obj, ft, fmt, opts, budget, findings, sink)
         }
         fmt => scan_file(db, &mut facts, obj, ft, fmt, opts, budget, findings, sink),
@@ -3958,8 +4387,12 @@ fn scan_archive(
     sink: &mut Sink,
 ) -> DeepOutcome {
     let data = facts.data;
-    // Only an OLE file's executables are carved from its own bytes, below.
-    facts.carve_only(fmt == unpack::Format::Ole);
+    // Only an OLE file's executables, and a document's archives, are carved
+    // from its own bytes, below.
+    facts.carve_only(matches!(
+        fmt,
+        unpack::Format::Ole | unpack::Format::Pdf | unpack::Format::Rtf
+    ));
     if obj.depth == 0 {
         findings.push(Finding::new("type", ft.as_str()));
     }
@@ -3980,7 +4413,7 @@ fn scan_archive(
     }
     let mut members = walk_members(db, data, obj, ft, fmt, opts, budget, findings, sink);
     // What the encoded files in the object turned up, if the walk found nothing.
-    defer(&mut members, carried);
+    defer(sink, &mut members, carried);
     // Matched whatever stopped the walk short of a detection: a detection beats
     // a limit.
     if matches!(members, DeepOutcome::Infected { .. }) || !obj.core {
@@ -4054,7 +4487,7 @@ fn scan_archive_rest(
             for child in &appended.children {
                 let Some(sub) = child.source() else { continue };
                 let o = scan_child(db, sub, child.name(), second, opts, budget, findings, sink);
-                if let Some(stop) = part_outcome(budget, &mut outcome, o) {
+                if let Some(stop) = part_outcome(budget, sink, &mut outcome, o) {
                     return stop;
                 }
             }
@@ -4075,9 +4508,45 @@ fn scan_archive_rest(
                 findings,
                 sink,
             );
-            if let Some(stop) = part_outcome(budget, &mut outcome, o) {
+            if let Some(stop) = part_outcome(budget, sink, &mut outcome, o) {
                 return stop;
             }
+        }
+    }
+    // A PDF or RTF reader passes over what is not its own, so an archive can
+    // lie after or inside the document for another tool to open.
+    if matches!(fmt, unpack::Format::Pdf | unpack::Format::Rtf)
+        && obj.carve
+        && obj.depth < budget.limits().max_recursion
+    {
+        let carved = Obj {
+            carve: false,
+            embedded: true,
+            ..obj.inner(obj.container)
+        };
+        let mut embedded = facts.embedded();
+        // An appended ZIP was walked above, by its end record, with all that
+        // lies in it.
+        if let Some(appended) = unpack::appended_zip_start(data) {
+            embedded.archives.retain(|&off| (off as u64) < appended);
+        }
+        if let Some(stop) = scan_carved_archives(
+            db,
+            data,
+            ft,
+            embedded.archives,
+            &mut embedded.lens,
+            carved,
+            opts,
+            budget,
+            findings,
+            sink,
+            &mut outcome,
+        ) {
+            return stop;
+        }
+        if embedded.others_capped {
+            engine::mark_capped(|| carving_capped(facts.caps));
         }
     }
     // An OLE2 file's executables are also carved from its own bytes, each
@@ -4096,7 +4565,7 @@ fn scan_archive_rest(
         for off in embedded.pe {
             let sub = &byte_source::Sub::new(data, off, data.len() - off);
             let o = scan_child(db, sub, None, carved, opts, budget, findings, sink);
-            if let Some(stop) = part_outcome(budget, &mut outcome, o) {
+            if let Some(stop) = part_outcome(budget, sink, &mut outcome, o) {
                 return stop;
             }
         }
@@ -4174,7 +4643,7 @@ fn scan_carried(
                 findings,
                 sink,
             );
-            if let Some(stop) = part_outcome(budget, deferred, o) {
+            if let Some(stop) = part_outcome(budget, sink, deferred, o) {
                 return Some(stop);
             }
         }
@@ -4190,7 +4659,7 @@ fn scan_carried(
     // "this image, on its own".
     #[cfg(feature = "base64scan")]
     if opts.decode_base64
-        && let Some(mc) = markup_cltype(ft, &data.window(0, 4096))
+        && let Some(mc) = markup_cltype(ft, &data.window(0, normalize::SAMPLE))
     {
         let link = engine::Link::new(obj.ancestry, Some(mc));
         let assets = facts.derive(tree::DeriveKind::MarkupAssets, budget.limits());
@@ -4222,7 +4691,7 @@ fn scan_carried(
                 findings,
                 sink,
             );
-            if let Some(stop) = part_outcome(budget, deferred, o) {
+            if let Some(stop) = part_outcome(budget, sink, deferred, o) {
                 return Some(stop);
             }
         }
@@ -4264,7 +4733,7 @@ fn scan_carried(
                 findings,
                 sink,
             );
-            if let Some(stop) = part_outcome(budget, deferred, o) {
+            if let Some(stop) = part_outcome(budget, sink, deferred, o) {
                 return Some(stop);
             }
         }
@@ -4293,7 +4762,7 @@ fn limit_at_payloads(
     match limits_outcome_at(opts, &mut sink.under(at), hit.kind, hit.reason) {
         stop @ DeepOutcome::Infected { .. } => Some(stop),
         held => {
-            defer(deferred, held);
+            defer(sink, deferred, held);
             None
         }
     }
@@ -4364,7 +4833,7 @@ fn scan_unpacked(
         if let Some(hit) = tree::Cx::new(&walk, budget).depth_hit(obj.depth) {
             let at = obj.path.child(name);
             let o = limits_outcome_at(opts, &mut sink.under(at), hit.kind, hit.reason);
-            return part_outcome(budget, deferred, o);
+            return part_outcome(budget, sink, deferred, o);
         }
         let o = scan_child(
             db,
@@ -4376,7 +4845,7 @@ fn scan_unpacked(
             findings,
             sink,
         );
-        if let Some(stop) = part_outcome(budget, deferred, o) {
+        if let Some(stop) = part_outcome(budget, sink, deferred, o) {
             return Some(stop);
         }
     }
@@ -4385,7 +4854,10 @@ fn scan_unpacked(
 
 /// Keep an outcome that does not stop the walk, as a container keeps its
 /// reasons: password protection over a limit over the rest, the first of each.
-fn defer(slot: &mut DeepOutcome, outcome: DeepOutcome) {
+/// Both it and what it is ranked against are noted in `sink`.
+fn defer(sink: &mut Sink, slot: &mut DeepOutcome, outcome: DeepOutcome) {
+    sink.meet(slot);
+    sink.meet(&outcome);
     let rank = |o: &DeepOutcome| match o {
         DeepOutcome::Clean => 0,
         DeepOutcome::Unscannable(_) => 1,
@@ -4405,15 +4877,19 @@ fn defer(slot: &mut DeepOutcome, outcome: DeepOutcome) {
 /// detection in another part still beats it.
 fn part_outcome(
     budget: &Budget,
+    sink: &mut Sink,
     deferred: &mut DeepOutcome,
     outcome: DeepOutcome,
 ) -> Option<DeepOutcome> {
     match outcome {
         DeepOutcome::Clean => None,
         o @ DeepOutcome::Infected { .. } => Some(o),
-        o @ DeepOutcome::Limits(_) if budget.remaining_scan() == 0 => Some(o),
+        o @ DeepOutcome::Limits(_) if budget.remaining_scan() == 0 => {
+            sink.meet(deferred);
+            Some(o)
+        }
         o => {
-            defer(deferred, o);
+            defer(sink, deferred, o);
             None
         }
     }
@@ -4475,7 +4951,132 @@ fn scan_sfx_stub(
         }),
         other => other,
     };
-    part_outcome(budget, deferred, verdict)
+    part_outcome(budget, sink, deferred, verdict)
+}
+
+/// The archives found at the offsets `archives` of `data`, each scanned as
+/// `carved`. `Some` means the walk must stop.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn scan_carved_archives(
+    db: &Scanner,
+    data: &dyn ByteSource,
+    ft: FileType,
+    archives: Vec<usize>,
+    lens: &mut unpack::ArchiveLens,
+    carved: Obj<'_>,
+    opts: &ScanOptions,
+    budget: &mut Budget,
+    findings: &mut Vec<Finding>,
+    sink: &mut Sink,
+    deferred: &mut DeepOutcome,
+) -> Option<DeepOutcome> {
+    for off in archives {
+        let rest = byte_source::Sub::new(data, off, data.len() - off);
+        let Some(fmt) = unpack::detect_archive_start(&rest) else {
+            continue;
+        };
+        // An archive that says where it ends is taken to there. What
+        // follows is no member of it, and its end record and directory
+        // are its own: the archives stapled after it have theirs, and are
+        // carved on their own.
+        let len = lens
+            .len_of(data, off as u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(rest.len(), |n| n.min(rest.len()));
+        let sub = &byte_source::Sub::new(data, off, len);
+        // ClamAV carves a ZIP, 7z or CAB out of the middle of a file, but
+        // not a gzip, bzip2 or xz stream (clamscan 1.4.3, each appended to a
+        // PE, an ELF, a PNG, a text file and binary data).
+        if opts.restrict_extractors
+            && matches!(
+                fmt,
+                unpack::Format::Gzip | unpack::Format::Bzip2 | unpack::Format::Xz
+            )
+        {
+            continue;
+        }
+        let archive = Obj {
+            core: false,
+            ..carved
+        };
+        // What a candidate dropped below was found not to have examined
+        // is dropped with it.
+        let met = sink.met.clone();
+        match scan_child(db, sub, None, archive, opts, budget, findings, sink) {
+            // A real detection in an appended/stapled archive is the whole
+            // point of carving: surface it. A limit (a decompression bomb
+            // in a real appended archive) is reported if nothing else is
+            // found in the carrier.
+            o @ (DeepOutcome::Infected { .. } | DeepOutcome::Limits(_)) => {
+                if let Some(stop) = part_outcome(budget, sink, deferred, o) {
+                    return Some(stop);
+                }
+            }
+            // An encrypted archive appended to a picture or document (a
+            // polyglot: archive tools open it by its directory at the end)
+            // is reported once its structure proves it is really there.
+            // Executables are left to the SFX detector. 7z and RAR magics
+            // are long enough that a parse reaching an encrypted member
+            // is proof already; ZIP's four bytes are not.
+            pw @ DeepOutcome::PasswordProtected(_)
+                if !ft.is_executable()
+                    && (fmt != unpack::Format::Zip
+                        || whole(sub, opts, "the check of an appended ZIP's directory")
+                            .is_some_and(|w| unpack::zip_directory_is_consistent(&w))) =>
+            {
+                defer(sink, deferred, pw);
+            }
+            // Members in a method or filter that is not read: they are there
+            // and were not examined. As for an encrypted one, a ZIP's
+            // directory has to hold.
+            unread @ DeepOutcome::Unscannable(tree::Reason {
+                kind: tree::ReasonKind::Unsupported,
+                ..
+            }) if !ft.is_executable()
+                && (matches!(fmt, unpack::Format::SevenZip | unpack::Format::Rar)
+                    || (fmt == unpack::Format::Zip
+                        && whole(sub, opts, "the check of an appended ZIP's directory")
+                            .is_some_and(|w| unpack::zip_directory_is_consistent(&w)))) =>
+            {
+                defer(sink, deferred, unread);
+            }
+            // Clean, or a carve that could not be decoded (Unscannable /
+            // PasswordProtected): the candidate was found by a short magic that
+            // collides with ordinary binary data (a false `1f8b08` / `PK\x03\x04`
+            // byte-run inside a PE), so it is not really an archive here. The
+            // carrier buffer is already fully pattern-scanned, so a failed guess
+            // must NOT poison it as UNSCANNABLE: that is a false positive
+            // against `clamscan`, which reports such carriers clean. Move on.
+            _ => *sink.met = met,
+        }
+    }
+    None
+}
+
+/// Whether an object of type `ft` that the reader of `fmt` opens is scanned as
+/// a file of no format is, its members besides: a picture, a signed envelope,
+/// a file encoded in a text, and a text, whatever format a string in it names.
+/// The reader takes its part and passes over the rest. Not a message, whose
+/// reader reads all of it.
+fn is_any_file_too(ft: FileType, fmt: unpack::Format) -> bool {
+    let text = matches!(ft, FileType::Text | FileType::Script | FileType::Html);
+    fmt.is_picture()
+        || fmt == unpack::Format::P7m
+        // A program that carries files exav cannot read is a program as any
+        // other.
+        || (fmt == unpack::Format::Unread && ft.is_executable())
+        || is_encoded_in_text(ft)
+        || (text && fmt != unpack::Format::Email)
+}
+
+/// Whether `ft` is a file encoded in a text, which can have more text around
+/// it.
+fn is_encoded_in_text(ft: FileType) -> bool {
+    matches!(
+        ft,
+        FileType::Screnc | FileType::Xdp | FileType::Binhex | FileType::Autoit | FileType::Uuencode
+    )
 }
 
 /// Whether the reader of `fmt` leaves bytes it does not read as members, that
@@ -4601,6 +5202,20 @@ fn scan_file(
     ) {
         return o;
     }
+    if let Some(o) = pdf_by_end::read(
+        db,
+        data,
+        ft,
+        fmt,
+        obj,
+        opts,
+        budget,
+        findings,
+        sink,
+        &mut deferred,
+    ) {
+        return o;
+    }
 
     // The ranges of the object that its container walk scanned as members: the
     // archive after a packed executable's image.
@@ -4637,7 +5252,7 @@ fn scan_file(
             sink,
             &mut walked,
         );
-        if let Some(stop) = part_outcome(budget, &mut deferred, verdict) {
+        if let Some(stop) = part_outcome(budget, sink, &mut deferred, verdict) {
             return stop;
         }
         if !packed_executable {
@@ -4669,30 +5284,101 @@ fn scan_file(
             // A self-extractor and an installer are carriers too: what lies
             // outside the bytes their members come from is carved below, and
             // they then end as any installer does. A picture is a file like
-            // any other, whose pictures were its members.
-            if !carries(Some(fmt)) && !fmt.is_picture() {
+            // any other, whose pictures were its members
+            // (`is_any_file_too`). An executable that
+            // is a disc image too goes on as an executable, and so does a
+            // DICOM file whose preamble is a program's header.
+            let bootable =
+                matches!(fmt, unpack::Format::Iso | unpack::Format::Dicom) && ft.is_executable();
+            if !carries(Some(fmt)) && !is_any_file_too(ft, fmt) && !bootable {
                 return deferred;
             }
+        }
+        // What starts as a picture or a text can be a disk image all the same.
+        // The reading as a PDF was made above.
+        if obj.carve && !ft.is_executable() && is_any_file_too(ft, fmt) {
+            let again = Obj {
+                carve: false,
+                embedded: true,
+                raster: None,
+                object_stream: false,
+                relaid: None,
+                ..obj
+            };
+            for other in unpack::also_reads_as(data, fmt) {
+                if other == unpack::Format::Pdf
+                    || (opts.restrict_extractors && tree::NOT_OPENED_BY_CLAMAV.contains(&other))
+                {
+                    continue;
+                }
+                let verdict = walk_members(
+                    db,
+                    data,
+                    again,
+                    filetype::filetype_of_format(other),
+                    other,
+                    opts,
+                    budget,
+                    findings,
+                    sink,
+                );
+                if let Some(stop) = part_outcome(budget, sink, &mut deferred, verdict) {
+                    return stop;
+                }
+            }
+        }
+    }
+
+    // A program whose preamble makes it a deflated DICOM file too, read as a
+    // packed executable or an installer above: its data set is still unread.
+    if fmt != Some(unpack::Format::Dicom)
+        && ft.is_executable()
+        && !opts.restrict_extractors
+        && obj.carve
+        && depth < budget.limits().max_recursion
+        && unpack::dicom::is_deflated(data)
+    {
+        let second = Obj {
+            carve: false,
+            embedded: true,
+            ..obj.inner(obj.container)
+        };
+        let verdict = walk_members(
+            db,
+            data,
+            second,
+            FileType::Unknown,
+            unpack::Format::Dicom,
+            opts,
+            budget,
+            findings,
+            sink,
+        );
+        if let Some(stop) = part_outcome(budget, sink, &mut deferred, verdict) {
+            return stop;
         }
     }
 
     // A message inside a text file, or binary data, as clamscan reads one: two
     // header lines close enough make the file a message. It is read from the
     // start of their header block with the reader every message goes through.
-    // Compat does not turn it off: ClamAV does it.
+    // Compat does not turn it off: ClamAV does it. One in a range the walk above
+    // scanned as a member was read there.
     #[cfg(feature = "email")]
-    if fmt.is_none_or(unpack::Format::is_picture)
+    if fmt.is_none_or(|fmt| is_any_file_too(ft, fmt))
         && let Some(whole) = mail_inside_reach(ft, data)
         && let Some(at) = facts.mail_start(
             whole,
             usize::try_from(budget.limits().max_buffer_bytes).unwrap_or(usize::MAX),
         )
+        && !pe::in_ranges(&pe::merged(walked.clone()), at)
     {
         let sub = &byte_source::Sub::new(data, at, data.len() - at);
         let message = Obj {
             message_inside: true,
             raster: None,
             object_stream: false,
+            relaid: None,
             ..obj
         };
         let verdict = walk_members(
@@ -4706,7 +5392,7 @@ fn scan_file(
             findings,
             sink,
         );
-        if let Some(stop) = part_outcome(budget, &mut deferred, verdict) {
+        if let Some(stop) = part_outcome(budget, sink, &mut deferred, verdict) {
             return stop;
         }
     }
@@ -4779,7 +5465,7 @@ fn scan_file(
             // else is found, and does not stop the scan of the rest of the
             // carrier.
             let o = scan_child(db, sub, None, carved, opts, budget, findings, sink);
-            if let Some(stop) = part_outcome(budget, &mut deferred, o) {
+            if let Some(stop) = part_outcome(budget, sink, &mut deferred, o) {
                 return stop;
             }
         }
@@ -4797,79 +5483,20 @@ fn scan_file(
             .into_iter()
             .filter(|&off| !pe::in_ranges(&walked, off))
             .collect();
-        // The end records of the object are looked for once, whatever the
-        // number of candidates, and as far as the candidates taken need.
-        let starts: Vec<u64> = archives.iter().map(|&off| off as u64).collect();
-        let mut ends = unpack::ArchiveLens::new(data, &starts);
-        for off in archives {
-            let rest = byte_source::Sub::new(data, off, data.len() - off);
-            let Some(fmt) = unpack::detect_archive_start(&rest) else {
-                continue;
-            };
-            // A ZIP's magic is four bytes, which random data holds once in 4
-            // GiB: a large video often has one. Where its reader would find
-            // nothing, it is not walked: the walk would hold the rest of the
-            // object to find that out, and past the limit report it unread.
-            if ends.holds_nothing(off as u64) {
-                continue;
-            }
-            // An archive that says where it ends is taken to there. What
-            // follows is no member of it, and its end record and directory
-            // are its own: the archives stapled after it have theirs, and are
-            // carved on their own.
-            let len = ends
-                .len_of(off as u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .map_or(rest.len(), |n| n.min(rest.len()));
-            let sub = &byte_source::Sub::new(data, off, len);
-            // ClamAV carves a ZIP, 7z or CAB out of the middle of a file, but
-            // not a gzip, bzip2 or xz stream (clamscan 1.4.3, each appended to a
-            // PE, an ELF, a PNG, a text file and binary data).
-            if opts.restrict_extractors
-                && matches!(
-                    fmt,
-                    unpack::Format::Gzip | unpack::Format::Bzip2 | unpack::Format::Xz
-                )
-            {
-                continue;
-            }
-            let archive = Obj {
-                core: false,
-                ..carved
-            };
-            match scan_child(db, sub, None, archive, opts, budget, findings, sink) {
-                // A real detection in an appended/stapled archive is the whole
-                // point of carving: surface it. A limit (a decompression bomb
-                // in a real appended archive) is reported if nothing else is
-                // found in the carrier.
-                o @ (DeepOutcome::Infected { .. } | DeepOutcome::Limits(_)) => {
-                    if let Some(stop) = part_outcome(budget, &mut deferred, o) {
-                        return stop;
-                    }
-                }
-                // An encrypted archive appended to a picture or document (a
-                // polyglot: archive tools open it by its directory at the end)
-                // is reported once its structure proves it is really there.
-                // Executables are left to the SFX detector. 7z and RAR magics
-                // are long enough that a parse reaching an encrypted member
-                // is proof already; ZIP's four bytes are not.
-                pw @ DeepOutcome::PasswordProtected(_)
-                    if !ft.is_executable()
-                        && (fmt != unpack::Format::Zip
-                            || whole(sub, opts, "the check of an appended ZIP's directory")
-                                .is_some_and(|w| unpack::zip_directory_is_consistent(&w))) =>
-                {
-                    defer(&mut deferred, pw);
-                }
-                // Clean, or a carve that could not be decoded (Unscannable /
-                // PasswordProtected): the candidate was found by a short magic that
-                // collides with ordinary binary data (a false `1f8b08` / `PK\x03\x04`
-                // byte-run inside a PE), so it is not really an archive here. The
-                // carrier buffer is already fully pattern-scanned, so a failed guess
-                // must NOT poison it as UNSCANNABLE: that is a false positive
-                // against `clamscan`, which reports such carriers clean. Move on.
-                _ => {}
-            }
+        if let Some(stop) = scan_carved_archives(
+            db,
+            data,
+            ft,
+            archives,
+            &mut embedded.lens,
+            carved,
+            opts,
+            budget,
+            findings,
+            sink,
+            &mut deferred,
+        ) {
+            return stop;
         }
 
         // Past a cap, an embedded image or archive was not scanned: without
@@ -4877,6 +5504,11 @@ fn scan_file(
         if capped {
             engine::mark_capped(|| carving_capped(facts.caps));
         }
+    } else if obj.carve
+        && let Some(stop) =
+            carve_limit::at_depth_limit(facts, ft, obj, opts, budget, sink, &mut deferred)
+    {
+        return stop;
     }
     if carries(fmt) {
         return deferred;
@@ -4992,15 +5624,16 @@ fn scan_file(
             // (i.e. under `--clamav-compat` too). The exav-exclusive static scorer,
             // packed-injection heuristic, and the `-v` diagnostic findings below
             // stay behind the full `--detect exav-heuristics` flag.
-            if let Some(hit) = imphash_hit(
+            for hit in imphash_hits(
                 db,
                 opts,
                 info.is_64,
                 (&info.imphash, info.imphash_len),
                 &info.pe_imphash,
-            ) && let Some(o) = sink.hit(hit, 0, Method::Fuzzy)
-            {
-                return o;
+            ) {
+                if let Some(o) = sink.hit(hit, 0, Method::Fuzzy) {
+                    return o;
+                }
             }
             if opts.heuristics {
                 if depth == 0 {
@@ -5080,25 +5713,26 @@ fn import_views(db: &Scanner, opts: &ScanOptions) -> pe::Views {
     }
 }
 
-/// The signature the import hashes of a PE match, if any: `.imp` first, with
-/// the hash as clamscan makes it and the length of what it is of, then
-/// `imphash:` lines with the one `pe.imphash()` gives.
+/// The signatures the import hashes of a PE match: `.imp` first, with the hash
+/// as clamscan makes it and the length of what it is of, then `imphash:` lines
+/// with the one `pe.imphash()` gives.
 ///
 /// clamscan makes no import hash for a PE32+, so a PE32+ matches no `.imp`
 /// signature under `--clamav-compat`.
-fn imphash_hit(
+fn imphash_hits(
     db: &Scanner,
     opts: &ScanOptions,
     is_64: bool,
     (imp, imp_len): (&str, usize),
     pe_imphash: &str,
-) -> Option<String> {
-    let imp = if opts.clamav_compat && is_64 {
-        None
+) -> Vec<String> {
+    let mut hits = if opts.clamav_compat && is_64 {
+        Vec::new()
     } else {
-        db.fuzzy.match_imp(imp, imp_len as u64)
+        db.fuzzy.match_imp_all(imp, imp_len as u64)
     };
-    imp.or_else(|| db.fuzzy.match_pe_imphash(pe_imphash))
+    hits.extend(db.fuzzy.match_pe_imphash(pe_imphash));
+    hits
 }
 
 /// What a check of a PE's imports that was cut short (`what`) makes of the
@@ -5190,10 +5824,11 @@ fn tlsh_hit(
     if !opts.heuristics {
         return None;
     }
-    let hit = profile::timed("fuzzy", data.len() as u64, || {
+    profile::timed("fuzzy", data.len() as u64, || {
         db.fuzzy.match_tlsh_source(data)
-    })?;
-    sink.hit(hit, 0, Method::Fuzzy)
+    })
+    .into_iter()
+    .find_map(|hit| sink.hit(hit, 0, Method::Fuzzy))
 }
 
 /// What [`installer_imports`] takes from a PE's image: the reading of its
@@ -5265,14 +5900,15 @@ fn installer_imports(
     if imported.import_fault {
         mark_import_fault(image_len, data.len(), opts, what);
     }
-    let hit = imphash_hit(
+    imphash_hits(
         db,
         opts,
         imported.is_64,
         (&imported.imphash, imported.imphash_len),
         &imported.pe_imphash,
-    )?;
-    sink.hit(hit, 0, Method::Fuzzy)
+    )
+    .into_iter()
+    .find_map(|hit| sink.hit(hit, 0, Method::Fuzzy))
 }
 
 /// `Heuristics.Packed.<Packer>` for a member the PE-packer extractor surfaced as
@@ -5475,17 +6111,28 @@ fn over_size(len: usize, opts: &ScanOptions, consequence: &str) -> String {
 /// report: a first-match scan that stopped on an ignored signature would never
 /// look for a real one further on, and the report would then be cleared.
 fn is_ignored(db: &Scanner, name: &str, unofficial: bool, suffix: bool) -> bool {
-    !db.ignored.is_empty() && db.ignored.contains(&report_name(name, unofficial, suffix))
+    !db.ignored.is_empty() && lists_name(&db.ignored, &report_name(name, unofficial, suffix))
+}
+
+/// Whether an ignore list names `reported`, with the `.UNOFFICIAL` it may end
+/// in or without it, as ClamAV has it.
+fn lists_name(ignored: &std::collections::HashSet<String>, reported: &str) -> bool {
+    ignored.contains(reported)
+        || reported
+            .strip_suffix(".UNOFFICIAL")
+            .is_some_and(|name| ignored.contains(name))
 }
 
 /// Whether clamscan reads a message from inside an object of this type, and
 /// whether all through it: it does in a text file and in binary data, and only at
 /// the start of a page of HTML. Not in a file of a type of its own (an
-/// executable, a picture, a document, an archive).
+/// executable, a picture, a document, an archive). A file encoded in a text is
+/// a text here.
 #[cfg(feature = "email")]
 fn mail_inside_reach(ft: FileType, data: &dyn ByteSource) -> Option<bool> {
     match ft {
         FileType::Text | FileType::Script => Some(true),
+        ft if is_encoded_in_text(ft) => Some(true),
         FileType::Unknown => (!engine::looks_like_image(data, false)).then_some(true),
         FileType::Html => Some(false),
         _ => None,
@@ -5621,10 +6268,19 @@ fn assets_capped() -> String {
 /// A message whose head has markup gets an HTML object's views, so that typing
 /// it as a message does not take them away.
 ///
+/// A text or a script for which `signature` says one of ClamAV's HTML
+/// signatures is in it, further in than its type is told from, gets the page's
+/// view and scripts view besides its own: clamscan reads such a file as a page.
+///
 /// Under `compat` an HTML object has no view of the whole page through the
 /// script normaliser: clamscan normalises its script elements only, which the
 /// scripts view holds.
-fn normalizations(ft: FileType, data: &dyn ByteSource, compat: bool) -> Vec<(ViewKind, FileType)> {
+fn normalizations(
+    ft: FileType,
+    data: &dyn ByteSource,
+    compat: bool,
+    signature: impl FnOnce() -> bool,
+) -> Vec<(ViewKind, FileType)> {
     let head = data.window(0, 8192);
     let (kind, as_type) = match ft {
         FileType::Rtf => {
@@ -5647,6 +6303,9 @@ fn normalizations(ft: FileType, data: &dyn ByteSource, compat: bool) -> Vec<(Vie
     // The scripts of a page, which clamscan matches as text as well.
     if kind == ViewKind::Html {
         v.push((ViewKind::PageScripts, FileType::ScriptView));
+    } else if matches!(ft, FileType::Text | FileType::Script) && signature() {
+        v.push((ViewKind::Html, FileType::HtmlView));
+        v.push((ViewKind::PageScripts, FileType::ScriptView));
     }
     v
 }
@@ -5657,18 +6316,28 @@ fn normalizations(ft: FileType, data: &dyn ByteSource, compat: bool) -> Vec<(Vie
 /// Only worth making for a textual object: a Target:0 pattern has already run
 /// against the raw bytes, so for a positively-typed binary they are pure cost.
 /// `is_textual` alone does not say so: it counts 0x80..=0xff as text, and
-/// most packed binaries carry few NULs.
+/// most packed binaries carry few NULs. An object typed as a page or a text is
+/// textual whatever its NULs (padding, UTF-16).
 fn views_of(
     db: &Scanner,
     ft: FileType,
     data: &dyn ByteSource,
     opts: &ScanOptions,
+    signature: impl FnOnce() -> bool,
 ) -> Vec<(ViewKind, FileType)> {
-    if !db.engine.is_empty()
-        && is_textual_type(ft)
-        && normalize::is_textual(&data.window(0, normalize::SAMPLE))
+    if db.engine.is_empty() {
+        Vec::new()
+    } else if is_textual_type(ft)
+        && (matches!(ft, FileType::Html | FileType::Text)
+            || normalize::is_textual(&data.window(0, normalize::SAMPLE)))
     {
-        normalizations(ft, data, opts.clamav_compat)
+        normalizations(ft, data, opts.clamav_compat, signature)
+    } else if data.window(0, 4).as_ref() == b"GIF8" && signature() {
+        // clamscan reads a GIF with an HTML signature anywhere in it as a page.
+        vec![
+            (ViewKind::Html, FileType::HtmlView),
+            (ViewKind::PageScripts, FileType::ScriptView),
+        ]
     } else {
         Vec::new()
     }
@@ -5694,7 +6363,7 @@ fn visible_text_view(
     name: &str,
     data: &dyn ByteSource,
     opts: &ScanOptions,
-    pdf: &mut PdfRead,
+    pdf: &mut PdfRead<'_>,
 ) -> Option<VisibleView> {
     if !exav_render::text::wants(name, data) {
         return None;
@@ -5703,7 +6372,7 @@ fn visible_text_view(
     let cap = text_cap(&bytes, opts);
     let visible = match pdf.take_visible() {
         Some(visible) => visible,
-        None => exav_render::text::visible_text(name, &bytes, cap, &opts.limits)?,
+        None => exav_render::text::visible_text(name, &bytes, cap, pdf.access())?,
     };
     // A reader that stopped for its own cause says why. `truncated` also says
     // that links were left out, where the text is whole and `links_cut` has
@@ -5713,7 +6382,9 @@ fn visible_text_view(
     } else if visible.truncated && (!visible.links_cut || reached_cap(&visible, cap)) {
         engine::mark_search_cut(|| text_cut(&visible, cap, opts));
     }
-    if visible.links_cut {
+    // The links are only judged with `alert_phishing`; the text is read all
+    // the same.
+    if visible.links_cut && opts.alert_phishing {
         engine::mark_capped(|| links_capped(opts));
     }
     // A document of a kind that has text, whose text could not be taken out
@@ -5798,14 +6469,36 @@ fn qr_settings(opts: &ScanOptions) -> exav_render::qr::Settings {
 /// of the two views is made first reads it (with `--qr`, the codes' view), the
 /// other takes its part.
 #[cfg(any(feature = "visible-text", feature = "qr"))]
-#[derive(Default)]
-struct PdfRead {
+struct PdfRead<'a> {
+    db: &'a Scanner,
+    opts: &'a ScanOptions,
+    /// Made for the first document only: most objects are none.
+    passwords: std::cell::OnceCell<Vec<String>>,
     #[cfg(all(feature = "qr", feature = "visible-text"))]
     document: Option<exav_render::text::Document>,
 }
 
 #[cfg(any(feature = "visible-text", feature = "qr"))]
-impl PdfRead {
+impl<'a> PdfRead<'a> {
+    fn new(db: &'a Scanner, opts: &'a ScanOptions) -> Self {
+        Self {
+            db,
+            opts,
+            passwords: std::cell::OnceCell::new(),
+            #[cfg(all(feature = "qr", feature = "visible-text"))]
+            document: None,
+        }
+    }
+
+    fn access(&self) -> unpack::text::Access<'_> {
+        unpack::text::Access {
+            limits: &self.opts.limits,
+            passwords: self
+                .passwords
+                .get_or_init(|| password_pool(self.db, self.opts)),
+        }
+    }
+
     /// The codes the pages of the PDF `bytes` draw, when it is one and this
     /// build reads them; `raster` is for a picture, never a PDF.
     #[cfg(feature = "qr")]
@@ -5814,18 +6507,18 @@ impl PdfRead {
         name: &str,
         bytes: &[u8],
         raster: Option<&unpack::Raster>,
-        opts: &ScanOptions,
     ) -> Option<exav_render::qr::Found> {
         #[cfg(feature = "visible-text")]
         if raster.is_none() {
             if self.document.is_none() {
-                let cap = text_cap(bytes, opts);
+                let cap = text_cap(bytes, self.opts);
+                let settings = qr_settings(self.opts);
                 self.document =
-                    exav_render::text::document(name, bytes, cap, &opts.limits, &qr_settings(opts));
+                    exav_render::text::document(name, bytes, cap, self.access(), &settings);
             }
             return self.document.as_ref().map(|d| d.codes.clone());
         }
-        let _ = (name, bytes, raster, opts);
+        let _ = (name, bytes, raster);
         None
     }
 
@@ -5844,6 +6537,7 @@ impl PdfRead {
 struct VisibleView {
     text: Vec<u8>,
     /// Each link whose label is not its target, as `(label, target)`.
+    #[cfg_attr(not(feature = "phishing"), allow(dead_code))]
     links: Vec<(String, String)>,
 }
 
@@ -5860,10 +6554,9 @@ struct VisibleView {
 /// buffer limit (the memory of the search), mark the scan incomplete. So does
 /// an image that is recognised and does not decode, or a PDF image (raw
 /// samples, CCITT, JBIG2) that is not read: the scan is then unscannable.
-/// A PDF page that is not examined (an encrypted PDF that does not open with
-/// the empty password, a PDF that cannot be opened, paint that is not drawn
-/// over what may be a code, a form or picture hidden by default, an inline
-/// picture that is not read) does too, and one
+/// A PDF page that is not examined (an encrypted PDF that opens with none of
+/// the passwords, a PDF that cannot be opened, paint that is not drawn
+/// over what may be a code, an inline picture that is not read) does too, and one
 /// past `max_qr_draw_ops`, `max_qr_pages` or `max_qr_grid_cells` marks the scan
 /// incomplete.
 #[cfg(feature = "qr")]
@@ -5872,15 +6565,15 @@ fn qr_view(
     data: &dyn ByteSource,
     raster: Option<&unpack::Raster>,
     opts: &ScanOptions,
-    pdf: &mut PdfRead,
+    pdf: &mut PdfRead<'_>,
 ) -> Option<VisibleView> {
     if !exav_render::qr::wants(name, data, raster) {
         return None;
     }
     let bytes = whole(data, opts, "the reading of its QR codes")?;
-    let found = match pdf.read(name, &bytes, raster, opts) {
+    let found = match pdf.read(name, &bytes, raster) {
         Some(codes) => codes,
-        None => exav_render::qr::search(name, &bytes, raster, &qr_settings(opts), &opts.limits)?,
+        None => exav_render::qr::search(name, &bytes, raster, &qr_settings(opts), pdf.access())?,
     };
     if let Some(why) = found.cut {
         engine::mark_capped(|| why);
@@ -5959,10 +6652,50 @@ fn view_not_made(data: &dyn ByteSource, opts: &ScanOptions, why: &str) {
 /// whose lexer reads the object itself as it unrolls `eval`, and any view that
 /// read did not write.
 fn make_view(kind: ViewKind, data: &dyn ByteSource, opts: &ScanOptions) -> Option<View> {
+    // A UTF-16 text is viewed as the characters it holds.
+    let order = unpack::utf16_order(&data.window(0, 512));
+    let decode = |bytes: &[u8]| {
+        let mut out = Vec::new();
+        if let Some(order) = order {
+            unpack::Utf16Decoder::new(order).feed(bytes, &mut out);
+        }
+        out
+    };
+    let spill_file = || match &opts.spill {
+        Some(spill) => spill.create(),
+        None => Err("spilling to disk is off".to_string()),
+    };
     if kind == ViewKind::Deobfuscated {
+        let decoded = match (order, data.as_slice()) {
+            (None, _) => None,
+            (Some(_), Some(d)) => Some(View::Mem(decode(d))),
+            (Some(order), None) => {
+                let written = spill_file().and_then(|file| {
+                    use normalize::Out;
+                    let mut out = spill::SpillOut::new(file);
+                    let mut decoder = unpack::Utf16Decoder::new(order);
+                    let mut text = Vec::new();
+                    data.chunks(0, data.len(), &mut |_, w| {
+                        text.clear();
+                        decoder.feed(w, &mut text);
+                        text.iter().for_each(|&b| out.push(b));
+                        true
+                    });
+                    out.finish(opts.cache_sizes())
+                });
+                match written {
+                    Ok(spilled) => Some(View::Spilled(spilled)),
+                    Err(e) => {
+                        view_not_made(data, opts, &e);
+                        return None;
+                    }
+                }
+            }
+        };
+        let text = decoded.as_ref().map_or(data, View::source);
         // Bounded by its own cap, so held in memory either way.
         let (view, cut) =
-            jsnorm::normalize_source(data, jsnorm::Mode::Decoding, opts.script_view_cap());
+            jsnorm::normalize_source(text, jsnorm::Mode::Decoding, opts.script_view_cap());
         // The raw bytes are still scanned in full; only this view is short.
         if cut {
             script_view_cut(opts);
@@ -5973,6 +6706,8 @@ fn make_view(kind: ViewKind, data: &dyn ByteSource, opts: &ScanOptions) -> Optio
         return page_scripts(make_view(ViewKind::HtmlScripts, data, opts)?, opts);
     }
     if let Some(d) = data.as_slice() {
+        let decoded = order.map(|_| decode(d));
+        let d = decoded.as_deref().unwrap_or(d);
         return Some(View::Mem(match kind {
             ViewKind::Html => normalize::html(d),
             ViewKind::Text => normalize::text(d),
@@ -5980,11 +6715,7 @@ fn make_view(kind: ViewKind, data: &dyn ByteSource, opts: &ScanOptions) -> Optio
             _ => normalize::javascript(d),
         }));
     }
-    let file = match &opts.spill {
-        Some(spill) => spill.create(),
-        None => Err("spilling to disk is off".to_string()),
-    };
-    let file = match file {
+    let file = match spill_file() {
         Ok(file) => file,
         Err(e) => {
             view_not_made(data, opts, &e);
@@ -5992,8 +6723,17 @@ fn make_view(kind: ViewKind, data: &dyn ByteSource, opts: &ScanOptions) -> Optio
         }
     };
     let mut maker = view_maker(kind, spill::SpillOut::new(file))?;
+    let mut decoder = order.map(unpack::Utf16Decoder::new);
+    let mut text = Vec::new();
     data.chunks(0, data.len(), &mut |_, w| {
-        maker.feed(w);
+        match &mut decoder {
+            Some(decoder) => {
+                text.clear();
+                decoder.feed(w, &mut text);
+                maker.feed(&text);
+            }
+            None => maker.feed(w),
+        }
         true
     });
     match maker.finish().finish(opts.cache_sizes()) {
@@ -6180,11 +6920,59 @@ fn core(
     sink: &mut Sink,
 ) -> Result<CoreRest, DeepOutcome> {
     let data = facts.data;
-    let unpacked = core_matches(db, facts, ft, obj, opts, writes, budget, sink);
-    // Taken whatever the outcome, so it cannot outlive this object and retype
-    // a later one at the same address.
-    let retype = engine::take_retype_source(data);
-    unpacked.map(|unpacked| CoreRest { unpacked, retype })
+    let rest = core_matches(db, facts, ft, obj, opts, writes, budget, sink);
+    // One left by a pass that stopped the walk, or by a view, must not outlive
+    // this object and retype a later one at the same address.
+    engine::take_retype_source(data);
+    rest
+}
+
+/// The hash signatures that match the second layout of `member`, and the limit
+/// that stopped the search. The layout is built, and anything of it hashed,
+/// only when a signature has the size of the file or of one of its sections.
+/// What is built and hashed is charged to the scan, as bytes matched are.
+fn relaid_hits(
+    db: &Scanner,
+    relaid: &unpack::Relaid,
+    member: &[u8],
+    budget: &mut Budget,
+) -> (Vec<(String, bool)>, Option<unpack::LimitHit>) {
+    let len = relaid.len as u64;
+    let none = hashes::Want::default();
+    let whole = if !db.hashes.is_empty() && hash_matchable(len) {
+        db.hashes.wants(len)
+    } else {
+        none
+    };
+    let sections: Vec<_> = relaid
+        .sections
+        .iter()
+        .filter(|s| !db.sections.is_empty() && db.sections.wants(s.len() as u64) != none)
+        .collect();
+    let mut found = Vec::new();
+    if whole == none && sections.is_empty() {
+        return (found, None);
+    }
+    if let Err(limit) = budget.charge_scan(len) {
+        return (found, Some(limit));
+    }
+    let file = relaid.build(member);
+    for s in sections {
+        let Some(data) = file.get(s.clone()) else {
+            continue;
+        };
+        if let Err(limit) = budget.charge_scan(data.len() as u64) {
+            return (found, Some(limit));
+        }
+        let size = data.len() as u64;
+        let digests = hashes::section_digests(&db.sections, size, data);
+        found.extend(db.sections.matches(size, &digests));
+    }
+    if whole != none {
+        let digests = hashes::digests_wanted(&file.as_slice(), whole);
+        found.extend(db.hashes.matches(&digests, len));
+    }
+    (found, None)
 }
 
 /// [`core`]'s matching: the signature engine over the object's bytes and their
@@ -6203,7 +6991,7 @@ fn core_matches(
     writes: bytecode::exec::WriteLimits,
     budget: &mut Budget,
     sink: &mut Sink,
-) -> Result<Vec<Vec<u8>>, DeepOutcome> {
+) -> Result<CoreRest, DeepOutcome> {
     let data = facts.data;
     let suffix = opts.unofficial_suffix;
     let materialize = opts.hold_limit();
@@ -6279,6 +7067,9 @@ fn core_matches(
         Some(&mut fired),
         facts.engine_answer(ft),
     )?;
+    // Taken before the views are matched: a `HandlerType:` signature matching
+    // one of them too would replace it with a type for the view.
+    let retype = engine::take_retype_source(data);
     // Normalised-content passes: HTML/text (`Target:3/7`) signatures are
     // written against canonicalised content, not raw bytes.
     {
@@ -6287,7 +7078,7 @@ fn core_matches(
         // member's member are each mid-scan while the walk is inside them).
         // The views of an object read through the cache are written to the
         // spill by that read, but for the deobfuscated one.
-        for (kind, as_type) in views_of(db, ft, data, opts) {
+        for (kind, as_type) in views_of(db, ft, data, opts, || facts.has_html_signature()) {
             let Some(view) =
                 profile::timed("normalize", data.len() as u64, || facts.view(kind, opts))
             else {
@@ -6304,8 +7095,8 @@ fn core_matches(
     // The payloads of the QR codes in an image, a link among them judged as a
     // link of a document is (reported below, once the views are matched).
     #[cfg(any(feature = "visible-text", feature = "qr"))]
-    let mut pdf = PdfRead::default();
-    #[cfg(feature = "qr")]
+    let mut pdf = PdfRead::new(db, opts);
+    #[cfg(all(feature = "qr", feature = "phishing"))]
     let mut qr_phish = None;
     #[cfg(feature = "qr")]
     if opts.qr_codes
@@ -6316,6 +7107,7 @@ fn core_matches(
         })
     {
         engine_pass(&view.text, FileType::TextView, None, None, None, None)?;
+        #[cfg(feature = "phishing")]
         if opts.alert_phishing {
             let max = opts.limits.max_page_links;
             let (found, complete) = phishing::scan_links(&view.links, &db.phishing, max);
@@ -6340,6 +7132,7 @@ fn core_matches(
         engine_pass(&view.text, FileType::TextView, None, None, None, None)?;
         // A link that says one site and goes to another, in a document
         // that is not HTML: judged as an anchor of an HTML one is.
+        #[cfg(feature = "phishing")]
         if opts.alert_phishing {
             let max = opts.limits.max_page_links;
             let (found, complete) = phishing::scan_links(&view.links, &db.phishing, max);
@@ -6351,7 +7144,7 @@ fn core_matches(
             }
         }
     }
-    #[cfg(feature = "qr")]
+    #[cfg(all(feature = "qr", feature = "phishing"))]
     if let Some(p) = qr_phish {
         hit(p.signature(), false, 0, Method::Heuristic)?;
     }
@@ -6363,7 +7156,7 @@ fn core_matches(
             db.bytecode
                 .scan_source(data, ft, materialize, &fired, writes)
         });
-        if let Some((name, _)) = det {
+        for (name, _) in det {
             hit(&name, false, 0, Method::Bytecode)?;
         }
         unpacked = extracted;
@@ -6385,7 +7178,7 @@ fn core_matches(
                     break;
                 }
                 let digests = hashes::section_digests(&db.sections, size, slice);
-                found.extend(db.sections.lookup(size, &digests));
+                found.extend(db.sections.matches(size, &digests));
             }
             found
         });
@@ -6396,13 +7189,26 @@ fn core_matches(
             return Err(limits_outcome_at(opts, sink, limit.kind, limit.reason));
         }
     }
-    if !db.hashes.is_empty()
-        && hash_matchable(data.len() as u64)
-        && let Some((name, unofficial)) = profile::timed("hashes", data.len() as u64, || {
-            db.hashes.lookup(facts.digests(db), data.len() as u64)
-        })
+    if !db.hashes.is_empty() && hash_matchable(data.len() as u64) {
+        for (name, unofficial) in profile::timed("hashes", data.len() as u64, || {
+            db.hashes.matches(facts.digests(db), data.len() as u64)
+        }) {
+            hit(&name, unofficial, 0, Method::Hash)?;
+        }
+    }
+    // An unpacked program is hashed as clamscan writes it too.
+    if let Some(relaid) = obj.relaid
+        && let Some(image) = image
     {
-        hit(&name, unofficial, 0, Method::Hash)?;
+        let (found, over) = profile::timed("relaid", data.len() as u64, || {
+            relaid_hits(db, relaid, image, budget)
+        });
+        for (name, unofficial) in found {
+            hit(&name, unofficial, 0, Method::Hash)?;
+        }
+        if let Some(limit) = over {
+            return Err(limits_outcome_at(opts, sink, limit.kind, limit.reason));
+        }
     }
     if !db.yara.is_empty() {
         let unofficial = db.yara.unofficial();
@@ -6421,7 +7227,7 @@ fn core_matches(
             hit(&name, unofficial, 0, Method::Yara)?;
         }
     }
-    Ok(unpacked)
+    Ok(CoreRest { unpacked, retype })
 }
 
 #[cfg(test)]
@@ -7165,7 +7971,10 @@ mod tests {
         let (names, outcome) = analyze_all_seekable(&db, reader(&data), size, &opts).unwrap();
         assert!(!names.is_empty());
         assert!(
-            matches!(outcome, AllMatchOutcome::Unscannable(_)),
+            matches!(
+                outcome.clone().report().verdict,
+                Verdict::Unscannable { .. }
+            ),
             "{outcome:?}"
         );
         let clean = vec![b'.'; data.len()];
@@ -7219,6 +8028,20 @@ mod tests {
         put(2 * CHUNK - 3, &elf);
         put(3 * CHUNK - 5, b"7z\xbc\xaf\x27\x1c");
         put(4 * CHUNK - 2, b"PK\x03\x04");
+        // A ZIP whose local header and end record each lie across the seam of
+        // a window.
+        let zip = {
+            use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
+            use std::io::Write;
+            let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+            z.start_file("a.bin", FileOptions::default().method(Method::Stored))
+                .unwrap();
+            z.write_all(&[b'z'; 3000]).unwrap();
+            z.finish().unwrap().into_inner()
+        };
+        let zip_at = 7 * CHUNK - 10;
+        assert!(zip.len() < CHUNK);
+        put(zip_at, &zip);
         put(
             5 * CHUNK - 19,
             &[
@@ -7250,7 +8073,9 @@ mod tests {
         // Found in the start, in a build that has it.
         #[cfg(feature = "all-formats")]
         assert_eq!(want_fmt, Some(unpack::Format::Autoit));
-        assert!(!want_embedded.pe.is_empty() && !want_embedded.archives.is_empty());
+        assert!(!want_embedded.pe.is_empty() && want_embedded.archives.contains(&zip_at));
+        // The bare magic is listed: there is a ZIP further on.
+        assert!(want_embedded.archives.contains(&(4 * CHUNK - 2)));
         assert!(want_digests.md5.is_some() && want_digests.sha256.is_some());
         // The search for a UPX header and the byte counts of the static model.
         assert!(pe::upx_header_in(&slice) || !pe::upx_compiled_in());
@@ -7284,7 +8109,13 @@ mod tests {
                     }
                 }
             }
-            let got = embedded.unwrap();
+            let mut got = embedded.unwrap();
+            let want_len = cfg!(feature = "all-formats").then_some(zip.len() as u64);
+            assert_eq!(
+                got.lens.len_of(&slice, zip_at as u64),
+                want_len,
+                "first {first}"
+            );
             assert_eq!(
                 (got.pe, got.elf, got.macho, got.archives),
                 (
@@ -7583,6 +8414,29 @@ mod tests {
     }
 
     /// A database built from loose signature files, `(file name, contents)`.
+    /// What an `asar` marks `unpacked` is beside it: the archive is examined
+    /// whole without it.
+    #[cfg(feature = "all-formats")]
+    #[test]
+    fn an_asar_with_a_file_kept_beside_it_is_clean() {
+        let index: &[u8] =
+            br#"{"files":{"c":{"offset":"0","size":5},"gone":{"unpacked":true,"size":1}}}"#;
+        let padded = index.len().next_multiple_of(4);
+        let mut data = Vec::new();
+        for word in [4, padded + 8, padded + 4, index.len()] {
+            data.extend_from_slice(&(word as u32).to_le_bytes());
+        }
+        data.extend_from_slice(index);
+        data.resize(16 + padded, 0);
+        data.extend_from_slice(b"first");
+        let db = db_from(&[(
+            "r.yar",
+            "rule r { strings: $a = \"nowhere\" condition: $a }",
+        )]);
+        let report = analyze(&db, &data, &ScanOptions::default());
+        assert_eq!(report.verdict, Verdict::Clean);
+    }
+
     fn db_from(files: &[(&str, &str)]) -> Scanner {
         let mut b = loader::Builder::new();
         for (name, text) in files {
@@ -8421,11 +9275,8 @@ mod tests {
         let run = |opts: &ScanOptions| {
             let mut budget = scan_budget(&db, opts);
             let mut first_at = None;
-            let mut sink = Sink {
-                mode: SinkMode::First(&db.ignored),
-                at: root_path(),
-                first_at: &mut first_at,
-            };
+            let mut met = tree::Reasons::default();
+            let mut sink = Sink::first(&db.ignored, &mut first_at, &mut met);
             let mut deferred = DeepOutcome::Clean;
             let bufs = vec![b"unpacked".to_vec(), b"twice".to_vec()];
             let stop = scan_unpacked(
@@ -8474,15 +9325,28 @@ mod tests {
         opts.limits.max_scanned_bytes = 1024;
         match seekable(&Scanner::builtin(), &tarball, &opts) {
             Verdict::LimitsExceeded { reason } => {
-                assert!(reason.contains("x_stream: OK_"), "{reason}");
+                assert!(reason.contains(r"x\nstream: OK\n"), "{reason}");
                 assert!(!reason.contains('\n'), "{reason:?}");
             }
             other => panic!("expected a limit, got {other:?}"),
         }
     }
 
+    #[test]
+    fn the_answer_settings_hold_the_number_of_passwords_only() {
+        let of = |passwords: &[&str]| {
+            let opts = ScanOptions {
+                passwords: passwords.iter().map(|p| p.to_string()).collect(),
+                ..ScanOptions::default()
+            };
+            opts.answer_settings()
+        };
+        assert_eq!(of(&["hunter2"]), of(&["x"]));
+        assert_ne!(of(&["hunter2"]), of(&[]));
+    }
+
     /// Nor can it make the reason read in another order, or end a line for a
-    /// reader that takes U+2028 for one: replaced as in a location.
+    /// reader that takes U+2028 for one: written as codes, as in a location.
     #[test]
     fn a_member_name_cannot_reorder_or_split_the_reason() {
         let mut t = tar::Builder::new(Vec::new());
@@ -8498,7 +9362,10 @@ mod tests {
         opts.limits.max_scanned_bytes = 1024;
         match seekable(&Scanner::builtin(), &tarball, &opts) {
             Verdict::LimitsExceeded { reason } => {
-                assert!(reason.contains("x_gpj.exe_y_"), "{reason}");
+                assert!(
+                    reason.contains(r"x\u{202e}gpj.exe\u{2028}y\u{2066}"),
+                    "{reason}"
+                );
             }
             other => panic!("expected a limit, got {other:?}"),
         }
@@ -8682,17 +9549,26 @@ mod tests {
         // `Html` and `Script` are script-like whatever they contain; `Text`
         // earns the two extra views only from what is in the bytes.
         assert_eq!(
-            normalizations(FileType::Text, plain, false),
+            normalizations(FileType::Text, plain, false, || false),
             [(ViewKind::Text, FileType::TextView)],
             "a non-script textual file is matched against its text view"
         );
         assert_eq!(
-            normalizations(FileType::Text, script, false).len(),
+            normalizations(FileType::Text, script, false, || false).len(),
             3,
             "script-shaped content adds the javascript and jsnorm views"
         );
         assert_eq!(
-            normalizations(FileType::Html, plain, false),
+            normalizations(FileType::Text, plain, false, || true),
+            [
+                (ViewKind::Text, FileType::TextView),
+                (ViewKind::Html, FileType::HtmlView),
+                (ViewKind::PageScripts, FileType::ScriptView)
+            ],
+            "a text with an HTML signature further in gets a page's views too"
+        );
+        assert_eq!(
+            normalizations(FileType::Html, plain, false, || true),
             [
                 (ViewKind::Html, FileType::HtmlView),
                 (ViewKind::Javascript, FileType::HtmlView),
@@ -8701,10 +9577,13 @@ mod tests {
             ],
             "an HTML file is script-like by type, whatever it holds"
         );
-        assert_eq!(normalizations(FileType::Rtf, script, false).len(), 2);
+        assert_eq!(
+            normalizations(FileType::Rtf, script, false, || false).len(),
+            2
+        );
 
         // And each one produces something to scan.
-        for (i, (kind, _)) in normalizations(FileType::Text, script, false)
+        for (i, (kind, _)) in normalizations(FileType::Text, script, false, || false)
             .into_iter()
             .enumerate()
         {
@@ -8792,6 +9671,109 @@ mod tests {
             }
             other => panic!("expected hash detection, got {other:?}"),
         }
+    }
+
+    /// The second layout of a member is built, which the scan is charged for,
+    /// only when a hash signature has the size of the file or of a section.
+    #[test]
+    fn a_second_layout_is_built_only_for_a_signature_of_its_size() {
+        let member: Vec<u8> = (0..0x400u32).map(|i| i as u8).collect();
+        let relaid = unpack::Relaid {
+            len: 0x200,
+            head: vec![7; 0x100],
+            copies: vec![(0x100, 0, 0x100)],
+            own: Vec::new(),
+            sections: std::iter::once(0x100..0x200).collect(),
+        };
+        let file = relaid.build(&member);
+        let mut limits = unpack::Limits::default();
+        limits.max_scanned_bytes = 1;
+        let whole = digests_of(&file).md5_hex();
+        let section = digests_of(&file[0x100..]).md5_hex();
+
+        // Signatures of other sizes: nothing is built.
+        let mut db = Scanner::builtin();
+        db.hashes
+            .extend_from_text(&format!("{whole}:{}:Test.Whole\n", 0x201));
+        db.hashes.finalize();
+        db.sections
+            .extend_from_text(&format!("{}:{section}:Test.Section\n", 0x101));
+        db.sections.finalize();
+        let (found, over) = relaid_hits(&db, &relaid, &member, &mut Budget::new(limits.clone()));
+        assert!(found.is_empty() && over.is_none());
+
+        // One of the file's size, or of a section's: it is built and charged.
+        for (hdb, mdb, name) in [
+            (
+                format!("{whole}:512:Test.Whole\n"),
+                String::new(),
+                "Test.Whole",
+            ),
+            (
+                String::new(),
+                format!("256:{section}:Test.Section\n"),
+                "Test.Section",
+            ),
+        ] {
+            let mut db = Scanner::builtin();
+            db.hashes.extend_from_text(&hdb);
+            db.hashes.finalize();
+            db.sections.extend_from_text(&mdb);
+            db.sections.finalize();
+            let mut room = Budget::new(unpack::Limits::default());
+            let (found, over) = relaid_hits(&db, &relaid, &member, &mut room);
+            assert!(over.is_none());
+            assert_eq!(found, [(name.to_string(), false)]);
+            let (found, over) =
+                relaid_hits(&db, &relaid, &member, &mut Budget::new(limits.clone()));
+            assert!(found.is_empty() && over.is_some());
+        }
+    }
+
+    /// An allowlist entry made from the second layout of an unpacked program
+    /// clears the program: a signature on its own bytes is not reported.
+    #[test]
+    fn an_allowlist_entry_of_the_second_layout_clears_the_member() {
+        let member: Vec<u8> = (0..0x400u32).map(|i| (i * 7) as u8).collect();
+        let relaid = unpack::Relaid {
+            len: 0x200,
+            head: vec![7; 0x100],
+            copies: vec![(0x100, 0, 0x100)],
+            own: Vec::new(),
+            sections: Vec::new(),
+        };
+        let own = digests_of(&member).md5_hex();
+        let entry = digests_of(&relaid.build(&member)).md5_hex();
+        let opts = ScanOptions::default();
+        let scan = |fp: Option<String>| {
+            let mut db = Scanner::builtin();
+            db.hashes
+                .extend_from_text(&format!("{own}:{}:Test.Member\n", member.len()));
+            db.hashes.finalize();
+            if let Some(fp) = fp {
+                db.allow.extend_from_text(&fp);
+                db.allow.finalize();
+            }
+            let (mut at, mut met) = (None, tree::Reasons::default());
+            let obj = Obj {
+                relaid: Some(&relaid),
+                ..Obj::top(&opts)
+            };
+            scan_object(
+                &db,
+                &member.as_slice(),
+                obj,
+                &opts,
+                &mut Budget::new(unpack::Limits::default()),
+                &mut Vec::new(),
+                &mut Sink::first(&db.ignored, &mut at, &mut met),
+            )
+        };
+        assert!(matches!(scan(None), DeepOutcome::Infected { .. }));
+        let other = format!("{entry}:{}:Other.Size\n", 0x201);
+        assert!(matches!(scan(Some(other)), DeepOutcome::Infected { .. }));
+        let same = format!("{entry}:{}:Unpacked\n", 0x200);
+        assert!(matches!(scan(Some(same)), DeepOutcome::Clean));
     }
 
     /// Whole-file hash signatures stop applying at [`MIN_HASH_MATCH_BYTES`],
@@ -8935,6 +9917,55 @@ mod tests {
             analyze(&loader::load(dir.path()).unwrap(), &data, &opts).verdict,
             Verdict::Clean
         );
+    }
+
+    /// An ignored name leaves the other signatures of the same file, whether
+    /// they have the same hash, another algorithm's or a container's, and is
+    /// ignored with `.UNOFFICIAL` reported or not.
+    #[test]
+    fn an_ignored_signature_does_not_hide_another() {
+        let data = b"some payload".to_vec();
+        let d = digests_of(&data);
+        let hdb = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("{}:{}:{n}\n", d.md5_hex(), data.len()))
+                .collect::<String>()
+        };
+        let hsb = format!("{}:{}:Sha\n", d.sha256_hex(), data.len());
+        let scan = |files: &[(&str, &str)], data: &[u8], opts: &ScanOptions| {
+            infected_as(&analyze(&db_from(files), data, opts).verdict).map(str::to_string)
+        };
+        let compat = ScanOptions {
+            unofficial_suffix: true,
+            ..Default::default()
+        };
+        let plain = ScanOptions::default();
+        for (ignored, left) in [("A", "B"), ("B", "A")] {
+            let files = [("a.hdb", &*hdb(&["A", "B"])), ("i.ign2", ignored)];
+            assert_eq!(scan(&files, &data, &plain).as_deref(), Some(left));
+        }
+        let files = [("a.hdb", &*hdb(&["A"])), ("a.hsb", &*hsb), ("i.ign2", "A")];
+        assert_eq!(scan(&files, &data, &plain).as_deref(), Some("Sha"));
+
+        let one = hdb(&["A"]);
+        for ignored in ["A", "A.UNOFFICIAL"] {
+            let files = [("a.hdb", &*one), ("i.ign2", ignored)];
+            assert_eq!(scan(&files, &data, &compat), None, "{ignored}");
+        }
+        let kept = scan(&[("a.hdb", &*one)], &data, &compat);
+        assert_eq!(kept.as_deref(), Some("A.UNOFFICIAL"));
+    }
+
+    /// The same for the signatures of a container's member.
+    #[cfg(any(feature = "zip", feature = "all-formats"))]
+    #[test]
+    fn an_ignored_container_signature_does_not_hide_another() {
+        let zip = build_zip(&[("evil.txt", b"hello")]);
+        let cdb = "A:CL_TYPE_ZIP:*:evil:*:*:*:*:*:*\nB:CL_TYPE_ZIP:*:evil:*:*:*:*:*:*\n";
+        let db = db_from(&[("a.cdb", cdb), ("i.ign2", "A\n")]);
+        let r = analyze(&db, &zip, &ScanOptions::default());
+        assert_eq!(infected_as(&r.verdict), Some("B"), "{:?}", r.verdict);
     }
 
     /// A match across the block cache's block boundaries is found, at its
@@ -9303,8 +10334,8 @@ mod tests {
     }
 
     /// ZIP magics met by chance in data past the limit leave it clean; local
-    /// headers with no directory are still members unread, and a ZIP appended
-    /// after them is still scanned.
+    /// headers with no directory are members, scanned without it, and so is a
+    /// ZIP appended after the noise.
     #[test]
     #[cfg(feature = "all-formats")]
     fn embedded_zip_noise_and_recoverable_members_have_distinct_verdicts() {
@@ -9323,10 +10354,7 @@ mod tests {
         let mut orphan = carrier.clone();
         orphan[8192..8192 + directory].copy_from_slice(&archive[..directory]);
         let result = scan_of(&db, &orphan, &opts);
-        assert!(
-            matches!(&result, Verdict::LimitsExceeded { reason } if reason.contains("Zip container")),
-            "{result:?}"
-        );
+        assert!(matches!(result, Verdict::Infected { .. }), "{result:?}");
 
         carrier.extend_from_slice(&archive);
         let result = scan_of(&db, &carrier, &opts);
@@ -9734,12 +10762,28 @@ mod parity {
     }
 
     fn check(db: &Scanner, inputs: &[(String, Vec<u8>)], opts: &ScanOptions) {
-        let mut wrong = Vec::new();
-        for (name, data) in inputs {
-            if let Some(d) = differs(db, data, opts) {
-                wrong.push(format!("{name}: {d}"));
+        // The inputs are shared between threads: each is five scans.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let wrong = std::sync::Mutex::new(Vec::new());
+        let work = || {
+            while let Some((name, data)) =
+                inputs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                if let Some(d) = differs(db, data, opts) {
+                    wrong.lock().unwrap().push(format!("{name}: {d}"));
+                }
             }
-        }
+        };
+        #[cfg(target_family = "wasm")]
+        work();
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+                s.spawn(work);
+            }
+        });
+        let mut wrong = wrong.into_inner().unwrap();
+        wrong.sort();
         assert!(
             wrong.is_empty(),
             "{} of {} differ:\n{}",
@@ -9751,8 +10795,15 @@ mod parity {
 
     #[test]
     fn a_streamed_scan_answers_as_an_in_memory_one() {
-        let inputs = fixtures();
+        let mut inputs = fixtures();
         assert!(inputs.len() > 100, "the fixtures are where they were");
+        // 241 MB of text, most of the time of the test when read whole: its
+        // start goes through the same decoder.
+        let large = inputs
+            .iter_mut()
+            .find(|(name, _)| name.ends_with("ppmd_lzss_conversion.rar"))
+            .expect("the fixture is where it was");
+        large.1.truncate(8192);
         let db = database();
         let opts = ScanOptions {
             heuristics: true,

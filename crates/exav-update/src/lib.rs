@@ -24,13 +24,153 @@
 #![warn(missing_docs)]
 
 use std::io::{self, Read, Write};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
-/// Upper bound on any single downloaded file (covers a large `.cvd` or a full
-/// `.exavdb`). Rejects a server streaming an unbounded/oversized body.
-const MAX_FETCH: u64 = 4 * 1024 * 1024 * 1024;
+/// Bounds on one fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FetchLimits {
+    /// The largest file taken, after gzip is decoded. It is held in memory.
+    /// `u64::MAX` is no limit. Default 4 GiB.
+    pub max_bytes: u64,
+    /// The most one request may take, from connecting to the last byte; a name
+    /// lookup is not bounded by it. `None` is no limit. Default 300 seconds.
+    pub timeout: Option<Duration>,
+}
+
+impl Default for FetchLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            timeout: Some(Duration::from_secs(300)),
+        }
+    }
+}
+
+/// Past this a time limit is held to it: the clock cannot be moved by any
+/// number of seconds.
+const MAX_TIMEOUT: Duration = Duration::from_secs(100_000_000);
+
+/// `what` failed for taking too long, saying which setting that is.
+fn took_too_long(what: &str, limits: &FetchLimits) -> io::Error {
+    let secs = limits.timeout.map_or(0, |t| t.as_secs());
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("{what}: not done within {secs}s (--update-timeout-secs)"),
+    )
+}
+
+/// The error of a request.
+fn request_failed(e: ureq::Error, limits: &FetchLimits) -> io::Error {
+    match e {
+        ureq::Error::Timeout(_) => took_too_long("request", limits),
+        e => io::Error::other(e.to_string()),
+    }
+}
+
+/// A server that answered but does not want to be asked again now: `403`,
+/// `429`, or an error with a `Retry-After`. [`Refused::of`] finds it in the
+/// error of a fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refused {
+    /// The HTTP status.
+    pub status: u16,
+    /// How long the server asks to be left alone (`Retry-After`), if it says.
+    pub retry_after: Option<Duration>,
+}
+
+impl Refused {
+    /// The refusal that `error` is, if it is one.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "http status: {}", self.status)?;
+        match self.retry_after {
+            Some(wait) => write!(f, " (the server asks to wait {}s)", wait.as_secs()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The refusal in `resp`, if it is one.
+fn refusal_of(resp: &ureq::http::Response<ureq::Body>) -> Option<Refused> {
+    let status = resp.status().as_u16();
+    if status < 400 {
+        return None;
+    }
+    let retry_after = resp
+        .headers()
+        .get("Retry-After")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| retry_after(v, SystemTime::now()));
+    (matches!(status, 403 | 429) || retry_after.is_some()).then_some(Refused {
+        status,
+        retry_after,
+    })
+}
+
+/// A `Retry-After` value: seconds, or the date to wait for.
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    Some(http_date(value)?.duration_since(now).unwrap_or_default())
+}
+
+/// The date `Sun, 06 Nov 1994 08:49:37 GMT`, the one form servers send
+/// (RFC 9110, section 5.6.7).
+fn http_date(value: &str) -> Option<SystemTime> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    fn number(word: Option<&str>, max: u64) -> Option<u64> {
+        word?.parse().ok().filter(|n| *n <= max)
+    }
+    let mut words = value.split_once(", ")?.1.split(' ');
+    let day = number(words.next(), 31)?;
+    let name = words.next()?;
+    let month = MONTHS.iter().position(|m| *m == name)? as u64;
+    let year = number(words.next(), 9999)?.max(1970);
+    let mut time = words.next()?.splitn(3, ':');
+    let hours = number(time.next(), 23)?;
+    let minutes = number(time.next(), 59)?;
+    let seconds = number(time.next(), 60)?;
+    if words.next() != Some("GMT") {
+        return None;
+    }
+    // Days since 1970, the year taken as starting in March.
+    let (y, m) = if month < 2 {
+        (year - 1, month + 10)
+    } else {
+        (year, month - 2)
+    };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day;
+    let days = days.checked_sub(719_469)?;
+    let secs = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+/// The error of reading a response's body.
+fn body_failed(e: io::Error, limits: &FetchLimits) -> io::Error {
+    match e.get_ref().and_then(|x| x.downcast_ref::<ureq::Error>()) {
+        Some(ureq::Error::Timeout(_)) => took_too_long("download", limits),
+        _ => e,
+    }
+}
 
 /// Framing of an exav prebuilt database: `MAGIC(8) | VERSION(4) | payload | CRC-32(4)`.
 /// Mirrored from `exav-core::database` so this crate needs no `exav-core` dependency.
@@ -217,6 +357,43 @@ fn tls_config() -> ureq::tls::TlsConfig {
         .build()
 }
 
+/// Names are looked up on the calling thread. ureq's own resolver starts a
+/// thread for a lookup that has a time limit, and leaves it running past the
+/// limit: the daemon forks after fetching. No time limit of exav's bounds the
+/// lookup then, the system's resolver does.
+#[derive(Debug)]
+struct CallerResolver;
+
+/// The addresses of a name that ureq's list holds.
+const MAX_ADDRS: usize = 16;
+
+impl Resolver for CallerResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let name = uri
+            .scheme()
+            .zip(uri.authority())
+            .and_then(|(scheme, host)| DefaultResolver::host_and_port(scheme, host))
+            .ok_or_else(|| ureq::Error::BadUri(uri.to_string()))?;
+        let mut kept = self.empty();
+        for addr in config
+            .ip_family()
+            .keep_wanted(name.to_socket_addrs()?)
+            .take(MAX_ADDRS)
+        {
+            kept.push(addr);
+        }
+        if kept.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(kept)
+    }
+}
+
 /// Core conditional fetch: install `url` at `dest` only if it changed, running
 /// `validate` on the body before it can replace a good file.
 ///
@@ -230,6 +407,7 @@ fn fetch_into(
     url: &str,
     dest: &Path,
     prev: Option<&str>,
+    limits: &FetchLimits,
     validate: impl Fn(&[u8]) -> Result<(), String>,
 ) -> io::Result<Fetch> {
     // `https_only` also refuses an HTTPS→HTTP redirect, which is the point of
@@ -244,14 +422,19 @@ fn fetch_into(
     // `redirects` is pinned rather than inherited so a dependency's default
     // cannot quietly change how far this follows.
     let scheme = scheme_of(url);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(tls_config())
         .user_agent(concat!("exav-update/", env!("CARGO_PKG_VERSION")))
-        .timeout_global(Some(std::time::Duration::from_secs(300)))
+        .timeout_global(limits.timeout.map(|t| t.min(MAX_TIMEOUT)))
         .https_only(scheme == "https")
+        // A server set to compress sends a database in a fraction of its size.
+        // What it sends is decoded below.
+        .accept_encoding("gzip")
         .max_redirects(5)
-        .build()
-        .into();
+        // An error status keeps its headers: `Retry-After` is read.
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::with_parts(config, DefaultConnector::new(), CallerResolver);
 
     let (url, auth) = split_basic_auth(url);
     // Credentials over cleartext are refused rather than sent. `https_only`
@@ -285,20 +468,19 @@ fn fetch_into(
     let have_dest = dest.exists();
 
     // HEAD shortcut: unchanged validator -> no body transfer.
-    if have_dest && let Some(p) = prev {
-        match with_auth(agent.head(url)).call() {
-            Ok(head) if validator_of(&head).as_deref() == Some(p) => {
-                return Ok(Fetch::Unchanged {
-                    validator: Some(p.to_string()),
-                });
-            }
-            // A server that refuses or rate limits the HEAD is not asked again
-            // at once with a GET: the check fails and the next one is a full
-            // interval away.
-            Err(e @ ureq::Error::StatusCode(403 | 429)) => {
-                return Err(io::Error::other(e.to_string()));
-            }
-            _ => {}
+    if have_dest
+        && let Some(p) = prev
+        && let Ok(head) = with_auth(agent.head(url)).call()
+    {
+        // A server that refuses or rate limits the HEAD is not asked again at
+        // once with a GET.
+        if let Some(refused) = refusal_of(&head) {
+            return Err(io::Error::other(refused));
+        }
+        if head.status().is_success() && validator_of(&head).as_deref() == Some(p) {
+            return Ok(Fetch::Unchanged {
+                validator: Some(p.to_string()),
+            });
         }
     }
 
@@ -306,12 +488,19 @@ fn fetch_into(
     if have_dest && let Some(p) = prev {
         req = req.header(validator_header(p), p);
     }
-    let resp = req.call().map_err(|e| io::Error::other(e.to_string()))?;
+    let resp = req.call().map_err(|e| request_failed(e, limits))?;
     // ureq surfaces a 304 as `Ok`; treat it as unchanged.
     if resp.status() == 304 {
         return Ok(Fetch::Unchanged {
             validator: prev.map(String::from),
         });
+    }
+    if let Some(refused) = refusal_of(&resp) {
+        return Err(io::Error::other(refused));
+    }
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Err(io::Error::other(format!("http status: {status}")));
     }
     let validator = validator_of(&resp);
     let expected: Option<u64> = resp
@@ -320,25 +509,39 @@ fn fetch_into(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse().ok());
 
-    // Refuse before allocating, not after. `Content-Length` was already parsed
-    // and was previously only consulted once the whole body was in memory, so a
-    // server declaring 4 GiB got 4 GiB read before anything objected.
+    // Refused on the declared length, before anything is read.
+    let max = limits.max_bytes;
     if let Some(len) = expected
-        && len > MAX_FETCH
+        && len > max
     {
         return Err(io::Error::other(format!(
-            "response declares {len} bytes, over the {MAX_FETCH}-byte cap"
+            "response declares {len} bytes, over the {max}-byte limit (--update-max-bytes)"
         )));
     }
+    let gzipped = resp
+        .headers()
+        .get("Content-Encoding")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let wire = resp.into_body().into_reader();
+    let mut reader: Box<dyn Read> = if gzipped {
+        Box::new(flate2::read::MultiGzDecoder::new(wire))
+    } else {
+        Box::new(wire)
+    };
     let mut body = Vec::new();
-    resp.into_body()
-        .into_reader()
-        .take(MAX_FETCH + 1)
-        .read_to_end(&mut body)?;
-    if body.len() as u64 > MAX_FETCH {
-        return Err(io::Error::other("response exceeds size cap"));
+    reader
+        .by_ref()
+        .take(max.saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(|e| body_failed(e, limits))?;
+    if body.len() as u64 > max {
+        return Err(io::Error::other(format!(
+            "response is over the {max}-byte limit (--update-max-bytes)"
+        )));
     }
-    if let Some(len) = expected
+    // `Content-Length` counts the bytes sent; a gzip that is cut short is an
+    // error of its decoder.
+    if let Some(len) = expected.filter(|_| !gzipped)
         && body.len() as u64 != len
     {
         return Err(io::Error::other(format!(
@@ -361,35 +564,50 @@ fn fetch_into(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download");
-    // The temp name carries this process's pid. A fixed name collides when two
-    // updaters share a data directory (a daemon plus a cron `exav --update`, or
-    // two daemons on one volume, both of which the README describes as
-    // supported), and `fs::write` truncates, so the loser's `rename` publishes whatever
-    // mixture of the two bodies was on disk at that moment. Each body passed
-    // validation on its own; the blend did not.
-    let tmp = match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let dir = match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(d) => {
             std::fs::create_dir_all(d)?;
-            d.join(format!(".{fname}.{}.tmp", std::process::id()))
+            d
         }
-        None => PathBuf::from(format!(".exav-download.{}.tmp", std::process::id())),
+        None => Path::new(""),
     };
+    let (tmp, mut f) = create_temp(dir, fname)?;
     // Written, flushed to the device, and only then renamed. `rename` is atomic
     // for the directory entry, but without the sync a crash can leave the entry
     // pointing at blocks that were never written: a zero-length or partly-zero
     // database where the README promises the previous one intact. Any failure
     // takes the temp file with it rather than leaving it for the next run to
     // trip over.
-    let write_then_sync = || -> io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+    let write_then_sync = move || -> io::Result<()> {
         f.write_all(&body)?;
-        f.sync_all()
+        f.sync_all()?;
+        // Closed before the rename, which Windows can refuse on an open file.
+        drop(f);
+        Ok(())
     };
     if let Err(e) = write_then_sync().and_then(|()| std::fs::rename(&tmp, dest)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(Fetch::Updated { validator })
+}
+
+/// A new temp file in `dir` for the download of `fname`, held by no other
+/// updater. Two that share a data directory would otherwise write one file and
+/// install a mix of their two bodies. The pid does not tell them apart: in two
+/// containers on one volume both can be 1.
+fn create_temp(dir: &Path, fname: &str) -> io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    let mut n = 0u32;
+    loop {
+        let path = dir.join(format!(".{fname}.{pid}.{n}.tmp"));
+        match std::fs::File::create_new(&path) {
+            Ok(f) => return Ok((path, f)),
+            // Another updater's, or left by one that was killed.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < u32::MAX => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Verify a body is a complete, uncorrupted exav database this build can load:
@@ -430,7 +648,17 @@ fn verify_exav_db(body: &[u8]) -> Result<(), String> {
 /// the good on-disk database is kept. No signature verification: trust the
 /// builder, over HTTPS.
 pub fn fetch_db_if_changed(url: &str, dest: &Path, prev: Option<&str>) -> io::Result<Fetch> {
-    fetch_into(url, dest, prev, verify_exav_db)
+    fetch_db_with_limits(url, dest, prev, &FetchLimits::default())
+}
+
+/// As [`fetch_db_if_changed`], with explicit bounds.
+pub fn fetch_db_with_limits(
+    url: &str,
+    dest: &Path,
+    prev: Option<&str>,
+    limits: &FetchLimits,
+) -> io::Result<Fetch> {
+    fetch_into(url, dest, prev, limits, verify_exav_db)
 }
 
 /// Sub-directory of the signature directory that exav's HTTP updater **fully
@@ -538,10 +766,20 @@ pub fn fetch_signature_if_changed(
     sigdir: &Path,
     prev: Option<&str>,
 ) -> io::Result<Fetch> {
+    fetch_signature_with_limits(url, sigdir, prev, &FetchLimits::default())
+}
+
+/// As [`fetch_signature_if_changed`], with explicit bounds.
+pub fn fetch_signature_with_limits(
+    url: &str,
+    sigdir: &Path,
+    prev: Option<&str>,
+    limits: &FetchLimits,
+) -> io::Result<Fetch> {
     let name = url_basename(url).ok_or_else(|| io::Error::other("URL has no filename to save"))?;
     let dest = sig_dest(sigdir, url)?;
     let is_cvd = name.ends_with(".cvd") || name.ends_with(".cld");
-    fetch_into(url, &dest, prev, move |b: &[u8]| {
+    fetch_into(url, &dest, prev, limits, move |b: &[u8]| {
         if b.is_empty() {
             return Err("empty response".into());
         }
@@ -678,6 +916,19 @@ mod tests {
         assert_eq!(line, format!("const VERSION: u32 = {EXAV_DB_VERSION};"));
     }
 
+    /// Two updaters with one pid, as in two containers on one volume.
+    #[test]
+    fn a_temp_file_is_held_by_one_updater() {
+        let dir = std::env::temp_dir().join(format!("exav-update-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, mut one) = create_temp(&dir, "daily.cvd").unwrap();
+        one.write_all(b"the first body").unwrap();
+        let (b, _two) = create_temp(&dir, "daily.cvd").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"the first body");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn base64_matches_known_vectors() {
         assert_eq!(base64(b""), "");
@@ -750,6 +1001,7 @@ mod tests {
                 &url,
                 Path::new("/nonexistent/exav-test/db.cvd"),
                 None,
+                &FetchLimits::default(),
                 |_| Ok(()),
             )
             .expect_err("credentials over cleartext must be refused");
@@ -793,7 +1045,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let dest = dir.join("db.cvd");
             std::fs::write(&dest, b"old").unwrap();
-            let err = fetch_into(&url, &dest, Some("\"v1\""), |_| Ok(()))
+            let limits = FetchLimits::default();
+            let err = fetch_into(&url, &dest, Some("\"v1\""), &limits, |_| Ok(()))
                 .expect_err("a refused check is an error");
             assert!(err.to_string().contains(&status[..3]), "{err}");
             // Unblock the accept loop with an empty connection.
@@ -801,6 +1054,70 @@ mod tests {
             assert_eq!(server.join().unwrap(), ["HEAD"], "{status}");
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn retry_after_is_seconds_or_a_date() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777 - 90);
+        let secs = |v: &str| retry_after(v, now).map(|d| d.as_secs());
+        assert_eq!(secs(" 120 "), Some(120));
+        assert_eq!(secs("99999999999999999999999"), Some(u64::MAX));
+        assert_eq!(secs("Sun, 06 Nov 1994 08:49:37 GMT"), Some(90));
+        // A date already past is no wait.
+        assert_eq!(secs("Sun, 06 Nov 1994 08:40:00 GMT"), Some(0));
+        for bad in [
+            "",
+            "-5",
+            "soon",
+            "Sun, 06 Nov 1994",
+            "Sun, 06 Nox 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(secs(bad), None, "{bad}");
+        }
+        let day = |v: &str| {
+            let t = http_date(v).unwrap();
+            t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
+        };
+        assert_eq!(day("Thu, 01 Jan 1970 00:00:00 GMT"), 0);
+        assert_eq!(day("Thu, 29 Feb 2024 12:00:00 GMT"), 1_709_208_000);
+        assert_eq!(day("Fri, 01 Mar 2024 00:00:00 GMT"), 1_709_251_200);
+    }
+
+    /// What the server asks for is in the error of the fetch, and an error of
+    /// another kind is no refusal.
+    #[test]
+    fn a_refusal_says_how_long_to_wait() {
+        let fetch = |reply: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/db.cvd", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = conn.read(&mut buf).unwrap();
+                conn.write_all(reply.as_bytes()).unwrap();
+            });
+            let dest = Path::new("/nonexistent/exav-test/db.cvd");
+            let limits = FetchLimits::default();
+            let err = fetch_into(&url, dest, None, &limits, |_| Ok(())).unwrap_err();
+            server.join().unwrap();
+            err
+        };
+        let err = fetch(
+            "HTTP/1.1 429 Slow\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let refused = Refused::of(&err).expect("a refusal");
+        assert_eq!(refused.status, 429);
+        assert_eq!(refused.retry_after, Some(Duration::from_secs(3600)));
+        assert!(err.to_string().contains("3600s"), "{err}");
+
+        let err = fetch(
+            "HTTP/1.1 503 Busy\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(Refused::of(&err).map(|r| r.status), Some(503));
+
+        let err = fetch("HTTP/1.1 404 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(Refused::of(&err), None);
+        assert!(err.to_string().contains("404"), "{err}");
     }
 
     /// An `https://` URL starts a TLS handshake: the agent has a crypto
@@ -817,7 +1134,8 @@ mod tests {
             head
         });
         let dest = Path::new("/nonexistent/exav-test/db.cvd");
-        fetch_into(&url, dest, None, |_| Ok(())).expect_err("nothing answers the handshake");
+        fetch_into(&url, dest, None, &FetchLimits::default(), |_| Ok(()))
+            .expect_err("nothing answers the handshake");
         // A handshake record, TLS 1.x.
         assert_eq!(server.join().unwrap()[..2], [0x16, 0x03]);
     }

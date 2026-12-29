@@ -34,7 +34,8 @@ fuzz_target!(|data: &[u8]| {
         );
 
         let mut by_serial = CrbDb::default();
-        by_serial.parse_into(&format!("Fuzz.Cert;0;{subject};{};\n", cert.serial_hex));
+        let serial = hex(&cert.serial_sha1);
+        by_serial.parse_into(&format!("Fuzz.Cert;0;{subject};{serial};\n"));
         assert!(
             by_serial.blocked(cert).is_some(),
             "a list naming the subject and serial does not block it"

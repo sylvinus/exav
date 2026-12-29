@@ -13,6 +13,7 @@
 use std::ops::Range;
 
 use base64::Engine;
+use memchr::memmem::Finder;
 use regex_automata::{Anchored, Input, meta, meta::Regex, util::syntax};
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{self, Hir, HirKind};
@@ -46,6 +47,8 @@ pub(crate) struct Needle {
 pub(crate) enum PatternMatcher {
     Literal {
         needles: Vec<Needle>,
+        /// Per needle, its substring search, for those searched with one.
+        finders: Vec<Option<Finder<'static>>>,
         /// XOR key range (inclusive) if the `xor` modifier is present.
         xor: Option<(u8, u8)>,
         fullword: bool,
@@ -156,6 +159,12 @@ impl PatternDef {
                 fullword,
             } => PatternMatcher::Literal {
                 needles: needles.clone(),
+                finders: needles
+                    .iter()
+                    .map(|n| {
+                        (!n.nocase && xor.is_none()).then(|| Finder::new(&n.bytes).into_owned())
+                    })
+                    .collect(),
                 xor: *xor,
                 fullword: *fullword,
             },
@@ -279,6 +288,21 @@ thread_local! {
     /// The needles tried against a position on this thread, for the tests that
     /// count them.
     static NEEDLES_TRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Where in `needle` the byte is that text holds least often, by a rough order
+/// of how common bytes are.
+fn rarest(needle: &[u8]) -> usize {
+    let common = |b: u8| match b.to_ascii_lowercase() {
+        b'\0' | b' ' => 40,
+        c => b"zqxjkvbpygfwmucldrhsnioate"
+            .iter()
+            .position(|&l| l == c)
+            .map_or(8, |i| i + 1),
+    };
+    (0..needle.len())
+        .min_by_key(|&i| common(needle[i]))
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -429,8 +453,8 @@ impl PatternDef {
             let hir = if wide { widen_hir(hir) } else { hir };
             // The gate's atoms, which the read finds, are cut from this HIR.
             let lead = atoms::regex_lead(&hir);
-            let sr = StreamRegex::from_hir(&hir, Some(NFA_SIZE_LIMIT), cache_bytes)?;
-            Some((sr.with_lead(lead), wide))
+            let sr = StreamRegex::hinted(&hir, Some(NFA_SIZE_LIMIT), cache_bytes, lead)?;
+            Some((sr, wide))
         };
         match self {
             PatternDef::Regex {
@@ -600,6 +624,27 @@ impl<'r> RegexTap<'r> {
     /// the literals their matches begin with.
     pub(crate) fn skips(regexes: &StreamRegexes) -> bool {
         regexes.iter().all(|(sr, _)| sr.skips())
+    }
+
+    /// Where the gate's atoms occur will be told ([`Self::hint`]), and the
+    /// searches that can step only the bytes a match can begin in.
+    pub(crate) fn expect_hints(&mut self) {
+        self.runs.iter_mut().for_each(|(en, _)| en.expect_hints());
+    }
+
+    /// An atom of the gate was found at `at..=last`.
+    pub(crate) fn hint(&mut self, at: usize, last: usize) {
+        for (en, _) in &mut self.runs {
+            en.hint(at, last, ATOM_SKEW);
+        }
+    }
+
+    /// The atoms were looked for up to `end`, or through the whole object
+    /// (`whole`).
+    pub(crate) fn known_to(&mut self, end: usize, whole: bool) {
+        for (en, _) in &mut self.runs {
+            en.known_to(end, whole, ATOM_SKEW);
+        }
     }
 
     /// The first byte of the object the searches still have to be given, unless
@@ -808,20 +853,38 @@ impl PatternMatcher {
         match self {
             PatternMatcher::Literal {
                 needles,
+                finders,
                 xor,
                 fullword,
             } => match xor {
                 // Non-xor (single key 0): exact byte search. The case-sensitive
                 // form uses `memmem` (SIMD substring search) instead of a
-                // per-position loop; the `nocase` form keeps the byte loop.
+                // per-position loop; the `nocase` form looks for one byte.
                 None => {
-                    for n in needles {
+                    for (n, finder) in needles.iter().zip(finders) {
                         if n.bytes.is_empty() || n.bytes.len() > data.len() {
                             continue;
                         }
                         let last = data.len() - n.bytes.len();
-                        if n.nocase {
-                            for pos in keep.start..keep.end.min(last + 1) {
+                        let Some(finder) = finder else {
+                            // Only the positions that hold one byte of the
+                            // needle, in either case, are compared.
+                            let at = rarest(&n.bytes);
+                            let (lower, upper) = (
+                                n.bytes[at].to_ascii_lowercase(),
+                                n.bytes[at].to_ascii_uppercase(),
+                            );
+                            let from = keep.start;
+                            let to = keep.end.min(last + 1);
+                            // `from` may lie past the data, which is cut for an
+                            // anchored pattern.
+                            if from >= to {
+                                continue;
+                            }
+                            for found in
+                                memchr::memchr2_iter(lower, upper, &data[from + at..to + at])
+                            {
+                                let pos = from + found;
                                 if needle_hit(data, pos, n, 0) {
                                     let end = pos + n.bytes.len();
                                     if !*fullword || verify_full_word(data, pos, end, n.wide, 0) {
@@ -829,23 +892,23 @@ impl PatternMatcher {
                                     }
                                 }
                             }
-                        } else {
-                            // Overlapping search: YARA reports a match at EVERY
-                            // start offset (e.g. `"aaaa"` in `"aaaaaa"` → 3), so
-                            // we advance the search window by one byte, not by the
-                            // needle length (which `memmem::find_iter` would do).
-                            let mut base = keep.start;
-                            while let Some(off) = memchr::memmem::find(&data[base..], &n.bytes) {
-                                let pos = base + off;
-                                if pos >= keep.end {
-                                    break;
-                                }
-                                let end = pos + n.bytes.len();
-                                if !*fullword || verify_full_word(data, pos, end, n.wide, 0) {
-                                    out.push(origin + pos, n.bytes.len());
-                                }
-                                base = pos + 1;
+                            continue;
+                        };
+                        // Overlapping search: YARA reports a match at EVERY
+                        // start offset (e.g. `"aaaa"` in `"aaaaaa"` → 3), so we
+                        // advance the search window by one byte, not by the
+                        // needle length (which `find_iter` would do).
+                        let mut base = keep.start;
+                        while let Some(off) = finder.find(&data[base..]) {
+                            let pos = base + off;
+                            if pos >= keep.end {
+                                break;
                             }
+                            let end = pos + n.bytes.len();
+                            if !*fullword || verify_full_word(data, pos, end, n.wide, 0) {
+                                out.push(origin + pos, n.bytes.len());
+                            }
+                            base = pos + 1;
                         }
                     }
                 }
@@ -1443,6 +1506,31 @@ pub(crate) fn normalize_yara_regex(src: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nocase_literal_is_found_in_any_case_wherever_it_is() {
+        let find = |needle: &[u8], data: &[u8]| {
+            let def = PatternDef::Literal {
+                needles: vec![Needle {
+                    bytes: needle.to_vec(),
+                    nocase: true,
+                    wide: false,
+                }],
+                xor: None,
+                fullword: false,
+            };
+            found(&def, data)
+                .iter()
+                .map(|x| x.offset)
+                .collect::<Vec<_>>()
+        };
+        // The byte looked for is not the first: the first and last positions.
+        assert_eq!(find(b"eeZe", b"EEze..eezE"), [0, 6]);
+        assert_eq!(find(b"aa", b"AaAa"), [0, 1, 2]);
+        assert_eq!(find(b"..Q", b"..q"), [0]);
+        assert!(find(b"abc", b"ab").is_empty());
+        assert_eq!(find(b"eeZe", b"eeze"), [0]);
+    }
 
     fn base64_def(searched: &[u8], pattern: &[u8], alphabet: Option<&str>) -> PatternDef {
         PatternDef::Base64 {

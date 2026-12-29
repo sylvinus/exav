@@ -1,9 +1,9 @@
 /**
  * `@exav/viewer/vite`: what a Vite host needs for the viewer.
  *
- * - Copies the engines' runtime files into `assetBase` on build, and serves
- *   them from node_modules in development (see `assets.ts`), with a
- *   `manifest.json` describing them.
+ * - Writes `manifest.json` into `assetBase` on build, with the files of an
+ *   external converter, and serves them from node_modules in development (see
+ *   `assets.ts`).
  * - With `frameDir`, publishes the sandboxed frame app (`@exav/viewer/frame`)
  *   there, and serves it with its headers in development and preview.
  * - Keeps the packages that reach their own `.wasm` with
@@ -103,7 +103,7 @@ export function exavViewer(options: ExavViewerPluginOptions = {}): Plugin {
     config(config) {
       root = config.root ?? root;
       return {
-        optimizeDeps: { exclude: ["@exav/viewer", "@exav/unpack-wasm", "@silurus/ooxml"] },
+        optimizeDeps: { exclude: ["@exav/viewer", "@exav/unpack-wasm"] },
         worker: { format: "es" },
       };
     },

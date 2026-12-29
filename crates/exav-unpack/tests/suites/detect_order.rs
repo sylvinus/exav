@@ -19,6 +19,71 @@ fn autoit_tag(marker: &[u8; 8]) -> Vec<u8> {
     v
 }
 
+/// `file` padded out to 32 KiB and given the magic of an ISO 9660 descriptor.
+#[cfg(feature = "iso")]
+fn with_iso_magic(file: &[u8]) -> Vec<u8> {
+    let mut v = file.to_vec();
+    v.resize(32768, b'\n');
+    v.extend_from_slice(b"\x01CD001\x01");
+    v.resize(32768 + 2048, 0);
+    v
+}
+
+#[cfg(all(
+    feature = "iso",
+    feature = "lnk",
+    feature = "onenote",
+    feature = "uuencode",
+    feature = "xdp"
+))]
+#[test]
+fn a_magic_deep_in_a_file_leaves_it_the_type_its_start_says() {
+    use exav_unpack::also_reads_as;
+    let xdp = b"<?xml version=\"1.0\"?><xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><pdf><chunk>QUJD</chunk></pdf></xdp:xdp>\n";
+    let cases: [(&[u8], Format); 3] = [
+        (&fixture("lnk/eicar.lnk"), Format::Lnk),
+        (b"begin 644 a.bin\n#04)C\n`\nend\n", Format::Uuencode),
+        (xdp, Format::Xdp),
+    ];
+    // The GUID a OneStore section starts with.
+    let mut onenote = [0u8; 1024];
+    onenote[..16].copy_from_slice(&[
+        0xE4, 0x52, 0x5C, 0x7B, 0x8C, 0xD8, 0xA7, 0x4D, 0xAE, 0xB1, 0x53, 0x78, 0xD0, 0x29, 0x96,
+        0xD3,
+    ]);
+    for (file, want) in cases.into_iter().chain([(&onenote[..], Format::OneNote)]) {
+        assert_eq!(detect(&file), Some(want), "{want:?}");
+        let padded = with_iso_magic(file);
+        assert_eq!(detect(&padded), Some(want), "{want:?}, with the magic");
+        assert_eq!(also_reads_as(&padded, want), [Format::Iso], "{want:?}");
+    }
+    // An object nothing at its start claims is the image, and a partition
+    // table or a mail header do not outrank it.
+    let zeros = with_iso_magic(&[0; 1024]);
+    assert_eq!(detect(&zeros), Some(Format::Iso));
+    let mut hybrid = zeros.clone();
+    hybrid[446 + 4] = 0x17;
+    hybrid[446 + 8] = 1;
+    hybrid[446 + 12] = 8;
+    hybrid[510..512].copy_from_slice(&[0x55, 0xAA]);
+    assert_eq!(detect(&hybrid), Some(Format::Iso));
+    let mut plain = hybrid.clone();
+    plain[32768..].fill(0);
+    assert_eq!(detect(&plain), Some(Format::Partition), "the table is one");
+}
+
+/// A consumer that names a file by its format names a message with a magic
+/// deep in it as a message.
+#[cfg(all(feature = "iso", feature = "email"))]
+#[test]
+fn a_message_with_a_magic_deep_in_it_is_named_a_message() {
+    let mail = with_iso_magic(b"From: a@b\r\nTo: c@d\r\nSubject: x\r\n\r\nhello\r\n");
+    assert_eq!(detect(&mail), Some(Format::Iso));
+    assert_eq!(exav_unpack::detect_named(&mail), Some(Format::Email));
+    let image = with_iso_magic(&[0; 64]);
+    assert_eq!(exav_unpack::detect_named(&image), Some(Format::Iso));
+}
+
 /// The superblock of a 1 KiB-block ext2 volume of 2048 blocks and 64 inodes
 /// in one group, as `mke2fs` writes the fields the check looks at, in a buffer
 /// of `len` bytes. `edit` changes the 1024 bytes of the superblock.
@@ -754,4 +819,48 @@ fn the_fields_of_an_lha_header_are_checked() {
     let mut pdf = b"ab-lh5-\n%PDF-1.4\n".to_vec();
     pdf.resize(3000, b'x');
     assert_eq!(detect(&pdf), Some(Format::Pdf));
+}
+
+/// A PDF with no `%PDF` in its first kilobyte is told by how it ends, as a
+/// second reading, and its streams are read. A text that only speaks of the
+/// words is not one.
+#[test]
+fn a_pdf_with_no_header_is_told_by_its_end() {
+    use exav_unpack::{also_reads_as, ends_as_pdf};
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut z, b"the payload of a stream, the payload of a stream").unwrap();
+    let z = z.finish().unwrap();
+    let mut pdf = vec![b'\n'; 2000];
+    pdf.extend(b"1 0 obj\n<</Type/Catalog>>\nendobj\n");
+    pdf.extend(
+        format!(
+            "2 0 obj\n<</Filter/FlateDecode/Length {}>>stream\n",
+            z.len()
+        )
+        .bytes(),
+    );
+    pdf.extend(&z);
+    pdf.extend(b"\nendstream\nendobj\n");
+    let xref = pdf.len();
+    pdf.extend(b"trailer\n<</Root 1 0 R>>\nstartxref\n");
+    pdf.extend(format!("{xref}\n%%EOF\r\n").bytes());
+    assert_eq!(detect(&pdf), None);
+    assert!(also_reads_as(&pdf, Format::Email).contains(&Format::Pdf));
+    #[cfg(feature = "pdf")]
+    assert!(contains(
+        &members(Format::Pdf, &pdf),
+        b"the payload of a stream"
+    ));
+    // The same with the header past the first kilobyte.
+    pdf[1500..1509].copy_from_slice(b"%PDF-1.7\n");
+    assert!(ends_as_pdf(&pdf));
+
+    for text in [
+        "A PDF ends with startxref, an offset and %%EOF.\n",
+        "Write startxref\n9\n%%EOF\n",
+        "<<a>>\nstartxref\n999999\n%%EOF\n",
+        "<<a>>\nstartxref\n2\n%%EOF\nand then more text",
+    ] {
+        assert!(!ends_as_pdf(&text.as_bytes()), "{text}");
+    }
 }

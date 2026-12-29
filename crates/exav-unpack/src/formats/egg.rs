@@ -171,7 +171,8 @@ pub(crate) fn extract_egg(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
                     // Not decoded, nothing charged.
                     Entry::over_limit(member, uncomp, over)
                 } else {
-                    match decode_block(algo, raw, uncomp, cap) {
+                    let mut work = 0;
+                    match decode_block(algo, raw, uncomp, cap, &mut work) {
                         Some(s) if !s.over_cap && (s.undecoded || s.cut_short) => {
                             // Decoded as far as the block goes. Its CRC-32
                             // covers bytes that did not decode, so it cannot
@@ -198,23 +199,29 @@ pub(crate) fn extract_egg(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
                             budget.commit(s.data.len() as u64);
                             Entry::new(member, s.data)
                         }
-                        Some(s) if !s.over_cap => Entry::unsupported(
-                            member,
-                            uncomp,
-                            false,
-                            "EGG block did not match its recorded CRC-32 after decoding",
-                        ),
+                        Some(s) if !s.over_cap => {
+                            budget.charge_scan(s.data.len() as u64)?;
+                            Entry::unsupported(
+                                member,
+                                uncomp,
+                                false,
+                                "EGG block did not match its recorded CRC-32 after decoding",
+                            )
+                        }
                         Some(s) => {
                             budget.commit(s.data.len() as u64);
                             Entry::over_limit(member, uncomp, over)
                         }
-                        None => Entry::unsupported(
-                            member,
-                            uncomp,
-                            false,
-                            "EGG block uses a compression method exav cannot decode",
-                        )
-                        .of_kind(crate::tree::ReasonKind::Unsupported),
+                        None => {
+                            budget.charge_scan(work)?;
+                            Entry::unsupported(
+                                member,
+                                uncomp,
+                                false,
+                                "EGG block uses a compression method exav cannot decode",
+                            )
+                            .of_kind(crate::tree::ReasonKind::Unsupported)
+                        }
                     }
                 };
                 if let Some(r) = visit(entry, budget) {
@@ -243,8 +250,15 @@ pub(crate) fn extract_egg(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
 }
 
 /// Decompress one block, keeping what decoded before an error. `None` for an
-/// algorithm exav cannot decode.
-fn decode_block(algo: u8, raw: &[u8], uncomp: u64, cap: u64) -> Option<crate::Salvaged> {
+/// algorithm exav cannot decode, or an AZO stream that fails: `work` is then how
+/// much of it was decoded.
+fn decode_block(
+    algo: u8,
+    raw: &[u8],
+    uncomp: u64,
+    cap: u64,
+    work: &mut u64,
+) -> Option<crate::Salvaged> {
     use crate::salvage;
     use std::io::Cursor;
     match algo {
@@ -287,7 +301,7 @@ fn decode_block(algo: u8, raw: &[u8], uncomp: u64, cap: u64) -> Option<crate::Sa
         // ESTsoft's own algorithm. The spec does not document it; the decoder is
         // ported from the one permissively licensed implementation (see
         // `formats::azo`), and checked against the block CRC by the tests.
-        AZO => super::azo::decompress(raw, cap).map(|data| crate::Salvaged {
+        AZO => super::azo::decompress(raw, cap, work).map(|data| crate::Salvaged {
             data,
             over_cap: false,
             undecoded: false,
@@ -431,6 +445,24 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert!(seen[0].unsupported.is_some(), "{seen:?}");
         assert!(seen[0].data.is_empty());
+    }
+
+    /// An AZO stream that decodes a block and then fails is charged for it.
+    #[test]
+    fn a_failed_azo_stream_is_charged_for_what_it_decoded() {
+        let stored = vec![b'x'; 5000];
+        let n = 5000u32.to_be_bytes();
+        // Version and filter, one stored block, and no end.
+        let body = [b"1\0", &n[..], &n, &[0; 4], &stored].concat();
+        let mut b = Budget::new(Limits::default());
+        let mut said = false;
+        let blob = build_egg("a", AZO, &body, 0);
+        let _ = extract_egg(&blob, &mut b, &mut |e: Entry, _: &mut Budget| {
+            said = e.unsupported.is_some();
+            None
+        });
+        assert!(said);
+        assert_eq!(b.scanned.get(), 5000);
     }
 
     /// A minimal single-block EGG, built to the spec's layout.

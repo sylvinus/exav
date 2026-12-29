@@ -105,10 +105,21 @@ unarc-rs ARJ and ZOO readers, MIT OR Apache-2.0 (source derivative)
 
 src/formats/arj_parse/ and src/formats/zoo_parse.rs are vendored from unarc-rs
 and adapted (multi-volume support and volume providers removed, exav's own
-error handling, LH6 through delharc). Used under the MIT License.
+error handling, LH6 through src/formats/lzh/). Used under the MIT License.
 
 Upstream: https://github.com/mkrueger/unarc-rs
 Copyright (c) Mike Krüger
+
+
+delharc LHA reader, MIT OR Apache-2.0 (source derivative)
+---------------------------------------------------------
+
+src/formats/lha_header.rs and src/formats/lzh/ read LHA headers and decode the
+LHA and PMarc methods after the layouts of delharc 0.8.0, and lzh/pm.rs carries
+its PMarc tables. Used under the MIT License.
+
+Upstream: https://github.com/royaltm/rust-delharc
+Copyright 2023 Rafal Michalski
 
 
 bzip2-rs bzip2 decoder, MIT OR Apache-2.0 (source derivative)
@@ -142,6 +153,27 @@ DCL "implode" members as the explode crate 0.1.2 does, a port of blast.c
 
 Upstream: https://github.com/agrif/unshield, https://github.com/agrif/explode
 Copyright (c) 2020 Aaron Griffith
+
+
+unshield (C library), MIT (source derivative)
+---------------------------------------------
+
+src/formats/ishield_cab.rs is a port of the reader of InstallShield
+InstallScript cabinets (`ISc(`) of the unshield C library, altered to read a
+member as it is streamed.
+
+Upstream: https://github.com/twogood/unshield
+Copyright (c) 2003 David Eriksson <twogood@users.sourceforge.net>
+
+
+ISx, MIT (source derivative)
+----------------------------
+
+src/formats/ishield_msi.rs reads the files in an InstallShield setup executable
+as ISx.c 0.3.11 does, altered to hand them over as they are decoded.
+
+Upstream: https://github.com/lifenjoiner/ISx
+Copyright (c) 2017 lifenjoiner
 
 
 cmpfs decmpfs decoder, MIT (source derivative)
@@ -203,8 +235,15 @@ Upstream: https://github.com/nazywam/AutoIt-Ripper
 Copyright (c) nazywam and contributors
 
 
-NSIS format headers and blast.c, zlib
--------------------------------------
+innoextract, NSIS format headers and blast.c, zlib
+--------------------------------------------------
+
+src/formats/inno.rs reads Inno Setup installers as innoextract does, altered:
+written in Rust, the setup header read only up to its compression method,
+members streamed.
+
+Upstream: https://github.com/dscharrer/innoextract
+Copyright (C) 2011-2020 Daniel Scharrer <daniel@constexpr.org>
 
 src/formats/nsis.rs implements the installer layout from NSIS's format header
 Source/exehead/fileform.h.
@@ -259,11 +298,129 @@ Copyright the sevenz-rust2 authors. Licensed under the Apache License, Version
 2.0 (text below).
 
 
+hayro-syntax, hayro-font and hayro-interpret, Apache-2.0 OR MIT (source copies)
+------------------------------------------------------------------------------
+
+src/hayro/ holds copies of three crates of the hayro project, edited as exav's
+own code: hayro-syntax 0.10.0 in syntax/ (the PDF parser, filters and
+encryption), hayro-font 0.6.0 in font/ and hayro-interpret 0.10.0 in interpret/
+(both for the `text-pdf` feature). Each directory has a README.md that lists what
+differs from upstream, and keeps upstream's LICENSE-MIT and LICENSE-APACHE.
+
+Upstream: https://github.com/LaurenzV/hayro
+Copyright (c) The Hayro Authors
+
+The copies also carry code and tables that hayro took from other projects:
+
+- pdf.js (https://github.com/mozilla/pdf.js), Apache-2.0 (text below),
+  Copyright Mozilla Foundation: the ciphers and digests of syntax/crypto/, the
+  CalRGB colour conversion (interpret/color/cal_rgb.rs) and, taken by exav, the
+  glyph numbers of Windows fonts (font/windows_order.rs).
+- Apache PDFBox (https://github.com/apache/pdfbox), Apache-2.0 (text below),
+  Copyright the Apache Software Foundation: the font encoding tables of
+  font/generated/.
+- The png crate (https://github.com/image-rs/image-png), MIT OR Apache-2.0,
+  Copyright (c) 2015 nwin: the PNG predictor filters of syntax/filter/png/.
+
+The CMYK profile interpret/assets/CGATS001Compat-v2-micro.icc, from
+https://github.com/saucecontrol/Compact-ICC-Profiles, and interpret/assets/
+LAB.icc, made with LCMS2, are both CC0-1.0
+(interpret/assets/CGATS_LICENSE.txt).
+
+
+zune-jpeg, MIT OR Apache-2.0 OR Zlib (source copy)
+--------------------------------------------------
+
+src/zune_jpeg/ is a copy of zune-jpeg 0.5.19, the JPEG decoder, with changes of
+exav's own that its README.md lists. Used under the MIT License; the directory
+keeps upstream's three licenses.
+
+Upstream: https://github.com/etemesi254/zune-image
+The zune-image developers.
+
+
+Foxit fonts, BSD-3-Clause
+-------------------------
+
+font/assets/*.pfb are the fonts of the standard 14, extracted from PDFium.
+Original code copyright 2014 Foxit Software Inc. (font/assets/LICENSE_FOXIT).
+
+Copyright 2014 PDFium Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+Adobe Glyph List, BSD-3-Clause
+------------------------------
+
+font/generated/glyph_names.rs holds the glyph names of the Adobe Glyph List.
+
+Upstream: https://github.com/adobe-type-tools/agl-aglfn
+
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or
+without modification, are permitted provided that the
+following conditions are met:
+
+Redistributions of source code must retain the above
+copyright notice, this list of conditions and the following
+disclaimer.
+
+Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following
+disclaimer in the documentation and/or other materials
+provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors
+may be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
 Specifications and public-domain sources, recorded for completeness
 -------------------------------------------------------------------
 
 - src/formats/ppmd7/ is vendored and adapted from ppmd-rust 1.4.0
-  (https://crates.io/crates/ppmd-rust), CC0-1.0 OR MIT-0.
+  (https://crates.io/crates/ppmd-rust), CC0-1.0 OR MIT-0, and
+  src/formats/ppmd8/ is ported from its version 1.5.0.
 - The BIFF reader (src/formats/biff/) follows Microsoft's [MS-XLS] under the
   Microsoft Open Specifications Promise, and, for BIFF2 to BIFF5 formula
   tokens and the argument counts of the function table (ftab.rs),

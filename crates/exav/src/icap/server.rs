@@ -18,9 +18,11 @@ use exav_core::{ScanOptions, Scanner};
 use super::chunked::{Body, BodyEnd, BodyError, BodyOutcome, read_chunked_body};
 use super::config::IcapConfig;
 use super::response::{self, Decision};
-use super::scans::Scans;
+use super::scans::{Scanned, Scans};
 use super::wire::{Entity, IcapMethod, RequestHead, read_head};
+use crate::coded::Coded;
 use crate::daemon::{Clocked, Held, ReadClock, Replies, Rest, is_session_over};
+use crate::spill::SpillError;
 
 /// A connection's reads: buffered, under the clock of the request in progress.
 type ConnReader<'a> = BufReader<Clocked<'a, TcpStream>>;
@@ -140,7 +142,7 @@ impl Server {
             let _ = stream.set_nonblocking(false);
             if live.fetch_add(1, Ordering::Relaxed) >= self.cfg.max_connections {
                 live.fetch_sub(1, Ordering::Relaxed);
-                refuse_connection(&stream, &response::istag(&db.scanner()));
+                refuse_connection(&stream, &response::istag(&db.scanner(), &self.cfg, &opts));
                 continue;
             }
             let _ = stream.set_read_timeout(Some(self.cfg.idle_timeout));
@@ -154,10 +156,21 @@ impl Server {
                 Arc::clone(&live),
                 Arc::clone(&idle),
             );
-            std::thread::spawn(move || {
-                let _guard = LiveGuard(live);
+            // Given back by the drop of the closure if the thread cannot be
+            // made, which closes the connection.
+            let guard = LiveGuard(live);
+            let serving = crate::daemon::Serving::new();
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let _guard = (guard, serving);
                 serve_connection(stream, &cfg, db.as_ref(), scans.as_ref(), &opts, &idle);
             });
+            if let Err(e) = spawned {
+                eprintln!("exav: icap: no thread for a new connection, dropping it: {e}");
+            }
+        }
+        #[cfg(unix)]
+        if crate::daemon::stopping() {
+            crate::daemon::stop::refuse_new(std::os::fd::AsRawFd::as_raw_fd(&self.listener));
         }
         idle.close_all();
         while live.load(Ordering::SeqCst) > 0 {
@@ -296,6 +309,15 @@ fn serve_connection(
         }
     };
     let id = idle.next_id.fetch_add(1, Ordering::Relaxed);
+    // What a request not yet answered gets when the daemon stops waiting.
+    #[cfg(unix)]
+    let stopped: Arc<[u8]> = {
+        let mut unavailable = Vec::new();
+        let _ = response::error(503, "Service Unavailable")
+            .closing()
+            .write_to(&mut unavailable, &response::istag(&db.scanner(), cfg, opts));
+        unavailable.into()
+    };
     for _ in 0..cfg.keepalive_requests {
         // Past the connection's lifetime no request is read, buffered or not.
         if clock.lifetime_over() {
@@ -308,9 +330,16 @@ fn serve_connection(
         let next = idle
             .next_request(id, &mut reader)
             .and_then(|more| match more {
-                true => handle_request(&mut reader, &mut writer, cfg, db, scans, opts, &clock),
+                true => {
+                    // Until its answer is written: a stop answers it `503`.
+                    #[cfg(unix)]
+                    crate::daemon::stop::owe(std::os::fd::AsRawFd::as_raw_fd(&stream), &stopped);
+                    handle_request(&mut reader, &mut writer, cfg, db, scans, opts)
+                }
                 false => Ok(Next::Close),
             });
+        #[cfg(unix)]
+        crate::daemon::stop::answering();
         match next {
             Ok(Next::KeepAlive) => {}
             Ok(Next::Close) => break,
@@ -324,13 +353,17 @@ fn serve_connection(
                     writer.start_reply();
                     let _ = response::error(408, "Request Timeout")
                         .closing()
-                        .write_to(&mut writer, &response::istag(&db.scanner()));
+                        .write_to(&mut writer, &response::istag(&db.scanner(), cfg, opts));
                 } else if !is_benign_disconnect(&e) {
                     eprintln!("exav: icap: connection error: {e}");
                 }
                 break;
             }
         }
+    }
+    // So that a stop does not wait for a client that keeps its side open.
+    if crate::daemon::stopping() {
+        clock.restart(false);
     }
     lingering_close(&stream, &mut reader);
 }
@@ -379,14 +412,13 @@ fn handle_request<R: BufRead, W: Write>(
     db: &dyn Signatures,
     scans: &dyn Scans,
     opts: &ScanOptions,
-    clock: &ReadClock,
 ) -> std::io::Result<Next> {
     let head = match read_head(reader, cfg.max_header_bytes)? {
         Some(h) => h,
         None => return Ok(Next::Close),
     };
     let scanner = db.scanner();
-    let istag = response::istag(&scanner);
+    let istag = response::istag(&scanner, cfg, opts);
 
     let req = match RequestHead::parse(&head) {
         Ok(r) => r,
@@ -413,12 +445,12 @@ fn handle_request<R: BufRead, W: Write>(
 
     let close_after = req.wants_close();
     // `None` means the answer already went out on this writer, which is how a
-    // rejected body and an early answer to a preview report back.
+    // rejected body reports back.
     let answer = match req.method {
         IcapMethod::Options => Some(response::options(cfg)),
-        IcapMethod::ReqMod | IcapMethod::RespMod => modify(
-            reader, writer, cfg, &req, &scanner, scans, opts, &istag, clock,
-        )?,
+        IcapMethod::ReqMod | IcapMethod::RespMod => {
+            modify(reader, writer, cfg, &req, &scanner, scans, opts, &istag)?
+        }
         IcapMethod::Other(ref m) => {
             eprintln!("exav: icap: unsupported method {m}");
             Some(response::error(405, "Method Not Allowed").closing())
@@ -428,7 +460,7 @@ fn handle_request<R: BufRead, W: Write>(
     match answer {
         None => Ok(Next::Close),
         Some(mut r) => {
-            if close_after {
+            if close_after || crate::daemon::stopping() {
                 r = r.closing();
             }
             let closing = r.close;
@@ -457,7 +489,6 @@ fn modify<R: BufRead, W: Write>(
     scans: &dyn Scans,
     opts: &ScanOptions,
     istag: &str,
-    clock: &ReadClock,
 ) -> std::io::Result<Option<response::Response>> {
     let enc = match req.encapsulated(cfg.max_header_bytes) {
         Ok(e) => e,
@@ -487,12 +518,22 @@ fn modify<R: BufRead, W: Write>(
 
     let (body_entity, _) = enc.terminal();
     let name = object_name(opts, &headers, enc.span(Entity::ReqHdr));
+    // How the body is coded is said by the headers of its own message.
+    let coded = enc
+        .span(match body_entity {
+            Entity::ResBody => Entity::ResHdr,
+            _ => Entity::ReqHdr,
+        })
+        .map(|(s, e)| Coded::from_headers(&headers[s..e]))
+        .unwrap_or_default();
     let mut body: Option<Held> = None;
     let mut over_limit = false;
     let mut abandoned = false;
     // Set when a spill budget refused the rest of the object: what was held
     // is scanned, and the verdict is at best the limit.
     let mut rejected: Option<String> = None;
+    // Set when the temp filesystem failed: nothing is scanned.
+    let mut failed = false;
     let mut total = 0u64;
 
     if body_entity.has_body() {
@@ -510,35 +551,18 @@ fn modify<R: BufRead, W: Write>(
         };
         over_limit = outcome.over_limit;
         abandoned = outcome.abandoned;
+        failed = outcome.failed;
         total = outcome.total;
         take_rejection(&mut rejected, &outcome);
 
         // Preview handling. A `0; ieof` terminator says the preview was the
-        // whole object, so there is nothing to ask for and the verdict is final
-        // straight away.
+        // whole object, so there is nothing to ask for. Otherwise the rest is
+        // always asked for: no verdict on the head of an object, a detection
+        // included, is one the rest cannot change. A signature can require
+        // that something is absent or name the end of the file, a check can
+        // find the object broken only because it is cut, and an allowlist
+        // names the whole of it.
         if preview.is_some() && outcome.end == BodyEnd::Eof && !over_limit && rejected.is_none() {
-            // A detection in the preview is already decisive, so the rest of
-            // the object is never requested. A *clean* preview is not: it is
-            // the head of a file, and the head of a file being clean is exactly
-            // the bypass that answering early would create. Nor is a
-            // partial verdict acted on here: a truncated archive is
-            // undecodable because it is truncated, which says nothing about the
-            // whole one.
-            // Scanned from the RAM head, which for any preview a client actually
-            // sends is the whole of it. The scan is the server's time, not the
-            // client's, so the request's read time does not run during it.
-            let head = buf.head();
-            let early = clock.excluding(|| match head.is_empty() {
-                true => Ok(Decision::Clean),
-                false => scans.head(scanner, opts, head, name.as_deref()),
-            });
-            let Ok(early) = early else {
-                return Ok(Some(no_worker(cfg, req, false)));
-            };
-            if matches!(early, Decision::Infected(_)) {
-                log_block(req, &early);
-                return Ok(Some(response::block(&early, cfg.infection_header)));
-            }
             response::write_continue(writer)?;
             let o = match read_body(reader, cfg, opts, &mut buf) {
                 Ok(o) => o,
@@ -553,19 +577,29 @@ fn modify<R: BufRead, W: Write>(
             };
             over_limit = o.over_limit;
             abandoned = o.abandoned;
+            failed = o.failed;
             total = total.saturating_add(o.total);
             take_rejection(&mut rejected, &o);
         }
-        body = Some(Held {
-            payload: buf.finish()?,
-            short: rejected.clone(),
-        });
+        match buf.finish() {
+            Ok(payload) => {
+                body = Some(Held {
+                    payload,
+                    short: rejected.clone(),
+                });
+            }
+            Err(e) => {
+                failed = true;
+                rejected.get_or_insert_with(|| SpillError::Io(e).to_string());
+            }
+        }
     }
 
     // The scan every other entry point runs: the part of an object over
     // `--max-input-bytes`, or past what the spill budgets could hold, is
     // scanned, and the limit is reported only with no detection in it.
     let scanned = match body.as_ref() {
+        _ if failed => Ok(Decision::Error(rejected.unwrap_or_default()).into()),
         Some(held) if total > 0 => scans.object(
             scanner,
             opts,
@@ -573,10 +607,11 @@ fn modify<R: BufRead, W: Write>(
             total,
             if abandoned { Rest::Unread } else { Rest::Read },
             name.as_deref(),
+            &coded,
         ),
-        _ => Ok(Decision::Clean),
+        _ => Ok(Decision::Clean.into()),
     };
-    let Ok(decision) = scanned else {
+    let Ok(Scanned { decision, member }) = scanned else {
         return Ok(Some(no_worker(cfg, req, abandoned)));
     };
 
@@ -600,7 +635,7 @@ fn modify<R: BufRead, W: Write>(
                  `Allow: 204`: the discarded tail is not available to hand back; blocking instead"
             );
         }
-        log_block(req, &decision);
+        log_block(req, &decision, member.as_deref());
         let mut r = response::block(&decision, cfg.infection_header);
         if abandoned {
             // The discard gave up before the body ended, so the client still
@@ -714,12 +749,16 @@ fn request_target(req_hdr: &[u8]) -> Option<String> {
 
 /// Record a block. Clean objects are not logged: at proxy volumes that is every
 /// request, and a log nobody can read is a log nobody reads.
-fn log_block(req: &RequestHead, decision: &Decision) {
+fn log_block(req: &RequestHead, decision: &Decision, member: Option<&str>) {
+    // A member's name is the sender's.
+    let within = member.map_or_else(String::new, |m| {
+        format!(" in '{}'", response::header_safe(m))
+    });
     eprintln!(
-        "exav: icap: {} {} blocked ({})",
+        "exav: icap: {} {} blocked ({}{within})",
         method_name(req),
         req.service,
-        decision.summary()
+        exav_core::unpack::tree::shown_text(&decision.summary())
     );
 }
 
@@ -734,7 +773,7 @@ fn log_pass(req: &RequestHead, decision: &Decision) {
         "exav: icap: {} {} passed unscanned by policy ({})",
         method_name(req),
         req.service,
-        decision.summary()
+        exav_core::unpack::tree::shown_text(&decision.summary())
     );
 }
 
@@ -759,7 +798,6 @@ pub(crate) fn fuzz_exchange(input: &[u8], db: Arc<Scanner>, opts: &ScanOptions) 
     }
     let cfg = IcapConfig::default();
     let db = Fixed(db);
-    let clock = ReadClock::new(None, cfg.idle_timeout);
     let mut reader = std::io::Cursor::new(input);
     let mut out = Vec::new();
     for _ in 0..cfg.keepalive_requests {
@@ -774,7 +812,6 @@ pub(crate) fn fuzz_exchange(input: &[u8], db: Arc<Scanner>, opts: &ScanOptions) 
             &db,
             &super::scans::InProcess,
             opts,
-            &clock,
         ) {
             Ok(Next::KeepAlive) => {}
             _ => break,
@@ -812,13 +849,24 @@ mod tests {
     #[test]
     fn a_reloadable_database_changes_its_istag() {
         let db = crate::daemon::SharedDb::new(Arc::new(Scanner::builtin()));
-        let before = response::istag(&db.scanner());
+        let tag = |db: &crate::daemon::SharedDb| {
+            response::istag(
+                &db.scanner(),
+                &IcapConfig::default(),
+                &ScanOptions::default(),
+            )
+        };
+        let load = |line: &[u8]| {
+            let mut b = exav_core::loader::Builder::new();
+            b.add_named_bytes("extra.ndb", line, false);
+            b.build().unwrap()
+        };
+        db.replace(load(b"Test.Marker:0:*:4d5a4d5a\n"));
+        let before = tag(&db);
 
-        let mut b = exav_core::loader::Builder::new();
-        b.add_named_bytes("extra.ndb", b"Test.Marker:0:*:4d5a4d5a\n", false);
-        db.replace(b.build().unwrap());
-
-        let after = response::istag(&db.scanner());
+        // An edited line, the same number of signatures.
+        db.replace(load(b"Test.Marker:0:*:4d5a4d5b\n"));
+        let after = tag(&db);
         assert_ne!(
             before, after,
             "a signature reload must invalidate downstream ICAP caches"

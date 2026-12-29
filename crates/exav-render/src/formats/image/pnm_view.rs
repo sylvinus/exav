@@ -1,9 +1,8 @@
 //! PNM files to look at that `image` refuses for their comments: a `#` line
 //! between the size and the maximum value, or in the samples of a plain
-//! (P1 to P3) file. The comments are cut out and the file decoded again. A
-//! fallback of `decode_any` only.
+//! (P1 to P3) file. The comments are cut out and the file decoded again.
 
-use super::{Error, Format, Pixels, decode};
+use super::{Error, Format, Pixels, decode_as_hashed as decode};
 
 pub(super) fn decode_uncommented(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     let fixed = uncomment(data).ok_or(Error::Undecodable)?;

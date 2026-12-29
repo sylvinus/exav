@@ -15,7 +15,7 @@ ARG BIN_SOURCE=build
 # a `--read-only` root filesystem works once they are volumes or tmpfs:
 #   /var/lib/exav  signatures, a pulled .exavdb, the updater's temp files
 #   /tmp           objects too large to hold in RAM while scanned (spill),
-#                  and the worker pool's private socket when ICAP is served
+#                  and the worker pool's private socket
 #   /run/exav      the Unix socket, when EXAV_LISTEN names one there
 # The first and last are owned by 65532 in the image, so a new named volume
 # mounted there starts with that owner. A bind mount keeps the host's owner.
@@ -63,7 +63,7 @@ COPY . .
 # The `cp` normalises the output path with the `prebuilt` branch below, so the
 # runtime stage copies one location whatever the source was. The release profile
 # (fat LTO, one codegen unit) needs about 3 GiB of memory at its peak.
-RUN cargo build --release -p exav --features http \
+RUN cargo build --locked --release -p exav --features http \
     && strip target/release/exav \
     && cp target/release/exav /exav
 
@@ -107,8 +107,8 @@ VOLUME ["/var/lib/exav"]
 # interfaces is what makes a published port reachable.
 ENV EXAV_LISTEN=clamd://0.0.0.0:3310
 # A health listener on the loopback address, for the HEALTHCHECK below. It
-# answers `PING` without waiting for a scan worker, so a daemon with every
-# worker busy still reads as healthy. It is not published and not part of the
+# has connections of its own, so a daemon whose scan listener is full still
+# reads as healthy. It is not published and not part of the
 # protocol surface: nothing outside the container can reach it. Runs that do not
 # serve (a one-shot scan, `--build-db`, a `--connect` client, an updater with an
 # empty `EXAV_LISTEN`) ignore it without a word, as they ignore `EXAV_LISTEN`.
@@ -135,6 +135,8 @@ EXPOSE 3310
 #
 # EXPOSE is documentation, not a listener: see the ICAP guide for the env vars.
 EXPOSE 1344
+# HTTP scanning is added the same way, on the port of the address given
+# (`EXAV_LISTEN=clamd://0.0.0.0:3310,http://0.0.0.0:8080`). It has no password.
 
 # `--ping` reads the same environment the daemon did (the health check inherits
 # the container's environment, not its command line), so it follows the
@@ -144,10 +146,9 @@ EXPOSE 1344
 # `clamd://…:3310` would call a healthy daemon dead the moment that variable
 # moves the port or asks for ICAP.
 #
-# Why the health listener and not the scan listener: a clamd worker takes one
-# job at a time and answers a `PING` between jobs, so with every worker in a
-# long scan the ping waits, times out, and a busy daemon is marked unhealthy and
-# restarted. The health listener waits for no worker.
+# Why the health listener and not the scan listener: the scan listener holds no
+# more than its `?max-connections=`, so when it is full the ping waits, times
+# out, and a busy daemon is marked unhealthy and restarted.
 #
 # It is one exchange in whatever protocol the listener speaks (`PING` on clamd,
 # `OPTIONS` on ICAP), not a bare TCP connect: a listener that accepts and then

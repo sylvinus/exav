@@ -49,6 +49,22 @@ fn put(dir: &TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
     p
 }
 
+/// Entries past `--max-list-items` are not read, and the file is not `OK`.
+#[test]
+fn a_row_longer_than_max_list_items_is_partial() {
+    let cells: String = (1..=5).map(|i| format!(r"\cellx{}", i * 500)).collect();
+    let texts: String = (1..=5).map(|i| format!(r" cell {i}\cell")).collect();
+    let rtf = format!(r"{{\rtf1\ansi\trowd{cells}\pard\intbl{texts}\row\pard end\par}}");
+    let dir = TempDir::new().unwrap();
+    let file = put(&dir, "row.rtf", rtf.as_bytes());
+    let db = sigs("words that no fixture holds");
+    for (flag, code) in [("3", 3), ("5", 0), ("off", 0)] {
+        let (got, out) = scan(db.path(), &file, &["--max-list-items", flag]);
+        assert_eq!(got, code, "{flag}: {out}");
+        assert_eq!(out.contains("LIMITS-EXCEEDED"), code == 3, "{flag}: {out}");
+    }
+}
+
 #[test]
 fn the_words_of_a_doc_an_xls_and_a_ppt_are_found() {
     let dir = TempDir::new().unwrap();

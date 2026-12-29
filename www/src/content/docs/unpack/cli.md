@@ -10,7 +10,7 @@ it means to `unzip`, and an `unzip` option it does not take is refused (exit
 reads, not only ZIP.
 
 ```sh
-cargo install exav-unpack
+cargo install exav-unpack --locked
 ```
 
 `--profile fast-build` is a shorter build that needs less memory, for a larger
@@ -71,19 +71,24 @@ exav-unpack only:
                      stop past SIZE bytes of holes in all, the unwritten
                      stretches of the sparse files of a disk image, which do
                      not count in --max-extracted-bytes (default 64G)
-  --max-object-bytes SIZE|off
+  --max-object-bytes SIZE|off[,FORMAT=SIZE]
                      largest member or container held in memory whole (1G);
                      --max-memory is the older name. With -r, a member that is
                      decoded as it is read is held whole, whatever this is,
                      when it ends or fails within 4 MiB + 1 KiB: the start
                      that is read to tell what it is
-  --max-members N|off
+  --max-members N|off[,FORMAT=N]
                      stop past N members (default 1000000)
-  --max-compression-ratio N|off
+  --max-compression-ratio N|off[,FORMAT=N]
                      leave out a member that decodes to more than N times its
                      size, once it is past --max-object-bytes (default 1000);
                      the other members are still read, and the run ends with
                      the limit
+                     These three take a value per format, in force while a
+                     container of it is read: 10000,ntfs=1000000. FORMAT is a
+                     format read as a container: zip, 7z, ntfs, ole and so on
+                     (a .docx is a zip). The members of a format with its own
+                     --max-members are counted apart
   --max-unpack-depth N
                      deepest nesting -r opens (default 16); 0 opens no
                      archive, and -r takes the one named as one file
@@ -198,6 +203,10 @@ for a password, 2 for any other (damage, a limit).
   to `--max-extracted-bytes` too, and a run that reaches the limit names that
   flag. See
   [the safety model](/unpack/#the-safety-model).
+- `--max-object-bytes`, `--max-members` and `--max-compression-ratio` take a
+  value for one format too, written as `exav` takes it:
+  `--max-members 10000,ntfs=1000000`. It is in force while a container of that
+  format is read, a nested one included.
 - `--max-hole-bytes`: the holes of the sparse files of a disk image, the
   stretches the volume never wrote, written out as zeros, 64 GiB of them in
   all by default. They count here rather than in `--max-extracted-bytes`, so a
@@ -248,7 +257,7 @@ On purpose:
 - A split archive is read from any of its parts.
 - A name that could end a line, move the cursor or reorder text (a control
   character, a bidirectional mark, U+2028 or U+2029) is printed with each of
-  them as `_`, and a name past 200 characters is cut, in a listing and in the
+  them as a code (`\n`, `\x1b`, `\u{202e}`), and a name past 200 characters is cut, in a listing and in the
   reasons it is quoted in. The patterns are matched against the name as
   written, and the file is written with its name cleaned of control
   characters, as before.

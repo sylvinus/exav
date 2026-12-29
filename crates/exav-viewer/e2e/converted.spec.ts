@@ -81,21 +81,21 @@ for (const mode of ["sandbox", "page"] as const) {
 
     test("an OpenDocument presentation is converted by exav-render's slides and shown as slides", async ({ page }) => {
       await open(page, "sample.odp");
-      await expect(engine(page).locator(".exav-viewer-pdf-page")).toHaveCount(0);
+      await expect(engine(page).locator(".exav-viewer-slides-slide")).toHaveCount(1);
       await expect(engine(page).locator("canvas").first()).toBeVisible();
       await expect.poll(() => drawn(page)).toBeGreaterThan(200);
     });
 
     test("a Keynote 1 presentation is converted by exav-render's slides and shown as slides, not as PDF", async ({ page }) => {
       await open(page, "keynote1.key");
-      await expect(engine(page).locator(".exav-viewer-pdf-page")).toHaveCount(0);
+      await expect(engine(page).locator(".exav-viewer-slides-slide")).toHaveCount(1);
       await expect(page.locator(".exav-viewer-pager span")).toHaveText("Slide 1 / 2");
       await expect.poll(() => drawn(page)).toBeGreaterThan(200);
     });
 
     test("an OpenDocument drawing is converted by exav-render's slides, a page to a slide, not to PDF", async ({ page }) => {
       await open(page, "sample.odg");
-      await expect(engine(page).locator(".exav-viewer-pdf-page")).toHaveCount(0);
+      await expect(engine(page).locator(".exav-viewer-slides-slide")).toHaveCount(1);
       await expect(page.locator(".exav-viewer-pager span")).toHaveText("Slide 1 / 2");
       await expect.poll(() => drawn(page)).toBeGreaterThan(50);
     });

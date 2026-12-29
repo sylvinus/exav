@@ -188,7 +188,7 @@ fn unzip_xml(name: &str, data: Vec<u8>, budget: &mut Budget) -> Result<Vec<u8>> 
     let max = budget.limits.max_part;
     let mut out = vec![];
     let mut z = flate2::read::MultiGzDecoder::new(&data[..]);
-    let n = exav_unpack::source::read_capped(&mut z, &mut out, max + 1)
+    let n = exav_unpack::source::read_capped(&mut z, &mut out, max.saturating_add(1))
         .map_err(|e| Error::Malformed(format!("gzip: {e}")))?;
     if n as u64 > max {
         return Err(Error::TooLarge("a package part"));
@@ -536,7 +536,7 @@ impl<'a> Reader<'a> {
                     z
                 }
             };
-            for id in order.into_iter().take(10_000) {
+            for id in budget.first(order.into_iter(), "drawings of a slide") {
                 if placeholders.contains(&id) {
                     continue;
                 }
@@ -585,7 +585,7 @@ impl<'a> Reader<'a> {
             }
         }
         let mut out = vec![];
-        for id in order.into_iter().take(10_000) {
+        for id in budget.first(order.into_iter(), "drawings of a slide") {
             let visible = if Some(id) == title {
                 title_visible
             } else if Some(id) == body {
@@ -662,6 +662,38 @@ mod tests {
         assert!(shape.is_none());
     }
 
+    /// A table of no cell records: its size is all the file says.
+    #[test]
+    fn a_table_is_counted_in_the_memory_it_takes() {
+        let model = W::default().uint(6, 500).uint(7, 500);
+        let s = Store::of(&[(5, 6001, model)]);
+        let info = W::default().msg(1, W::default()).reference(2, 5);
+        const { assert!(table::CELL_BYTES > 500) };
+        // The shape that holds the table counts too.
+        let mut budget = Budget::new(Limits::default());
+        budget.shape(0).unwrap();
+        let need = budget.used() + 500 * 500 * table::CELL_BYTES;
+        for (max, ok) in [(need - 1, false), (need, true)] {
+            let mut budget = Budget::new(Limits::default().with_max_memory(max));
+            let t = table::table(&mut reader(&s), Msg(&info.0), 1, &mut budget);
+            assert_eq!(t.is_ok(), ok, "{max}: {}", budget.used());
+        }
+    }
+
+    /// No limit is the greatest number there is.
+    #[test]
+    fn a_compressed_document_is_read_with_no_limit_on_a_part() {
+        use std::io::Write;
+        let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        z.write_all(b"<a/>").unwrap();
+        let limits = Limits {
+            max_part: u64::MAX,
+            ..Limits::default()
+        };
+        let xml = unzip_xml("", z.finish().unwrap(), &mut Budget::new(limits));
+        assert_eq!(xml.unwrap(), b"<a/>");
+    }
+
     #[test]
     fn merges_cover_no_more_cells_than_the_table_has() {
         // Every merge spans the whole table.
@@ -691,6 +723,19 @@ mod tests {
         };
         assert_eq!(t.rows[0].cells[0].grid_span, 256);
         assert!(t.rows[255].cells[255].v_merge);
+    }
+
+    /// A paragraph takes many times the bytes of the mark that ends it.
+    #[test]
+    fn paragraphs_count_in_the_memory_at_what_they_take() {
+        let s = Store::of(&[]);
+        let mut r = reader(&s);
+        for (lines, ok) in [(10, true), (20_000, false)] {
+            let storage = W::default().bytes(3, "\n".repeat(lines).as_bytes());
+            let mut budget = Budget::new(Limits::default().with_max_memory(2 << 20));
+            let body = text::body(&mut r, Msg(&storage.0), None, 1, &mut budget);
+            assert_eq!(body.is_ok(), ok, "{lines} lines");
+        }
     }
 
     #[test]

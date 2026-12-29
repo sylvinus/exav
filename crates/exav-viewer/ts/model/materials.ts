@@ -133,8 +133,8 @@ export function batchMaterial(three: Three, o: { material: MaterialMeta | null; 
   if (!m) return new three.MeshStandardMaterial({ color: coloured ? 0xffffff : surface, vertexColors: coloured, metalness: METALNESS, roughness: ROUGHNESS, side: three.DoubleSide });
   const map = textures.texture(m.base, true);
   const common = {
-    // What the texture or the vertices multiply.
-    color: coloured || map ? 0xffffff : surface,
+    // What the texture or the vertices multiply. A glTF material with neither is white.
+    color: coloured || map || m.pbr || m.unlit ? 0xffffff : surface,
     vertexColors: coloured,
     map,
     side: m.doubleSided ? three.DoubleSide : three.FrontSide,
@@ -146,18 +146,90 @@ export function batchMaterial(three: Three, o: { material: MaterialMeta | null; 
   if (m.unlit) return new three.MeshBasicMaterial({ ...common, toneMapped: false });
   const rough = textures.texture(m.metalRough, false);
   const normal = textures.texture(m.normal, false);
-  return new three.MeshStandardMaterial({
+  const lit = {
     ...common,
-    // The factors apply to the map's channels; without a map they are not the file's say here.
-    metalness: rough ? m.metallic : METALNESS,
-    roughness: rough ? m.roughness : ROUGHNESS,
+    metalness: m.pbr ? m.metallic : METALNESS,
+    roughness: m.pbr ? m.roughness : ROUGHNESS,
     metalnessMap: rough,
     roughnessMap: rough,
     emissive: new three.Color().setRGB(m.emissive[0], m.emissive[1], m.emissive[2], three.LinearSRGBColorSpace),
     emissiveMap: textures.texture(m.emissiveMap, true),
     normalMap: normal,
-    normalScale: new three.Vector2(m.normalScale, m.normalScale),
+    // No tangents are given, so three.js takes them from the texture
+    // coordinates, which start at the top: the map's Y points the other way.
+    normalScale: new three.Vector2(m.normalScale, -m.normalScale),
     aoMap: textures.texture(m.occlusion, false),
     aoMapIntensity: m.occlusionStrength,
+  };
+  if (m.specGloss) return specGlossMaterial(three, lit, m.specGloss, textures);
+  if (m.ior === null && !m.specular && !m.clearcoat) return new three.MeshStandardMaterial(lit);
+  const { specular: s, clearcoat: c } = m;
+  return new three.MeshPhysicalMaterial({
+    ...lit,
+    ...(m.ior !== null && { ior: m.ior }),
+    ...(s && {
+      specularIntensity: s.factor,
+      specularColor: new three.Color().setRGB(s.color[0], s.color[1], s.color[2], three.LinearSRGBColorSpace),
+      // Its alpha is read.
+      specularIntensityMap: textures.texture(s.map, false),
+      specularColorMap: textures.texture(s.colorMap, true),
+    }),
+    ...(c && {
+      clearcoat: c.factor,
+      clearcoatRoughness: c.roughness,
+      clearcoatMap: textures.texture(c.map, false),
+      clearcoatRoughnessMap: textures.texture(c.roughnessMap, false),
+      clearcoatNormalMap: textures.texture(c.normal, false),
+      clearcoatNormalScale: new three.Vector2(c.normalScale, -c.normalScale),
+    }),
   });
+}
+
+/**
+ * The conversion Khronos publishes with `KHR_materials_pbrSpecularGlossiness`,
+ * as the engine does it for a material with no map. `diffuseColor` holds the
+ * diffuse colour; `specGlossTexel` the specular colour and, in alpha, the glossiness.
+ */
+const SPEC_GLOSS = `
+float metalnessFactor;
+{
+  vec3 specGlossDiffuse = diffuseColor.rgb;
+  vec3 specGlossColor = specGlossTexel.rgb;
+  float oneMinusStrength = 1.0 - max( specGlossColor.r, max( specGlossColor.g, specGlossColor.b ) );
+  vec3 weights = vec3( 0.299, 0.587, 0.114 );
+  float specularBrightness = sqrt( dot( weights, specGlossColor * specGlossColor ) );
+  metalnessFactor = 0.0;
+  if ( specularBrightness >= 0.04 ) {
+    float b = sqrt( dot( weights, specGlossDiffuse * specGlossDiffuse ) ) * oneMinusStrength / 0.96 + specularBrightness - 0.08;
+    float c = 0.04 - specularBrightness;
+    metalnessFactor = clamp( ( sqrt( max( b * b - 0.16 * c, 0.0 ) ) - b ) / 0.08, 0.0, 1.0 );
+  }
+  vec3 fromDiffuse = specGlossDiffuse * oneMinusStrength / 0.96 / max( 1.0 - metalnessFactor, 1e-6 );
+  vec3 fromSpecular = ( specGlossColor - 0.04 * ( 1.0 - metalnessFactor ) ) / max( metalnessFactor, 1e-6 );
+  diffuseColor.rgb = clamp( mix( fromDiffuse, fromSpecular, metalnessFactor * metalnessFactor ), 0.0, 1.0 );
+}
+`;
+
+/** A standard material whose metal and rough are made of specular and glossiness in its shader. */
+function specGlossMaterial(three: Three, lit: THREE.MeshStandardMaterialParameters, s: NonNullable<MaterialMeta["specGloss"]>, textures: Textures): THREE.Material {
+  // In the roughness map's place, for three.js to give it its coordinates.
+  const map = textures.texture(s.map, true);
+  const material = new three.MeshStandardMaterial({ ...lit, metalnessMap: null, roughnessMap: map });
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.specGlossSpecular = { value: new three.Vector3(...s.specular) };
+    shader.uniforms.specGlossGlossiness = { value: s.glossiness };
+    shader.fragmentShader =
+      "uniform vec3 specGlossSpecular;\nuniform float specGlossGlossiness;\n" +
+      shader.fragmentShader
+        .replace(
+          "#include <roughnessmap_fragment>",
+          `vec4 specGlossTexel = vec4( specGlossSpecular, specGlossGlossiness );
+#ifdef USE_ROUGHNESSMAP
+  specGlossTexel *= texture2D( roughnessMap, vRoughnessMapUv );
+#endif
+float roughnessFactor = 1.0 - specGlossTexel.a;`,
+        )
+        .replace("#include <metalnessmap_fragment>", SPEC_GLOSS);
+  };
+  return material;
 }

@@ -33,6 +33,44 @@ fn empty_password_rc4_r4() {
     );
 }
 
+/// `empty_rc4_r4.pdf` with the handler's name overwritten, a stray `}` in its
+/// `/U` and a `)` after `trailer`.
+fn damaged_rc4_r4() -> Vec<u8> {
+    let p = format!(
+        "{}/tests/fixtures/pdf/empty_rc4_r4.pdf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut blob = exav_unpack::read_fixture(&p).unwrap_or_else(|e| panic!("read {p}: {e}"));
+    for (from, to) in [
+        (
+            &b"/Filter /Standard"[..],
+            &b"/Filter /\0\0\0\0\0\0\x80\0"[..],
+        ),
+        (b"cc94e84b30", b"cc94e8}4b30"),
+        (b"trailer <<", b"trailer) <<"),
+    ] {
+        let at = blob.windows(from.len()).position(|w| w == from).unwrap();
+        blob.splice(at..at + from.len(), to.iter().copied());
+    }
+    blob
+}
+
+/// A handler name that does not read `Standard` leaves the standard handler to
+/// try: the `/U` check says whether the key is right.
+#[test]
+fn a_damaged_handler_name_still_opens_with_the_right_key() {
+    let read = |blob: &Vec<u8>| extract(Format::Pdf, blob, &mut Budget::new(Limits::default()));
+    let mut blob = damaged_rc4_r4();
+    let entries = read(&blob).unwrap();
+    assert!(holds(&entries, b"EICAR"));
+
+    let at = blob.windows(5).position(|w| w == b"/U <6").unwrap();
+    blob[at + 4] = b'7';
+    let entries = read(&blob).unwrap();
+    assert!(!holds(&entries, b"EICAR"));
+    assert!(entries.iter().any(|e| e.name == "pdf-encrypted"));
+}
+
 /// Written by qpdf with its default permissions, `/P -4`. Bit 12 of `/P` was
 /// read as `/EncryptMetadata false`, which changes the key, so the empty
 /// password never matched and the file came out `PASSWORD-PROTECTED`.
@@ -160,4 +198,27 @@ fn truncated_flate_stream_is_salvaged() {
         recovers_eicar("truncated_flate.pdf"),
         "EICAR in the recoverable prefix of a truncated FlateDecode stream must be found"
     );
+}
+
+/// `qpdf --encrypt "pass word" owner 256 --` (qpdf 12.2, revision 6, the user
+/// password's bytes as written) of the script file of `qpdf_actions_aes256.pdf`.
+/// ISO 32000-2 prepares the password with SASLprep, which maps a no-break
+/// space to a space: the password typed that way opens the file, after the
+/// bytes as they are did not.
+#[test]
+fn a_password_is_tried_prepared_with_saslprep() {
+    let p = format!(
+        "{}/tests/fixtures/pdf/qpdf_user_password_with_a_space_aes256.pdf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let blob = std::fs::read(&p).unwrap();
+    let read = |password: &str| {
+        let mut budget = Budget::with_passwords(Limits::default(), vec![password.to_string()]);
+        extract(Format::Pdf, &blob, &mut budget).unwrap()
+    };
+    for password in ["pass word", "pass\u{a0}word"] {
+        let entries = read(password);
+        assert!(holds(&entries, b"exav-js-marker"), "{password:?}");
+    }
+    assert!(!holds(&read("pass-word"), b"exav-js-marker"));
 }

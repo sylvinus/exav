@@ -216,7 +216,7 @@ fn the_base64_limits_are_limits() {
     let page = format!(
         "<html><body>{}{}{}</body></html>",
         uri("image/png", &png),
-        uri("image/png", &png),
+        uri("image/png", &png[..100]),
         uri("application/zip", &small_zip)
     );
     assert!(page.len() < 1400, "{}", page.len());
@@ -350,6 +350,25 @@ fn a_zip_in_a_data_uri_of_a_page_is_opened() {
     let b64 = base64::engine::general_purpose::STANDARD.encode(zip_with_payload());
     let blob = format!(
         "<html><body><a download=\"invoice.zip\" href=\"data:application/zip;base64,{b64}\">invoice</a></body></html>"
+    )
+    .into_bytes();
+    assert!(
+        matches!(verdict_of(&blob), Verdict::Infected { .. }),
+        "{:?}",
+        verdict_of(&blob)
+    );
+}
+
+/// An SVG is no page, and what its `data:` URIs hold is read all the same.
+#[test]
+fn a_data_uri_of_an_svg_is_decoded() {
+    let hidden: String = exav_core::unpack::eicar()
+        .iter()
+        .map(|b| format!("%{b:02x}"))
+        .collect();
+    let blob = format!(
+        "<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\">\
+         <style>a{{}}</style><image href=\"data:text/plain,{hidden}\"/></svg>\n"
     )
     .into_bytes();
     assert!(

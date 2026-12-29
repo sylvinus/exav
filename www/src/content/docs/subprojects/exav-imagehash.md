@@ -15,7 +15,7 @@ It is in each [release](/scanner/getting-started/installation/#prebuilt-binaries
 `exav-imagehash-<tag>-<target>`, or:
 
 ```bash
-cargo install exav-imagehash
+cargo install exav-imagehash --locked
 ```
 
 `--profile fast-build` is a shorter build that needs less memory, for a larger
@@ -67,14 +67,18 @@ Checked against the tools themselves:
 
 - **ClamAV preset**: equal to `sigtool --fuzzy-img` on 9,751 JPEGs, 372 TIFFs
   in 31 encodings, and 780 images in every mode of PNG, GIF, BMP, WebP, ICO,
-  PNM and QOI. An image sigtool cannot hash has no hash here either.
+  PNM and QOI, and on damaged JPEGs. An image sigtool gives no hash for, such as
+  an arithmetic-coded JPEG or a Zstandard TIFF, gets the hash of the picture
+  [exav-render](/subprojects/exav-render/) shows, unless that is of one colour.
+  The exception is a baseline JPEG with a scan for each component: libclamav's
+  decoder draws it flat, and the hash here is that of the picture.
 - **imagehash preset**: equal on those 780 (8 and 16-bit, grey, palette,
   alpha, 1-bit). On JPEG, 98% equal and the rest a bit or two apart: Pillow
   decodes with libjpeg-turbo, whose pixels are not zune-jpeg's. On TIFF, equal
   wherever both read the file; Pillow's libtiff also reads fax G3, palette,
-  planar, grey with alpha and YCbCr JPEG TIFFs, which ClamAV's decoder, and so
-  this one, refuses. A PPM with a maxval other than 255 or 65535 is scaled
-  differently.
+  planar, grey with alpha and YCbCr JPEG TIFFs, which ClamAV's decoder refuses:
+  their hash is that of the picture as shown, not compared with Pillow's. A PPM
+  with a maxval other than 255 or 65535 is scaled differently.
 
 ## Formats
 
@@ -99,7 +103,7 @@ their `simd` feature) forbid it, `image`'s own (BMP, ICO, PNM, DDS,
 farbfeld, HDR) use none, and zune-jpeg's only `unsafe` is its SIMD code, which
 `image` and `tiff` turn on with no way to turn it off from outside, so the
 crate vendors `image`'s JPEG and TIFF decoders and `tiff`'s, over zune-jpeg
-built without it.
+without it: a copy in exav-unpack for JPEG files, the crate for JPEG in TIFF.
 
 The DCT is vendored too: rustdct 0.7.1's algorithm for a power of two, with
 bounds checks where rustdct skips them with `unsafe`, so its coefficients,
@@ -111,9 +115,8 @@ at the median.
 
 The rest of the dependency tree is not free of `unsafe`. On the way to a hash:
 the checksums and inflate under PNG and TIFF (`crc32fast`, `simd-adler32`,
-`flate2`), and pixel and byte casts (`image`, `bytemuck`, `half`,
-`zerocopy`). `moxcms`, `image`'s colour management, is compiled in but not
-reached.
+`flate2`), and pixel and byte casts (`image`, `bytemuck`). `moxcms`, `image`'s
+colour management, is compiled in but not reached.
 
 Decoding with the grey copy made beside the pixels (none for 8-bit grey, and
 for RGB, which is greyed in place), and then the resize (the grey pixels and

@@ -355,6 +355,7 @@ pub(super) fn jpeg(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
 
 // TIFF.
 
+#[derive(Clone)]
 pub(super) struct Ent {
     tag: u16,
     typ: u16,
@@ -463,6 +464,16 @@ impl Tiff {
         Ent {
             typ: 7,
             ..self.byte(tag, v)
+        }
+    }
+
+    /// FLOATs, from their bytes in the file's order.
+    pub fn floats(&self, tag: u16, bytes: &[u8]) -> Ent {
+        Ent {
+            tag,
+            typ: 11,
+            count: (bytes.len() / 4) as u32,
+            val: bytes.to_vec(),
         }
     }
 
@@ -592,6 +603,19 @@ pub(super) struct Dng {
     pub claimed: Option<(usize, usize)>,
     /// BlackLevelRepeatDim as written.
     pub black_dim: Option<[u32; 2]>,
+    /// Rows of a tile or strip in one line of its lossless JPEG.
+    pub rows_a_line: usize,
+    /// More entries of the sensor directory, and of the first.
+    pub sensor_extra: Vec<Ent>,
+    pub first_extra: Vec<Ent>,
+    /// WhiteLevel, where it is not the samples' `white`.
+    pub white_tag: Option<u32>,
+    /// Sensor samples set to a value of their own: (x, y, value).
+    pub hot: Vec<(usize, usize, u16)>,
+    /// No `ProfileToneCurve` is written, so the developer's own applies.
+    /// Otherwise a file without one in `first_extra` states the identity, and
+    /// its tones stay linear.
+    pub standard_curve: bool,
 }
 
 impl Dng {
@@ -617,6 +641,12 @@ impl Dng {
             orientation: None,
             claimed: None,
             black_dim: None,
+            rows_a_line: 1,
+            sensor_extra: Vec::new(),
+            first_extra: Vec::new(),
+            white_tag: None,
+            hot: Vec::new(),
+            standard_curve: false,
         }
     }
 }
@@ -636,7 +666,7 @@ pub(super) fn dng(o: &Dng) -> Vec<u8> {
     let spp = if o.linear { 3 } else { 1 };
     // With a table that doubles, the file holds half the linear values.
     let k = if o.table.is_some() { 2.0 } else { 1.0 };
-    let raster = if o.lossy {
+    let mut raster = if o.lossy {
         // The index of the table entry nearest to each linear value.
         let table = o.table.as_ref().expect("a table");
         let nearest = |l: u16| {
@@ -653,6 +683,9 @@ pub(super) fn dng(o: &Dng) -> Vec<u8> {
     } else {
         mosaic(o.w, o.h, &RGGB, 2, o.black / k, o.white / k, o.neutral)
     };
+    for &(x, y, v) in &o.hot {
+        raster[y * o.w * spp + x] = v;
+    }
     // The chunks: (x, y, width, height) of each strip or tile.
     let (cw, ch) = o.tile.unwrap_or((o.w, o.strip));
     let mut chunks = Vec::new();
@@ -686,7 +719,17 @@ pub(super) fn dng(o: &Dng) -> Vec<u8> {
             }
             Some(p) => {
                 let comps = if o.linear { 3 } else { 2 };
-                ljpeg(cw * spp / comps, rows, comps, o.bits, p, 0, None, &v)
+                let k = o.rows_a_line;
+                ljpeg(
+                    cw * spp / comps * k,
+                    rows / k,
+                    comps,
+                    o.bits,
+                    p,
+                    0,
+                    None,
+                    &v,
+                )
             }
             None if o.bits == 16 => v
                 .iter()
@@ -734,7 +777,8 @@ pub(super) fn dng(o: &Dng) -> Vec<u8> {
         sensor.push(t.short(0x828D, &[2, 2]));
         sensor.push(t.byte(0x828E, &RGGB));
     }
-    sensor.push(t.long(50717, &[o.white as u32]));
+    sensor.extend(o.sensor_extra.iter().cloned());
+    sensor.push(t.long(50717, &[o.white_tag.unwrap_or(o.white as u32)]));
     sensor.push(t.long(50714, &[o.black as u32]));
     if let Some(d) = o.black_dim {
         sensor.push(t.long(50713, &d));
@@ -749,6 +793,20 @@ pub(super) fn dng(o: &Dng) -> Vec<u8> {
         t.sub(0x14A, &[sub]),
         t.rational(50728, &o.neutral),
     ];
+    first.extend(o.first_extra.iter().cloned());
+    if !o.standard_curve && !o.first_extra.iter().any(|e| e.tag == 50940) {
+        let identity: Vec<u8> = [0.0f32, 0.0, 0.5, 0.5, 1.0, 1.0]
+            .iter()
+            .flat_map(|v| {
+                if o.le {
+                    v.to_le_bytes()
+                } else {
+                    v.to_be_bytes()
+                }
+            })
+            .collect();
+        first.push(t.floats(50940, &identity));
+    }
     if let Some(v) = o.orientation {
         first.push(t.short(0x112, &[v]));
     }

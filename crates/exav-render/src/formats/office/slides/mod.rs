@@ -174,7 +174,9 @@ pub fn text(
     }
     let mut budget = limits::Budget::new(*limits);
     let p = read(input, format, &mut budget)?;
-    let mut out = crate::formats::office::text::Out::new(cap).with_max_links(limits.max_links);
+    let mut out = crate::formats::office::text::Out::new(cap)
+        .with_max_links(limits.max_links)
+        .with_left_out(budget.left_out());
     text::lines(&p, &mut out);
     Ok(out.finish())
 }
@@ -230,6 +232,9 @@ pub fn convert_keynote_package(
 }
 
 fn finish(mut p: model::Presentation, budget: &limits::Budget) -> Result<Converted, Error> {
+    if let Some(what) = budget.left_out() {
+        p.warnings.insert(0, limits::not_read(what));
+    }
     let left = budget.limits.max_memory.saturating_sub(budget.used());
     let pptx = pptx::write(&mut p, left)?;
     Ok(Converted {

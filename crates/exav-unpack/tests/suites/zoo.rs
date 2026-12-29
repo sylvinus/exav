@@ -119,6 +119,22 @@ fn an_lzd_member_does_not_decode_past_its_declared_size() {
     }
 }
 
+/// A member that fails to decode is charged to the scan.
+#[test]
+fn a_member_that_fails_to_decode_is_charged() {
+    let mut img = fixture("default.zoo");
+    let start = u32::from_le_bytes(img[24..28].try_into().unwrap()) as usize;
+    img[start + 20..start + 24].copy_from_slice(&11_000u32.to_le_bytes());
+    let run = |max: u64| {
+        let mut limits = Limits::default();
+        limits.max_scanned_bytes = max;
+        exav_unpack::extract(Format::Zoo, &img, &mut Budget::new(limits))
+    };
+    let e = run(1 << 20).unwrap();
+    assert!(e[0].unsupported.is_some() && e[0].data.is_empty());
+    assert!(!run(10_000).unwrap_err().is_corrupt());
+}
+
 /// The chain ends at an entry whose next and data offsets are zero, which
 /// `zoo` writes short, without the name fields after them: the archives it
 /// writes report nothing, not a directory running past their end.

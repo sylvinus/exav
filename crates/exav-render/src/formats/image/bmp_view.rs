@@ -2,10 +2,26 @@
 //! a plane count other than 1, and RLE rows stored top-down (a negative
 //! height, which the format does not allow with compression), and RLE data
 //! with deltas or a missing end that `image` calls corrupt. The header is
-//! rewritten, or the data expanded, and the file decoded again. A fallback of
-//! `decode_any` only.
+//! rewritten, or the data expanded, and the file decoded again.
 
-use super::{Error, Format, Pixels, Samples, decode, within};
+use super::{Error, Format, Pixels, Samples, decode_as_hashed as decode, within};
+
+/// The profile a V5 header embeds (`bV5CSType` `PROFILE_EMBEDDED`), if it is
+/// of RGB.
+#[cfg(feature = "icc")]
+pub(super) fn profile(data: &[u8]) -> Option<super::colour::Profile> {
+    let word = |at: usize| data.get(at..at + 4)?.first_chunk().copied();
+    let number = |at| word(at).map(u32::from_le_bytes);
+    // The header follows the 14 bytes of the file header.
+    if number(14)? < 124 || number(70)? != u32::from_be_bytes(*b"MBED") {
+        return None;
+    }
+    // From the start of the header.
+    let at = 14usize.checked_add(number(126)? as usize)?;
+    let bytes = data.get(at..at.checked_add(number(130)? as usize)?)?;
+    let profile = super::colour::Profile::new(bytes)?;
+    (profile.space() == super::colour::Space::Rgb).then_some(profile)
+}
 
 pub(super) fn decode_repaired(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     let mut file = data.to_vec();

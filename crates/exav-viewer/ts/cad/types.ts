@@ -45,6 +45,10 @@ export interface Warnings {
   notDrawn: Record<string, number>
   /** The files external references name: xrefs, images, underlays (at most 16). */
   externalFiles: string[]
+  /** Model space entities wholly outside the first view; zooming out shows them. */
+  outsideView: number
+  /** How far past the view's edge the farthest of them starts, in drawing units. */
+  outsideReach: number
 }
 
 /** What a tab is drawn on, beyond its geometry. */

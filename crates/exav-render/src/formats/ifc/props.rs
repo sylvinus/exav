@@ -17,6 +17,7 @@
 //! [`Limits::max_bytes`], past which the answer is cut and says so. A text
 //! that is longer than what is left is not decoded.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use super::step::{Detached, StepFile, Value, decode_string};
@@ -129,14 +130,52 @@ impl Props {
 
 /// The relations the questions follow, collected from the whole file once.
 struct Tables {
-    /// Object -> the sets (or lists of sets) `IfcRelDefinesByProperties` gives it.
-    defined_by: HashMap<u32, Vec<u32>>,
+    /// The sets (or lists of sets) of each `IfcRelDefinesByProperties`.
+    definitions: Vec<Vec<u32>>,
+    /// Object -> the relations that give it sets, as places in `definitions`.
+    defined_by: HashMap<u32, Vec<usize>>,
     /// Object -> its type.
     type_of: HashMap<u32, u32>,
     /// Object -> its material.
     material_of: HashMap<u32, u32>,
     /// The project's units, by unit type (`LENGTHUNIT`): their symbols.
     units: HashMap<Vec<u8>, String>,
+}
+
+/// How many times the bytes of the file one question may read.
+const READS_OF_FILE: usize = 8;
+
+/// The instances of a file, read within a bound: any number of properties can
+/// name one record, which is read for each.
+struct Reads<'a, 'f> {
+    f: &'a StepFile<'f>,
+    /// Bytes of records that may still be read; none once one did not fit.
+    left: Cell<usize>,
+    spent: Cell<bool>,
+}
+
+impl<'a, 'f> Reads<'a, 'f> {
+    fn new(f: &'a StepFile<'f>) -> Self {
+        Reads {
+            f,
+            left: Cell::new(f.bytes().saturating_mul(READS_OF_FILE)),
+            spent: Cell::new(false),
+        }
+    }
+
+    /// The type and the parameters of `#id`.
+    fn get(&self, id: u32) -> Option<(&'a [u8], Vec<Value<'f>>)> {
+        let size = self.f.raw(id)?.len();
+        match self.left.get().checked_sub(size) {
+            Some(left) => self.left.set(left),
+            None => {
+                self.left.set(0);
+                self.spent.set(true);
+                return None;
+            }
+        }
+        self.f.get(id)
+    }
 }
 
 /// The instances a reference or a list of references names.
@@ -153,17 +192,19 @@ fn refs(v: Option<&Value<'_>>) -> Vec<u32> {
 
 impl Tables {
     fn build(f: &StepFile<'_>) -> Self {
-        let mut defined_by: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut definitions = Vec::new();
+        let mut defined_by: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut type_of = HashMap::new();
         let mut material_of = HashMap::new();
         for rel in f.of_type(b"IFCRELDEFINESBYPROPERTIES") {
             let Some(p) = f.params(rel) else { continue };
-            let definitions = refs(p.get(5));
+            let at = definitions.len();
+            definitions.push(refs(p.get(5)));
             for object in refs(p.get(4)) {
-                defined_by
-                    .entry(object)
-                    .or_default()
-                    .extend_from_slice(&definitions);
+                let of = defined_by.entry(object).or_default();
+                if of.last() != Some(&at) {
+                    of.push(at);
+                }
             }
         }
         for (name, table) in [
@@ -181,24 +222,26 @@ impl Tables {
             }
         }
         Tables {
+            definitions,
             defined_by,
             type_of,
             material_of,
-            units: project_units(f),
+            units: project_units(&Reads::new(f)),
         }
     }
 }
 
 /// The units of the project (`IfcUnitAssignment`), by unit type.
-fn project_units(f: &StepFile<'_>) -> HashMap<Vec<u8>, String> {
-    let assignment = f
+fn project_units(f: &Reads<'_, '_>) -> HashMap<Vec<u8>, String> {
+    let file = f.f;
+    let assignment = file
         .of_type(b"IFCPROJECT")
         .next()
-        .and_then(|p| f.params(p))
+        .and_then(|p| file.params(p))
         .and_then(|p| p.get(8).and_then(Value::id))
-        .or_else(|| f.of_type(b"IFCUNITASSIGNMENT").next());
+        .or_else(|| file.of_type(b"IFCUNITASSIGNMENT").next());
     let mut units = HashMap::new();
-    let Some(list) = assignment.and_then(|a| f.params(a)) else {
+    let Some(list) = assignment.and_then(|a| file.params(a)) else {
         return units;
     };
     for id in refs(list.first()) {
@@ -266,7 +309,7 @@ const SI_PREFIXES: &[(&[u8], &str)] = &[
 
 /// The symbol of a named unit: an SI unit with its prefix, or the name of a
 /// unit that is converted from one or depends on its context.
-fn named_symbol(f: &StepFile<'_>, id: u32) -> Option<String> {
+fn named_symbol(f: &Reads<'_, '_>, id: u32) -> Option<String> {
     let (ty, p) = f.get(id)?;
     match ty {
         b"IFCSIUNIT" => {
@@ -311,7 +354,7 @@ fn superscript(n: i64) -> String {
 
 /// The symbol of a unit of the file: a named one, a derived one (`W·m⁻¹·K⁻¹`
 /// from its elements) or a currency.
-fn unit_symbol(f: &StepFile<'_>, id: u32) -> Option<String> {
+fn unit_symbol(f: &Reads<'_, '_>, id: u32) -> Option<String> {
     let (ty, p) = f.get(id)?;
     match ty {
         b"IFCDERIVEDUNIT" => {
@@ -384,7 +427,7 @@ impl Budget {
 }
 
 struct Ctx<'a, 'f> {
-    f: &'a StepFile<'f>,
+    f: Reads<'a, 'f>,
     t: &'a Tables,
     budget: Budget,
     /// The complex properties already read: each is, once.
@@ -394,7 +437,7 @@ struct Ctx<'a, 'f> {
 impl<'a, 'f> Ctx<'a, 'f> {
     fn new(f: &'a StepFile<'f>, t: &'a Tables, max_bytes: usize) -> Self {
         Ctx {
-            f,
+            f: Reads::new(f),
             t,
             budget: Budget {
                 left: max_bytes,
@@ -435,7 +478,10 @@ impl<'a, 'f> Ctx<'a, 'f> {
             owners.push((t, true));
         }
         for (owner, from_type) in owners {
-            let mut definitions = self.t.defined_by.get(&owner).cloned().unwrap_or_default();
+            let relations = self.t.defined_by.get(&owner).into_iter().flatten();
+            let mut definitions: Vec<u32> = relations
+                .flat_map(|&r| self.t.definitions[r].iter().copied())
+                .collect();
             if from_type && let Some((_, tp)) = self.f.get(owner) {
                 // `IfcTypeObject.HasPropertySets`.
                 definitions.extend(refs(tp.get(5)));
@@ -452,7 +498,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
                 }
             }
         }
-        d.truncated = self.budget.cut;
+        d.truncated = self.budget.cut || self.f.spent.get();
         Some(d)
     }
 
@@ -577,7 +623,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             let unit = p
                 .get(2)
                 .and_then(Value::id)
-                .and_then(|u| unit_symbol(self.f, u))
+                .and_then(|u| unit_symbol(&self.f, u))
                 .or_else(|| unit_type.and_then(|t| self.t.units.get(t).cloned()))
                 .unwrap_or_default();
             if !self.budget.take(unit.len()) {
@@ -687,7 +733,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
     /// for the measure its value is of.
     fn unit(&self, own: Option<&Value<'_>>, value: Option<&Value<'_>>) -> String {
         if let Some(u) = own.and_then(Value::id) {
-            return unit_symbol(self.f, u).unwrap_or_default();
+            return unit_symbol(&self.f, u).unwrap_or_default();
         }
         let mut v = value;
         // A list is of one measure: its first value's.

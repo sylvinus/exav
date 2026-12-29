@@ -120,6 +120,33 @@ fn formats_widths_heights() {
     assert!(s.col_info(3).unwrap().hidden);
 }
 
+/// An expression many cells share is text each of them holds.
+#[test]
+fn shared_expressions_are_counted_in_the_memory() {
+    let mut doc = format!("ID;P\nC;Y1;X1;K1;E{}1\n", "1+".repeat(5000));
+    for r in 2..=100 {
+        doc += &format!("C;Y{r};X1;K1;S;R1;C1\n");
+    }
+    let read = |max: u64| {
+        let limits = Limits::default().with_max_memory(max);
+        super::read(doc.as_bytes(), &mut Budget::new(limits))
+    };
+    assert_eq!(
+        read(500_000).err(),
+        Some(crate::formats::office::sheets::error::Error::TooLarge(
+            "memory"
+        ))
+    );
+    assert_eq!(read(2_000_000).unwrap().sheets[0].cells.len(), 100);
+}
+
+#[test]
+fn sizes_that_are_no_numbers_are_left_out() {
+    let wb = read_bytes(b"ID;P\nP;EArial;Mnan\nF;R1;Mnan\nC;Y1;X1;K1\n");
+    assert!(wb.sheets[0].rows.is_empty());
+    assert_eq!(wb.styles.get(0).font.size_centipt, 1000);
+}
+
 #[test]
 fn line_endings_and_encodings() {
     // Carriage returns alone, Windows-1252 text.

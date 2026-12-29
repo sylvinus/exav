@@ -15,8 +15,8 @@
 //! * [`SpillConfig::threshold`]: how much stays in RAM before any file exists.
 //! * [`SpillConfig::max_object`]: the largest single object that may be spilled.
 //! * [`SpillConfig::max_total`]: how much every in-flight object *together* may
-//!   occupy within one process. Under the prefork pool that is per worker and
-//!   per ICAP child, not across the pool.
+//!   occupy within one process. Under the prefork pool the processes that
+//!   receive objects are the clamd front and each ICAP child, not the workers.
 //!
 //! The third is the one a per-object limit cannot replace. A listener serving a
 //! hundred connections with a 2 GiB per-object cap has a 200 GiB worst case, and
@@ -219,7 +219,7 @@ impl SpillFile {
         let want = self.charged.saturating_add(n);
         if want > cfg.max_object {
             return Err(SpillError::Budget(format!(
-                "object exceeds the {} spill ceiling for one object",
+                "object exceeds the {} spill ceiling for one object (--max-spill-bytes)",
                 human_bytes(cfg.max_object)
             )));
         }
@@ -240,7 +240,8 @@ impl SpillFile {
                 // The amount in use is the actionable half: it says whether the
                 // budget is too small for the load or one object is hogging it.
                 SpillError::Budget(format!(
-                    "no room in the {} process-wide spill budget ({} in use)",
+                    "no room in the {} process-wide spill budget, --max-total-spill-bytes \
+                     ({} in use)",
                     human_bytes(cfg.max_total),
                     human_bytes(in_use())
                 ))

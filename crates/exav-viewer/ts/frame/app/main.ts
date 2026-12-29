@@ -10,8 +10,12 @@ import { dwg, dxf } from "../../cad/plugin.js";
 import { BUILTIN_ORDER } from "../../core/formats.js";
 import { createOfficer, createSniffer } from "../../core/sniff-engine.js";
 import type { BuiltinFormat, Controllers, FormatPlugin, Session, Status } from "../../core/types.js";
-import { createViewer } from "../../core/viewer.js";
+import { setSaver } from "../../core/save.js";
+import { createViewer, fetchFormat } from "../../core/viewer.js";
 import { ifc } from "../../ifc/index.js";
+import { step } from "../../step/index.js";
+import { dicom } from "../../dicom/index.js";
+import { invoice } from "../../invoice/index.js";
 import { image } from "../../image/index.js";
 import { audio, video } from "../../media/index.js";
 import { gltf, obj, ply, stl, threemf } from "../../model/index.js";
@@ -42,18 +46,23 @@ import {
 } from "../../office/index.js";
 import { pdf } from "../../pdf/index.js";
 import { text } from "../../text/index.js";
-import type { FileSource } from "../../core/types.js";
+import type { FileSource, ViewerFile } from "../../core/types.js";
 import { FRAME_FORMATS_META, pluginFormats } from "../engines.js";
 import { readPolicy } from "../policy.js";
 import type { FrameTheme } from "../../core/theme.js";
 import { asRasterError, RasterError } from "../../core/pictures.js";
 import { MAX_FIND_QUERY } from "../../core/highlights.js";
+import { isFindKey } from "../../core/keys.js";
+import { scrolls } from "../../core/scrolls.js";
+import { builtinTranslate, languageDirection, languageLoaded, loadLanguage, wordsSettled } from "../../core/messages.js";
+import { passwordForm } from "../../core/password-form.js";
 import {
   checkBytes,
   checkCommand,
   checkHighlights,
   checkOpen,
   checkPing,
+  checkPrefetch,
   checkRaster,
   checkReplace,
   checkSniff,
@@ -110,6 +119,12 @@ window.open = (url?: string | URL) => {
   return null;
 };
 
+// The sandbox refuses downloads too: the host saves the file.
+setSaver((name, bytes, of) => {
+  const data = bytes.slice().buffer;
+  port?.postMessage({ type: "save", name, data, ...(of && { of }) } satisfies FrameMessage, [data]);
+});
+
 // Engines copy with `navigator.clipboard.writeText`, which Chromium refuses
 // under the frame's policy (the spreadsheet's selected cells on Ctrl+C): the
 // text goes through the copy the user's key press starts instead, as a
@@ -135,18 +150,18 @@ if (navigator.clipboard) {
   });
 }
 
-function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source: OpenSource): FormatPlugin<any>[] {
-  // The Office engines paint in a worker: their inline module workers cannot start here.
-  const office = { mode: "worker" as const };
+function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source?: OpenSource): FormatPlugin<any>[] {
+  const office = { ...o.office, fonts: { ...o.office?.fonts, latinUrl: new URL("./fonts/", base).href } };
   const make: Record<BuiltinFormat, () => FormatPlugin<any>> = {
-    pdf: () => pdf(o.pdf),
+    pdf: () => pdf({ ...o.pdf, fonts: { ...o.pdf?.fonts, latinUrl: new URL("./fonts/", base).href } }),
     // An image given by URL is shown without CORS: its pixels stay unreadable here.
-    image: () => image({ ...o.image, wasmDecoders: true,...(source.kind === "url" && { crossOrigin: null }) }),
+    image: () => image({ ...o.image, wasmDecoders: true,...(source?.kind === "url" && { crossOrigin: null }) }),
     dwg: () => dwg({ ...o.cad, fontsUrl: new URL("./fonts/", base).href }),
     dxf: () => dxf({ ...o.cad, fontsUrl: new URL("./fonts/", base).href }),
     video: () => video(o.media),
     audio: () => audio(o.media),
     ifc: () => ifc(o.ifc),
+    step: () => step(o.step),
     stl: () => stl(o.model),
     obj: () => obj(o.model),
     ply: () => ply(o.model),
@@ -176,6 +191,8 @@ function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source: Ope
     zonerdraw: () => zonerdraw(o.conversion),
     wpg: () => wpg(o.conversion),
     text: () => text(o.text),
+    invoice: () => invoice(o.invoice),
+    dicom: () => dicom(o.dicom),
     archive: () => archive(o.archive),
   };
   // A converted file is shown as a PDF, an XLSX, a PPTX or a DOCX: their plugins too.
@@ -197,6 +214,9 @@ function statusOf(s: Status): StatusSnapshot {
   switch (s.phase) {
     case "error":
       return { phase: "error", code: s.error.code as ErrorCode };
+    case "password":
+      // Asked here (`askPassword`): the host is only told of it.
+      return { phase: "password", ...(s.wrong && { wrong: true }) };
     case "loading":
     case "converting":
       return { phase: s.phase, ...(s.progress !== undefined && { progress: s.progress }), ...(s.step !== undefined && { step: s.step }) };
@@ -222,6 +242,7 @@ let nextSession = 1;
 function drop(relay: Relay) {
   relay.stop();
   sessions.delete(relay.id);
+  findKeys.delete(relay.id);
   const inner = members.get(relay.id);
   members.delete(relay.id);
   if (inner) drop(inner);
@@ -264,8 +285,9 @@ function snapshot<K extends ControllerKey>(key: K, value: unknown, from: number)
     opening: a.opening,
     opened,
     refused: a.refused,
+    ...(a.of && { of: a.of }),
   };
-  return out as Snapshots[K];
+  return fitSnapshot("archive", out) as Snapshots[K];
 }
 
 /** Follows or stops following a store the host asked for, by session (`WatchMessage`). */
@@ -296,6 +318,14 @@ function start(relay: Relay) {
       watched.set(key, null);
     }
     controllers = c;
+    c.notes?.localize?.(words, locale);
+    c.page?.localize(words, locale);
+    // An invoice publishes its packed files only while one is open.
+    const member = c.archive ? undefined : members.get(id);
+    if (member) {
+      members.delete(id);
+      drop(member);
+    }
     const values: Partial<Snapshots> = {};
     for (const key of CONTROLLER_KEYS) {
       const store = c[key];
@@ -309,7 +339,7 @@ function start(relay: Relay) {
       stores.push(store.subscribe((v) => post({ type: "state", session: id, key, value: snapshot(key, v, id) })));
     }
     const statics: Statics = {
-      ...(c.pages && { pages: { goTo: !!c.pages.goTo, step: !!c.pages.next && !!c.pages.prev } }),
+      ...(c.pages && { pages: { goTo: !!c.pages.goTo, label: !!c.pages.goToLabel, step: !!c.pages.next && !!c.pages.prev } }),
       ...(c.ground && { ground: { ...c.ground.colors } }),
     };
     post({ type: "controllers", session: id, values, statics });
@@ -325,17 +355,31 @@ function start(relay: Relay) {
       follow(key);
     }
   });
-  const stopStatus = session.status.subscribe((s) => post({ type: "status", session: id, status: statusOf(s) }));
+  let asking: ReturnType<typeof askPassword> = null;
+  localizers.set(id, () => {
+    asking?.localize();
+    controllers.notes?.localize?.(words, locale);
+    controllers.page?.localize(words, locale);
+  });
+  const stopStatus = session.status.subscribe((s) => {
+    post({ type: "status", session: id, status: statusOf(s) });
+    asking?.remove();
+    asking = askPassword(s);
+  });
   const stopControllers = session.controllers.subscribe(wire);
   post({ type: "status", session: id, status: statusOf(session.status.get()) });
   wire(session.controllers.get());
+  // A status already `password` when the session is first followed.
+  asking ??= askPassword(session.status.get());
   relay.stop = () => {
+    asking?.remove();
     stopStatus();
     stopControllers();
     for (const stop of stores) stop();
     for (const stop of watched.values()) stop?.();
     watched.clear();
     watchers.delete(id);
+    localizers.delete(id);
   };
 }
 
@@ -344,11 +388,15 @@ function start(relay: Relay) {
 const isInt = (v: unknown): v is number => Number.isSafeInteger(v);
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
+/** The sessions whose find box the host's UI answers Ctrl+F with (`find.takeKey`). */
+const findKeys = new Set<number>();
+
 /** What the frame does for each command (`COMMANDS`): a command added there and not here fails the type check. Arguments are the host's, so each is checked. */
-const COMMAND_HANDLERS: { [N in CommandName]: (c: Controllers, a: unknown, b: unknown) => void | Promise<void> } = {
+const COMMAND_HANDLERS: { [N in CommandName]: (c: Controllers, a: unknown, b: unknown, session: number) => void | boolean | Promise<void | boolean> } = {
   "pages.goTo": (c, a) => {
     if (isInt(a)) c.pages?.goTo?.(a);
   },
+  "pages.goToLabel": (c, a) => (typeof a === "string" ? c.pages?.goToLabel?.(a) : undefined),
   "pages.next": (c) => c.pages?.next?.(),
   "pages.prev": (c) => c.pages?.prev?.(),
   "zoom.setScale": (c, a, b) => {
@@ -388,10 +436,24 @@ const COMMAND_HANDLERS: { [N in CommandName]: (c: Controllers, a: unknown, b: un
   },
   "find.next": (c) => c.find?.next(),
   "find.prev": (c) => c.find?.prev(),
+  "notes.read": (c) => c.notes?.read(),
+  "notes.open": (c, a) => {
+    if (a === null || typeof a === "string") c.notes?.open(a);
+  },
+  "find.takeKey": (c, a, _b, session) => {
+    if (a === true && c.find) findKeys.add(session);
+    else findKeys.delete(session);
+  },
   "archive.open": async (c, a) => {
     if (isInt(a)) await c.archive?.open(a);
   },
   "archive.back": (c) => c.archive?.back(),
+  "attachments.open": async (c, a) => {
+    if (isInt(a)) await c.attachments?.open(a);
+  },
+  "attachments.save": async (c, a) => {
+    if (isInt(a)) await c.attachments?.save(a);
+  },
   "media.play": (c) => c.media?.play(),
   "media.pause": (c) => c.media?.pause(),
   "media.seek": (c, a) => {
@@ -406,6 +468,7 @@ const COMMAND_HANDLERS: { [N in CommandName]: (c: Controllers, a: unknown, b: un
   "media.setRate": (c, a) => {
     if (isNum(a)) c.media?.setRate(a);
   },
+  "pictures.forPrint": async (c) => c.pictures?.forPrint?.(),
   "sheets.select": async (c, a) => {
     if (isInt(a)) await c.sheets?.select(a);
   },
@@ -418,13 +481,14 @@ const COMMAND_HANDLERS: { [N in CommandName]: (c: Controllers, a: unknown, b: un
   },
 };
 
-async function run(m: CommandMessage): Promise<void> {
+/** False when the action says it did nothing (`goToLabel` of a page there is not). */
+async function run(m: CommandMessage): Promise<boolean> {
   const c = sessions.get(m.session)?.controllers.get();
-  if (!c) return;
+  if (!c) return true;
   const name = `${m.target}.${m.action}`;
   // An action the frame does not have is ignored.
-  if (!Object.hasOwn(COMMAND_HANDLERS, name)) return;
-  await COMMAND_HANDLERS[name as CommandName](c, m.args[0], m.args[1]);
+  if (!Object.hasOwn(COMMAND_HANDLERS, name)) return true;
+  return (await COMMAND_HANDLERS[name as CommandName](c, m.args[0], m.args[1], m.session)) !== false;
 }
 
 /** The pictures being drawn, by the host's number for each: a request to stop aborts its signal. */
@@ -457,9 +521,9 @@ async function raster(m: RasterMessage) {
 /** The file's session: the one `replace` acts on. */
 let root: Session | null = null;
 
-async function replace(m: ReplaceMessage): Promise<boolean> {
+async function replace(m: ReplaceMessage): Promise<{ ok: boolean; kept?: true }> {
   const live = root;
-  if (!live) return false;
+  if (!live) return { ok: false };
   const s = m.source;
   let source: FileSource;
   let fresh: PortRanges | null = null;
@@ -469,18 +533,21 @@ async function replace(m: ReplaceMessage): Promise<boolean> {
     source = { ranges: fresh };
   } else source = s.kind === "url" ? { url: s.url } : { blob: s.blob };
   const { name, type, path, format } = m.file;
+  const next: ViewerFile = { id: "file", name, type, path, ...(format && { format }), source, ...(around && { tree: around.tree }) };
+  const before = [...ranges];
   let ok = false;
   try {
-    ok = await live.replace({ id: "file", name, type, path, ...(format && { format }), source, ...(around && { tree: around.tree }) });
+    ok = await live.replace(next);
   } catch (error) {
     console.warn("frame: a replacement failed", error);
   }
+  if (!ok || live.file !== next) {
+    if (fresh) ranges.delete(fresh);
+    return ok ? { ok, kept: true } : { ok };
+  }
   // The reads of the document that is gone were cancelled with it; the host forgets its bytes on this answer.
-  if (ok) {
-    ranges.clear();
-    if (fresh) ranges.add(fresh);
-  } else if (fresh) ranges.delete(fresh);
-  return ok;
+  for (const r of before) if (r !== fresh) ranges.delete(r);
+  return { ok };
 }
 
 // ── Theme ────────────────────────────────────────────────────────────────────
@@ -497,28 +564,44 @@ function applyTheme(theme: FrameTheme) {
   document.documentElement.style.colorScheme = theme.scheme ?? "";
 }
 
-// ── Keys the document does not use, handed to the host ───────────────────────
+// ── A document's password ────────────────────────────────────────────────────
 
-const VERTICAL: Partial<Record<NavKey, -1 | 1>> = { ArrowUp: -1, PageUp: -1, Home: -1, ArrowDown: 1, PageDown: 1, End: 1 };
-const HORIZONTAL: Partial<Record<NavKey, -1 | 1>> = { ArrowLeft: -1, ArrowRight: 1 };
+/** The words of what the frame shows itself, in the language the host asked for. */
+let words = builtinTranslate();
+let locale: string | undefined;
+/** By session: sets its words again, once a language that is loaded is there. */
+const localizers = new Map<number, () => void>();
+
+/** The question for a document that waits for its password, over the frame's surface; null otherwise. */
+function askPassword(s: Status): { remove(): void; localize(): void } | null {
+  if (s.phase !== "password" || !s.reply) return null;
+  const form = passwordForm(words, !!s.wrong, s.reply);
+  const cover = document.createElement("div");
+  cover.className = "exav-viewer-status";
+  cover.dir = languageDirection(locale);
+  // Not seen until its words are there; it has the focus.
+  if (!languageLoaded(locale)) {
+    cover.dataset.waiting = "";
+    void wordsSettled(locale).then(() => delete cover.dataset.waiting);
+  }
+  cover.append(form.element);
+  document.getElementById("root")!.append(cover);
+  form.focus();
+  return { remove: () => cover.remove(), localize: () => form.localize(words) };
+}
+
+// ── Keys the document does not use, handed to the host ───────────────────────
 
 /** Where the user last pressed: the browser scrolls what is under it when nothing has the focus. */
 let lastPressed: Element | null = null;
 addEventListener("pointerdown", (e) => (lastPressed = e.target instanceof Element ? e.target : null), true);
 
-/** Whether `key` would scroll something from `start` up: then the document uses it. */
-function scrolls(start: Element | null, key: NavKey): boolean {
-  const v = VERTICAL[key];
-  const h = HORIZONTAL[key];
-  for (let el = start; el; el = el.parentElement) {
-    const style = getComputedStyle(el);
-    if (v && /(auto|scroll)/.test(style.overflowY) && (v < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1)) return true;
-    if (h && /(auto|scroll)/.test(style.overflowX) && (h < 0 ? el.scrollLeft > 0 : el.scrollLeft + el.clientWidth < el.scrollWidth - 1)) return true;
-  }
-  return false;
-}
-
 addEventListener("keydown", (e) => {
+  if (!e.defaultPrevented && findKeys.size && isFindKey(e)) {
+    e.preventDefault();
+    post({ type: "findkey" });
+    return;
+  }
   if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || !(NAV_KEYS as readonly string[]).includes(e.key)) return;
   const key = e.key as NavKey;
   const target = e.target instanceof Element && e.target !== document.body ? e.target : lastPressed;
@@ -581,13 +664,17 @@ const HOST_HANDLERS: { [T in HostMessageType]: (data: unknown) => void } = {
   },
   watch: watching,
   unwatch: watching,
+  prefetch(data) {
+    const asked = checkPrefetch(data, BUILTIN_ORDER);
+    if (asked) void prefetch(asked.formats, asked.options);
+  },
   replace(data) {
     const replacing = checkReplace(data, BUILTIN_ORDER);
     if (replacing) {
-      void replace(replacing).then((ok) => post({ type: "replaced", call: replacing.call, ok }));
+      void replace(replacing).then((answer) => post({ type: "replaced", call: replacing.call, ...answer }));
       return;
     }
-    // Likewise a replacement: the host takes no other until this one is answered.
+    // Likewise a replacement: the host sends no other until this one is answered.
     const unreplaced = refusedReplaceCall(data, BUILTIN_ORDER);
     if (unreplaced !== null) post({ type: "replaced", call: unreplaced, ok: false });
   },
@@ -595,13 +682,23 @@ const HOST_HANDLERS: { [T in HostMessageType]: (data: unknown) => void } = {
     const command = checkCommand(data);
     if (!command) return;
     void run(command)
-      .then(
-        () => true,
-        (error) => (console.warn("frame: a command failed", error), false),
-      )
+      .catch((error) => (console.warn("frame: a command failed", error), false))
       .then((ok) => post({ type: "done", call: command.call, ok }));
   },
 };
+
+/** `Viewer.prefetch` of the host: nothing is shown here. */
+async function prefetch(formats: readonly BuiltinFormat[], options: FrameOptions) {
+  const wanted = shipped ? formats.filter((f) => shipped.has(f)) : formats;
+  const assetBase = new URL("./exav-viewer/", base).href;
+  let ok = true;
+  for (const plugin of plugins(wanted, options)) {
+    // The others are what a converted format is shown with, fetched when asked for.
+    if (!(wanted as readonly string[]).includes(plugin.id)) continue;
+    if (!(await fetchFormat(plugin, () => plugin.load(), assetBase))) ok = false;
+  }
+  post({ type: "prefetched", ok });
+}
 
 function watching(data: unknown) {
   const watch = checkWatch(data);
@@ -619,6 +716,12 @@ function openFile(data: unknown) {
   // An open this frame cannot take is still answered: the host shows the file as loading until then.
   if (!message) return void (isRefusedOpen(data, BUILTIN_ORDER) && post({ type: "status", session: 0, status: { phase: "error", code: "file" } }));
   opened = true;
+  locale = message.options.locale ?? navigator.language;
+  words = builtinTranslate(locale);
+  if (!languageLoaded(locale))
+    void loadLanguage(locale).then((done) => {
+      if (done) for (const localize of localizers.values()) localize();
+    });
   applyTheme(message.theme);
   const formats = shipped ? message.formats.filter((f) => shipped.has(f)) : message.formats;
   const viewer = createViewer({

@@ -1,27 +1,30 @@
 //! Lowering of the borrowed parser AST into the owned, `'static` IR.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-
-use yara_x_parser::ast::AST;
-use yara_x_parser::ast::Error as AstError;
-use yara_x_parser::ast::{
-    Expr, Ident, Item, MatchAnchor, MetaValue, NAryExpr, Pattern, PatternModifier, PatternSet,
-    Quantifier, Range, RuleFlags,
-};
 
 use crate::yara::atoms::{self, Gate, PatternGate};
 use crate::yara::base64::base64_patterns;
+use crate::yara::cut;
 use crate::yara::error::{Error, Result};
 use crate::yara::ir::{
     Access, Anchor, ArithOp, CmpOp, CompiledRegex, Cond, ExternalType, IntKind, Iter, OfItems,
     Quant, StrOp, Value, anchors,
 };
 use crate::yara::matcher::{
-    Base64SubDef, Needle, PatternDef, PatternMatcher, build_regex, build_wide_regex, widen,
+    Base64SubDef, Needle, PatternDef, PatternMatcher, b64_engine, build_regex, build_wide_regex,
+    widen,
 };
-use crate::yara::modules::{self, FieldName, ModuleKind, SchemaNode};
+use crate::yara::modules::{self, FieldName, FuncId, ModuleKind, SchemaNode};
+use crate::yara::parser::ast::AST;
+use crate::yara::parser::ast::Error as AstError;
+use crate::yara::parser::ast::WithSpan;
+use crate::yara::parser::ast::dfs::{DFSEvent, DFSIter};
+use crate::yara::parser::ast::{
+    Expr, Ident, Item, MatchAnchor, MetaValue, NAryExpr, Pattern, PatternModifier, PatternSet,
+    Quantifier, Range, RuleFlags,
+};
 use crate::yara::scanner::{CompiledRule, Rules};
 
 /// The value/type of a host-supplied external variable, mirroring yara-x's
@@ -113,6 +116,8 @@ pub struct Compiler {
     /// resolves to one of these lowers to `Cond::External`; identifiers matching
     /// no declared external remain compile errors (matching yara-x).
     externals: HashMap<String, ExternalType>,
+    /// The rules [`add_source_lenient`](Self::add_source_lenient) left out.
+    left_out: HashSet<String>,
 }
 
 /// A pattern local to the rule being compiled.
@@ -148,8 +153,8 @@ impl Compiler {
     /// sources may reference rules defined in earlier ones. Returns an error on
     /// the first parse error or unsupported construct.
     pub fn add_source(&mut self, src: &str) -> Result<&mut Self> {
-        check_paren_depth(src)?;
-        let ast = parse(src);
+        check_op_chains(src)?;
+        let ast = AST::from(src);
         if let Some(err) = ast.errors().first() {
             return Err(parse_error(src, err));
         }
@@ -175,50 +180,96 @@ impl Compiler {
         Ok(self)
     }
 
-    /// Like [`add_source`](Self::add_source), but compiles each rule in `src`
-    /// **independently**: a rule that fails to compile (an unsupported
-    /// construct, an unknown module, etc.) is skipped and recorded rather than
-    /// aborting the rest of the source. `import` statements still apply to all
-    /// following rules, and later rules may still reference earlier ones that
-    /// compiled successfully.
+    /// Like [`add_source`](Self::add_source), but leaves out each rule that
+    /// does not parse or compile (an unsupported construct, an unknown module,
+    /// etc.) and the rules that name it in their condition, and loads the
+    /// others. `import` statements still apply to all following rules.
     ///
     /// Returns the rejected items as `(name, error)` pairs, where `name` is the
-    /// rule identifier (or `import <module>` / `include` for those items). A
-    /// parse error — which prevents recovering any rules at all — is returned
-    /// as a single rejection with an empty name.
-    ///
-    /// This exists so a single unsupported rule in a large third-party feed does
-    /// not silently drop the whole feed: every dropped rule is accounted for in
-    /// the returned list.
+    /// rule identifier (or `import <module>` / `include` for those items) and
+    /// the error starts with its line. When the whole of `src` is left out, the
+    /// only pair has an empty name: it cannot be cut into rules around a syntax
+    /// error, or the rule with the error is `global`, whose condition gates the
+    /// others.
     pub fn add_source_lenient(&mut self, src: &str) -> Vec<(String, Error)> {
+        let whole = |e| vec![(String::new(), e)];
+        if let Err(e) = check_op_chains(src) {
+            return whole(e);
+        }
+        let ast = AST::from(src);
+        let bad = if ast.errors().is_empty() {
+            Vec::new()
+        } else {
+            match cut::bad_rules(src, ast.errors()) {
+                Ok(bad) => bad,
+                Err((at, why)) => return whole(syntax_error(src, at, &why)),
+            }
+        };
+        // To take the source back out, if a `global` rule of it fails.
+        let marks = (
+            self.patterns.len(),
+            self.rules.len(),
+            self.imported.len(),
+            self.uses_entrypoint,
+            self.left_out.clone(),
+        );
         let mut rejected = Vec::new();
-        if let Err(e) = check_paren_depth(src) {
-            rejected.push((String::new(), e));
-            return rejected;
-        }
-        let ast = parse(src);
-        if let Some(err) = ast.errors().first() {
-            rejected.push((String::new(), parse_error(src, err)));
-            return rejected;
-        }
+        let mut bad = bad.into_iter().peekable();
+        let leave_out = |c: &mut Self, rejected: &mut Vec<(String, Error)>, b: cut::BadRule<'_>| {
+            let (at, why) = b.error;
+            c.left_out.insert(b.name.to_string());
+            let why = format!("line {}: {}", line_of(src, at), printable(&why));
+            rejected.push((b.name.to_string(), Error::new(why)));
+        };
 
         for item in ast.items() {
             match item {
                 Item::Rule(rule) => {
+                    let name = rule.identifier.name;
+                    let at = rule.identifier.span().start();
+                    while let Some(b) = bad.next_if(|b| b.end <= at) {
+                        leave_out(self, &mut rejected, b);
+                    }
+                    // Parsed as far as the AST, and left out all the same.
+                    if bad.peek().is_some_and(|b| b.start <= at) {
+                        continue;
+                    }
                     // Snapshot the accumulators so a rule that fails partway
                     // through (e.g. after its patterns were pushed but its
                     // condition failed to lower) leaves no orphan state behind.
                     let pat_len = self.patterns.len();
                     let name_len = self.pattern_names.len();
                     let rules_len = self.rules.len();
-                    if let Err(e) = self.compile_rule(rule) {
-                        self.patterns.truncate(pat_len);
-                        self.defs.truncate(pat_len);
-                        self.atom_gates.truncate(pat_len);
-                        self.pattern_names.truncate(name_len);
-                        self.rules.truncate(rules_len);
-                        rejected.push((rule.identifier.name.to_string(), e));
+                    // A rule left out may share its name with an earlier one,
+                    // which the reference must not fall back to.
+                    let leans_on = DFSIter::new(&rule.condition).find_map(|e| match e {
+                        DFSEvent::Enter(Expr::Ident(id)) if self.left_out.contains(id.name) => {
+                            Some(id.name)
+                        }
+                        _ => None,
+                    });
+                    let compiled = match leans_on {
+                        Some(other) => {
+                            Err(Error::new(format!("uses rule {other}, which was left out")))
+                        }
+                        None => self.compile_rule(rule),
+                    };
+                    let Err(e) = compiled else {
+                        self.left_out.remove(name);
+                        continue;
+                    };
+                    self.patterns.truncate(pat_len);
+                    self.defs.truncate(pat_len);
+                    self.atom_gates.truncate(pat_len);
+                    self.pattern_names.truncate(name_len);
+                    self.rules.truncate(rules_len);
+                    let e = Error::new(format!("line {}: {e}", line_of(src, at)));
+                    if rule.flags.contains(RuleFlags::Global) {
+                        self.take_back(marks);
+                        return whole(Error::new(format!("global rule {name}: {e}")));
                     }
+                    self.left_out.insert(name.to_string());
+                    rejected.push((name.to_string(), e));
                 }
                 Item::Import(import) => match ModuleKind::from_name(import.module_name) {
                     Some(kind) => {
@@ -237,7 +288,29 @@ impl Compiler {
                 )),
             }
         }
+        for b in bad {
+            leave_out(self, &mut rejected, b);
+        }
         rejected
+    }
+
+    /// Back to the state the counts and names of `marks` were taken in.
+    fn take_back(&mut self, marks: (usize, usize, usize, bool, HashSet<String>)) {
+        let (patterns, rules, imported, uses_entrypoint, left_out) = marks;
+        self.patterns.truncate(patterns);
+        self.defs.truncate(patterns);
+        self.atom_gates.truncate(patterns);
+        self.pattern_names.truncate(patterns);
+        self.rules.truncate(rules);
+        self.imported.truncate(imported);
+        self.uses_entrypoint = uses_entrypoint;
+        self.left_out = left_out;
+        self.rule_index = self
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.name.clone(), i))
+            .collect();
     }
 
     /// Finalizes compilation.
@@ -259,7 +332,7 @@ impl Compiler {
         }
     }
 
-    fn compile_rule(&mut self, rule: &yara_x_parser::ast::Rule) -> Result<()> {
+    fn compile_rule(&mut self, rule: &crate::yara::parser::ast::Rule) -> Result<()> {
         let name = rule.identifier.name.to_string();
         let private = rule.flags.contains(RuleFlags::Private);
         let global = rule.flags.contains(RuleFlags::Global);
@@ -329,7 +402,7 @@ fn meta_to_string(v: &MetaValue) -> String {
         MetaValue::Integer((i, _)) => i.to_string(),
         MetaValue::Float((f, _)) => f.to_string(),
         MetaValue::String((s, _)) => s.to_string(),
-        MetaValue::Bytes((s, _)) => s.to_string(),
+        MetaValue::Bytes((s, _)) => String::from_utf8_lossy(s).into_owned(),
     }
 }
 
@@ -345,8 +418,8 @@ fn strip_sigil(s: &str) -> &str {
 // Pattern compilation
 // ---------------------------------------------------------------------------
 
-fn ls_bytes(ls: &yara_x_parser::ast::LiteralString) -> Vec<u8> {
-    ls.value.iter().copied().collect()
+fn ls_bytes(ls: &crate::yara::parser::ast::LiteralString) -> Vec<u8> {
+    ls.value.to_vec()
 }
 
 fn compile_pattern(pat: &Pattern) -> Result<(PatternMatcher, Gate, PatternDef)> {
@@ -368,7 +441,7 @@ fn compile_pattern(pat: &Pattern) -> Result<(PatternMatcher, Gate, PatternDef)> 
 }
 
 fn compile_text(
-    tp: &yara_x_parser::ast::TextPattern,
+    tp: &crate::yara::parser::ast::TextPattern,
 ) -> Result<(PatternMatcher, Gate, PatternDef)> {
     let value = ls_bytes(&tp.text);
     let m = &tp.modifiers;
@@ -501,18 +574,22 @@ fn compile_text(
     Ok((matcher, gate, def))
 }
 
-fn alphabet_str(ls: Option<&yara_x_parser::ast::LiteralString>) -> Result<Option<String>> {
+fn alphabet_str(ls: Option<&crate::yara::parser::ast::LiteralString>) -> Result<Option<String>> {
     match ls {
         None => Ok(None),
-        Some(ls) => ls
-            .as_str()
-            .map(|s| Some(s.to_string()))
-            .map_err(|_| Error::new("base64 alphabet is not valid UTF-8")),
+        Some(ls) => {
+            let s = ls
+                .as_str()
+                .map_err(|_| Error::new("base64 alphabet is not valid UTF-8"))?;
+            // `base64_patterns` takes a valid one only.
+            b64_engine(Some(s))?;
+            Ok(Some(s.to_string()))
+        }
     }
 }
 
 fn compile_regexp(
-    rp: &yara_x_parser::ast::RegexpPattern,
+    rp: &crate::yara::parser::ast::RegexpPattern,
 ) -> Result<(PatternMatcher, Gate, PatternDef)> {
     let m = &rp.modifiers;
     if m.xor().is_some() || m.base64().is_some() || m.base64wide().is_some() {
@@ -598,14 +675,14 @@ fn compile_regexp(
 // Hex -> byte-regex compilation
 // ---------------------------------------------------------------------------
 
-fn hex_to_regex(hp: &yara_x_parser::ast::HexPattern) -> Result<String> {
+fn hex_to_regex(hp: &crate::yara::parser::ast::HexPattern) -> Result<String> {
     let mut out = String::new();
     hex_sub_to_regex(&hp.sub_patterns, &mut out);
     Ok(out)
 }
 
-fn hex_sub_to_regex(sub: &yara_x_parser::ast::HexSubPattern, out: &mut String) {
-    use yara_x_parser::ast::HexToken;
+fn hex_sub_to_regex(sub: &crate::yara::parser::ast::HexSubPattern, out: &mut String) {
+    use crate::yara::parser::ast::HexToken;
     for tok in sub.iter() {
         match tok {
             HexToken::Byte(b) => {
@@ -734,27 +811,41 @@ impl RuleCtx<'_> {
         found.ok_or_else(|| Error::new(format!("reference to undefined pattern `{name}`")))
     }
 
-    fn resolve_set(&self, set: &PatternSet) -> Vec<usize> {
-        match set {
+    /// The patterns of a set. An item that names none is an error, as in
+    /// YARA: `all of` an empty set would always hold.
+    fn resolve_set(&self, set: &PatternSet) -> Result<Vec<usize>> {
+        Ok(match set {
+            PatternSet::Them { .. } if self.locals.is_empty() => {
+                return Err(Error::new("`them` in a rule with no pattern"));
+            }
             PatternSet::Them { .. } => self.locals.iter().map(|lp| lp.id).collect(),
             PatternSet::Set(items) => {
                 let mut ids = Vec::new();
                 for item in items {
                     let prefix = strip_sigil(item.identifier);
+                    let mut named = false;
                     for lp in self.locals {
                         let hit = if item.wildcard {
                             lp.key.starts_with(prefix)
                         } else {
                             lp.key == prefix
                         };
+                        named |= hit;
                         if hit && !ids.contains(&lp.id) {
                             ids.push(lp.id);
                         }
                     }
+                    if !named {
+                        return Err(Error::new(format!(
+                            "no pattern matches `{}{}`",
+                            item.identifier,
+                            if item.wildcard { "*" } else { "" }
+                        )));
+                    }
                 }
                 ids
             }
-        }
+        })
     }
 
     fn lower(&self, e: &Expr) -> Result<Cond> {
@@ -894,10 +985,10 @@ impl RuleCtx<'_> {
             Expr::Of(of) => {
                 let quant = self.lower_quant(&of.quantifier)?;
                 let items = match &of.items {
-                    yara_x_parser::ast::OfItems::PatternSet(ps) => {
-                        OfItems::Patterns(self.resolve_set(ps))
+                    crate::yara::parser::ast::OfItems::PatternSet(ps) => {
+                        OfItems::Patterns(self.resolve_set(ps)?)
                     }
-                    yara_x_parser::ast::OfItems::BoolExprTuple(exprs) => {
+                    crate::yara::parser::ast::OfItems::BoolExprTuple(exprs) => {
                         OfItems::Exprs(self.lower_all(exprs)?)
                     }
                 };
@@ -919,7 +1010,7 @@ impl RuleCtx<'_> {
 
     /// Lowers a function call: either a bare integer file read (`uint16(0)`),
     /// or a module function (`pe.imphash()`, `hash.md5(o,l)`, …).
-    fn lower_func_call(&self, fc: &yara_x_parser::ast::FuncCall) -> Result<Cond> {
+    fn lower_func_call(&self, fc: &crate::yara::parser::ast::FuncCall) -> Result<Cond> {
         let name = fc.identifier.name;
         match &fc.object {
             // Bare function: an integer file read, or unsupported.
@@ -938,14 +1029,7 @@ impl RuleCtx<'_> {
                 let module = match self.resolve_module_expr(obj)? {
                     Resolved::Module(kind) => kind,
                     r @ (Resolved::Access(..) | Resolved::VarAccess(..)) if name == "len" => {
-                        if !fc.args.is_empty() {
-                            return Err(Error::new("`len()` takes no arguments"));
-                        }
-                        let (node, cond) = self.typed_access(r)?;
-                        if node.iterable().is_none() {
-                            return Err(Error::new("`len()` applies to an array or a map"));
-                        }
-                        return Ok(Cond::Len(Box::new(cond)));
+                        return self.lower_len(r, &fc.args);
                     }
                     _ => {
                         return Err(Error::unsupported(format!(
@@ -962,6 +1046,30 @@ impl RuleCtx<'_> {
                 Ok(Cond::ModCall(func, args))
             }
         }
+    }
+
+    /// `.len()` of an array, a map or a string that a module chain ends on.
+    fn lower_len(&self, r: Resolved, args: &[Expr]) -> Result<Cond> {
+        if !args.is_empty() {
+            return Err(Error::new("`len()` takes no arguments"));
+        }
+        let field = match &r {
+            Resolved::Access(_, path) | Resolved::VarAccess(_, _, path) => {
+                path.iter().rev().find_map(|a| match a {
+                    Access::Field(n) => Some(n.clone()),
+                    Access::Index(_) => None,
+                })
+            }
+            _ => None,
+        };
+        let (node, cond) = self.typed_access(r)?;
+        if node.iterable().is_some() {
+            return Ok(Cond::Len(Box::new(cond)));
+        }
+        if node.is_scalar() && field.is_some_and(|f| node.is_string(&f)) {
+            return Ok(Cond::ModCall(FuncId::StringLength, vec![cond]));
+        }
+        Err(Error::new("`len()` applies to an array, a map or a string"))
     }
 
     /// A resolved module or variable chain as its condition and the schema
@@ -1073,15 +1181,22 @@ impl RuleCtx<'_> {
     fn append_step(&self, r: Resolved, op: &Expr) -> Result<Resolved> {
         match op {
             Expr::Ident(id) => self.append_field(r, id),
-            // The lookup's primary is its own identifier; the prefix built so
-            // far stays in `r`. So this is a field step, then an index step.
+            // The lookup's primary is an identifier, or a chain of them; the
+            // prefix built so far stays in `r`. So these are field steps, then
+            // an index step.
             Expr::Lookup(lk) => {
-                let Expr::Ident(id) = &lk.primary else {
-                    return Err(Error::unsupported("unsupported module field access"));
-                };
-                let r = self.append_field(r, id.as_ref())?;
+                let r = self.append_step(r, &lk.primary)?;
                 let idx = self.lower(&lk.index)?;
                 append_index(r, idx)
+            }
+            // The parser puts a call that follows a subscript last in the
+            // chain, its object the steps since the subscript.
+            Expr::FuncCall(fc) if fc.identifier.name == "len" => {
+                let r = match &fc.object {
+                    Some(object) => self.append_step(r, object)?,
+                    None => r,
+                };
+                Ok(Resolved::Value(self.lower_len(r, &fc.args)?))
             }
             // A nested chain: flatten it onto the same path.
             Expr::FieldAccess(inner) => {
@@ -1138,7 +1253,7 @@ impl RuleCtx<'_> {
         Ok(acc)
     }
 
-    fn bin_arith(&self, op: ArithOp, b: &yara_x_parser::ast::BinaryExpr) -> Result<Cond> {
+    fn bin_arith(&self, op: ArithOp, b: &crate::yara::parser::ast::BinaryExpr) -> Result<Cond> {
         Ok(Cond::Arith(
             op,
             Box::new(self.lower(&b.lhs)?),
@@ -1146,7 +1261,7 @@ impl RuleCtx<'_> {
         ))
     }
 
-    fn bin_cmp(&self, op: CmpOp, b: &yara_x_parser::ast::BinaryExpr) -> Result<Cond> {
+    fn bin_cmp(&self, op: CmpOp, b: &crate::yara::parser::ast::BinaryExpr) -> Result<Cond> {
         Ok(Cond::Cmp(
             op,
             Box::new(self.lower(&b.lhs)?),
@@ -1154,7 +1269,7 @@ impl RuleCtx<'_> {
         ))
     }
 
-    fn bin_str(&self, op: StrOp, b: &yara_x_parser::ast::BinaryExpr) -> Result<Cond> {
+    fn bin_str(&self, op: StrOp, b: &crate::yara::parser::ast::BinaryExpr) -> Result<Cond> {
         Ok(Cond::StrCmp(
             op,
             Box::new(self.lower(&b.lhs)?),
@@ -1216,7 +1331,7 @@ impl RuleCtx<'_> {
         })
     }
 
-    fn lower_for_in(&self, fi: &yara_x_parser::ast::ForIn) -> Result<Cond> {
+    fn lower_for_in(&self, fi: &crate::yara::parser::ast::ForIn) -> Result<Cond> {
         let quant = self.lower_quant(&fi.quantifier)?;
         // The iterable and quantifier are evaluated in the OUTER scope (they
         // cannot reference the loop variable), so lower them before binding.
@@ -1249,9 +1364,9 @@ impl RuleCtx<'_> {
         })))
     }
 
-    fn lower_for_of(&self, fo: &yara_x_parser::ast::ForOf) -> Result<Cond> {
+    fn lower_for_of(&self, fo: &crate::yara::parser::ast::ForOf) -> Result<Cond> {
         let quant = self.lower_quant(&fo.quantifier)?;
-        let patterns = self.resolve_set(&fo.pattern_set);
+        let patterns = self.resolve_set(&fo.pattern_set)?;
         let slot = self.scope.borrow().len();
         // Reserve the slot with a name that can never be an identifier, so
         // nested loops get correct slots but this entry is never looked up.
@@ -1272,7 +1387,7 @@ impl RuleCtx<'_> {
         })))
     }
 
-    fn lower_with(&self, w: &yara_x_parser::ast::With) -> Result<Cond> {
+    fn lower_with(&self, w: &crate::yara::parser::ast::With) -> Result<Cond> {
         let base = self.scope.borrow().len();
         let mut decls = Vec::with_capacity(w.declarations.len());
         // Each declaration is bound before the next is lowered, so a later
@@ -1329,8 +1444,11 @@ impl RuleCtx<'_> {
 
     /// Lowers a `for … in` iterable, returning its runtime form plus the
     /// compile-time kind of each loop variable it binds.
-    fn lower_iterable(&self, it: &yara_x_parser::ast::Iterable) -> Result<(Iter, Vec<VarKind>)> {
-        use yara_x_parser::ast::Iterable as I;
+    fn lower_iterable(
+        &self,
+        it: &crate::yara::parser::ast::Iterable,
+    ) -> Result<(Iter, Vec<VarKind>)> {
+        use crate::yara::parser::ast::Iterable as I;
         match it {
             I::Range(r) => {
                 let (lo, hi) = self.lower_range(r)?;
@@ -1436,21 +1554,13 @@ fn const_to_cond(v: crate::yara::ir::Value) -> Cond {
     }
 }
 
-/// Deepest parenthesis nesting a rule source may have. Before 1.25 the parser
-/// tried each `(` twice, as a boolean group and as an arithmetic one, and did
-/// not keep what the first try parsed, so a rule with an error inside `d` open
-/// parentheses cost about 2^d steps (a 3.5 KB rule with 15 took 5.6 s, and
-/// one of 3 KB with 12 took 0.3 s, which is 6 s under a sanitizer). 1.25
-/// refuses the first in 0.06 s; the bound stays for the earlier versions.
-const MAX_PAREN_DEPTH: usize = 10;
-
 /// Most operator characters and keywords (`<<` is two) one expression of a
 /// condition may chain, between `and`, `or`, a comma or a parenthesis. The
 /// parser and what is built from it recurse once per operator of a chain
 /// (`1 << 1 << 1 ...`, `not not not ...`, `a contains b contains c ...`):
 /// 20,000 of them, a 40 KB rule, overflowed a 2 MiB stack and aborted the
-/// process. yara-x-parser 1.25 itself refuses a chain nested 100 deep, but
-/// keeps a chain of `+` or of `*` flat.
+/// process. The parser itself refuses a chain nested 100 deep, but keeps a
+/// chain of `+` or of `*` flat.
 const MAX_OP_CHAIN: usize = 256;
 
 /// Words of a condition that are operators.
@@ -1467,10 +1577,10 @@ const OP_WORDS: [&[u8]; 10] = [
     b"matches",
 ];
 
-/// Refuses a source nested deeper than [`MAX_PAREN_DEPTH`], or with more than
-/// [`MAX_OP_CHAIN`] chained operators, before it is parsed. Strings, comments
-/// and regular expressions are skipped.
-fn check_paren_depth(src: &str) -> Result<()> {
+/// Refuses a source with more than [`MAX_OP_CHAIN`] chained operators, before
+/// it is parsed. Strings, comments and regular expressions are skipped. Nesting
+/// is bounded by the parser itself.
+fn check_op_chains(src: &str) -> Result<()> {
     let b = src.as_bytes();
     let mut i = 0;
     // `ops` at the start of each open parenthesis or bracket: the chain that
@@ -1513,14 +1623,7 @@ fn check_paren_depth(src: &str) -> Result<()> {
                     i += 1;
                 }
             }
-            b'(' | b'[' if c == b'(' || in_condition => {
-                open.push(ops);
-                if open.len() > MAX_PAREN_DEPTH {
-                    return Err(Error::new(format!(
-                        "parentheses nested more than {MAX_PAREN_DEPTH} deep"
-                    )));
-                }
-            }
+            b'(' | b'[' if c == b'(' || in_condition => open.push(ops),
             b')' | b']' if c == b')' || in_condition => {
                 // The group is one operand of the chain it sits in.
                 let at = open.pop();
@@ -1570,24 +1673,8 @@ fn check_paren_depth(src: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The bytes of source handed to the parser on this thread, for the tests
-    /// that count them.
-    static PARSED: Cell<usize> = const { Cell::new(0) };
-}
-
-/// `src` parsed.
-fn parse(src: &str) -> AST<'_> {
-    #[cfg(test)]
-    PARSED.with(|c| c.set(c.get() + src.len()));
-    AST::from(src)
-}
-
-/// A parser error of `src` as `parse error at line L, column C: <message>`,
-/// where the line and column (both from 1) are those of the start of the
-/// error's span. The column counts characters, and a tab counts as one.
-fn parse_error(src: &str, err: &AstError) -> Error {
+/// The start of an error's span in the source, and what it says.
+pub(super) fn error_text(err: &AstError) -> (usize, String) {
     let (message, start) = match err {
         AstError::SyntaxError { message, span }
         | AstError::InvalidInteger { message, span }
@@ -1602,8 +1689,39 @@ fn parse_error(src: &str, err: &AstError) -> Error {
             ("unexpected escape sequence".to_string(), span.start())
         }
     };
+    (start, message)
+}
+
+/// The line of `src` that byte `at` is in, from 1.
+fn line_of(src: &str, at: usize) -> usize {
+    let before = &src.as_bytes()[..at.min(src.len())];
+    before.iter().filter(|&&b| b == b'\n').count() + 1
+}
+
+/// A message can quote the source, which may hold control characters.
+fn printable(message: &str) -> String {
+    let mut text = String::new();
+    for c in message.chars() {
+        if c.is_control() {
+            text.extend(c.escape_default());
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
+/// A parser error of `src` as `parse error at line L, column C: <message>`,
+/// where the line and column (both from 1) are those of the start of the
+/// error's span. The column counts characters, and a tab counts as one.
+fn parse_error(src: &str, err: &AstError) -> Error {
+    let (start, message) = error_text(err);
+    syntax_error(src, start, &message)
+}
+
+fn syntax_error(src: &str, start: usize, message: &str) -> Error {
     let before = &src.as_bytes()[..start.min(src.len())];
-    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    let line = line_of(src, start);
     let line_start = before
         .iter()
         .rposition(|&b| b == b'\n')
@@ -1614,15 +1732,7 @@ fn parse_error(src: &str, err: &AstError) -> Error {
         .filter(|&&b| b & 0xC0 != 0x80)
         .count()
         + 1;
-    // The message can quote the source, which may hold control characters.
-    let mut text = String::new();
-    for c in message.chars() {
-        if c.is_control() {
-            text.extend(c.escape_default());
-        } else {
-            text.push(c);
-        }
-    }
+    let text = printable(message);
     Error::new(format!(
         "parse error at line {line}, column {column}: {text}"
     ))
@@ -1648,8 +1758,8 @@ fn int_kind(name: &str) -> Option<IntKind> {
 }
 
 #[cfg(test)]
-mod paren_depth_tests {
-    use super::{Compiler, MAX_OP_CHAIN, MAX_PAREN_DEPTH, PARSED};
+mod nesting_tests {
+    use super::{Compiler, MAX_OP_CHAIN};
 
     fn nested(depth: usize) -> String {
         format!(
@@ -1659,42 +1769,26 @@ mod paren_depth_tests {
         )
     }
 
-    /// A 3.5 KB rule with an error inside 15 open parentheses (`yara`, fuzz
-    /// timeout): the parser took 5.6 s to refuse it. It is refused before the
-    /// parser sees a byte of it.
+    /// Rules with an error inside 15 and 12 open parentheses (`yara` fuzz
+    /// timeouts of a parser that took about 2^depth steps to refuse them).
     #[test]
-    fn a_rule_with_an_error_deep_in_parentheses_is_refused_fast() {
-        let src = include_str!("../../tests/fixtures/fuzz/yara_nested_parens.yar");
-        PARSED.with(|c| c.set(0));
-        let err = Compiler::new().add_source(src).err().expect("refused");
-        assert_eq!(PARSED.with(|c| c.get()), 0, "parsed");
-        assert!(err.to_string().contains("nested"), "{err}");
-        let rejected = Compiler::new().add_source_lenient(src);
-        assert_eq!(PARSED.with(|c| c.get()), 0, "parsed, leniently");
-        assert_eq!(rejected.len(), 1);
-    }
-
-    /// A 3 KB rule with an error inside 12 open parentheses (`yara`, fuzz run
-    /// of the 2026-10-30 campaign): 0.3 s in a release build, 6 s under the
-    /// sanitizer, so it was close to the fuzzer's timeout. It is refused before
-    /// the parser sees a byte of it.
-    #[test]
-    fn a_rule_with_an_error_in_twelve_parentheses_is_refused_fast() {
-        let src = include_str!("../../tests/fixtures/fuzz/yara_nested_parens_12.yar");
-        PARSED.with(|c| c.set(0));
-        let err = Compiler::new().add_source(src).err().expect("refused");
-        assert_eq!(PARSED.with(|c| c.get()), 0, "parsed");
-        assert!(err.to_string().contains("nested"), "{err}");
+    fn a_rule_with_an_error_deep_in_parentheses_is_refused() {
+        for src in [
+            include_str!("../../tests/fixtures/fuzz/yara_nested_parens.yar"),
+            include_str!("../../tests/fixtures/fuzz/yara_nested_parens_12.yar"),
+        ] {
+            let err = Compiler::new().add_source(src).err().expect("refused");
+            assert!(err.to_string().starts_with("parse error"), "{err}");
+        }
     }
 
     #[test]
-    fn nesting_up_to_the_bound_compiles_and_one_more_is_refused() {
-        assert!(Compiler::new().add_source(&nested(MAX_PAREN_DEPTH)).is_ok());
-        assert!(
-            Compiler::new()
-                .add_source(&nested(MAX_PAREN_DEPTH + 1))
-                .is_err()
-        );
+    fn parentheses_nest_as_deep_as_the_parser_takes_them() {
+        // yara-x 1.25 takes 495.
+        assert!(compile_small_stack(nested(495)));
+        for depth in [600, 100_000] {
+            assert!(!compile_small_stack(nested(depth)), "{depth}");
+        }
     }
 
     fn rule(condition: &str) -> String {
@@ -1748,8 +1842,8 @@ mod paren_depth_tests {
         assert!(err.to_string().contains("chained"), "{err}");
     }
 
-    /// The deepest chain of each form that `yara-x-parser` 1.25 takes (it
-    /// refuses a chain nested 100 deep), compiled on a 1 MiB stack. All
+    /// The deepest chain of each form that the parser takes (it refuses a
+    /// chain nested 100 deep), compiled on a 1 MiB stack. All
     /// are under `MAX_OP_CHAIN`, so they check the compile after the parser,
     /// which recurses once per level too.
     #[test]
@@ -1757,10 +1851,17 @@ mod paren_depth_tests {
         let prefix = |op: &str, n: usize, tail: &str| rule(&format!("{}{tail}", op.repeat(n)));
         let chain =
             |op: &str, n: usize, tail: &str| rule(&format!("{}{tail}", vec!["1"; n].join(op)));
-        let mut index = String::from("0");
-        for _ in 0..MAX_PAREN_DEPTH {
-            index = format!("pe.sections[{index}].raw_data_size");
-        }
+        let index = |n: usize| {
+            let mut s = String::from("0");
+            for _ in 0..n {
+                s = format!("pe.sections[{s}].raw_data_size");
+            }
+            rule(&format!("{s} == 0"))
+        };
+        let deepest = (1..1000)
+            .take_while(|&n| Compiler::new().add_source(&index(n)).is_ok())
+            .last()
+            .unwrap();
         let conditions = [
             ("not", prefix("not ", 99, "true")),
             ("defined", prefix("defined ", 99, "true")),
@@ -1780,8 +1881,7 @@ mod paren_depth_tests {
                 "matches",
                 rule(&format!("\"a\" matches /x/{}", " matches /x/".repeat(98))),
             ),
-            // Brackets are bounded by `MAX_PAREN_DEPTH`, not by the parser.
-            ("[", rule(&format!("{index} == 0"))),
+            ("[", index(deepest)),
         ];
         for (form, src) in conditions {
             assert!(compile_small_stack(src), "{form}");
@@ -1841,6 +1941,52 @@ mod paren_depth_tests {
 mod parse_error_tests {
     use super::Compiler;
 
+    /// An alphabet that is not 64 distinct characters is an error of its rule.
+    #[test]
+    fn a_bad_base64_alphabet_is_refused() {
+        let most = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+";
+        for (last, ok) in [
+            ("/", true),
+            ("", false),
+            ("A", false),
+            ("=", false),
+            ("é", false),
+        ] {
+            for modifier in ["base64", "base64wide"] {
+                let src = format!(
+                    "rule a {{ strings: $a = \"hello\" {modifier}(\"{most}{last}\") condition: $a }}"
+                );
+                let rejected = Compiler::new().add_source_lenient(&src);
+                assert_eq!(rejected.is_empty(), ok, "{modifier}, {last:?}");
+            }
+        }
+    }
+
+    /// `all of` or `none of` a set that names no pattern would hold for every
+    /// object: the rule is left out, and the others are not.
+    #[test]
+    fn a_pattern_set_that_names_no_pattern_is_refused() {
+        for cond in [
+            "all of ($b*)",
+            "none of ($a, $b)",
+            "for all of ($b*) : ($)",
+            "any of ($a*, $b*)",
+        ] {
+            let src = format!(
+                "rule a {{ strings: $a = \"x\" condition: {cond} }}\n\
+                 rule b {{ strings: $a1 = \"x\" condition: any of ($a*, $a1) }}"
+            );
+            let rejected = Compiler::new().add_source_lenient(&src);
+            assert_eq!(rejected.len(), 1, "{cond}");
+            assert_eq!(rejected[0].0, "a");
+            assert!(rejected[0].1.to_string().contains("no pattern matches `$b"));
+        }
+        for cond in ["none of them", "for all of them : ($)"] {
+            let src = format!("rule a {{ condition: {cond} }}");
+            assert!(Compiler::new().add_source(&src).is_err(), "{cond}");
+        }
+    }
+
     /// The `}` that ends the condition early is the 46th character of line 2
     /// (the 47th byte, after the two bytes of `é`).
     #[test]
@@ -1855,7 +2001,8 @@ mod parse_error_tests {
         );
         let rejected = Compiler::new().add_source_lenient(src);
         assert_eq!(rejected.len(), 1);
-        assert_eq!(rejected[0].1.to_string(), err.to_string());
+        assert_eq!(rejected[0].0, "b");
+        assert!(rejected[0].1.to_string().starts_with("line 2: "));
     }
 
     #[test]

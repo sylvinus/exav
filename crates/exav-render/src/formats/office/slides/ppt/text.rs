@@ -10,6 +10,7 @@ use crate::formats::office::common::bytes::Cur;
 use crate::formats::office::common::covering::PROBES;
 use crate::formats::office::common::covering::{Covering, Ends};
 use crate::formats::office::common::key::Key;
+use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
 use std::collections::HashMap;
 
@@ -387,12 +388,9 @@ pub fn read_bodies<'a>(records: impl Iterator<Item = Rec<'a>>) -> Vec<RawText> {
                     .0
                     .iter()
                     .map(|b| u16::from_le_bytes(*b))
-                    .take(1 << 20)
                     .collect()
             }
-            rt::TEXT_BYTES => {
-                t.chars = r.data.iter().take(1 << 20).map(|&b| u16::from(b)).collect()
-            }
+            rt::TEXT_BYTES => t.chars = r.data.iter().map(|&b| u16::from(b)).collect(),
             rt::STYLE_TEXT_PROP => {
                 let total = t.chars.len() as u32 + 1;
                 let mut c = r.cur();
@@ -674,7 +672,7 @@ fn run_at<'a, T>(runs: &'a [(u32, T)], ends: &Ends, at: u32) -> Option<&'a T> {
 }
 
 /// The body's paragraphs, every property resolved.
-pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
+pub fn paragraphs(t: &RawText, ctx: &TextCtx, budget: &mut Budget) -> Vec<Paragraph> {
     let pf_runs: Vec<(u32, (u16, Pf))> = if t.pf_runs.is_empty() {
         t.master_levels
             .iter()
@@ -806,7 +804,7 @@ pub fn paragraphs(t: &RawText, ctx: &TextCtx) -> Vec<Paragraph> {
             runs,
             end: run_props(&end_cf, ctx),
         });
-        if end >= n || out.len() >= 1 << 16 {
+        if end >= n || !budget.item(out.len(), "paragraphs of a text") {
             break;
         }
         start = end + 1;
@@ -833,6 +831,7 @@ fn decode_unit(chars: &[u16], i: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::office::slides::limits::Limits;
 
     fn le32(v: u32) -> [u8; 4] {
         v.to_le_bytes()
@@ -940,7 +939,7 @@ mod tests {
             links: &|_| None,
             bullet_media: &[Some(9)],
         };
-        let p = paragraphs(&t, &ctx);
+        let p = paragraphs(&t, &ctx, &mut Budget::new(Limits::default()));
         assert!(matches!(
             p[0].props.bullet,
             Some(Bullet::Picture { media: 9, .. })
@@ -954,7 +953,7 @@ mod tests {
             bullet_media: &[None],
             ..ctx
         };
-        let p = paragraphs(&t, &ctx);
+        let p = paragraphs(&t, &ctx, &mut Budget::new(Limits::default()));
         assert!(matches!(p[0].props.bullet, Some(Bullet::Char { .. })));
     }
 
@@ -989,7 +988,7 @@ mod tests {
             links: &|_| None,
             bullet_media: &[],
         };
-        let p = paragraphs(&t, &ctx);
+        let p = paragraphs(&t, &ctx, &mut Budget::new(Limits::default()));
         assert_eq!(p.len(), 2);
         let kinds: Vec<_> = p[0].runs.iter().map(|r| r.kind.clone()).collect();
         assert_eq!(
@@ -1065,7 +1064,7 @@ mod tests {
         };
         PROBES.with(|c| c.set(0));
         COMPARED.with(|c| c.set(0));
-        let p = paragraphs(&t, &ctx);
+        let p = paragraphs(&t, &ctx, &mut Budget::new(Limits::default()));
         // A master's text gives its levels the formatting of its first
         // character.
         let mut levels = <[(Pf, Cf); 5]>::default();

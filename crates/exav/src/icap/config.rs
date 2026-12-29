@@ -8,9 +8,6 @@ pub(super) const DEFAULT_PORT: u16 = 1344;
 
 use crate::endpoint::InfectionHeader;
 
-/// Default of `?queue-secs=`: how long a request waits for a scan worker.
-pub(super) const DEFAULT_QUEUE: Duration = Duration::from_secs(30);
-
 /// Everything an operator can tune about the ICAP listener.
 ///
 /// The column on the right of each field names the `c-icap.conf` /
@@ -92,6 +89,9 @@ pub(crate) struct IcapConfig {
     /// unless asked not to. exav starts from the opposite end and makes each of
     /// those a named, logged choice.
     pub partial_as: crate::policy::PartialAs,
+    /// The limits outside `ScanOptions` that can change an answer, as text, for
+    /// the `ISTag`.
+    pub limits: String,
 }
 
 impl Default for IcapConfig {
@@ -109,7 +109,7 @@ impl Default for IcapConfig {
             preview_size: Some(4096),
             transfer_preview: true,
             max_connections: 100,
-            queue: Some(DEFAULT_QUEUE),
+            queue: Some(crate::endpoint::DEFAULT_QUEUE),
             options_ttl: Some(3600),
             keepalive_requests: 100,
             idle_timeout: Duration::from_secs(600),
@@ -121,6 +121,7 @@ impl Default for IcapConfig {
             service_label: format!("exav/{} ICAP service", super::VERSION),
             infection_header: InfectionHeader::default(),
             partial_as: crate::policy::PartialAs::default(),
+            limits: String::new(),
         }
     }
 }

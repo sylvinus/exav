@@ -4,6 +4,7 @@
 //! rules of a `<style>` block.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// 0xRRGGBB.
 pub type Rgb = u32;
@@ -311,11 +312,14 @@ pub fn declarations(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Names and values, shared by the selectors of a rule.
+type Declarations = Rc<[(String, String)]>;
+
 /// A style sheet: the declarations of each simple selector (`td`,
 /// `.xl65`, `td.xl65`), in source order.
 #[derive(Default)]
 pub struct Sheet {
-    rules: Vec<(String, Vec<(String, String)>)>,
+    rules: Vec<(String, Declarations)>,
     /// The rules of each selector, by position.
     index: HashMap<String, Vec<usize>>,
     /// The declarations handed out so far.
@@ -346,7 +350,8 @@ impl Sheet {
             let Some(close) = rest[open..].find('}').map(|c| open + c) else {
                 break;
             };
-            let decls = declarations(&rest[open + 1..close]);
+            // One list for all the selectors of the rule.
+            let decls: Rc<[_]> = declarations(&rest[open + 1..close]).into();
             for sel in rest[..open].split(',') {
                 let sel = sel.trim().to_ascii_lowercase();
                 if !sel.is_empty() && !sel.starts_with('@') && self.rules.len() < 1 << 16 {
@@ -455,6 +460,14 @@ mod tests {
         let mut out = vec![];
         sheet.lookup(tag, classes, &mut out);
         out
+    }
+
+    #[test]
+    fn the_selectors_of_a_rule_share_its_declarations() {
+        let mut s = Sheet::default();
+        s.add("a, b, .c { color: red; margin: 0 }");
+        assert_eq!(s.rules.len(), 3);
+        assert!(s.rules.iter().all(|r| Rc::ptr_eq(&r.1, &s.rules[0].1)));
     }
 
     #[test]

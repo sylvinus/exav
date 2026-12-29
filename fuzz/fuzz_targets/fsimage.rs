@@ -17,6 +17,7 @@
 //!
 //! Seeds: `fuzz/seeds/fsimage` (small images of each, made by the script in that
 //! directory, and the same behind a partition table), via `scripts/fuzz-seeds.sh`.
+use exav_fuzz_support::alloc::bounded;
 use exav_fuzz_support::extreme;
 use exav_unpack::source::BlockCache;
 use exav_unpack::{Budget, ByteSource, Format, LimitHit, Limits, Member, walk};
@@ -103,7 +104,14 @@ fn found(fmt: Format, src: &dyn ByteSource) -> Found {
     (out, end.map(|_| ()))
 }
 
-fuzz_target!(|data: &[u8]| {
+/// The limits above allow a few MiB, for up to 400 members, walked three
+/// times; and the dictionaries of a 7z folder, which may be four times 64 MiB
+/// whatever the limits.
+const HELD: usize = 288 << 20;
+
+fuzz_target!(|data: &[u8]| bounded(HELD, || run(data)));
+
+fn run(data: &[u8]) {
     let Some((&pick, image)) = data.split_first() else {
         return;
     };
@@ -128,6 +136,9 @@ fuzz_target!(|data: &[u8]| {
             "{fmt:?}: the cache changed how the walk ended"
         );
         let again = found(fmt, &image);
-        assert_eq!(mem.0, again.0, "{fmt:?}: a second walk found something else");
+        assert_eq!(
+            mem.0, again.0,
+            "{fmt:?}: a second walk found something else"
+        );
     }
-});
+}

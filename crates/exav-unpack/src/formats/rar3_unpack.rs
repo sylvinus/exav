@@ -1393,6 +1393,9 @@ struct DecodeReader {
     cut_short: bool,
     // queued filterBlocks; offsets relative to previous filter in list.
     filters: VecDeque<QueuedFilter>,
+    /// The bytes scanned, the most of them, and the flag that sets it. What a
+    /// block's filters after the first transform is not output, and is charged.
+    scanned: (crate::Scanned, u64, &'static str),
 }
 
 /// A queued filter ready to run: resolved filter + captured regs/global.
@@ -1579,6 +1582,10 @@ impl DecodeReader {
                 }
             }
             cur = self.filters.pop_front().unwrap();
+            let (scanned, max, flag) = &self.scanned;
+            if scanned.add(outbuf.len() as u64) > *max {
+                return Err(crate::scan_spent(*max, flag));
+            }
         }
         if cut_block {
             outbuf.truncate(known);
@@ -1687,6 +1694,11 @@ impl Unpacker29 {
                 cut: false,
                 cut_short: false,
                 filters: VecDeque::new(),
+                scanned: (
+                    budget.scanned_handle(),
+                    budget.limits.max_scanned_bytes,
+                    budget.limits.scanned_bytes_flag,
+                ),
             }),
             left: 0,
         })
@@ -2494,6 +2506,37 @@ mod tests {
             global: Vec::new(),
         });
         assert!(u.dr.process_filters().is_err());
+    }
+
+    /// Any number of filters can be on one block: each after the first is
+    /// charged for the block it transforms again.
+    #[test]
+    fn filters_on_the_same_block_are_charged_for_it() {
+        let run = |filters: usize| {
+            let mut b = Budget::new(Limits {
+                max_scanned_bytes: 50_000,
+                ..Limits::default()
+            });
+            let mut u = Unpacker29::new(16, &mut b).unwrap();
+            u.dr.dec.filters.push(V3Filter::E8);
+            for _ in 0..1000 {
+                u.dr.win.write_byte(b'a');
+            }
+            for _ in 0..filters {
+                u.dr.filters.push_back(QueuedFilter {
+                    length: 1000,
+                    offset: 0,
+                    filter_index: 0,
+                    regs: [None; VM_REGS - 1],
+                    global: Vec::new(),
+                });
+            }
+            let end = u.dr.process_filters();
+            (end.map(|()| u.dr.outbuf.len()), b.scanned.get())
+        };
+        let (out, charged) = run(10);
+        assert_eq!((out.unwrap(), charged), (1000, 9000));
+        assert!(!run(100).0.unwrap_err().is_corrupt());
     }
 
     #[test]

@@ -1,7 +1,6 @@
-//! Decryption of password-protected legacy Office documents (BIFF8 `.xls`) using
-//! the **RC4 (basic)** and **RC4-CryptoAPI** schemes, per the public
-//! **[MS-OFFCRYPTO] §2.3.6 / §2.3.5** key derivations and the **[MS-XLS] §2.4.117**
-//! `FilePass` record. Implemented clean-room from those specifications.
+//! Password-protected Office documents for the scanner: legacy workbooks, whose
+//! schemes [`offcrypto`](super::offcrypto) has, and the two schemes of OOXML
+//! packages, here. Implemented clean-room from [MS-OFFCRYPTO].
 //!
 //! The headline case is the well-known default password **`VelvetSweatshop`**:
 //! Excel encrypts with it by default so the file opens with no prompt, which
@@ -12,9 +11,7 @@
 //! Only the `Workbook`/`Book` stream is encrypted; other storages (e.g. the VBA
 //! project) are not.
 //!
-//! This module also implements the legacy **XOR obfuscation** scheme
-//! (`wEncryptionType == 0`, [MS-OFFCRYPTO] §2.3.7) and both OOXML schemes:
-//! **standard** (AES-ECB, SHA-1 spun 50000×) and **agile** (AES-CBC with a
+//! The OOXML schemes are **standard** (AES-ECB, SHA-1 spun 50000×) and **agile** (AES-CBC with a
 //! per-blob KDF), §2.3.4. `ole.rs` routes an `EncryptionInfo` +
 //! `EncryptedPackage` compound file here and scans the recovered `.zip`; a
 //! document that still won't open is reported password-protected, never clean.
@@ -306,6 +303,42 @@ pub(crate) fn try_decrypt_ooxml(
     let (prefix, ciphertext) = package.split_first_chunk::<PACKAGE_PREFIX>()?;
     let cipher = open_ooxml(info, passwords)?;
     Some(cipher.decrypt_all(ciphertext, u64::from_le_bytes(*prefix)))
+}
+
+/// Why [`decrypt_package`] gives no package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageRefused {
+    /// Not a compound file that holds an encrypted package.
+    NotEncrypted,
+    /// No password opens it, or its encryption is not one that is read.
+    Password,
+    /// The package is over the limit.
+    TooLarge,
+}
+
+/// The DOCX, XLSX or PPTX that `data`, a compound file, holds encrypted, opened
+/// with one of `passwords`, the default password or the empty one. At most
+/// `max_bytes` of it are read.
+pub fn decrypt_package(
+    data: &[u8],
+    passwords: &[String],
+    max_bytes: u64,
+) -> Result<Vec<u8>, PackageRefused> {
+    let file = super::cfb::Compound::open(data).ok_or(PackageRefused::NotEncrypted)?;
+    let find = |want: &str| {
+        file.streams()
+            .find(|s| s.name.eq_ignore_ascii_case(want))
+            .map(|s| s.index)
+    };
+    let (Some(info), Some(package)) = (find("EncryptionInfo"), find("EncryptedPackage")) else {
+        return Err(PackageRefused::NotEncrypted);
+    };
+    let info = file.read(info, max_bytes);
+    let package = file.read(package, max_bytes);
+    if info.truncated || package.truncated {
+        return Err(PackageRefused::TooLarge);
+    }
+    try_decrypt_ooxml(&info.data, &package.data, passwords).ok_or(PackageRefused::Password)
 }
 
 /// The STANDARD (ECB) cipher for `info`, the `EncryptionInfo` stream.
@@ -1113,6 +1146,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_package_opens_with_a_password_of_the_list_and_within_the_limit() {
+        let plain = vec![7u8; 5000];
+        for agile in [false, true] {
+            let (info, package) = encrypt_ooxml(&plain, "secret", agile);
+            let file = crate::cfb::build(&[
+                ("EncryptionInfo", &info[..]),
+                ("EncryptedPackage", &package[..]),
+            ]);
+            let open = |passwords: &[&str], max| {
+                let passwords: Vec<String> = passwords.iter().map(|p| p.to_string()).collect();
+                decrypt_package(&file, &passwords, max)
+            };
+            assert_eq!(open(&["wrong", "secret"], u64::MAX), Ok(plain.clone()));
+            assert_eq!(open(&["wrong"], u64::MAX), Err(PackageRefused::Password));
+            assert_eq!(open(&["secret"], 4999), Err(PackageRefused::TooLarge));
+        }
+        let other = crate::cfb::build(&[("WordDocument", &[0u8; 8][..])]);
+        for data in [&other[..], b"PK\x03\x04"] {
+            assert_eq!(
+                decrypt_package(data, &[], u64::MAX),
+                Err(PackageRefused::NotEncrypted)
+            );
         }
     }
 

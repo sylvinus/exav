@@ -220,6 +220,25 @@ fn a_set_with_a_hole_is_reported_never_clean() {
     assert_eq!(archive["status"], "PARTIAL", "{objs:#?}");
 }
 
+/// The parts are found by the names they have on disk, whatever their bytes.
+// Linux only: macOS refuses a file name that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_split_archive_whose_name_is_not_utf8_is_rejoined() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new().unwrap();
+    for name in write_split_set(dir.path(), "payXload", 3, &[0, 1, 2]) {
+        let raw = name.replace('X', "\u{ff}").into_bytes();
+        // Latin-1's byte alone, not its UTF-8 form.
+        let raw: Vec<u8> = raw.into_iter().filter(|b| *b != 0xc3).collect();
+        let raw = std::ffi::OsStr::from_bytes(&raw);
+        std::fs::rename(dir.path().join(&name), dir.path().join(raw)).unwrap();
+    }
+    let objs = scan_dir_json(dir.path());
+    assert_eq!(objs.len(), 4, "three parts and their archive: {objs:#?}");
+    assert_eq!(objs[3]["status"], "FOUND", "{objs:#?}");
+}
+
 #[test]
 fn a_lone_numbered_file_adds_no_line() {
     // Plenty of ordinary files end in `.001`. One part is not a set, and

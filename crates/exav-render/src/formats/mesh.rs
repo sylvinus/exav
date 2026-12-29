@@ -23,8 +23,8 @@ mod stats;
 #[cfg(any(feature = "gltf", feature = "obj", feature = "threemf"))]
 pub(crate) use dress::Materials;
 pub use material::{
-    AlphaMode, DEFAULT_MAX_TEXTURE_BYTES, DEFAULT_MAX_TEXTURE_SIZE, DEFAULT_MAX_TEXTURES, Image,
-    Map, Material, TextureLimits, Wrap,
+    AlphaMode, Clearcoat, DEFAULT_MAX_TEXTURE_BYTES, DEFAULT_MAX_TEXTURE_SIZE,
+    DEFAULT_MAX_TEXTURES, Image, Map, Material, SpecGloss, Specular, TextureLimits, Wrap,
 };
 pub use stats::{Stats, measure};
 
@@ -210,11 +210,20 @@ pub struct Warnings {
     pub booleans_skipped: u32,
     /// Elements left out once the triangle budget was spent.
     pub truncated: u32,
+    /// STEP and IFC: faces with more points and holes than the triangulation
+    /// works through, drawn with holes filled or triangles forced.
+    pub inexact_faces: u32,
     /// The file ends early or has unreadable records.
     pub damaged: bool,
     /// Images the file names that cannot be used: not there, not a PNG, JPEG
     /// or WebP, or with no size in its header.
     pub textures_unreadable: u32,
+    /// Images left out for being KTX2, which is not read; not in
+    /// `textures_unreadable`.
+    pub textures_ktx2: u32,
+    /// glTF: materials with an effect that is not drawn (sheen, iridescence,
+    /// anisotropy, transmission, dispersion).
+    pub materials_simplified: u32,
     /// Images scaled down to [`TextureLimits::max_size`].
     pub textures_scaled: u32,
     /// Images left out for [`TextureLimits::max_bytes`].

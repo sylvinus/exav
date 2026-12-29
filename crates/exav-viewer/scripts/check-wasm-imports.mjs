@@ -1,8 +1,6 @@
 // Fails when a shipped .wasm imports anything not on its list, or when one of
 // this package's modules can grow past its memory cap. Every module the frame
-// and the demo ship is covered: this package's (and the two embedded in
-// pdf.js's decoder fallbacks, *_nowasm_fallback.js), @exav/unpack-wasm's,
-// @silurus/ooxml's parsers and pdf.js's ICC engine.
+// and the demo ship is covered: this package's and @exav/unpack-wasm's.
 //
 // A module's imports are everything it can reach outside its own memory. A
 // dependency that starts reaching for the network, a global, the clock or
@@ -57,22 +55,10 @@ export const LISTS = {
     ],
     why: "@exav/unpack-wasm: archives read from a Blob or a reader function, members returned as JS values",
   },
-  // @silurus/ooxml's parsers: plumbing, and a panic's message and stack to
-  // console.error (`new Error`, `stack`, `error`).
-  docx_parser_bg: { imports: [...BINDGEN, "glue.__wbg_new", "glue.__wbg_stack", "glue.__wbg_error"], why: "@silurus/ooxml's Word parser" },
-  pptx_parser_bg: { imports: [...BINDGEN, "glue.__wbg_new", "glue.__wbg_stack", "glue.__wbg_error"], why: "@silurus/ooxml's PowerPoint parser" },
-  xlsx_parser_bg: { imports: [...BINDGEN, "glue.__wbg_new", "glue.__wbg_stack", "glue.__wbg_error"], why: "@silurus/ooxml's Excel parser" },
-  // pdf.js's ICC engine: the converted colours are copied out by a callback.
-  qcms_bg: { imports: [...BINDGEN, "glue.__wbg_copy_result"], why: "pdf.js's ICC engine (qcms)" },
 };
 
 /** The most pages (64 KiB) this package's modules may grow to: the caps scripts/build-wasm.sh sets. */
 export const MEMORY_CAPS = Object.fromEntries(MODULES.map((m) => [`${baseName(m)}_bg`, maxPages(m)]));
-
-/** pdf.js's decoders this package replaces: shipped empty, so that they fail to compile. */
-const EMPTY = new Set(["openjpeg.wasm", "jbig2.wasm"]);
-
-const EMBEDDED = /^\/\/ the package's NOTICE\. Module: (\w+)\.wasm\.\nconst WASM = "([A-Za-z0-9+/=]*)";$/m;
 
 function readLeb(bytes, at) {
   let value = 0;
@@ -140,7 +126,7 @@ export function checkModule(name, bytes) {
   return { name, problems, seen, memory };
 }
 
-/** Every module under `dir`: .wasm files, and the modules embedded in pdf.js's fallbacks. */
+/** Every `.wasm` file under `dir`. */
 export function modulesIn(dir) {
   const out = [];
   const walk = (d) => {
@@ -148,10 +134,6 @@ export function modulesIn(dir) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
       else if (e.name.endsWith(".wasm")) out.push({ label: p, file: e.name, bytes: readFileSync(p) });
-      else if (e.name.endsWith("_nowasm_fallback.js")) {
-        const found = EMBEDDED.exec(readFileSync(p, "utf8"));
-        out.push({ label: `${p} (embedded)`, file: found ? `${found[1]}.wasm` : null, bytes: found ? Buffer.from(found[2], "base64") : null });
-      }
     }
   };
   walk(dir);
@@ -167,18 +149,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const found = new Set();
   for (const dir of dirs) {
     for (const m of modulesIn(dir)) {
-      if (!m.file || !m.bytes) {
-        console.error(`${m.label}: no embedded module`);
-        failed = true;
-        continue;
-      }
-      if (EMPTY.has(m.file)) {
-        if (m.bytes.length !== 0) {
-          console.error(`${m.label}: pdf.js's own decoder is shipped`);
-          failed = true;
-        }
-        continue;
-      }
       const name = moduleName(m.file);
       const r = checkModule(name, m.bytes);
       found.add(name);

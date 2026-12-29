@@ -12,6 +12,19 @@ const external = process.env.E2E_BASE_URL;
 // Liberation fonts (e2e/fonts.conf), in every engine.
 const fonts = { ...process.env, FONTCONFIG_FILE: fileURLToPath(new URL("./e2e/fonts.conf", import.meta.url)) };
 
+// One browser at a time: each engine is a worker and a WebGL context. Every
+// spec runs in the three engines; what one cannot do is a skip in the spec,
+// with its reason.
+const BROWSERS = [
+  // WebGL in a headless Chromium without a GPU.
+  { name: "chromium", use: { browserName: "chromium" as const, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"], env: fonts } } },
+  // Firefox's headless mode on Linux has no WebGL: with EXAV_FIREFOX_HEADED=1
+  // it runs headed, on a virtual display (`xvfb-run`), where Mesa's software GL
+  // gives it WebGL2.
+  { name: "firefox", use: { browserName: "firefox" as const, headless: process.env.EXAV_FIREFOX_HEADED !== "1", launchOptions: { env: fonts } } },
+  { name: "webkit", use: { browserName: "webkit" as const, launchOptions: { env: fonts } } },
+];
+
 export default defineConfig({
   testDir: "./e2e",
   // The large files the delivery tests open.
@@ -35,20 +48,5 @@ export default defineConfig({
       reuseExistingServer: !process.env.CI,
     },
   }),
-  projects: [
-    {
-      name: "chromium",
-      // WebGL in a headless Chromium without a GPU.
-      use: {
-        browserName: "chromium",
-        launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"], env: fonts },
-      },
-    },
-    // Every spec runs in the three engines. What an engine cannot do is a
-    // skip in the spec, with its reason. Firefox's headless mode on Linux has
-    // no WebGL: with EXAV_FIREFOX_HEADED=1 it runs headed, on a virtual display
-    // (`xvfb-run`), where Mesa's software GL gives it WebGL2.
-    { name: "firefox", use: { browserName: "firefox", headless: process.env.EXAV_FIREFOX_HEADED !== "1", launchOptions: { env: fonts } } },
-    { name: "webkit", use: { browserName: "webkit", launchOptions: { env: fonts } } },
-  ],
+  projects: BROWSERS,
 });

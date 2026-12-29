@@ -8,7 +8,10 @@ import { archive, type ArchiveOptions } from "./archive/index.js";
 import { dwg, dxf, type CadOptions } from "./cad/plugin.js";
 import type { FormatPlugin } from "./core/types.js";
 import { ifc, type IfcOptions } from "./ifc/index.js";
+import { step, type StepOptions } from "./step/index.js";
+import { dicom, type DicomOptions } from "./dicom/index.js";
 import { image, type ImageOptions } from "./image/index.js";
+import { invoice, type InvoiceOptions } from "./invoice/index.js";
 import { audio, video } from "./media/index.js";
 import { gltf, obj, ply, stl, threemf, type ModelOptions } from "./model/index.js";
 import { csv, docx, pptx, xlsx, type OfficeOptions } from "./office/index.js";
@@ -22,7 +25,10 @@ export interface AllOptions {
   office?: OfficeOptions;
   cad?: CadOptions;
   ifc?: IfcOptions;
+  step?: StepOptions;
   model?: ModelOptions;
+  invoice?: InvoiceOptions;
+  dicom?: DicomOptions;
   archive?: ArchiveOptions;
 }
 
@@ -35,11 +41,14 @@ export function allPlugins(o: AllOptions = {}): FormatPlugin<any>[] {
     video(),
     audio(),
     ifc(o.ifc),
+    step(o.step),
     stl(o.model),
     obj(o.model),
     ply(o.model),
     gltf(o.model),
     threemf(o.model),
+    invoice(o.invoice),
+    dicom(o.dicom),
     docx(o.office),
     xlsx(o.office),
     pptx(o.office),

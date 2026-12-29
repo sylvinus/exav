@@ -15,6 +15,18 @@ pub(super) enum Node {
     GroupCmp(Vec<usize>, Cmp, u32, Option<u32>),
     And(Vec<Node>),
     Or(Vec<Node>),
+    /// A count on a group that is not a plain list of alternatives: see
+    /// [`Node::tally`].
+    Count(Box<Node>, Cmp, u32, Option<u32>),
+}
+
+/// What a counted group sees of an expression inside it.
+#[derive(Default)]
+struct Tally {
+    holds: bool,
+    total: u32,
+    /// The subsignatures whose condition holds, each once.
+    ids: Vec<usize>,
 }
 
 pub(super) fn cmp_ok(c: Cmp, v: u32, x: u32) -> bool {
@@ -42,6 +54,74 @@ impl Node {
             }
             Node::And(v) => v.iter().all(|n| n.eval(count)),
             Node::Or(v) => v.iter().any(|n| n.eval(count)),
+            Node::Count(..) => self.tally(count).holds,
+        }
+    }
+
+    /// The matches a counted group takes from this expression, as clamscan
+    /// counts them: none from a subsignature or group whose own comparison
+    /// fails, none from an `&` with a side that fails, the sum of both sides
+    /// otherwise.
+    fn tally(&self, count: &dyn Fn(usize) -> u32) -> Tally {
+        match self {
+            Node::Sub(i) | Node::SubCmp(i, ..) => {
+                if !self.eval(count) {
+                    return Tally::default();
+                }
+                Tally {
+                    holds: true,
+                    total: count(*i),
+                    ids: vec![*i],
+                }
+            }
+            Node::GroupCmp(ids, ..) => {
+                if !self.eval(count) {
+                    return Tally::default();
+                }
+                let matched = |i: &usize| count(*i) > 0;
+                Tally {
+                    holds: true,
+                    total: ids.iter().fold(0, |a, &i| a.saturating_add(count(i))),
+                    ids: ids.iter().copied().filter(matched).collect(),
+                }
+            }
+            Node::Count(inner, c, x, y) => {
+                let t = inner.tally(count);
+                if cmp_ok(*c, t.total, *x) && y.is_none_or(|y| t.ids.len() as u64 >= u64::from(y)) {
+                    Tally { holds: true, ..t }
+                } else {
+                    Tally::default()
+                }
+            }
+            Node::And(v) | Node::Or(v) => {
+                let all = matches!(self, Node::And(_));
+                let mut sum = Tally {
+                    holds: all,
+                    ..Tally::default()
+                };
+                for n in v {
+                    let t = n.tally(count);
+                    if all && !t.holds {
+                        return Tally::default();
+                    }
+                    sum.holds |= t.holds;
+                    sum.total = sum.total.saturating_add(t.total);
+                    sum.ids.extend(t.ids);
+                }
+                sum.ids.sort_unstable();
+                sum.ids.dedup();
+                sum
+            }
+        }
+    }
+
+    /// Whether `pred` is true of a subsignature this expression names.
+    fn any_id(&self, pred: &dyn Fn(usize) -> bool) -> bool {
+        match self {
+            Node::Sub(i) | Node::SubCmp(i, ..) => pred(*i),
+            Node::GroupCmp(ids, ..) => ids.iter().any(|&i| pred(i)),
+            Node::And(v) | Node::Or(v) => v.iter().any(|n| n.any_id(pred)),
+            Node::Count(inner, ..) => inner.any_id(pred),
         }
     }
 
@@ -103,6 +183,7 @@ impl Node {
             }
             Node::And(v) => v.iter().all(|n| n.can_be_true(count, unknown)),
             Node::Or(v) => v.iter().any(|n| n.can_be_true(count, unknown)),
+            Node::Count(..) => self.any_id(&|i| unknown(i).is_some()) || self.eval(count),
         }
     }
 
@@ -143,24 +224,30 @@ impl Node {
             }
             Node::And(v) => v.iter().all(|n| n.can_be_true_absent(absent)),
             Node::Or(v) => v.iter().any(|n| n.can_be_true_absent(absent)),
-        }
-    }
-
-    fn collect_ids(&self, out: &mut Vec<usize>) {
-        match self {
-            Node::Sub(i) | Node::SubCmp(i, _, _) => out.push(*i),
-            Node::GroupCmp(ids, ..) => out.extend_from_slice(ids),
-            Node::And(v) | Node::Or(v) => v.iter().for_each(|n| n.collect_ids(out)),
+            Node::Count(..) => self.any_id(&|i| !absent(i)) || self.eval(&|_| 0),
         }
     }
 
     /// True if every subsig id referenced is `< nsubs`.
     pub(super) fn ids_within(&self, nsubs: usize) -> bool {
-        match self {
-            Node::Sub(i) | Node::SubCmp(i, _, _) => *i < nsubs,
-            Node::GroupCmp(ids, ..) => ids.iter().all(|&i| i < nsubs),
-            Node::And(v) | Node::Or(v) => v.iter().all(|n| n.ids_within(nsubs)),
-        }
+        !self.any_id(&|i| i >= nsubs)
+    }
+
+    /// The subsignatures of a group that is one of them or a list of different
+    /// ones joined by `|`: its count is the sum of theirs.
+    fn alternatives(&self) -> Option<Vec<usize>> {
+        let sub = |n: &Node| match n {
+            Node::Sub(i) => Some(*i),
+            _ => None,
+        };
+        let ids: Vec<usize> = match self {
+            Node::Or(v) => v.iter().map(sub).collect::<Option<_>>()?,
+            n => vec![sub(n)?],
+        };
+        let mut distinct = ids.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        (distinct.len() == ids.len()).then_some(ids)
     }
 }
 
@@ -170,8 +257,9 @@ pub(super) fn parse_expr(expr: &str) -> Option<Node> {
         s: &tokens,
         i: 0,
         depth: 0,
+        switches: 0,
     };
-    let node = p.or()?;
+    let node = p.expr()?;
     if p.i == p.s.len() {
         Some(node)
     } else {
@@ -188,33 +276,46 @@ pub(super) struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     depth: u32,
+    /// Changes between `&` and `|` within a level, in all: each adds a level to
+    /// the tree, as a parenthesis does.
+    switches: u32,
 }
 
 impl Parser<'_> {
-    fn or(&mut self) -> Option<Node> {
-        let mut v = vec![self.and()?];
-        while self.peek() == Some(b'|') {
+    /// Operands joined by `&` and `|`, which clamscan gives no precedence:
+    /// outside parentheses it groups from the right (`0&1|2` is `0&(1|2)`),
+    /// inside them from the left (`(0|1&2)` is `(0|1)&2`).
+    fn expr(&mut self) -> Option<Node> {
+        let mut operands = vec![self.atom()?];
+        let mut ops = Vec::new();
+        while let Some(op @ (b'&' | b'|')) = self.peek() {
             self.i += 1;
-            v.push(self.and()?);
+            if ops.last().is_some_and(|&last| last != op) {
+                self.switches += 1;
+                if self.switches > MAX_NESTING {
+                    return None;
+                }
+            }
+            ops.push(op);
+            operands.push(self.atom()?);
         }
-        Some(if v.len() == 1 {
-            v.pop().unwrap()
-        } else {
-            Node::Or(v)
-        })
-    }
-
-    fn and(&mut self) -> Option<Node> {
-        let mut v = vec![self.atom()?];
-        while self.peek() == Some(b'&') {
-            self.i += 1;
-            v.push(self.atom()?);
+        let from_right = self.depth == 0;
+        if from_right {
+            operands.reverse();
+            ops.reverse();
         }
-        Some(if v.len() == 1 {
-            v.pop().unwrap()
-        } else {
-            Node::And(v)
-        })
+        let mut operands = operands.into_iter();
+        let mut node = operands.next()?;
+        // One node for each run of the same operator.
+        for run in ops.chunk_by(|a, b| a == b) {
+            let mut v = vec![node];
+            v.extend(operands.by_ref().take(run.len()));
+            if from_right {
+                v.reverse();
+            }
+            node = if run[0] == b'&' { Node::And(v) } else { Node::Or(v) };
+        }
+        Some(node)
     }
 
     fn atom(&mut self) -> Option<Node> {
@@ -225,7 +326,7 @@ impl Parser<'_> {
                 }
                 self.i += 1;
                 self.depth += 1;
-                let inner = self.or();
+                let inner = self.expr();
                 self.depth -= 1;
                 let inner = inner?;
                 if self.peek() != Some(b')') {
@@ -236,9 +337,10 @@ impl Parser<'_> {
                 // group's subsigs (and, with `,y`, distinct subsigs matched).
                 if let Some(cmp) = self.cmp() {
                     let (x, y) = self.count_args()?;
-                    let mut ids = Vec::new();
-                    inner.collect_ids(&mut ids);
-                    Some(Node::GroupCmp(ids, cmp, x, y))
+                    Some(match inner.alternatives() {
+                        Some(ids) => Node::GroupCmp(ids, cmp, x, y),
+                        None => Node::Count(Box::new(inner), cmp, x, y),
+                    })
                 } else {
                     Some(inner)
                 }
@@ -380,20 +482,62 @@ mod tests {
         }
         // And the whole live signature that motivated this parses.
         let real = parse_expr("0:0&((1>20&2>10&3)|(4))").expect("the daily signature");
-        let mut ids = Vec::new();
-        real.collect_ids(&mut ids);
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids, vec![0, 1, 2, 3, 4], "all five subsignatures referenced");
+        for id in 0..5 {
+            assert!(real.any_id(&|i| i == id), "subsignature {id} referenced");
+        }
+        assert!(real.ids_within(5));
         // Subsig 0 alone is not enough; 0 plus the right-hand branch is.
         assert!(!real.eval(&|i| u32::from(i == 0)));
         assert!(real.eval(&|i| u32::from(i == 0 || i == 4)));
     }
 
-    /// `can_be_true` must agree with an exhaustive check: for any fixed body
-    /// counts and any set of binary "unknown" subsigs, it returns false only when
-    /// NO 0/1 assignment of the unknowns makes `eval` true (sound, FN-safe), and
-    /// it is exact whenever each unknown appears at most once in the expression.
+    /// `&` and `|` mixed without parentheses, as clamscan groups them.
+    #[test]
+    fn mixed_operators_group_from_the_right_outside_parentheses_and_from_the_left_inside() {
+        let same = |a: &str, b: &str| {
+            let (na, nb) = (parse_expr(a).unwrap(), parse_expr(b).unwrap());
+            for bits in 0..16u32 {
+                let count = |i: usize| bits >> i & 1;
+                assert_eq!(na.eval(&count), nb.eval(&count), "{a} as {b}: {bits:04b}");
+            }
+        };
+        same("0&1|2", "0&(1|2)");
+        same("0|1&2", "0|(1&2)");
+        same("0&1&2|3", "0&(1&(2|3))");
+        same("0|1|2&3", "0|(1|(2&3))");
+        same("(0&1|2)", "(0&1)|2");
+        same("(0|1&2)", "(0|1)&2");
+        same("(0|1|2&3)", "((0|1)|2)&3");
+        same("3|(0|1&2)", "3|((0|1)&2)");
+    }
+
+    /// Alternating operators build a tree as deep as parentheses do.
+    #[test]
+    fn many_changes_of_operator_are_refused() {
+        assert!(parse_expr(&format!("0{}", "&1|0".repeat(20))).is_some());
+        assert!(parse_expr(&format!("0{}", "&1|0".repeat(100_000))).is_none());
+        assert!(parse_expr(&format!("0{}", "&1".repeat(1_000))).is_some());
+    }
+
+    /// The count of a group that holds an `&` or a comparison, as clamscan has
+    /// it for each of these.
+    #[test]
+    fn a_counted_group_takes_nothing_from_a_part_that_fails() {
+        let holds = |e: &str, c: [u32; 3]| parse_expr(e).unwrap().eval(&|i| c[i]);
+        assert!(!holds("(0&1)>0", [3, 0, 0]));
+        assert!(holds("(0&1)>0", [1, 1, 0]));
+        assert!(holds("(0&1)=0", [3, 0, 0]));
+        assert!(!holds("(0&1)<4", [3, 1, 0]));
+        assert!(holds("(0&1)<4", [9, 0, 0]));
+        assert!(!holds("(0>2|1)>1", [2, 1, 0]));
+        assert!(holds("(0>2|1)>3", [3, 1, 0]));
+        assert!(!holds("((0&1)>2|2)>1", [1, 1, 1]));
+        // Two different subsignatures, not one named twice.
+        assert!(!holds("(0|0)>1,2", [2, 0, 0]));
+        assert!(holds("(0|1&2)>2,3", [1, 1, 1]));
+    }
+
+    /// Whether some 0/1 count of the `unk` subsignatures makes `node` hold.
     fn brute_satisfiable(node: &Node, base: &[u32], unk: &[usize]) -> bool {
         for mask in 0u32..(1u32 << unk.len()) {
             let mut c = base.to_vec();
@@ -471,6 +615,8 @@ mod tests {
                 check("(0|1|2|3)>2", &base, &unk);
                 check("(0|1|2|3)=1", &base, &unk);
                 check("((0|1)&2)|(3=0)", &base, &unk);
+                check("(0&1)=0", &base, &unk);
+                check("(0>1&(1|3))>2,2", &base, &unk);
             }
         }
     }

@@ -9,9 +9,10 @@
 //! records and strings come from `exav_unpack::dxf`; this module says what
 //! they mean.
 //!
-//! [`read_dwg`] reads a DWG file, R13 to R2018, into the same model from
-//! `exav_unpack::dwg`'s objects: the header, the tables, the blocks with
-//! their entities and the objects DXF's reader keeps.
+//! [`read_dwg`] reads a DWG file, release 2.1 (`AC2.10`) to 2018, into the
+//! same model: from R13 on from `exav_unpack::dwg`'s objects (the header, the
+//! tables, the blocks with their entities and the objects DXF's reader
+//! keeps), before R13 from the file's own tables and entity records.
 //!
 //! Both keep, for an entity of a type the model does not read, the proxy
 //! graphics it was saved with ([`Unknown::graphics`]), and the drawing's
@@ -41,6 +42,8 @@
     )
 )]
 
+#[cfg(feature = "cad-draw")]
+pub mod draw;
 mod dwg;
 mod dxf;
 mod json;
@@ -49,12 +52,24 @@ mod preview;
 mod proxy;
 mod xref;
 
-pub use exav_unpack::dwg::{looks_like_dwg, pre_r13_version};
+pub use exav_unpack::dwg::pre_r13_version;
 pub use exav_unpack::dxf::{Limits, looks_like_dxf};
 pub use json::to_json;
 pub use model::*;
 pub use preview::preview;
 pub use xref::MAX_BOUND_ENTITIES;
+
+/// Whether `head` is the start of a DWG file [`read_dwg`] is for, by its
+/// file header: one before R13 is told by [`pre_r13_version`].
+pub fn looks_like_dwg(head: &[u8]) -> bool {
+    exav_unpack::dwg::looks_like_dwg(head) || pre_r13_version(head).is_some()
+}
+
+/// The version ID of a DWG file of a release [`read_dwg`] does not read, from
+/// its first bytes: `AC1.x`, or an ID before R13 that no release has.
+pub fn unsupported_dwg_version(head: &[u8]) -> Option<&str> {
+    pre_r13_version(head).filter(|id| !dwg::reads_before_r13(id))
+}
 
 /// What an entity takes in memory once read, as a line does, the commonest
 /// (the room a list grows into while the drawing is read is not counted).
@@ -90,7 +105,7 @@ pub enum Error {
     /// No DWG file header.
     NotDwg,
     /// A DWG release the reader does not read, by its version ID: one
-    /// before R13 (`AC1009` and older).
+    /// before release 2.1 (`AC1.x`), or an ID no release has.
     Unsupported(String),
     /// The file ends, or stops making sense, before its first section (DXF),
     /// or the sections its header locates are not there (DWG).
@@ -109,7 +124,7 @@ impl std::fmt::Display for Error {
             Error::NotDwg => f.write_str("not a DWG file"),
             Error::Unsupported(v) => write!(
                 f,
-                "DWG version {v} is not supported: R13 (AC1012) to 2018 (AC1032) are"
+                "DWG version {v} is not supported: release 2.1 (AC2.10) to 2018 (AC1032) are"
             ),
             Error::Damaged(why) => write!(f, "damaged drawing: {why}"),
             Error::Encrypted => f.write_str("password-protected drawing"),
@@ -130,14 +145,15 @@ pub fn read_dxf_with(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
     dxf::read(bytes, limits)
 }
 
-/// Read a DWG file, R13 to R2018, with the default [`Limits`].
+/// Read a DWG file, release 2.1 to 2018, with the default [`Limits`].
 pub fn read_dwg(bytes: &[u8]) -> Result<Drawing, Error> {
     read_dwg_with(bytes, &Limits::default())
 }
 
-/// Read a DWG file, R13 to R2018: the header, the tables, the blocks with
-/// their entities, and the objects (layouts, dictionaries, draw order, image
-/// and underlay definitions, multiline and multileader styles).
+/// Read a DWG file, release 2.1 to 2018: the header, the tables, the blocks
+/// with their entities, and the objects the release has (layouts,
+/// dictionaries, draw order, image and underlay definitions, multiline and
+/// multileader styles).
 pub fn read_dwg_with(bytes: &[u8], limits: &Limits) -> Result<Drawing, Error> {
     dwg::read(bytes, limits)
 }

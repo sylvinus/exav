@@ -20,7 +20,7 @@ use super::proxy;
 use super::scene::{
     Affine, FILL_FLAG_BACKGROUND, FLAG_CONTRAST, Scene, encode_fade_spacing, pack_attr, pack_rgba,
 };
-use super::text;
+use super::text::{self, next_tab_stop};
 use super::wide::{self, WideVertex};
 
 fn h_align_of(a: HAlign) -> text::HAlign {
@@ -135,14 +135,6 @@ fn island_style(h: &crate::cad::Hatch) -> fill::IslandStyle {
     }
 }
 
-/// The next tab stop after `cursor`, in drawing units from the line's left edge.
-///
-/// A paragraph that declares its stops uses them. When none are declared there
-/// is nothing to go on: neither Autodesk's documentation nor the DXF reference
-/// says what MTEXT's default tab spacing is. Four times the text height is the
-/// step AutoCAD's own editor appears to use and is the width of a typical list
-/// indent; it is a guess, and it is only ever reached by text that tabs without
-/// declaring where to.
 /// An arrowhead one unit long, its tip at the origin pointing along +x:
 /// triangles to fill and lines to stroke.
 struct ArrowShape {
@@ -344,6 +336,14 @@ fn similarity(xf: &Affine) -> Option<(f64, f64, bool)> {
 /// A stack's parts against the text height: AutoCAD's default (`TSTACKSIZE`).
 const STACK_SIZE: f64 = 0.7;
 
+/// How far a stroke glyph is narrowed and widened to the advance of the font it
+/// stands in for.
+const GLYPH_STRETCH: (f64, f64) = (0.75, 1.4);
+
+/// The last draw order dashes take for themselves. The viewer's depth buffer
+/// tells 2^23 orders apart, and the entities need room too.
+const MAX_DASH_ORDER: u32 = 1 << 22;
+
 /// A run's height: the entity's, times a `\H...x` factor, or a `\H` height.
 fn span_height(s: &text::Span, base: f64) -> f64 {
     match s.height {
@@ -365,14 +365,6 @@ fn stack_width(s: &text::Stack, metrics: &font::Metrics, height: f64, w: f64) ->
         text::StackKind::Diagonal => upper + 0.5 * part + lower,
         _ => upper.max(lower),
     }
-}
-
-fn next_tab_stop(cursor: f64, paragraph: &text::Paragraph, height: f64) -> f64 {
-    if let Some(stop) = paragraph.tabs.iter().find(|s| **s > cursor + 1e-9) {
-        return *stop;
-    }
-    let step = (height * 4.0).max(1e-9);
-    ((cursor / step).floor() + 1.0) * step
 }
 
 /// Resolve a colour to RGB against the palette the background calls for.
@@ -428,7 +420,9 @@ fn embedded_labels(doc: &CadDrawing, lt: &crate::cad::Linetype) -> Vec<linetype:
             } else {
                 e.scale
             };
-            let face = style.map(font::resolve_style).unwrap_or(font::Face::Stroke);
+            let face = style
+                .map(font::resolve_style)
+                .unwrap_or(font::Face::Stroke(font::ShapeFont::Other));
             (
                 linetype::Mark::Text {
                     text: text::decode_special(&e.text),
@@ -592,6 +586,12 @@ pub struct Warnings {
     /// The files external references name (xrefs, images, underlays), at
     /// most [`MAX_NAMED`].
     pub external_files: BTreeSet<String>,
+    /// Model space entities wholly outside the first view. They are in the
+    /// buffers, so this is no gap in the drawing.
+    pub outside_view: u32,
+    /// How far past the view's edge the farthest of them starts, in drawing
+    /// units.
+    pub outside_reach: f64,
 }
 
 /// Most names a warning lists.
@@ -622,6 +622,16 @@ impl Warnings {
 /// times the largest real drawing measured (2.17M strokes); about 220 MB of
 /// buffers.
 pub const SCENE_BUDGET: usize = 8_000_000;
+
+/// The name of a missing reference, waiting for the frame.
+struct Label {
+    text: String,
+    ctx: Ctx,
+    rgba: u32,
+    attr: u32,
+    face: font::Face,
+    order: u32,
+}
 
 /// Inherited state as the block stack is walked.
 #[derive(Clone, Copy)]
@@ -662,6 +672,9 @@ pub struct Tessellator<'a> {
     sort_keys: HashMap<u64, u64>,
     /// Rays and xlines, drawn once the extents they must be clipped to exist.
     pending_infinite: Vec<InfiniteLine>,
+    pending_labels: Vec<Label>,
+    /// Model space is being drawn through a paper viewport.
+    through_viewport: bool,
     /// Layer record handle to layer id, for per-viewport freezing.
     layer_by_handle: HashMap<u64, u16>,
     /// Layers frozen in the viewport currently being drawn. A layer can be
@@ -680,6 +693,51 @@ pub struct Tessellator<'a> {
     stack: Vec<String>,
     /// What the tab drawn last is drawn on.
     pub sheet: Sheet,
+}
+
+/// The paper limits a layout has until someone sets them.
+const STOCK_LIMITS: [f64; 4] = [0.0, 0.0, 12.0, 9.0];
+
+/// The sheet a layout's page setup plots on, in paper units: its origin is at
+/// the corner of the printable area, moved by the plot origin, and the paper
+/// is turned by the plot rotation (quarter turns, counterclockwise).
+fn plotted_paper(plot: &crate::cad::PlotSettings, mm_per_unit: f64) -> Option<[f64; 4]> {
+    let [left, bottom, right, top] = plot.margins;
+    let (w, h) = (plot.paper_width, plot.paper_height);
+    let (w, h, left, bottom) = match plot.rotation {
+        1 => (h, w, top, left),
+        2 => (w, h, right, top),
+        3 => (h, w, bottom, right),
+        _ => (w, h, left, bottom),
+    };
+    let x = -(left + plot.origin.x) / mm_per_unit;
+    let y = -(bottom + plot.origin.y) / mm_per_unit;
+    let sheet = [x, y, x + w / mm_per_unit, y + h / mm_per_unit];
+    (w > 0.0 && h > 0.0 && sheet.iter().all(|v| v.is_finite())).then_some(sheet)
+}
+
+/// The boxes of the views model space was last saved looking at, for those
+/// that look straight down.
+fn saved_views(doc: &CadDrawing) -> Vec<[f64; 4]> {
+    doc.vports
+        .iter()
+        .filter(|v| v.name.eq_ignore_ascii_case("*Active"))
+        .filter(|v| {
+            let d = v.view_direction;
+            d.z > 0.0 && d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && v.twist.abs() < 1e-6
+        })
+        .filter_map(|v| {
+            let (x, y) = (v.target.x + v.center.x, v.target.y + v.center.y);
+            let h = v.height / 2.0;
+            let w = h * if v.aspect_ratio > 0.0 {
+                v.aspect_ratio
+            } else {
+                1.0
+            };
+            let view = [x - w, y - h, x + w, y + h];
+            (h > 0.0 && view.iter().all(|c| c.is_finite())).then_some(view)
+        })
+        .collect()
 }
 
 fn normalize(name: &str) -> String {
@@ -797,6 +855,8 @@ impl<'a> Tessellator<'a> {
             global_ltscale,
             sort_keys,
             pending_infinite: Vec::new(),
+            pending_labels: Vec::new(),
+            through_viewport: false,
             layer_by_handle,
             vp_frozen: HashSet::new(),
             style_faces: doc
@@ -917,8 +977,14 @@ impl<'a> Tessellator<'a> {
 
         // Every leader root contributes one or more polylines, each with
         // its arrowhead at its first vertex.
+        // The context's arrowhead size is in drawing units already; the
+        // entity's is before the content scale.
         let scale = if c.scale > 0.0 { c.scale } else { 1.0 };
-        let size = m.arrowhead_size * scale;
+        let size = if c.arrowhead_size > 0.0 && c.arrowhead_size.is_finite() {
+            c.arrowhead_size
+        } else {
+            m.arrowhead_size * scale
+        };
         for root in &c.leaders {
             for line in &root.lines {
                 // From the arrow's tip through the line's vertices to where
@@ -1072,7 +1138,7 @@ impl<'a> Tessellator<'a> {
         self.style_faces
             .get(&normalize(style))
             .copied()
-            .unwrap_or(font::Face::Stroke)
+            .unwrap_or(font::Face::Stroke(font::ShapeFont::Other))
     }
 
     /// A TEXT's or ATTRIB's string as its style shows it: the `%%` codes
@@ -1092,24 +1158,23 @@ impl<'a> Tessellator<'a> {
         raw: &str,
         box_width: f64,
         height: f64,
+        width_factor: f64,
         face: font::Face,
     ) -> Vec<text::Line> {
         let lines = text::mtext_spans(raw);
         if !(box_width > 0.0) || !(height > 0.0) {
             return lines;
         }
-        // Widths are in cap heights and so is the DWG text height, so the box
-        // converts by a single division.
-        let max_cap = box_width / height;
+        // Widths are measured in cap heights and the DWG text height is one.
+        let size = height * width_factor;
         lines
             .iter()
             .flat_map(|l| {
-                // A `\f` in the first run decides where the line breaks. Using
-                // one face for the whole line keeps break points stable when a
-                // colour or font change falls mid-sentence.
-                let m =
-                    font::Metrics::for_face(l.spans.first().and_then(|s| s.face).unwrap_or(face));
-                text::wrap_spans(l, max_cap, &m)
+                // One face measures the whole line: the one most of its
+                // characters are in, not that of a leading bullet.
+                let main = l.spans.iter().max_by_key(|s| s.text.chars().count());
+                let m = font::Metrics::for_face(main.and_then(|s| s.face).unwrap_or(face));
+                text::wrap_spans(l, box_width, height, size, &m)
             })
             .collect()
     }
@@ -1139,7 +1204,7 @@ impl<'a> Tessellator<'a> {
         let height = if m.height > 0.0 { m.height } else { 1.0 };
         let face = self.style_face(&m.style);
         let shape = self.style_shape(&m.style);
-        let mut lines = self.wrap_mtext(&m.text, m.reference_width / shape.0, height, face);
+        let mut lines = self.wrap_mtext(&m.text, m.reference_width, height, shape.0, face);
         if let Some(&set) = self.style_symbols.get(&normalize(&m.style)) {
             for s in lines
                 .iter_mut()
@@ -1149,13 +1214,32 @@ impl<'a> Tessellator<'a> {
                 s.text = font::map_symbols(&s.text, set);
             }
         }
-        let spacing = height
-            * text::MTEXT_LINE_SPACING
-            * if m.line_spacing_factor > 0.0 {
-                m.line_spacing_factor
-            } else {
-                1.0
-            };
+        // How far each line's baseline is under the first: a paragraph's own
+        // spacing replaces the entity's factor.
+        let factor = if m.line_spacing_factor > 0.0 {
+            m.line_spacing_factor
+        } else {
+            1.0
+        };
+        // Between two paragraphs the upper one's space after and the lower
+        // one's space before add up; the first also has its space before.
+        // Held to 100 text heights each.
+        let space = |v: f64, p: &text::Paragraph| (v * p.unit(height)).min(height * 100.0);
+        let mut below = 0.0;
+        let mut drops = Vec::with_capacity(lines.len());
+        for (i, l) in lines.iter().enumerate() {
+            if i > 0 {
+                below += height * text::MTEXT_LINE_SPACING * l.paragraph.spacing.unwrap_or(factor);
+                if l.first {
+                    let above = &lines[i - 1].paragraph;
+                    below += space(above.after, above);
+                }
+            }
+            if l.first {
+                below += space(l.paragraph.before, &l.paragraph);
+            }
+            drops.push(below);
+        }
 
         // DWG stores the text direction as a vector when it has one.
         let in_plane = mtext_plane(m).is_some();
@@ -1171,7 +1255,7 @@ impl<'a> Tessellator<'a> {
         } else {
             [m.insertion.x, m.insertion.y]
         };
-        let (h_align, dy0) = text::mtext_layout(m.attachment as u8, lines.len(), height, spacing);
+        let (h_align, dy0) = text::mtext_layout(m.attachment as u8, height, below);
         let (sin_r, cos_r) = rotation.sin_cos();
         let at = |along: f64, up: f64| {
             [
@@ -1191,7 +1275,7 @@ impl<'a> Tessellator<'a> {
         } else if realigned || masked {
             lines
                 .iter()
-                .map(|l| self.mtext_line_layout(l, height, face, shape.0).1)
+                .map(|l| self.mtext_line_layout(l, height, face, shape.0, None).1)
                 .fold(0.0, f64::max)
         } else {
             0.0
@@ -1212,7 +1296,7 @@ impl<'a> Tessellator<'a> {
             };
             let border = height * (scale - 1.0).max(0.0);
             let top = dy0 + height + border;
-            let bottom = dy0 - (lines.len().max(1) - 1) as f64 * spacing - border;
+            let bottom = dy0 - below - border;
             let corners: Vec<[f64; 2]> = [
                 (left - border, bottom),
                 (left + box_width + border, bottom),
@@ -1238,7 +1322,7 @@ impl<'a> Tessellator<'a> {
                 continue;
             }
             // Lines stack along the text's own down direction.
-            let dy = dy0 - i as f64 * spacing;
+            let dy = dy0 - drops[i];
             let (align, along) = match line.paragraph.align {
                 Some(a) if a != h_align && box_width > 0.0 => (
                     a,
@@ -1251,8 +1335,11 @@ impl<'a> Tessellator<'a> {
                 _ => (h_align, 0.0),
             };
             let p = at(along, dy);
+            let justify_to =
+                (line.paragraph.justified && line.continued && m.reference_width > 0.0)
+                    .then(|| box_width - line.paragraph.right * line.paragraph.unit(height));
             self.mtext_line(
-                line, height, p, rotation, align, shape, ctx, rgba, attr, face,
+                line, height, p, rotation, align, shape, ctx, rgba, attr, face, justify_to,
             );
         }
     }
@@ -1290,16 +1377,22 @@ impl<'a> Tessellator<'a> {
         base_height: f64,
         face: font::Face,
         base_width: f64,
+        justify_to: Option<f64>,
     ) -> (Vec<(usize, String, f64, f64)>, f64) {
         let mut placed = Vec::new();
+        // To justify, words are placed one by one. Each run keeps the number
+        // of word gaps before it since the last tab, which stays put.
+        let mut gaps_before: Vec<usize> = Vec::new();
+        let (mut gaps, mut word_seen, mut blank) = (0, false, false);
         // The paragraph's indents; a first line can be indented differently
         // from the rest, which is what makes a numbered list hang.
-        let mut cursor = line.paragraph.indent
-            + if line.first {
-                line.paragraph.first_indent
-            } else {
-                0.0
-            };
+        let mut cursor = line.paragraph.unit(base_height)
+            * (line.paragraph.indent
+                + if line.first {
+                    line.paragraph.first_indent
+                } else {
+                    0.0
+                });
         for (i, span) in line.spans.iter().enumerate() {
             let height = span_height(span, base_height);
             let w = span.width.unwrap_or(base_width);
@@ -1308,21 +1401,55 @@ impl<'a> Tessellator<'a> {
             let metrics = font::Metrics::for_face(span.face.unwrap_or(face));
             if let Some(stack) = &span.stack {
                 let width = stack_width(stack, &metrics, height, w);
+                gaps += usize::from(blank && word_seen);
+                (word_seen, blank) = (true, false);
+                gaps_before.push(gaps);
                 placed.push((i, String::new(), cursor, width));
                 cursor += width;
                 continue;
             }
+            let advance = |s: &str| metrics.measure(s) * height * w * span.tracking.unwrap_or(1.0);
             for (n, piece) in span.text.split('\t').enumerate() {
                 if n > 0 {
                     cursor = next_tab_stop(cursor, &line.paragraph, base_height);
+                    gaps_before.fill(0);
+                    (gaps, word_seen, blank) = (0, false, false);
                 }
                 if piece.is_empty() {
                     continue;
                 }
-                let width = metrics.measure(piece) * height * w * span.tracking.unwrap_or(1.0);
-                placed.push((i, piece.to_string(), cursor, width));
-                cursor += width;
+                if justify_to.is_none() {
+                    let width = advance(piece);
+                    placed.push((i, piece.to_string(), cursor, width));
+                    cursor += width;
+                    continue;
+                }
+                for (k, word) in piece.split(' ').enumerate() {
+                    if k > 0 {
+                        cursor += advance(" ");
+                        blank = true;
+                    }
+                    if word.is_empty() {
+                        continue;
+                    }
+                    gaps += usize::from(blank && word_seen);
+                    (word_seen, blank) = (true, false);
+                    gaps_before.push(gaps);
+                    let width = advance(word);
+                    placed.push((i, word.to_string(), cursor, width));
+                    cursor += width;
+                }
             }
+        }
+        if let Some(target) = justify_to
+            && gaps > 0
+            && target > cursor
+        {
+            let each = (target - cursor) / gaps as f64;
+            for (run, before) in placed.iter_mut().zip(gaps_before) {
+                run.2 += each * before as f64;
+            }
+            cursor = target;
         }
         (placed, cursor)
     }
@@ -1346,6 +1473,7 @@ impl<'a> Tessellator<'a> {
         rgba: u32,
         attr: u32,
         face: font::Face,
+        justify_to: Option<f64>,
     ) {
         let spans = &line.spans;
         let plain = |s: &text::Span| {
@@ -1368,7 +1496,7 @@ impl<'a> Tessellator<'a> {
         });
 
         // Nothing to place: hand the whole line over as one run.
-        if !indented && one_style && spans.iter().all(plain) {
+        if !indented && justify_to.is_none() && one_style && spans.iter().all(plain) {
             let text: String = spans.iter().map(|s| s.text.as_str()).collect();
             self.push_text_run(
                 text,
@@ -1390,7 +1518,8 @@ impl<'a> Tessellator<'a> {
             return;
         }
 
-        let (placed, total) = self.mtext_line_layout(line, base_height, face, base_width);
+        let (placed, total) =
+            self.mtext_line_layout(line, base_height, face, base_width, justify_to);
         let offset = match h_align {
             text::HAlign::Center | text::HAlign::Middle => -total / 2.0,
             text::HAlign::Right => -total,
@@ -1580,12 +1709,20 @@ impl<'a> Tessellator<'a> {
             if out.iter().any(|o| o.block == block) {
                 continue;
             }
-            let limits = [
+            // Group 72: 0 inches, 1 millimetres, 2 pixels (no physical
+            // size, taken as millimetres).
+            let mm_per_unit = if l.plot.paper_units == 0 { 25.4 } else { 1.0 };
+            let mut limits = [
                 l.limits_min.x,
                 l.limits_min.y,
                 l.limits_max.x,
                 l.limits_max.y,
             ];
+            if limits == STOCK_LIMITS
+                && let Some(paper) = plotted_paper(&l.plot, mm_per_unit)
+            {
+                limits = paper;
+            }
             out.push(LayoutInfo {
                 is_model: block.eq_ignore_ascii_case(MODEL_SPACE),
                 name: l.name.clone(),
@@ -1595,9 +1732,7 @@ impl<'a> Tessellator<'a> {
                     && limits[2] > limits[0]
                     && limits[3] > limits[1])
                     .then_some(limits),
-                // Group 72: 0 inches, 1 millimetres, 2 pixels (no physical
-                // size, taken as millimetres).
-                mm_per_unit: if l.plot.paper_units == 0 { 25.4 } else { 1.0 },
+                mm_per_unit,
             });
         }
         // Without LAYOUT objects, the sheet is in the drawing's own system.
@@ -1663,7 +1798,16 @@ impl<'a> Tessellator<'a> {
         self.run_block(&block, !layout.is_model);
         // The sheet, not the contents: see `Scene::set_extents`.
         if let Some(l) = limits {
-            self.scene.set_extents([l[0], l[1]], [l[2], l[3]]);
+            // Limits nobody set are not the sheet when the contents run off
+            // them: the contents are framed instead.
+            let off = |b: [f64; 4]| {
+                b[0] < -0.6 || b[1] < -0.45 || b[2] > STOCK_LIMITS[2] * 1.05 || b[3] > 9.45
+            };
+            if l == STOCK_LIMITS && self.scene.bounds().is_some_and(off) {
+                self.sheet.paper = None;
+            } else {
+                self.scene.set_extents([l[0], l[1]], [l[2], l[3]]);
+            }
         }
         true
     }
@@ -1699,7 +1843,9 @@ impl<'a> Tessellator<'a> {
             if paper && let EntityKind::Viewport(v) = &e.kind {
                 self.scene.order = self.scene.order.saturating_add(1);
                 if Some(e.handle.0) != sheet_view {
+                    self.through_viewport = true;
                     self.viewport(v);
+                    self.through_viewport = false;
                 }
                 continue;
             }
@@ -1711,7 +1857,59 @@ impl<'a> Tessellator<'a> {
         if paper {
             self.scene.recompute_extents();
         }
-        self.scene.focus_on_core();
+        let hidden: Vec<bool> = self.layers.iter().map(|l| l.off || l.frozen).collect();
+        let views = if paper {
+            Vec::new()
+        } else {
+            saved_views(self.doc)
+        };
+        self.scene.focus_on_core(&hidden, &views);
+        // What is off a paper layout's sheet is not meant to be seen.
+        if !paper && let Some((count, reach)) = self.scene.outside_extents(&hidden) {
+            self.warnings.outside_view = count;
+            self.warnings.outside_reach = reach;
+        }
+        self.flush_labels();
+    }
+
+    /// Draw the held-back names of missing references: after the frame is set,
+    /// which they neither enlarge nor outgrow.
+    fn flush_labels(&mut self) {
+        let frame = self.scene.bounds();
+        // A hundredth of the sheet, else of the drawing.
+        let most = self.sheet.paper.or(frame).map(|b| {
+            let (w, h) = (b[2] - b[0], b[3] - b[1]);
+            if w.min(h) > 0.0 {
+                w.min(h) / 100.0
+            } else {
+                w.max(h) / 100.0
+            }
+        });
+        let order = self.scene.order;
+        for label in std::mem::take(&mut self.pending_labels) {
+            let mut height = self.doc.header.textsize;
+            if let Some(most) = most.filter(|m| *m > 0.0) {
+                height = height.min(most / label.ctx.xf.scale_magnitude());
+            }
+            self.scene.order = label.order;
+            self.push_text_run(
+                label.text,
+                0.0,
+                0.0,
+                text::frame(height, 0.0, 1.0, 0.0),
+                text::HAlign::Left,
+                text::VAlign::Baseline,
+                &label.ctx,
+                label.rgba,
+                label.attr,
+                label.face,
+            );
+        }
+        self.scene.order = order;
+        // With nothing else drawn the names are what there is to frame.
+        if let Some(b) = frame {
+            self.scene.set_bounds(b);
+        }
     }
 
     fn root_ctx(&self) -> Ctx {
@@ -1793,36 +1991,6 @@ impl<'a> Tessellator<'a> {
             self.entity(e, &ctx);
         }
         self.flush_infinite_lines();
-        #[cfg(feature = "vp-debug")]
-        {
-            let (min, max) = shape.bounds();
-            let mut lo = [f64::INFINITY; 2];
-            let mut hi = [f64::NEG_INFINITY; 2];
-            for s in &self.scene.strokes[mark.strokes()..] {
-                for p in [[s.x0, s.y0], [s.x1, s.y1]] {
-                    lo[0] = lo[0].min(p[0]);
-                    lo[1] = lo[1].min(p[1]);
-                    hi[0] = hi[0].max(p[0]);
-                    hi[1] = hi[1].max(p[1]);
-                }
-            }
-            let inside = self.scene.strokes[mark.strokes()..]
-                .iter()
-                .filter(|s| shape.contains([s.x0, s.y0]))
-                .count();
-            eprintln!(
-                "vp clip=({:.1},{:.1})..({:.1},{:.1}) emitted={} inside={inside} bbox=({:.1},{:.1})..({:.1},{:.1})",
-                min[0],
-                min[1],
-                max[0],
-                max[1],
-                self.scene.strokes.len() - mark.strokes(),
-                lo[0],
-                lo[1],
-                hi[0],
-                hi[1]
-            );
-        }
         self.scene.clip_since(mark, &shape);
         self.vp_frozen.clear();
     }
@@ -2098,7 +2266,17 @@ impl<'a> Tessellator<'a> {
                 self.push_transformed(&pts, false, xf, rgba, attr, pattern);
             }
 
-            EntityKind::Point(p) => self.point(p, xf, rgba, attr),
+            // A dimension's definition points show as dots whatever the
+            // drawing's point symbol is.
+            EntityKind::Point(p) => {
+                let definition = e.layer.eq_ignore_ascii_case("Defpoints");
+                let mode = if definition {
+                    0
+                } else {
+                    self.doc.header.pdmode
+                };
+                self.point(p, mode, xf, rgba, attr);
+            }
 
             EntityKind::Solid(s) | EntityKind::Trace(s) => {
                 // SOLID and TRACE store their corners in Z order, so corners 3
@@ -2280,10 +2458,17 @@ impl<'a> Tessellator<'a> {
 
             EntityKind::MText(m) => self.mtext(m, ctx, rgba, attr),
 
-            // An ordinary ATTDEF is the template for an ATTRIB carried by the
-            // insert, so drawing it too would double the text. A *constant*
-            // attribute has no ATTRIB: the definition is the only copy, and
-            // AutoCAD draws it, unless it is invisible too.
+            // An ATTDEF that is not yet part of a block shows its tag.
+            EntityKind::AttributeDefinition(a) if ctx.depth == 0 && !a.is_invisible() => {
+                let mut tag = a.text.clone();
+                tag.value = a.tag.clone();
+                self.attribute_text(&tag, ctx, rgba, attr);
+            }
+
+            // In a block, an ordinary ATTDEF is the template for an ATTRIB
+            // carried by the insert, so drawing it too would double the text.
+            // A *constant* attribute has no ATTRIB: the definition is the only
+            // copy, and AutoCAD draws it, unless it is invisible too.
             EntityKind::AttributeDefinition(a) if a.is_constant() && !a.is_invisible() => {
                 match &a.mtext {
                     Some(m) => self.mtext(m, ctx, rgba, attr),
@@ -2447,6 +2632,10 @@ impl<'a> Tessellator<'a> {
                     frame = poly.into_iter().map(at).collect();
                 }
                 self.push_transformed(&frame, true, xf, rgba, attr, pattern);
+                if let Some(d) = file {
+                    let at = Ctx { xf: *xf, ..*ctx };
+                    self.image_name(&d.file_name, &frame, u, &at, rgba, attr);
+                }
             }
 
             EntityKind::Underlay(u) => {
@@ -2674,7 +2863,7 @@ impl<'a> Tessellator<'a> {
         // it lacks goes to an outline face, which the browser completes from
         // the system's fonts where the bundle has none.
         let stroke = super::stroke_font::newstroke();
-        let face = if face == font::Face::Stroke
+        let face = if matches!(face, font::Face::Stroke(_))
             && value
                 .chars()
                 .any(|c| !c.is_whitespace() && stroke.glyph(c).is_none())
@@ -2704,7 +2893,7 @@ impl<'a> Tessellator<'a> {
             clip: 0,
         };
         match face {
-            font::Face::Stroke => self.push_stroke_run(run),
+            font::Face::Stroke(_) => self.push_stroke_run(run),
             font::Face::TrueType(_) => self.scene.push_text(run),
         }
     }
@@ -2729,8 +2918,10 @@ impl<'a> Tessellator<'a> {
         if !(run.height() > 0.0) {
             return;
         }
-        // Everything is in cap heights until the frame places it.
-        let width: f64 = run.text.chars().map(|c| stroke.advance(c) as f64).sum();
+        // Everything is in cap heights until the frame places it. The advances
+        // are those of the font the run stands in for.
+        let metrics = font::Metrics::for_face(run.face);
+        let width = metrics.measure(&run.text);
 
         // Aligned and Fit arrive stretched and left-aligned (`text`); here
         // they centre, as the host's path does.
@@ -2742,7 +2933,7 @@ impl<'a> Tessellator<'a> {
             text::HAlign::Right => -width,
             text::HAlign::Left => 0.0,
         };
-        let dy = text::baseline_offset(run.h_align, run.v_align, font::Face::Stroke);
+        let dy = text::baseline_offset(run.h_align, run.v_align, run.face);
         let at = |a: f64, b: f64| {
             [
                 run.x + a * run.u[0] + b * run.v[0],
@@ -2757,17 +2948,28 @@ impl<'a> Tessellator<'a> {
             .stroke_glyphs
             .saturating_add(u32::try_from(run.text.chars().count()).unwrap_or(u32::MAX));
         for c in run.text.chars() {
+            let advance = metrics.advance(c);
             // A character the font lacks draws its "?" rather than a hole.
             if let Some(glyph) = stroke.glyph(c).or_else(|| stroke.glyph('?')) {
+                // The glyph is widened or narrowed to its advance, as far as
+                // it keeps its look, and centred in what is left.
+                let own = f64::from(glyph.advance());
+                let (least, most) = GLYPH_STRETCH;
+                let stretch = if own > 0.0 {
+                    (advance / own).clamp(least, most)
+                } else {
+                    1.0
+                };
+                let left = pen + (advance - own * stretch) / 2.0;
                 for polyline in glyph.polylines() {
                     points.clear();
                     for p in polyline.points() {
-                        points.push(at(pen + p[0] as f64, dy + p[1] as f64));
+                        points.push(at(left + f64::from(p[0]) * stretch, dy + f64::from(p[1])));
                     }
                     self.scene.push_polyline(&points, false, run.rgba, run.attr);
                 }
             }
-            pen += stroke.advance(c) as f64;
+            pen += advance;
         }
     }
 
@@ -2929,7 +3131,18 @@ impl<'a> Tessellator<'a> {
             // None means the pattern was too fine to be worth resolving, so
             // fall through to a solid line rather than emit millions of dashes.
             if let Some(segments) = dash_polyline(pts, closed, p) {
+                // Each opaque dash takes its own place in the draw order. The
+                // viewer's depth test keeps one stroke a pixel at one place,
+                // so dashes under a pixel apart would fade to nearly nothing
+                // instead of adding up to a line. Translucent ones must not
+                // add up.
+                let opaque = rgba >> 24 == 0xff;
+                let mut end = None;
                 for seg in segments {
+                    let next_dash = end.replace(seg[1]).is_some_and(|e| e != seg[0]);
+                    if opaque && next_dash && self.scene.order < MAX_DASH_ORDER {
+                        self.scene.order += 1;
+                    }
                     self.scene
                         .push_stroke(seg[0][0], seg[0][1], seg[1][0], seg[1][1], rgba, attr);
                 }
@@ -2974,7 +3187,7 @@ impl<'a> Tessellator<'a> {
                     };
                     self.warnings.text_runs = self.warnings.text_runs.saturating_add(1);
                     match face {
-                        font::Face::Stroke => self.push_stroke_run(run),
+                        font::Face::Stroke(_) => self.push_stroke_run(run),
                         font::Face::TrueType(_) => self.scene.push_text(run),
                     }
                 }
@@ -3155,7 +3368,9 @@ impl<'a> Tessellator<'a> {
                     .iter()
                     .find(|ts| ts.handle == s.dimtxsty && !s.dimtxsty.is_null())
             })
-            .map_or(font::Face::Stroke, |ts| self.style_face(&ts.name));
+            .map_or(font::Face::Stroke(font::ShapeFont::Other), |ts| {
+                self.style_face(&ts.name)
+            });
         let metrics = font::Metrics::for_face(face);
         let rotation = t.x_direction.y.atan2(t.x_direction.x);
         let (sin_r, cos_r) = rotation.sin_cos();
@@ -3196,14 +3411,69 @@ impl<'a> Tessellator<'a> {
         }
     }
 
-    /// A POINT in the drawing's `$PDMODE`: a dot (0), nothing (1), a plus
-    /// (2), a cross (3), a tick up (4), and around it a circle (+32) or a
-    /// square (+64), `$PDSIZE` across: units when above 0, else a share of
-    /// the drawing's height (5% at 0, -n for n%), as AutoCAD takes the
-    /// window's.
-    fn point(&mut self, p: &crate::cad::Point, xf: &Affine, rgba: u32, attr: u32) {
+    /// A missing image's file name, inside its frame and sized to it, so
+    /// that it never reaches past what the frame already covers.
+    fn image_name(
+        &mut self,
+        path: &str,
+        frame: &[[f64; 2]],
+        u: [f64; 2],
+        ctx: &Ctx,
+        rgba: u32,
+        attr: u32,
+    ) {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        // No file system takes a longer name, and every image of a definition
+        // would hold its own copy.
+        if name.len() > 255 {
+            return;
+        }
+        // The frame in the image's own axes.
+        let length = u[0].hypot(u[1]);
+        if !(length > 0.0 && length.is_finite()) {
+            return;
+        }
+        let (cos, sin) = (u[0] / length, u[1] / length);
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for p in frame {
+            let q = [p[0] * cos + p[1] * sin, p[1] * cos - p[0] * sin];
+            for k in 0..2 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+        let face = self.style_face(&self.doc.header.textstyle);
+        let measure = font::Metrics::for_face(face).measure(name);
+        if !(measure > 0.0) {
+            return;
+        }
+        let height = ((hi[1] - lo[1]) * 0.1).min((hi[0] - lo[0]) * 0.9 / measure);
+        if !(height > 0.0 && height.is_finite()) {
+            return;
+        }
+        let q = [lo[0] + (hi[0] - lo[0]) * 0.05, lo[1] + height * 0.5];
+        self.push_text_run(
+            name.to_string(),
+            q[0] * cos - q[1] * sin,
+            q[0] * sin + q[1] * cos,
+            text::frame(height, sin.atan2(cos), 1.0, 0.0),
+            text::HAlign::Left,
+            text::VAlign::Baseline,
+            ctx,
+            rgba,
+            attr,
+            face,
+        );
+    }
+
+    /// A POINT in the point symbol `mode`, as `$PDMODE` gives it: a dot (0),
+    /// nothing (1), a plus (2), a cross (3), a tick up (4), and around it a
+    /// circle (+32) or a square (+64), `$PDSIZE` across: units when above 0,
+    /// else a share of the drawing's height (5% at 0, -n for n%), as AutoCAD
+    /// takes the window's.
+    fn point(&mut self, p: &crate::cad::Point, mode: i16, xf: &Affine, rgba: u32, attr: u32) {
         let h = &self.doc.header;
-        let mode = h.pdmode;
         let at = xf.apply(p.location.x, p.location.y);
         if mode & 7 == 0 {
             // A zero-length stroke, which the renderer draws as a round dot.
@@ -3428,6 +3698,18 @@ impl<'a> Tessellator<'a> {
             };
             let flags = if contrast { FLAG_CONTRAST } else { 0 };
             let face = self.style_face(&self.doc.header.textstyle);
+            if !self.through_viewport {
+                self.pending_labels.push(Label {
+                    text: file.clone(),
+                    ctx: at,
+                    rgba,
+                    attr: pack_attr(lid, lw, flags),
+                    face,
+                    order: self.scene.order,
+                });
+                return;
+            }
+            // Inside a viewport's window: the label is clipped with it.
             // $TEXTSIZE through the insert's scale is a label metres tall on
             // a sheet whose title block is a scaled xref: on a layout it is
             // held to a hundredth of the paper.
@@ -3848,6 +4130,26 @@ mod tests {
         }
     }
 
+    /// Dashes closer than a pixel add up in the viewer only if each has its
+    /// own draw order; the pieces of one dash round a corner share it, and so
+    /// do the dashes of a translucent line.
+    #[test]
+    fn each_opaque_dash_has_its_own_draw_order() {
+        let doc = minsert(1, 1);
+        let pattern = Pattern::new(&[6.0, -1.0], 1.0).unwrap();
+        let orders = |rgba: u32| -> Vec<u32> {
+            let mut t = Tessellator::new(&doc);
+            let corner = [[0.0, 0.0], [4.0, 0.0], [4.0, 16.0]];
+            t.push_path(&corner, false, rgba, 0, Some(&pattern));
+            t.scene.strokes.iter().map(|s| s.order).collect()
+        };
+        let opaque = orders(0xff00_0000);
+        let first = opaque[0];
+        // 0..6 bends at the corner, then 7..13 and 14..20.
+        assert_eq!(opaque, [first, first, first + 1, first + 2]);
+        assert_eq!(orders(0x8000_0000), [first; 4]);
+    }
+
     /// An R13 or R14 drawing AutoCAD saved has no LAYOUT objects: its paper
     /// space is a tab still, when it holds something, as DXF's readers give
     /// it.
@@ -4052,6 +4354,7 @@ mod tests {
         let attdef = |extrusion| {
             EntityKind::AttributeDefinition(Box::new(Attribute {
                 flags: 2,
+                tag: "FIXED".to_string(),
                 text: Text {
                     value: "FIXED".to_string(),
                     insertion: Vec3::new(10.0, 0.0, 0.0),
@@ -4125,7 +4428,7 @@ mod tab_stops {
     #[test]
     fn a_declared_stop_is_used() {
         let p = text::Paragraph {
-            tabs: vec![4.0, 12.0],
+            tabs: vec![4.0, 12.0].into(),
             ..Default::default()
         };
         assert_eq!(next_tab_stop(0.0, &p, 2.5), 4.0);
@@ -4145,7 +4448,7 @@ mod tab_stops {
     #[test]
     fn it_always_moves_forward() {
         let p = text::Paragraph {
-            tabs: vec![1.0],
+            tabs: vec![1.0].into(),
             ..Default::default()
         };
         for cursor in [0.0f64, 0.5, 1.0, 7.3, 99.0] {

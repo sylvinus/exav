@@ -92,7 +92,7 @@ struct Frame {
     /// Whitespace is kept (`pre`).
     pre: bool,
     /// A list: whether numbered, and the count so far.
-    list: Option<(bool, u32)>,
+    list: Option<(bool, i64)>,
 }
 
 struct CellB {
@@ -353,9 +353,11 @@ impl Html<'_> {
             Some(Cont::Body(v)) => v.push(b),
             Some(Cont::Cell(c)) => c.blocks.push(b),
             _ => {
-                // Content between rows of a table: the cell after it, or the page.
-                if let Some(Cont::Body(v)) = self.conts.iter_mut().rev().find_map(|c| match c {
-                    Cont::Body(_) | Cont::Cell(_) => Some(c),
+                // Content between the rows of a table: before the table, in
+                // the cell or the page that holds it.
+                if let Some(v) = self.conts.iter_mut().rev().find_map(|c| match c {
+                    Cont::Body(v) => Some(v),
+                    Cont::Cell(c) => Some(&mut c.blocks),
                     Cont::Table(_) => None,
                 }) {
                     v.push(b);
@@ -450,15 +452,7 @@ impl Html<'_> {
                 }
             }
             "ul" | "menu" | "dir" => f.list = Some((false, 0)),
-            "ol" => {
-                f.list = Some((
-                    true,
-                    get(attrs, "start")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1)
-                        - 1,
-                ))
-            }
+            "ol" => f.list = Some((true, get(attrs, "start").and_then(whole).unwrap_or(1) - 1)),
             _ => {}
         }
         if let Some(a) = get(attrs, "align") {
@@ -616,7 +610,7 @@ impl Html<'_> {
             }
             "li" => {
                 self.push_frame(name, attrs);
-                let (ordered, n, depth) = self.list_state();
+                let (ordered, n, depth) = self.list_state(get(attrs, "value").and_then(whole));
                 let marker = if ordered {
                     format!("{n}. ")
                 } else {
@@ -640,12 +634,13 @@ impl Html<'_> {
         Ok(())
     }
 
-    /// Whether the list around, its count (this item's), and how deep it is.
-    fn list_state(&mut self) -> (bool, u32, usize) {
+    /// Whether the list around is numbered, its count (this item's: `value`
+    /// when it says one), and how deep it is.
+    fn list_state(&mut self, value: Option<i64>) -> (bool, i64, usize) {
         let depth = self.frames.iter().filter(|f| f.list.is_some()).count();
         for f in self.frames.iter_mut().rev() {
             if let Some((ordered, n)) = &mut f.list {
-                *n += 1;
+                *n = value.unwrap_or(*n + 1);
                 return (*ordered, *n, depth);
             }
         }
@@ -796,7 +791,10 @@ impl Html<'_> {
             self.end(&inner)?;
         }
         match name {
-            "td" | "th" => self.close_cell()?,
+            // Its frame goes with the cell.
+            "td" | "th" if matches!(self.conts.last(), Some(Cont::Cell(_))) => {
+                return self.close_cell();
+            }
             "tr" => {
                 self.close_cell()?;
                 if let Some(Cont::Table(t)) = self.conts.last_mut()
@@ -975,6 +973,11 @@ impl Html<'_> {
 }
 
 // ------------------------------------------------------------------- values
+
+/// A number of a list, as an attribute gives it.
+fn whole(s: &str) -> Option<i64> {
+    s.trim().parse::<i32>().ok().map(i64::from)
+}
 
 fn rgb(s: &str) -> Option<u32> {
     css::color(s).flatten()

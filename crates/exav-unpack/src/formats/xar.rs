@@ -89,7 +89,14 @@ pub(crate) fn walk(
     }
     read.map_err(|e| LimitHit::corrupt(format!("xar: TOC inflate: {e}")))?;
     let toc = String::from_utf8_lossy(&toc);
+    // An archive of no file says so in a table of contents.
+    if !toc.contains("<toc") && DataBlocks::new(&toc).next().is_none() {
+        return Err(LimitHit::corrupt(
+            "xar: the table of contents is not one".to_string(),
+        ));
+    }
 
+    let mut taken = crate::stream::Taken::of(len as u64);
     for (label, blk) in DataBlocks::new(&toc) {
         let off = heap_start.saturating_add(blk.offset);
         let end = off.saturating_add(blk.length).min(len);
@@ -102,6 +109,7 @@ pub(crate) fn walk(
         }
 
         budget.count_entry()?;
+        taken.take(off as u64, blk.length as u64, budget)?;
         let name = member_name(label);
         let raw = BufReader::with_capacity(BUFFER, Reader::range(src, off, end));
         let meta = MemberMeta {
@@ -477,6 +485,18 @@ mod tests {
         buf
     }
 
+    /// What inflates to no table of contents names no member of the heap: it
+    /// is said, not read as an empty archive.
+    #[test]
+    fn a_table_of_contents_that_is_not_one_is_reported() {
+        let mut budget = Budget::new(Limits::default());
+        let blob = with_toc("garbage", b"heap");
+        let end = extract(Format::Xar, &blob, &mut budget);
+        assert!(end.expect_err("no table").is_corrupt());
+        let blob = with_toc("<xar><toc></toc></xar>", b"");
+        assert!(extract(Format::Xar, &blob, &mut budget).unwrap().is_empty());
+    }
+
     /// A table of contents is inflated to be read and handed to no one: what
     /// it inflates to is charged to the scan as it goes, and ends the walk as
     /// the limit where the scan has less.
@@ -784,7 +804,6 @@ mod tests {
                 &b"BZh9 this is not a bzip2 stream"[..],
             ),
             ("application/x-lzma", &b"not lzma at all, and not xz"[..]),
-            ("application/x-lzma", &LZMA_ALONE[..LZMA_ALONE.len() - 4]),
         ] {
             let buf = archive_of(&[(style(s).as_str(), bytes)]);
             let mut budget = Budget::new(Limits::default());
@@ -795,5 +814,46 @@ mod tests {
             };
             assert!(flagged, "{s} {bytes:?}");
         }
+    }
+
+    /// Members that share bytes which decode to nothing are charged for each
+    /// reading of them.
+    #[test]
+    fn members_that_share_their_bytes_are_charged_for_them() {
+        let mut heap = vec![0x78, 0x9c];
+        heap.extend([0, 0, 0, 0xff, 0xff].repeat(13_000));
+        let zlib = style("application/x-gzip");
+        let one = format!(
+            "<file><name>m</name><data><offset>0</offset><length>{}</length>\
+             <size>1</size>{zlib}</data></file>",
+            heap.len()
+        );
+        let run = |members: usize| {
+            let toc = format!("<xar><toc>{}</toc></xar>", one.repeat(members));
+            let limits = Limits {
+                max_scanned_bytes: 1 << 20,
+                ..Limits::default()
+            };
+            let blob = with_toc(&toc, &heap);
+            extract(Format::Xar, &blob, &mut Budget::new(limits))
+        };
+        assert_eq!(run(4).unwrap().len(), 4);
+        assert!(!run(40).expect_err("read 40 times").is_corrupt());
+    }
+
+    /// An LZMA member cut short gives what it decodes to before the cut, as a
+    /// `.lzma` file does.
+    #[test]
+    fn a_cut_lzma_member_is_read_up_to_the_cut() {
+        let cut = &LZMA_ALONE[..LZMA_ALONE.len() - 4];
+        let buf = archive_of(&[(style("application/x-lzma").as_str(), cut)]);
+        let got = extract(Format::Xar, &buf, &mut Budget::new(Limits::default())).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].unsupported, None);
+        let data = &got[0].data;
+        assert!(
+            data.len() > 10 && LZMA_ALONE_CONTENT.starts_with(data),
+            "{data:?}"
+        );
     }
 }

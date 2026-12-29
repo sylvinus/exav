@@ -60,7 +60,7 @@ fi
 wasm-pack build --release --target web -- --features testing-faults
 
 echo "== vitest (on the built pkg/) =="
-npx vitest run tests/volumes.test.ts
+npx vitest run
 
 echo "== playwright (headless chromium, real wasm) =="
 # `--with-deps` needs root and is only wanted on a fresh CI image; locally the

@@ -111,6 +111,35 @@ fn a_rar_with_encrypted_headers_has_no_known_end() {
     }
 }
 
+/// The ends of the ZIPs at `starts`, from one pass over `object` window by
+/// window, as carving makes it.
+fn lens_of(object: &dyn ByteSource, starts: &[u64]) -> ArchiveLens {
+    const CHUNK: usize = exav_unpack::source::CHUNK;
+    let mut lens = ArchiveLens::default();
+    let mut at = 0;
+    while at < object.len() {
+        let w = object.window(at, CHUNK);
+        let owned = if at + w.len() >= object.len() {
+            w.len()
+        } else {
+            w.len() - 3
+        };
+        for p in (0..owned).filter(|&p| w[p..].starts_with(b"PK\x03\x04")) {
+            lens.header(object, at, &w, p);
+            if starts.contains(&((at + p) as u64)) {
+                lens.add((at + p) as u64);
+            }
+        }
+        lens.records(object, at, &w, owned);
+        at += owned;
+    }
+    lens
+}
+
+fn holds_nothing(object: &[u8]) -> bool {
+    lens_of(&object, &[100]).holds_nothing(&object, 100)
+}
+
 /// A ZIP's magic in other bytes holds nothing, unless a local header the
 /// reader takes follows it, its name across the seam of two windows of the
 /// pass included, or a directory does, whatever its local headers are.
@@ -118,14 +147,14 @@ fn a_rar_with_encrypted_headers_has_no_known_end() {
 fn a_zip_magic_in_other_bytes_holds_nothing() {
     let mut object: Vec<u8> = (0..3 << 20).map(|i| (i * 7 % 251) as u8 | 0x80).collect();
     object[100..104].copy_from_slice(b"PK\x03\x04");
-    assert!(ArchiveLens::new(&object, &[100]).holds_nothing(100));
+    assert!(holds_nothing(&object));
 
     let zip = stored_zip("", &[("a name that runs past the seam.txt", b"member")]);
     let local = &zip[..zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap()];
     let at = 100 + exav_unpack::source::CHUNK - 20;
     let mut with_local = object.clone();
     with_local[at..at + local.len()].copy_from_slice(local);
-    assert!(!ArchiveLens::new(&with_local, &[100]).holds_nothing(100));
+    assert!(!holds_nothing(&with_local));
 
     // "Version needed to extract" past any the reader takes, and the same
     // archive with its counts in a ZIP64 record, the end record's all ones.
@@ -140,10 +169,7 @@ fn a_zip_magic_in_other_bytes_holds_nothing() {
         let mut unreadable = z.finish().unwrap().into_inner();
         unreadable[4..6].copy_from_slice(&[0xff, 0xff]);
         let appended = [&object[..], &unreadable].concat();
-        assert!(
-            !ArchiveLens::new(&appended, &[100]).holds_nothing(100),
-            "zip64: {zip64}"
-        );
+        assert!(!holds_nothing(&appended), "zip64: {zip64}");
     }
 }
 
@@ -188,14 +214,18 @@ fn the_ends_of_several_zips_in_one_object_are_those_each_has_alone() {
         object.extend_from_slice(part);
     }
     object.extend_from_slice(&[b'x'; 5000]);
-    let mut lens = ArchiveLens::new(&object, &starts);
+    let mut lens = lens_of(&object, &starts);
     // Asked in a different order than they lie.
     for &start in starts.iter().rev() {
         let rest = Sub::new(&object, start as usize, object.len());
-        assert_eq!(lens.len_of(start), archive_len(&rest), "at {start}");
+        assert_eq!(
+            lens.len_of(&object, start),
+            archive_len(&rest),
+            "at {start}"
+        );
     }
-    assert_eq!(lens.len_of(starts[0]), Some(a.len() as u64));
-    assert_eq!(lens.len_of(starts[3]), None);
+    assert_eq!(lens.len_of(&object, starts[0]), Some(a.len() as u64));
+    assert_eq!(lens.len_of(&object, starts[3]), None);
 }
 
 /// Candidates with a local header and no end record do not each read the rest
@@ -215,9 +245,9 @@ fn candidates_with_no_end_record_are_looked_at_in_one_pass() {
         data,
         served: std::cell::Cell::new(0),
     };
-    let mut lens = ArchiveLens::new(&object, &starts);
+    let mut lens = lens_of(&object, &starts);
     for &start in &starts {
-        assert_eq!(lens.len_of(start), None);
+        assert_eq!(lens.len_of(&object, start), None);
     }
     let passes = object.served.get() as f64 / object.data.len() as f64;
     assert!(passes < 2.0, "read {passes:.1} times over");

@@ -1,14 +1,15 @@
 # Tag-driven binary releases. Push a tag like `v0.1.0` and this cross-compiles
 # the `exav` CLI and the standalone `exav-unpack`, `exav-grep`, `exav-pe-emu`,
-# `exav-imagehash` and `exav-qr` for each target, archives each with LICENSE
-# and NOTICE, and attaches them to the GitHub Release for that tag. Static musl
-# Linux builds run on any distro (no glibc).
+# `exav-imagehash`, `exav-qr` and `exav-render` for each target, archives each
+# with LICENSE and NOTICE, and attaches them to the GitHub Release for that tag.
+# Static musl Linux builds run on any distro (no glibc).
 # The `wasm` job adds the WebAssembly artifacts: the npm tarballs of the
 # unpacker (`@exav/unpack-wasm`, standard preset) and the viewer
 # (`@exav/viewer`), and the engine as a WASI module (`exav-core --features
 # wasi-bin`, same command CI's `wasm` job builds). The npm packages are
 # published from these tarballs (docs/RELEASING.md), so that npm and the
 # release carry the same bytes.
+# The `fonts` job publishes `@exav/fonts` itself, when its version is new.
 #
 # Every build maps the checkout and the cargo home to fixed names
 # (scripts/build-flags.sh), and scripts/check-build-paths.py refuses to upload
@@ -29,7 +30,8 @@ permissions:
 jobs:
   # `upload-rust-binary-action` uploads into a Release but never creates one,
   # so without this every asset job fails with `release not found` (retry loop,
-  # then exit 1). This creates it from the tag if missing; on a re-run it does nothing.
+  # then exit 1). This creates it from the tag if missing. The action deletes a
+  # release that exists, with its files, so a re-run skips it.
   create-release:
     runs-on: ubuntu-latest
     steps:
@@ -41,7 +43,8 @@ jobs:
       # Everything a release publishes is labelled with a version of its own:
       # the binaries with the workspace's, the npm packages with theirs. One
       # that was not bumped ships next to the others under another number, and
-      # nothing else fails. Checked before anything is built.
+      # nothing else fails. Checked before anything is built. `@exav/fonts` is
+      # apart: its version does not follow the tag (the `fonts` job).
       - name: Check every version matches the tag
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -54,11 +57,28 @@ jobs:
             [ "$version" = "$TAG_VERSION" ] || { echo "$file is $version, the tag is $TAG_VERSION"; status=1; }
           done
           exit $status
+      - name: Look for the release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # Only GitHub's "not found" means there is none: any other failure read
+        # as that would have the action below delete a published release.
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>"$RUNNER_TEMP/gh.err"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif ! grep -qx "release not found" "$RUNNER_TEMP/gh.err"; then
+            cat "$RUNNER_TEMP/gh.err"
+            exit 1
+          fi
+      # A release shows every line break of its notes: the changelog's wrapped
+      # lines are joined first.
+      - run: python3 -I scripts/release-notes.py > release-notes.md
       - uses: taiki-e/create-gh-release-action@v1
+        if: steps.release.outputs.exists != 'true'
         with:
           # The release notes are this tag's section of the changelog
-          # (`## [0.0.2] - 2026-10-11`); without it the body is empty.
-          changelog: CHANGELOG.md
+          # (`## [0.0.2] - 2026-10-11`); without it the action fails.
+          changelog: release-notes.md
           token: ${{ secrets.GITHUB_TOKEN }}
   build:
     needs: create-release
@@ -70,16 +90,22 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
+      # The builds run code of the dependencies: the token that can write to the
+      # repository is not left in the checkout for it.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      # Before any other cargo call: see scripts/check-locked.sh.
+      - name: Refuse an out-of-date Cargo.lock
+        shell: bash
+        run: scripts/check-locked.sh Cargo.toml
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
@@ -89,12 +115,13 @@ jobs:
       - name: Map build paths to fixed names
         shell: bash
         run: echo "RUSTFLAGS=$(scripts/build-flags.sh)" >> "$GITHUB_ENV"
-      # The six builds once without uploading, then the gate, then the same six
+      # The builds once without uploading, then the gate, then the same ones
       # with the upload (cargo finds the build fresh and only archives it
       # again): nothing is uploaded that holds a path of the runner.
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-$tag-$target
           include: LICENSE,NOTICE
@@ -103,6 +130,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-unpack
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-unpack-$tag-$target
           include: LICENSE,NOTICE
@@ -111,6 +139,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-grep
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-grep-$tag-$target
           include: LICENSE,NOTICE
@@ -119,6 +148,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-qr
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-qr-$tag-$target
           include: LICENSE,NOTICE
@@ -127,6 +157,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-pe-emu
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-pe-emu-$tag-$target
           include: LICENSE,NOTICE
@@ -135,9 +166,21 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-imagehash
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-imagehash-$tag-$target
           include: LICENSE,NOTICE
+          dry-run: true
+          dry-run-intended: true
+      - uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          bin: exav-render
+          locked: true
+          package: exav-render
+          features: cli
+          target: ${{ matrix.target }}
+          archive: exav-render-$tag-$target
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           dry-run: true
           dry-run-intended: true
       - name: Refuse a build path in any archive
@@ -145,14 +188,21 @@ jobs:
         run: |
           shopt -s nullglob
           files=(exav*-"$GITHUB_REF_NAME"-*.tar.gz exav*-"$GITHUB_REF_NAME"-*.zip)
-          [ "${#files[@]}" = 6 ] || { echo "expected 6 archives, found ${#files[@]}: ${files[*]}"; exit 1; }
+          [ "${#files[@]}" = 7 ] || { echo "expected 7 archives, found ${#files[@]}: ${files[*]}"; exit 1; }
           python -I scripts/check-build-paths.py "${files[@]}"
+      # The Linux ones: the script reads ELF.
+      - name: Refuse a call that starts a program
+        if: contains(matrix.target, 'linux')
+        run: |
+          dir="target/${{ matrix.target }}/release"
+          python3 -I scripts/exec-check.py "$dir"/{exav,exav-unpack,exav-grep,exav-qr,exav-pe-emu,exav-imagehash,exav-render}
       # Builds the `exav` binary, cross-compiling musl targets
       # via `cross` as needed, archives it as `exav-<target>.tar.gz`/`.zip`, and
       # uploads it to the Release for the pushed tag.
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-$tag-$target
           # YARA rule support is on by default; keep it for full parity.
@@ -166,6 +216,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-unpack
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-unpack-$tag-$target
           include: LICENSE,NOTICE
@@ -174,6 +225,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-grep
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-grep-$tag-$target
           include: LICENSE,NOTICE
@@ -183,6 +235,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-qr
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-qr-$tag-$target
           include: LICENSE,NOTICE
@@ -191,6 +244,7 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-pe-emu
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-pe-emu-$tag-$target
           include: LICENSE,NOTICE
@@ -199,9 +253,22 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: exav-imagehash
+          locked: true
           target: ${{ matrix.target }}
           archive: exav-imagehash-$tag-$target
           include: LICENSE,NOTICE
+          token: ${{ secrets.GITHUB_TOKEN }}
+          checksum: sha256
+      # Its command is behind the `cli` feature.
+      - uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          bin: exav-render
+          locked: true
+          package: exav-render
+          features: cli
+          target: ${{ matrix.target }}
+          archive: exav-render-$tag-$target
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
 
@@ -211,9 +278,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown,wasm32-wasip1
+      # Before any other cargo call: see scripts/check-locked.sh.
+      - name: Refuse an out-of-date Cargo.lock
+        run: scripts/check-locked.sh Cargo.toml crates/exav-unpack-wasm/Cargo.toml crates/exav-viewer/Cargo.toml
       # Prebuilt wasm-pack: compiling it from source costs ~6 minutes, and
       # this is the same trusted author as the other taiki-e actions here.
       - uses: taiki-e/install-action@v2
@@ -231,13 +303,13 @@ jobs:
       - name: Map build paths to fixed names
         run: echo "RUSTFLAGS=$(scripts/build-flags.sh)" >> "$GITHUB_ENV"
       - name: Build unpacker wasm (standard preset, as published to npm)
-        run: npm run build
+        run: npm run build -- -- --locked
         working-directory: crates/exav-unpack-wasm
       - name: Pack the unpacker's npm tarball
         run: npm run prepublishOnly && npm pack
         working-directory: crates/exav-unpack-wasm
       - name: Build engine WASI module
-        run: cargo build --release --target wasm32-wasip1 -p exav-core --features wasi-bin
+        run: cargo build --locked --release --target wasm32-wasip1 -p exav-core --features wasi-bin
       # The viewer: its wasm modules (the wasm-bindgen-cli its Cargo.toml pins,
       # which build-wasm.sh checks; wasm-opt from binaryen, as CI), then the
       # package on top of the unpacker's pkg/ built above.
@@ -258,14 +330,10 @@ jobs:
       - name: Pack the viewer's npm tarball
         run: npm run prepublishOnly && npm pack
         working-directory: crates/exav-viewer
-      # The viewer ships three wasm parsers of @silurus/ooxml as that project
-      # built them (on a GitHub runner), and pdf.js's worker names a virtual
-      # /home/web_user: not our builds, not a path of this runner.
       - name: Refuse a build path in any upload
         run: |
           cp target/wasm32-wasip1/release/exav-wasm.wasm "exav-wasm-$GITHUB_REF_NAME-wasm32-wasip1.wasm"
           python3 -I scripts/check-build-paths.py \
-            --except /docx_parser_bg.wasm --except /pptx_parser_bg.wasm --except /xlsx_parser_bg.wasm --except /pdfjs.worker.js \
             crates/exav-unpack-wasm/*.tgz crates/exav-viewer/*.tgz "exav-wasm-$GITHUB_REF_NAME-wasm32-wasip1.wasm"
       - name: Upload to the Release
         env:
@@ -280,3 +348,90 @@ jobs:
           cp LICENSE "$wasi.LICENSE.txt"
           cp NOTICE "$wasi.NOTICE.txt"
           gh release upload "$GITHUB_REF_NAME" --clobber crates/exav-unpack-wasm/*.tgz crates/exav-viewer/*.tgz "$wasi.wasm" "$wasi.LICENSE.txt" "$wasi.NOTICE.txt"
+
+  # `@exav/fonts`: its version is its own and changes only with the fonts, so it
+  # is built and published when that version is not on npm yet, and only then.
+  # Built here, published by the job below: what this one installs never runs
+  # where the package can be published.
+  fonts-pack:
+    needs: create-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.npm.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # A registry that cannot be read fails the job: only its "not found"
+      # means the version is free.
+      - name: Look for the version on npm
+        id: npm
+        run: |
+          VERSION=$(node -p "require('./packages/fonts/package.json').version")
+          if found=$(npm view "@exav/fonts@$VERSION" version 2>"$RUNNER_TEMP/npm.err"); then
+            :
+          elif grep -q E404 "$RUNNER_TEMP/npm.err"; then
+            found=
+          else
+            cat "$RUNNER_TEMP/npm.err"
+            exit 1
+          fi
+          if [ -n "$found" ]; then
+            echo "@exav/fonts $VERSION is on npm"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.npm.outputs.publish == 'true'
+        with:
+          python-version: "3.12"
+      # The sources and the command are those of cut.py's header; cut.py refuses
+      # a source that is not the pinned file.
+      - name: Cut the fonts
+        if: steps.npm.outputs.publish == 'true'
+        run: |
+          python -m pip install --only-binary=:all: fonttools==4.57.0 brotli==1.1.0
+          mkdir "$RUNNER_TEMP/fonts"
+          cd "$RUNNER_TEMP/fonts"
+          python "$GITHUB_WORKSPACE/packages/fonts/cut.py" --urls | xargs -n 1 curl -fsSLO --retry 3
+          python "$GITHUB_WORKSPACE/packages/fonts/cut.py" . "$GITHUB_WORKSPACE/packages/fonts"
+      - name: Pack
+        if: steps.npm.outputs.publish == 'true'
+        working-directory: packages/fonts
+        run: |
+          npm pack
+          count=$(tar -tzf exav-fonts-*.tgz | grep -c '\.woff2$')
+          [ "$count" = 49 ] || { echo "expected 49 fonts in the tarball, found $count"; exit 1; }
+          size=$(stat -c %s exav-fonts-*.tgz)
+          [ "$size" -le 50000000 ] || { echo "the tarball has $size bytes, over 50000000"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: steps.npm.outputs.publish == 'true'
+        with:
+          name: exav-fonts
+          path: packages/fonts/exav-fonts-*.tgz
+          if-no-files-found: error
+
+  # npm trusted publishing: no token, the package's settings on npmjs.com name
+  # this repository and this file.
+  fonts:
+    needs: fonts-pack
+    if: needs.fonts-pack.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: exav-fonts
+      # Trusted publishing needs npm 11.5.1 or later.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm publish ./exav-fonts-*.tgz

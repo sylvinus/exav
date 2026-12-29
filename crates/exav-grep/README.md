@@ -26,10 +26,12 @@ searcher.search_path(std::path::Path::new("backup.zip"), &mut |ev| {
 })?;
 ```
 
-## Bounded memory, nothing on disk
+## Bounded memory, no path from the archive
 
-No member is ever written to disk, so the zip-slip / path-traversal / symlink
-class of bug does not arise: there is no path to traverse to. Extraction runs
+No member is ever written under its own name, so the zip-slip / path-traversal /
+symlink class of bug does not arise: there is no path to traverse to. A container
+inside a member too large to hold may go to an unnamed spill file
+(`--spill-dir off` writes nothing). Extraction runs
 under the same decompression-bomb budgets the exav scanner uses, so a malicious
 archive cannot turn a search into an unbounded allocation.
 

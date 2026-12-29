@@ -31,6 +31,8 @@ describe("the model module", () => {
     const cut = JSON.parse(part.metaJson()) as ModelMeta;
     expect(cut.elements).toHaveLength(2);
     expect(modelWarnings(cut, "ifc")).toEqual([{ key: "model_truncated", count: 3 }]);
+    const rough = { warnings: { ...cut.warnings, truncated: 0, inexactFaces: 2 } } as unknown as ModelMeta;
+    expect(modelWarnings(rough, "step")).toEqual([{ key: "model_inexact_faces", count: 2 }]);
     part.free();
   });
 
@@ -46,13 +48,15 @@ describe("the model module", () => {
   });
 
   it("says what the limits of the textures left out or scaled, and the images the browser could not decode", () => {
-    const meta = (textures: { unreadable: number; scaled: number; overBytes: number; overCount: number }) => ({ warnings: { unsupported: {}, invalid: 0, booleansSkipped: 0, truncated: 0, damaged: false, textures } }) as ModelMeta;
-    expect(modelWarnings(meta({ unreadable: 0, scaled: 0, overBytes: 0, overCount: 0 }), "gltf")).toEqual([]);
-    expect(modelWarnings(meta({ unreadable: 1, scaled: 2, overBytes: 3, overCount: 4 }), "gltf", 5)).toEqual([
+    const meta = (textures: { unreadable: number; ktx2: number; scaled: number; overBytes: number; overCount: number }, simplified = 0) => ({ warnings: { unsupported: {}, invalid: 0, booleansSkipped: 0, truncated: 0, damaged: false, textures, simplified } }) as ModelMeta;
+    expect(modelWarnings(meta({ unreadable: 0, ktx2: 0, scaled: 0, overBytes: 0, overCount: 0 }), "gltf")).toEqual([]);
+    expect(modelWarnings(meta({ unreadable: 1, ktx2: 7, scaled: 2, overBytes: 3, overCount: 4 }, 8), "gltf", 5)).toEqual([
       { key: "model_textures_scaled", count: 2 },
       { key: "model_textures_bytes", count: 3 },
       { key: "model_textures_count", count: 4 },
       { key: "model_textures_unreadable", count: 6 },
+      { key: "model_textures_ktx2", count: 7 },
+      { key: "model_materials_simplified", count: 8 },
     ]);
   });
 

@@ -38,8 +38,12 @@
 //! (marked encrypted when the drawing has a password);
 //! one of which only a part could be read (a page, the object map, the
 //! classes) an unsupported `dwg-damaged` entry; one whose VBA project is
-//! encrypted an unsupported `vbaproject.ole` entry marked encrypted; a
-//! drawing of a release before R13 ([`pre_r13_version`]) an unsupported
+//! encrypted an unsupported `vbaproject.ole` entry marked encrypted.
+//!
+//! A drawing of a release before R13 ([`pre_r13_version`]) is read by
+//! [`pre_r13`] from AC2.10 on: it has no preview or embedded object, so its
+//! only member is `dwg-metadata`, and a `dwg-damaged` one when it is damaged
+//! or holds an entity of an unknown type. An older release is one unsupported
 //! `dwg-<version ID>` entry.
 
 mod bits;
@@ -47,6 +51,7 @@ mod extract;
 mod file;
 mod links;
 mod object;
+pub mod pre_r13;
 mod r2004;
 mod r2007;
 

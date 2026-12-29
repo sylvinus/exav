@@ -64,7 +64,8 @@ pub fn decode_jpx(
         return Err(Error::new("Unknown format"));
     };
     let siz = read_siz(codestream)?;
-    if crate::formats::jp2_tiles::has_too_many_tiles(codestream) {
+    let headers = exav_unpack::jp2::headers(codestream);
+    if headers.too_many_tiles {
         return Err(Error::new("Too many tiles"));
     }
     check_tile_parts(codestream)?;
@@ -89,6 +90,7 @@ pub fn decode_jpx(
         resolve_palette_indices: false,
         strict: false,
         target_resolution: target,
+        cancel: None,
     };
     // In a JP2 file of its own with no colour specification: hayro-jpeg2000
     // then takes any number of components as they are (a bare codestream of
@@ -99,12 +101,14 @@ pub fn decode_jpx(
     let (width, height) = (image.width(), image.height());
     let pixels = u64::from(width) * u64::from(height);
     let n = siz.components.len();
-    // Every component as `f32` in the decoder, then as bytes, then the
-    // components wanted.
-    let mut needed = pixels
-        .saturating_mul(n as u64)
-        .saturating_mul(5)
-        .saturating_add(pixels.saturating_mul(4));
+    // The decoder's peak, or what is held after it: every component as `i32`
+    // and as bytes, then the components wanted.
+    let mut needed = headers.decoder_bytes(pixels, n as u64).max(
+        pixels
+            .saturating_mul(n as u64)
+            .saturating_mul(5)
+            .saturating_add(pixels.saturating_mul(4)),
+    );
     // The size pdf.js's decoder brings every component to.
     let (out_width, out_height) = if shrink == (1, 1) {
         (width, height)
@@ -127,7 +131,8 @@ pub fn decode_jpx(
     let interleaved = image
         .decode(&mut DecoderContext::default())
         .map_err(|_| Error::new("Failed to decode the image"))?
-        .data_u8();
+        .data_u8()
+        .map_err(|_| Error::new("Failed to decode the image"))?;
     if interleaved.len() as u64 != pixels * n as u64 {
         return Err(Error::new("Failed to decode the image"));
     }
@@ -141,7 +146,9 @@ pub fn decode_jpx(
         .map(|(c, info)| {
             let samples = interleaved.iter().skip(c).step_by(n).copied();
             // hayro-jpeg2000 level-shifts signed components as unsigned ones;
-            // pdf.js's decoder keeps them signed.
+            // pdf.js's decoder keeps them signed, scales them as signed
+            // numbers and clamps them to a byte when it packs the pixels, so
+            // a negative sample is 0.
             let values = match (params.indexed, info.signed) {
                 (true, false) => samples.map(|v| unscale(v, info.precision)).collect(),
                 (true, true) => {
@@ -151,6 +158,12 @@ pub fn decode_jpx(
                         .collect()
                 }
                 (false, false) => samples.map(i32::from).collect(),
+                (false, true) if info.precision < 8 => {
+                    let half = 1i32 << (info.precision.max(1) - 1);
+                    samples
+                        .map(|v| (unscale(v, info.precision) - half) * (128 / half))
+                        .collect()
+                }
                 (false, true) => samples.map(|v| i32::from(v) - 128).collect(),
             };
             Plane {
@@ -535,6 +548,50 @@ fn apply_channel_definitions(planes: &mut [Plane], definitions: &[[u16; 3]]) {
     }
 }
 
+/// An image whose components are all subsampled alike, which hayro-jpeg2000
+/// decodes at their size: how to bring its pixels to the image's (T.800 B.2,
+/// B.3).
+#[cfg(feature = "image")]
+pub(crate) struct Subsampled(Siz);
+
+#[cfg(feature = "image")]
+impl Subsampled {
+    /// Of a JP2 file or a bare codestream; `None` for any other image.
+    pub(crate) fn of(data: &[u8]) -> Option<Subsampled> {
+        let codestream = if data.starts_with(JP2_SIGNATURE) {
+            read_boxes(data).ok()?.codestream?
+        } else {
+            data
+        };
+        let siz = read_siz(codestream).ok()?;
+        let d = siz.shrink();
+        (d != (1, 1) && d.0 > 0 && d.1 > 0).then_some(Subsampled(siz))
+    }
+
+    pub(crate) fn component_size(&self) -> (u32, u32) {
+        self.0.extent(self.0.shrink(), 0)
+    }
+
+    pub(crate) fn image_size(&self) -> (u32, u32) {
+        self.0.extent((1, 1), 0)
+    }
+
+    /// `pixels`, `per_pixel` bytes each at the components' size, at the
+    /// image's. Both sizes are not empty.
+    pub(crate) fn stretch(&self, pixels: &[u8], per_pixel: usize) -> Vec<u8> {
+        let width = self.component_size().0 as usize * per_pixel;
+        let (columns, rows) = self.0.places(self.0.shrink(), 0);
+        let mut out = Vec::with_capacity(columns.len() * rows.len() * per_pixel);
+        for row in rows {
+            let line = &pixels[row * width..][..width];
+            for &c in &columns {
+                out.extend_from_slice(&line[c * per_pixel..][..per_pixel]);
+            }
+        }
+        out
+    }
+}
+
 struct Component {
     precision: u8,
     signed: bool,
@@ -657,8 +714,21 @@ impl Siz {
     /// grid, as pdf.js's decoder does. `values` are as large as the
     /// component (`extent`), and not empty.
     fn upsample(&self, values: &[i32], info: &Component, reduce: u32) -> Vec<i32> {
-        let reduce = reduce.min(31);
         let d = (u32::from(info.dx), u32::from(info.dy));
+        let width = self.extent(d, reduce.min(31)).0 as usize;
+        let (columns, rows) = self.places(d, reduce);
+        let mut out = Vec::with_capacity(columns.len() * rows.len());
+        for &row in &rows {
+            let line = &values[row * width..][..width];
+            out.extend(columns.iter().map(|&c| line[c]));
+        }
+        out
+    }
+
+    /// For each column and each row of the image, the one of a component
+    /// subsampled by `d` that covers it.
+    fn places(&self, d: (u32, u32), reduce: u32) -> (Vec<usize>, Vec<usize>) {
+        let reduce = reduce.min(31);
         let (from, to) = (self.extent(d, reduce), self.extent((1, 1), reduce));
         // For each place along an axis, the sample of the component.
         let along = |origin: u32, d: u32, size: u32, places: u32| -> Vec<usize> {
@@ -675,12 +745,7 @@ impl Siz {
         };
         let columns = along(self.grid.offset.0, d.0, from.0, to.0);
         let rows = along(self.grid.offset.1, d.1, from.1, to.1);
-        let mut out = Vec::with_capacity(columns.len() * rows.len());
-        for &row in &rows {
-            let line = &values[row * from.0 as usize..][..from.0 as usize];
-            out.extend(columns.iter().map(|&c| line[c]));
-        }
-        out
+        (columns, rows)
     }
 
     /// Whether hayro-jpeg2000 0.4.1 can decode the image at 1 / 2^`power` of

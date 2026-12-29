@@ -152,6 +152,28 @@ fn a_stale_header_crc_is_read_through() {
     }
 }
 
+/// The same for an extended header, which comes between a file header and the
+/// member's data. One that runs past the end of the file is said.
+#[test]
+fn a_stale_extended_header_crc_is_read_through() {
+    let data = sample();
+    let [_, file] = header_crcs(&data);
+    // After the CRC-32: the size of the first extended header, 0 for none.
+    let at = file + 4;
+    assert_eq!(data[at..at + 2], [0, 0]);
+    let with = |size: u16| {
+        let mut out = data[..at].to_vec();
+        out.extend(size.to_le_bytes());
+        out.extend(b"extended");
+        out.extend([0; 4]);
+        out.extend(&data[at..]);
+        out
+    };
+    assert_eq!(members(&with(8)), members(&data));
+    let cut = members(&with(u16::MAX));
+    assert!(cut.len() == 1 && cut[0].2.is_some(), "{cut:?}");
+}
+
 /// With checksums verified, a stale header CRC-32 is damage again: the archive
 /// is not read, or not past that header, and says so.
 #[cfg(feature = "checksums")]

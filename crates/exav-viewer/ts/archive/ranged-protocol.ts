@@ -12,11 +12,18 @@ export const RANGED_ARCHIVE = {
 
 /** To the worker: an operation, or the bytes it asked for. */
 export type RangedRequest =
-  | { id: number; op: "open"; size: number; limits: Record<string, number> }
+  /** `extracted`: the bytes earlier workers of the same archive extracted. */
+  | { id: number; op: "open"; size: number; limits: Record<string, number>; extracted: number }
   | { id: number; op: "list" }
   | { id: number; op: "extract"; index: number }
   | { id: number; op: "close" }
   | { need: number; bytes?: ArrayBuffer; error?: string };
 
-/** From the worker: an operation's result, or bytes it needs. */
-export type RangedReply = { id: number; ok: true; value: unknown } | { id: number; ok: false; error: string } | { need: number; offset: number; length: number };
+/**
+ * From the worker: an operation's result, or bytes it needs. `trapped`: the
+ * worker's wasm module trapped, and the worker is of no further use.
+ */
+export type RangedReply =
+  | { id: number; ok: true; value: unknown }
+  | { id: number; ok: false; error: string; trapped: boolean }
+  | { need: number; offset: number; length: number };

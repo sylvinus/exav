@@ -134,6 +134,8 @@ pub(crate) struct Reader<'a> {
     pub hdd: Plc,
     pub bookmark_names: Vec<String>,
     pub depth: u32,
+    /// Fields whose results are being read.
+    pub field_depth: u32,
     pub facing: bool,
     pub rpr_delta: HashMap<u16, RunProps>,
     /// Sections not yet put on the paragraph that ends them.
@@ -243,6 +245,7 @@ impl<'a> Reader<'a> {
             hdd: empty(),
             bookmark_names: vec![],
             depth: 0,
+            field_depth: 0,
             facing: false,
             rpr_delta: HashMap::new(),
             sect_ready: vec![],
@@ -291,7 +294,7 @@ impl Reader<'_> {
         let cb_extra = usize::from(u16_at(d, 2));
         let _ = cb_extra;
         p += 2;
-        for _ in 0..n.min(4096) {
+        for _ in 0..n {
             let Some(&cb) = d.get(p) else { break };
             let cb = usize::from(cb);
             let ffn = d.get(p + 1..p + 1 + cb).unwrap_or(&[]);
@@ -449,14 +452,17 @@ impl Reader<'_> {
             if u16_at(d, 0) == 0xFFFF {
                 let n = usize::from(u16_at(d, 2));
                 p = 6;
-                for _ in 0..n.min(1024) {
+                for _ in 0..n {
+                    if p + 2 > d.len() {
+                        break;
+                    }
                     let cch = usize::from(u16_at(d, p));
                     let s = d.get(p + 2..p + 2 + cch * 2).unwrap_or(&[]);
                     self.owners.push(utf16(s));
                     p += 2 + cch * 2;
                 }
             } else {
-                while p + 2 <= d.len() && self.owners.len() < 1024 {
+                while p + 2 <= d.len() && self.b.item(self.owners.len(), "authors of comments") {
                     let cch = usize::from(u16_at(d, p));
                     let s = d.get(p + 2..p + 2 + cch * 2).unwrap_or(&[]);
                     self.owners.push(utf16(s));
@@ -490,7 +496,7 @@ impl Reader<'_> {
             let n = usize::from(u16_at(d, 2));
             let extra = usize::from(u16_at(d, 4));
             let mut p = 6usize;
-            for _ in 0..n.min(1 << 16) {
+            for _ in 0..n {
                 let cch = usize::from(u16_at(d, p));
                 let s = d.get(p + 2..p + 2 + cch * 2).unwrap_or(&[]);
                 self.bookmark_names.push(utf16(s));

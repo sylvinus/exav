@@ -12,13 +12,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".
 
 const manifest: FrameFilesManifest = {
   core: ["app.js", "index.html"],
-  engines: { pdf: ["pdf.js", "pdfjs.worker.js", "licenses/pdfjs-dist/LICENSE"], image: ["decode.worker.js"], three: ["three.js"], meshes: ["model.worker.js"], model: ["stl.js"] },
-  notices: { header: ["notices"], packages: { "pdfjs-dist": ["pdfjs-dist 1: Apache-2.0"], three: ["three 1: MIT"] } },
+  engines: { pdf: ["exav.worker.js"], image: ["decode.worker.js"], three: ["three.js"], meshes: ["model.worker.js"], model: ["stl.js"] },
+  shared: {},
+  notices: { header: ["notices"], packages: { three: ["three 1: MIT"] } },
 };
 
 describe("a frame for some formats", () => {
   it("has the core and the files of their engines, and of the engines these need", () => {
-    expect([...frameSubset(manifest, ["pdf"]).files].sort()).toEqual(["app.js", "index.html", "licenses/pdfjs-dist/LICENSE", "pdf.js", "pdfjs.worker.js"]);
+    expect([...frameSubset(manifest, ["pdf"]).files].sort()).toEqual(["app.js", "exav.worker.js", "index.html"]);
     expect([...frameSubset(manifest, ["stl"]).files].sort()).toEqual(["app.js", "index.html", "model.worker.js", "stl.js", "three.js"]);
     expect([...frameSubset(manifest, []).files].sort()).toEqual(["app.js", "index.html"]);
   });
@@ -30,8 +31,7 @@ describe("a frame for some formats", () => {
 
   it("lists the notices of the packages that are left", () => {
     expect(frameSubset(manifest, ["image"]).readme).toBe("notices\n");
-    expect(frameSubset(manifest, ["pdf"]).readme).toBe("notices\npdfjs-dist 1: Apache-2.0\n");
-    expect(frameSubset(manifest, ["pdf", "stl"]).readme).toBe("notices\npdfjs-dist 1: Apache-2.0\nthree 1: MIT\n");
+    expect(frameSubset(manifest, ["stl"]).readme).toBe("notices\nthree 1: MIT\n");
   });
 
   it("says in its page which formats it opens", () => {
@@ -54,9 +54,12 @@ describe.runIf(fs.existsSync(path.join(root, "dist", "frame", "files.json")))("t
     built = JSON.parse(fs.readFileSync(path.join(root, "dist", "frame", "files.json"), "utf8")) as FrameFilesManifest;
   });
   const app = path.join(root, "dist", "frame", "app");
+  const at = (f: string) => (built.shared[f] ? path.join(root, built.shared[f]) : path.join(app, f));
 
-  it("exist, and none is the core's and an engine's", () => {
-    for (const f of [...built.core, ...Object.values(built.engines).flat()]) expect(fs.existsSync(path.join(app, f)), f).toBe(true);
+  it("exist, in one place, and none is the core's and an engine's", () => {
+    for (const f of [...built.core, ...Object.values(built.engines).flat()]) expect(fs.existsSync(at(f)), f).toBe(true);
+    expect(Object.keys(built.shared)).toEqual(expect.arrayContaining(["exav_viewer_pdf_bg.wasm", "fonts/Arimo-wght.woff2", "fonts/cmaps.brotli", "fonts/FoxitSans.pfb"]));
+    for (const f of Object.keys(built.shared)) expect(fs.existsSync(path.join(app, f)), `${f} is packed twice`).toBe(false);
     for (const f of built.core) expect(Object.values(built.engines).some((files) => files.includes(f)), `${f} is the core's and an engine's`).toBe(false);
   });
 
@@ -109,9 +112,10 @@ describe.runIf(fs.existsSync(path.join(root, "dist", "frame", "files.json")))("t
   });
 
   it("are much smaller for one format than for all", () => {
-    const size = (files: Iterable<string>) => [...files].reduce((n, f) => n + fs.statSync(path.join(app, f)).size, 0);
+    const size = (files: Iterable<string>) => [...files].reduce((n, f) => n + fs.statSync(at(f)).size, 0);
     const all = size(frameSubset(built, BUILTIN_ORDER).files);
-    expect(size(frameSubset(built, ["pdf"]).files)).toBeLessThan(all / 4);
+    // A third: the PDF engine's modules are the frame's largest.
+    expect(size(frameSubset(built, ["pdf"]).files)).toBeLessThan(all / 3);
     expect(size(frameSubset(built, ["image"]).files)).toBeLessThan(all / 5);
   });
 });

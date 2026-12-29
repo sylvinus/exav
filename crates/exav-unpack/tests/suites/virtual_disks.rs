@@ -1071,8 +1071,7 @@ fn container_fields_at_their_extremes() {
 }
 
 /// An image cut anywhere: no panic, and what comes out of a file is its bytes
-/// or zeros where the cut took them. A cluster that is not all there is absent,
-/// not read as something else.
+/// or zeros where the cut took them.
 #[test]
 fn an_image_cut_anywhere_never_gives_content_it_did_not_have() {
     let (a, b) = (patterned(3000, 1), patterned(70_000, 2));

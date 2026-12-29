@@ -200,7 +200,8 @@ pub use dir::DirSpill;
 #[cfg(not(target_family = "wasm"))]
 mod dir {
     use super::{Spill, SpillReader, SpillWriter};
-    use std::fs::{File, OpenOptions};
+    use crate::tmpfile::{Name, scratch_file};
+    use std::fs::File;
     use std::io::{self, Read, Seek, Write};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -208,10 +209,7 @@ mod dir {
 
     /// Spill files in a directory.
     ///
-    /// A file is created with `create_new` under an unpredictable name and, on
-    /// Unix, mode 0600, so a path planted at a guessed name is not followed and
-    /// nobody else reads it. It is unlinked at once on Unix, and elsewhere when
-    /// the file is dropped, so nothing is left behind.
+    /// The files are those of [`scratch_file`], so nothing is left behind.
     ///
     /// `per_object` bounds the bytes of one file and `total` those of all the
     /// files made by this spill (and its clones) that are still alive. A byte
@@ -253,44 +251,17 @@ mod dir {
         }
 
         fn open(&self) -> io::Result<DirFile> {
-            use std::hash::{BuildHasher, Hasher};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let mut last = io::Error::other("could not create a spill file");
-            for _ in 0..16 {
-                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-                h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-                let path = self.dir.join(format!(
-                    "exav-spill-{:x}-{:x}",
-                    std::process::id(),
-                    h.finish()
-                ));
-                let mut opts = OpenOptions::new();
-                opts.read(true).write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                match opts.open(&path) {
-                    Ok(file) => {
-                        #[cfg(unix)]
-                        let _ = std::fs::remove_file(&path);
-                        return Ok(DirFile {
-                            file,
-                            charge: Charge {
-                                in_use: Arc::clone(&self.in_use),
-                                mine: 0,
-                            },
-                            per_object: self.per_object,
-                            total: self.total,
-                            #[cfg(not(unix))]
-                            _remove: RemoveOnDrop(path),
-                        });
-                    }
-                    Err(e) => last = e,
-                }
-            }
-            Err(last)
+            let (file, name) = scratch_file(&self.dir)?;
+            Ok(DirFile {
+                file,
+                charge: Charge {
+                    in_use: Arc::clone(&self.in_use),
+                    mine: 0,
+                },
+                per_object: self.per_object,
+                total: self.total,
+                _name: name,
+            })
         }
     }
 
@@ -316,24 +287,13 @@ mod dir {
         }
     }
 
-    #[cfg(not(unix))]
-    struct RemoveOnDrop(PathBuf);
-
-    #[cfg(not(unix))]
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
     struct DirFile {
         file: File,
         charge: Charge,
         per_object: Option<u64>,
         total: Option<u64>,
         /// After `file`, so that it is closed before it is removed.
-        #[cfg(not(unix))]
-        _remove: RemoveOnDrop,
+        _name: Option<Name>,
     }
 
     impl DirFile {
@@ -380,16 +340,14 @@ mod dir {
             let DirFile {
                 mut file,
                 charge,
-                #[cfg(not(unix))]
-                _remove,
+                _name,
                 ..
             } = *self;
             file.rewind().map_err(|e| format!("spill file: {e}"))?;
             Ok(Box::new(Back {
                 file,
                 _charge: charge,
-                #[cfg(not(unix))]
-                _remove,
+                _name,
             }))
         }
     }
@@ -399,8 +357,7 @@ mod dir {
     struct Back {
         file: File,
         _charge: Charge,
-        #[cfg(not(unix))]
-        _remove: RemoveOnDrop,
+        _name: Option<Name>,
     }
 
     impl Read for Back {
@@ -419,21 +376,13 @@ mod dir {
     mod tests {
         use super::*;
         use crate::source::ByteSource;
-        use std::sync::atomic::AtomicUsize;
 
         /// A new empty directory, removed with its guard.
         struct Dir(PathBuf);
 
         impl Dir {
             fn new() -> Dir {
-                static N: AtomicUsize = AtomicUsize::new(0);
-                let dir = std::env::temp_dir().join(format!(
-                    "exav-dirspill-test-{}-{}",
-                    std::process::id(),
-                    N.fetch_add(1, Ordering::Relaxed)
-                ));
-                std::fs::create_dir(&dir).unwrap();
-                Dir(dir)
+                Dir(crate::tmpfile::new_dir(&std::env::temp_dir()).unwrap())
             }
 
             fn files(&self) -> usize {

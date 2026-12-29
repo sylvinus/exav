@@ -33,7 +33,7 @@ SKIP="crates/exav-unpack/tests/fixtures/rar/ppmd_lzss_conversion.rar"
 
 cd "$ROOT"
 rm -rf "$OUT"
-mkdir -p "$OUT"/{containers,pe,drawing,imagehash,pdf_readers,qr_drawn,raw_preview,cad_dxf,cad_dwg,ifc,mesh,markdown,visible_text,full_pipeline,seekable,volumes,vdisk,fsimage,installers,rar_walk,lzo,yara,pcre,cvd,database,authenticode,sheets_xls,sheets_ods,sheets_numbers,sheets_text,sheets_csv,slides_ppt,slides_odp,slides_odg,slides_vsdx,slides_keynote,docs_doc,docs_odt,docs_rtf,docs_wml,docs_html,docs_pages}
+mkdir -p "$OUT"/{containers,pe,drawing,imagehash,pdf_readers,pdf_ops,qr_drawn,raw_preview,cad_dxf,cad_dwg,ifc,step,invoice,dicom,mesh,markdown,visible_text,full_pipeline,seekable,volumes,vdisk,fsimage,installers,rar_walk,lzo,yara,pcre,cvd,database,authenticode,sheets_xls,sheets_ods,sheets_numbers,sheets_text,sheets_csv,slides_ppt,slides_odp,slides_odg,slides_vsdx,slides_keynote,docs_doc,docs_odt,docs_rtf,docs_wml,docs_html,docs_pages,office_docx,office_xlsx,office_pptx,office_package}
 
 # Tracked files, and new ones not yet committed (but not ignored ones).
 files() { git ls-files -co --exclude-standard -- "$@"; }
@@ -103,6 +103,8 @@ while IFS= read -r f; do
     cp "$OUT/cad_dwg/$name" "$OUT/containers/$name"
   fi
 done < <(files 'crates/exav-render/tests/fixtures/cad/dwg/**.dwg.gz' 'crates/exav-render/tests/fixtures/cad/proxy/dwg/**.dwg.gz' 'crates/exav-unpack/tests/fixtures/dwg/*.gz')
+# Releases before R13, written by the reader's tests (fuzz/seeds/cad_dwg).
+cp fuzz/seeds/cad_dwg/*.dwg "$OUT/cad_dwg/"
 
 # imagehash also runs exav-render's JPEG 2000, JBIG2 and JPEG XL files, and the
 # viewer's JPXDecode, JBIG2Decode and CCITTFaxDecode streams.
@@ -128,6 +130,14 @@ while IFS= read -r f; do add "$f" "$OUT/qr_drawn"; done < <(
     'crates/exav-core/tests/testdata/*.pdf' 'crates/exav-viewer/demo/examples/files/pdf/*.pdf' \
     'fuzz/seeds/qr_drawn/*.pdf'
 )
+# pdf_draw reads the same.
+ln -sfn qr_drawn "$OUT/pdf_draw"
+
+# woff2: the font of exav-unpack's tests.
+mkdir -p "$OUT/woff2"
+while IFS= read -r f; do add "$f" "$OUT/woff2"; done < <(
+  files 'crates/exav-unpack/tests/fixtures/woff2/*.woff2'
+)
 
 # raw_preview: exav-render's synthetic camera RAW files (written by their
 # make.py), and the TIFFs and JPEG that `decode_any` falls back to.
@@ -143,13 +153,22 @@ while IFS= read -r f; do add "$f" "$OUT/ifc"; done < <(
     'crates/exav-render/tests/fixtures/viewer/*'
 )
 
+# step: exav-render's STEP fixtures (written by the viewer demo's make-step.py).
+while IFS= read -r f; do add "$f" "$OUT/step"; done < <(files 'crates/exav-render/tests/fixtures/step/*.step')
+
+# dicom: the viewer demo's and the reader's test files (written by make-dicom.py).
+while IFS= read -r f; do add "$f" "$OUT/dicom"; done < <(files 'crates/exav-viewer/demo/examples/files/dicom/*.dcm' 'crates/exav-render/tests/fixtures/dicom/*.dcm')
+
+# invoice: the viewer demo's invoices (written by its make-invoice.py).
+while IFS= read -r f; do add "$f" "$OUT/invoice"; done < <(files 'crates/exav-viewer/demo/examples/files/invoice/*.xml')
+
 # vdisk: the disk images written for it (fuzz/seeds/vdisk, each behind the byte
-# that picks its format), and the disk image fixtures behind 0x08, which tries
+# that picks its format), and the disk image fixtures behind 0x0A, which tries
 # every format.
 cp fuzz/seeds/vdisk/* "$OUT/vdisk/"
 for f in "$OUT"/containers/*; do
   if [ -n "$(head -c 4 "$f" | grep -a -e 'QFI' -e 'KDMV' -e 'vhdx' -e 'cone')" ]; then
-    { printf '\010'; cat "$f"; } >"$OUT/vdisk/fixture_$(basename "$f")"
+    { printf '\012'; cat "$f"; } >"$OUT/vdisk/fixture_$(basename "$f")"
   fi
 done
 # The small DMG fixtures (HFS+ in a zlib run and in LZFSE runs), behind 0x07: a
@@ -166,6 +185,10 @@ cp fuzz/seeds/lzo/*.bin "$OUT/lzo/"
 # installers: the AppleSingle files and InstallShield cabinets written for it
 # (fuzz/seeds/installers/make.py), behind the byte that picks the format.
 cp fuzz/seeds/installers/*.bin "$OUT/installers/"
+# pdf_ops: one short list of records per piece (fuzz/seeds/pdf_ops/make.py).
+cp fuzz/seeds/pdf_ops/*.bin "$OUT/pdf_ops/"
+# office_*: packages made by code, one per feature (fuzz/seeds/office/make.py).
+python3 fuzz/seeds/office/make.py "$OUT"
 
 # rar_walk: the RAR fixtures, as they are (the encrypted ones derive keys,
 # which is slow under the sanitizer: run with a longer -timeout).
@@ -230,24 +253,22 @@ with open(sys.argv[1], "wb") as out:
     out.write(head.ljust(512, b" "))
     out.write(gzip.compress(buf.getvalue()))
 PY
-printf 'MZ\220\000 sample\n' >"$OUT/database/sample.bin"
 exav="${EXAV:-}"
 if [ -z "$exav" ] && cargo build -q -p exav; then
   exav="${CARGO_TARGET_DIR:-target}/debug/exav"
 fi
 if [ -x "$exav" ]; then
-  "$exav" -d fuzz/db --build-db "$OUT/database/fuzz.exavdb" "$OUT/database/sample.bin" >/dev/null 2>&1
+  "$exav" -d fuzz/db --build-db "$OUT/database/fuzz.exavdb" >/dev/null 2>&1
   # And one database per file, so each kind's stored form is a seed of its own.
   for f in fuzz/db/fuzz.*; do
     one="$(mktemp -d)"
     cp "$f" "$one/"
-    "$exav" -d "$one" --build-db "$OUT/database/only_${f##*.}.exavdb" "$OUT/database/sample.bin" >/dev/null 2>&1 || true
+    "$exav" -d "$one" --build-db "$OUT/database/only_${f##*.}.exavdb" >/dev/null 2>&1 || true
     rm -rf "$one"
   done
 else
   echo "warning: no exav binary, so no seed for the database target" >&2
 fi
-rm -f "$OUT/database/sample.bin"
 
 # yara: [rule length: u16 LE] [rules] [data]. The rules of fuzz/db/ and
 # fuzz/seeds/yara/, each over a PE, an ELF and some text.
@@ -487,7 +508,7 @@ PY
 # each format that the fixtures do not have.
 scripts/fuzz-seeds-wild.sh "$OUT" "${WILD:-}"
 
-# Seeds written by the tools of each format (archivers, mkfs, LibreOffice,
+# Seeds written by the tools of each format (archivers, mkfs, office converters,
 # Pillow, libjpeg, OpenJPEG, qpdf, ezdxf...): what is installed is used.
 python3 scripts/fuzz-seeds-generate.py "$OUT" || echo "warning: the generated seeds failed" >&2
 
@@ -497,6 +518,6 @@ python3 scripts/fuzz-seeds-synth.py "$OUT"
 for t in analyze unpack filetype; do ln -sfn containers "$OUT/$t"; done
 ln -sfn pe "$OUT/pe_emulator"
 
-for d in containers pe drawing imagehash pdf_readers qr_drawn raw_preview cad_dxf cad_dwg ifc mesh markdown visible_text full_pipeline seekable volumes yara pcre cvd database authenticode sheets_xls sheets_ods sheets_numbers sheets_text sheets_csv slides_ppt slides_odp slides_odg slides_vsdx slides_keynote docs_doc docs_odt docs_rtf docs_wml docs_html docs_pages; do
+for d in containers pe drawing imagehash pdf_readers qr_drawn woff2 raw_preview cad_dxf cad_dwg ifc step invoice dicom mesh markdown visible_text full_pipeline seekable volumes yara pcre cvd database authenticode sheets_xls sheets_ods sheets_numbers sheets_text sheets_csv slides_ppt slides_odp slides_odg slides_vsdx slides_keynote docs_doc docs_odt docs_rtf docs_wml docs_html docs_pages; do
   echo "$d: $(find "$OUT/$d" -type f | wc -l) seeds"
 done

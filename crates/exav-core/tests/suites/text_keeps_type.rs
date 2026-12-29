@@ -256,6 +256,43 @@ fn an_xdp_in_utf16_is_read() {
     }
 }
 
+/// What a text holds is read whatever string is in it: a message, and an
+/// archive after it.
+#[test]
+fn a_string_does_not_hide_what_else_a_text_holds() {
+    use base64::Engine;
+    use std::io::Write;
+    let payload = [exav_core::unpack::eicar(), &[b'A'; 2000]].concat();
+    let body = base64::engine::general_purpose::STANDARD.encode(&payload);
+    let mail = format!(
+        "From: a@example.org\nTo: b@example.org\nSubject: x\nMIME-Version: 1.0\n\
+         Content-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\n{body}\n"
+    );
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&payload).unwrap();
+    let gzip = gz.finish().unwrap();
+    let db = exav_core::Scanner::builtin();
+    // A file that is encoded in a text, from its first byte.
+    let encoded = [
+        &b"<xdp:xdp>"[..],
+        b"begin 644 x\n#86)C\n`\nend",
+        b"#@~^AAAAAA==",
+    ];
+    let texts = strings().into_iter().map(|s| text(&s));
+    let texts = texts.chain(encoded.map(|e| [e, b"\n"].concat()));
+    for text in texts {
+        for held in [mail.as_bytes(), &gzip] {
+            let file = [&text[..], held].concat();
+            let verdict = analyze(&db, &file, &ScanOptions::default()).verdict;
+            assert!(
+                matches!(verdict, Verdict::Infected { .. }),
+                "{}: {verdict:?}",
+                text.escape_ascii()
+            );
+        }
+    }
+}
+
 /// A text that names XDP's tags, whose chunk is not base64, is a clean text;
 /// an XDP whose chunk does not decode is not.
 #[test]

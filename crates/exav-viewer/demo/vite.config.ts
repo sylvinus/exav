@@ -41,7 +41,7 @@ const frameFormats = process.env.EXAV_FRAME_FORMATS ? process.env.EXAV_FRAME_FOR
 const externalDir = externalConverter && fs.existsSync(path.join(nodeModules, externalConverter)) ? fs.realpathSync(path.join(nodeModules, externalConverter)) : undefined;
 
 /** The packages the demo bundles or copies, whose licences travel with it. */
-const ENGINES = ["pdfjs-dist", "three", "@silurus/ooxml", "@exav/unpack-wasm", "react", "react-dom"];
+const ENGINES = ["three","@exav/unpack-wasm", "react", "react-dom"];
 
 /**
  * `licenses/`: the viewer's notices and licence texts, and each engine's own
@@ -56,6 +56,7 @@ function licenceFiles(): Map<string, Buffer> {
   add("LICENSE", path.join(pkgDir, "LICENSE"));
   for (const f of fs.readdirSync(path.join(pkgDir, "LICENSES"))) add(`LICENSES/${f}`, path.join(pkgDir, "LICENSES", f));
   for (const f of ["OFL-1.1.txt", "NOTICE.md"]) add(`fonts/${f}`, path.join(pkgDir, "assets", "fonts", f));
+  for (const f of ["cmaps.LICENSE.txt", "foxit.LICENSE.txt"]) add(`fonts/${f}`, path.join(pkgDir, "wasm", f));
   for (const name of ENGINES) {
     const dir = path.join(nodeModules, name);
     const meta = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
@@ -63,11 +64,6 @@ function licenceFiles(): Map<string, Buffer> {
     for (const f of found) add(`${name}/${f}`, path.join(dir, f));
     index.push(`${name} ${meta.version}: ${meta.license}${found.length ? `, ${found.map((f) => `${name}/${f}`).join(", ")}` : ""}`);
   }
-  index.push(
-    "",
-    "Of pdfjs-dist's wasm/, only its ICC engine (qcms, MIT; LICENSE_QCMS beside it under exav-viewer/pdfjs/) is in the build.",
-    "Its OpenJPEG and PDFium image decoders are not: @exav/viewer's own decoders take their place (see its NOTICE).",
-  );
   // The example files copied in by `npm run demo:examples`, if they were (an
   // example replaces a sample of the same file name in the list), and the samples
   // copied in by `npm run demo:showcase`.
@@ -232,5 +228,5 @@ export default defineConfig({
   // Beside the docs site's 4321.
   server: { port: 4322, strictPort: true, host: true, fs: { allow: [pkgDir, nodeModules, unpackWasm, ...(externalDir ? [externalDir] : [])] } },
   // headless.html: a host drawing its own controls, without React.
-  build: { outDir: "dist", emptyOutDir: true, target: "es2022", rollupOptions: { input: { main: path.join(pkgDir, "demo", "index.html"), headless: path.join(pkgDir, "demo", "headless.html") } } },
+  build: { outDir: "dist", emptyOutDir: true, target: ["chrome109", "edge109", "firefox115", "safari16.4"], rollupOptions: { input: { main: path.join(pkgDir, "demo", "index.html"), headless: path.join(pkgDir, "demo", "headless.html") } } },
 });

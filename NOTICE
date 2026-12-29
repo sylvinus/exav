@@ -49,9 +49,11 @@ scanner was read, the ordinal tables above and the Pearson and length tables of
 `elf.telfhash()` are equal to its own, and the values of the modules are checked
 with its `yr` (`crates/exav-core/tests/yara_difftest.rs`).
 
-`yara-x-parser` is a regular OPTIONAL DEPENDENCY, enabled by the default-on
-`yara` feature of `crates/exav-core`, so a default build does link it. No other
-yara-x crate is a dependency of any kind.
+`crates/exav-core/src/yara/parser/` is vendored from yara-x-parser 1.25.0,
+built as part of the default-on `yara` feature of `crates/exav-core`; what
+differs from upstream is listed in `crates/exav-core/src/yara/parser/README.md`.
+The `yara-x-parser` crate itself is a DEVELOPMENT dependency only, for the test
+that compares the copy with it. No yara-x crate is linked into a build.
 
 The differential test that compares exav's engine against yara-x
 (`crates/exav-core/tests/yara_difftest.rs`) invokes yara-x as a PROGRAM (the
@@ -88,14 +90,24 @@ Copyright (c) 2024. The YARA-X Authors. All Rights Reserved.
   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Other BSD-3-Clause components linked by exav (same 3-clause terms above, with
-their respective copyright holders): subtle, tlsh2, the TLSH tables and
-algorithm in exav-core's `yara/modules/tlsh.rs` ("Copyright (c) 2013, Trend
+their respective copyright holders): subtle, the TLSH tables and
+algorithm in exav-core's `tlsh.rs` ("Copyright (c) 2013, Trend
 Micro Incorporated", also offered under Apache-2.0), and, in exav-render's `jxl`
 feature (JPEG XL in @exav/viewer's image module), zenjxl-decoder with its
 zenjxl-decoder-simd and zenjxl-decoder-macros: "Copyright (c) the JPEG XL
 Project Authors. All rights reserved." It is a fork of the libjxl team's
 jxl-rs (https://github.com/libjxl/jxl-rs), built `forbid(unsafe_code)` and
-without its SIMD.
+without its SIMD. And the index data of encoding_rs, from the WHATWG Encoding
+Standard: "Copyright © WHATWG (Apple, Google, Mozilla, Microsoft)." And
+alloc-no-stdlib and alloc-stdlib, which the `br` decoder uses (`brotli`
+feature): "Copyright (c) 2016 Dropbox, Inc. All rights reserved." And parts of
+the Office rasterizer that follow tiny-skia 0.12.0 (§1w): "Copyright (c) 2011
+Google Inc. All rights reserved. Copyright (c) 2020 Yevhenii Reizner All rights
+reserved." And moxcms and pxfm (colour profiles, through `image` and
+exav-unpack's `icc`): "Copyright (c) Radzivon Bartoshyk. All rights reserved."
+And seccompiler (the system call filter, on Linux): "Copyright 2021 Amazon.com,
+Inc. or its affiliates. All Rights Reserved." These three are also offered
+under Apache-2.0.
 
 
 -------------------------------------------------------------------------------
@@ -257,7 +269,7 @@ Copyright (c) Matthew D. Steele <mdsteele@alum.mit.edu>.
 The ARJ reader in crates/exav-unpack/src/formats/arj_parse/ is vendored and
 adapted from the `unarc-rs` crate (version 0.6.1): multi-volume support,
 volume providers, and
-external error types removed; wired to `delharc` for LH6 decompression.
+external error types removed; LH6 decompression by the LHA decoder (1v).
 Dual-licensed MIT OR Apache-2.0; the MIT or Apache terms apply at the
 distributor's choice (both reproduced/referenced elsewhere in this file).
 
@@ -356,12 +368,12 @@ Copyright (c) the zip2 contributors.
 
 
 -------------------------------------------------------------------------------
-1h5. fancy-regex, image, tiff, rustdct (MIT) and Pillow (MIT-CMU), source
-     derivatives
+1h5. fancy-regex, image, tiff, rustdct, zune-jpeg (MIT) and Pillow (MIT-CMU),
+     source derivatives
 -------------------------------------------------------------------------------
 
-crates/exav-core/src/fancy_regex/ is vendored from fancy-regex 0.19.2 with two
-fixes merged upstream after it. crates/exav-render/src/image_codecs/ holds
+crates/exav-core/src/fancy_regex/ is vendored from fancy-regex 0.22.0, with
+changes of exav's own. crates/exav-render/src/image_codecs/ holds
 image 0.25.9's JPEG and TIFF decoders (image is MIT OR Apache-2.0, used under
 the MIT License) and the decoder of tiff 0.10.3, and
 crates/exav-imagehash/src/pillow.rs ports Pillow 12.3.0's resampler and its
@@ -373,6 +385,12 @@ license.
 crates/exav-imagehash/src/dct.rs holds rustdct 0.7.1's DCT-II (rustdct is MIT
 OR Apache-2.0, used under the MIT License), its header says what was changed,
 and crates/exav-imagehash/src/LICENSE-rustdct holds its license.
+crates/exav-unpack/src/zune_jpeg/ is a copy of zune-jpeg 0.5.19 (MIT OR
+Apache-2.0 OR Zlib, used under the MIT License), with changes of exav's own that
+its README.md lists; it keeps upstream's licenses.
+
+Upstream: https://github.com/etemesi254/zune-image
+The zune-image developers.
 
 Upstream: https://github.com/fancy-regex/fancy-regex
 Copyright 2015 The Fancy Regex Authors.
@@ -658,8 +676,8 @@ Licensed under the Apache License, Version 2.0 (text in section 4).
 1m. NewStroke (CC0-1.0) and the viewer's fonts (OFL-1.1)
 -------------------------------------------------------------------------------
 
-These reach only exav-render's `dwg` feature and the @exav/viewer npm package;
-the exav binary contains none of them.
+These reach only exav-render's `dwg` and `cli` features and the @exav/viewer npm
+package; the exav binary contains none of them.
 
 crates/exav-render/fonts/newstroke.bene is the NewStroke stroke font, in the
 FontoBene text format, dedicated to the public domain under CC0-1.0
@@ -669,7 +687,21 @@ Upstream: http://vovanium.ru/sledy/newstroke/en
 
 crates/exav-viewer/assets/fonts/ holds Arimo, Cousine and Tinos, under the SIL
 Open Font License 1.1. NOTICE.md beside them gives each face's copyright and
-version, and OFL-1.1.txt the licence.
+version, and OFL-1.1.txt the licence. The `exav-render` command holds them too
+(crates/exav-render/fonts/pdf/ links to these files).
+
+The `exav-render` command also holds Exav Sans C (a renamed, compressed copy of
+Carlito, by The Carlito Project Authors) and Caladea (packages/fonts/), under
+the SIL Open Font License 1.1; crates/exav-render/NOTICE gives their
+copyright. The other fonts of the `@exav/fonts` npm package are not in this
+repository; packages/fonts/LICENSE gives their copyright and the licence.
+
+crates/exav-render/src/formats/dwg/shape_widths.rs holds the advance widths
+of four Hershey fonts (roman simplex, duplex, triplex and complex). The
+Hershey Fonts were originally created by Dr. A. V. Hershey while working at
+the U. S. National Bureau of Standards. The format of the font data they were
+taken from was originally created by James Hurt, Cognition, Inc., 900
+Technology Park Drive, Billerica, MA 01821 (mit-eddie!ci-dandelion!hurt).
 
 
 -------------------------------------------------------------------------------
@@ -792,7 +824,10 @@ definitions of ISO 10303-42. No code from another IFC library was read.
 
 These crates (the ICU4X project's, linked through hayro-interpret, the PDF
 interpreter of the `text-pdf` features) carry this licence; reproduce its
-notice in distributions.
+notice in distributions. The Unicode data tables of unicode-normalization
+("Copyright © 1991-2023 Unicode, Inc.") and unicode-properties ("Copyright ©
+1991-2026 Unicode, Inc."), linked through stringprep for PDF passwords, are
+under the same licence.
 
   UNICODE LICENSE V3
 
@@ -866,6 +901,170 @@ layout, and carry no third-party material. No sample of malware is among them.
 
 
 -------------------------------------------------------------------------------
+1t. hayro-syntax, hayro-font, hayro-interpret, Apache-2.0 OR MIT (source copies)
+-------------------------------------------------------------------------------
+
+exav's PDF reader is a copy of three crates of the hayro project, kept in
+crates/exav-unpack/src/hayro/ and edited as exav's own code (each directory has
+a README.md that lists what differs from upstream):
+
+  hayro-syntax 0.10.0     `syntax/`: the parser, filters and encryption (the
+                          `pdf` feature)
+  hayro-font 0.6.0        `font/`: the fonts of the PDF text reader (the
+                          `text-pdf` feature)
+  hayro-interpret 0.10.0  `interpret/`: the content interpreter (the `text-pdf`
+                          feature)
+
+crates/exav-render/src/draw/raster.rs takes stroke adjustment and the layout of
+tiling cells from the render crate of hayro 0.10.0.
+
+Upstream: https://github.com/LaurenzV/hayro
+Copyright (c) The Hayro Authors.
+
+Dual-licensed MIT OR Apache-2.0; the MIT or Apache terms apply at the
+distributor's choice (the Apache License text is in section 4, and each copy
+keeps its LICENSE-MIT and LICENSE-APACHE).
+
+Two sets of files carried with them are under their own licences, kept beside
+the files:
+
+  The Foxit fonts of the standard 14 (`font/assets/*.pfb`), extracted from
+  PDFium: "Copyright 2014 PDFium Authors. All rights reserved", BSD-3-Clause
+  (`font/assets/LICENSE_FOXIT`); original code copyright 2014 Foxit Software
+  Inc. The three conditions and the disclaimer are those reproduced in section
+  1; the name in the third is Google Inc.
+  The CMYK profile `interpret/assets/CGATS001Compat-v2-micro.icc`, from
+  https://github.com/saucecontrol/Compact-ICC-Profiles, and `LAB.icc`, made with
+  LCMS2: both CC0-1.0 (`interpret/assets/CGATS_LICENSE.txt`).
+
+The copies also carry code and tables that hayro took from other projects:
+
+  pdf.js (https://github.com/mozilla/pdf.js), Apache-2.0, Copyright Mozilla
+  Foundation: the ciphers and digests of `syntax/crypto/`, the CalRGB colour
+  conversion (`interpret/color/cal_rgb.rs`) and, taken by exav, the glyph
+  numbers of Windows fonts (`font/windows_order.rs`).
+  Apache PDFBox (https://github.com/apache/pdfbox), Apache-2.0, Copyright the
+  Apache Software Foundation: the font encoding tables of `font/generated/`.
+  The png crate (https://github.com/image-rs/image-png), MIT OR Apache-2.0,
+  Copyright (c) 2015 nwin: the PNG predictor filters of `syntax/filter/png/`.
+  Adobe Glyph List (https://github.com/adobe-type-tools/agl-aglfn),
+  BSD-3-Clause, Copyright 2002-2019 Adobe: the glyph names of
+  `font/generated/glyph_names.rs`. The three conditions and the disclaimer are
+  those reproduced in section 1; the name in the third is Adobe.
+
+hayro-cmap 0.1.2 of the same project (upstream commit
+3edadef18b22fa36c9e836306beac99282fa1ff7) is copied to
+crates/exav-unpack/src/hayro/cmap/, with its licences. hayro-postscript,
+hayro-jpeg2000, hayro-jbig2 and hayro-ccitt are not copied: they are
+dependencies (section 3).
+
+exav-unpack's `pdf-cmaps` feature embeds in a native build, and @exav/viewer
+ships as wasm/cmaps.brotli, the predefined CMaps of the Adobe CMap Resources
+(https://github.com/adobe-type-tools/cmap-resources), as hayro-cmap packs them:
+BSD-3-Clause, Copyright 1990-2023 Adobe. The three conditions and the disclaimer
+are those reproduced in section 1; the name in the third is Adobe.
+
+
+-------------------------------------------------------------------------------
+1u. Microsoft API documentation, CC BY 4.0 (export name lists)
+-------------------------------------------------------------------------------
+
+crates/exav-pe-emu/src/exports/{kernel32,ntdll,user32,advapi32}.txt list the
+export names the synthetic system DLLs of the packer emulator advertise, and are
+compiled into the binaries that have it.
+crates/exav-pe-emu/scripts/gen-exports.py extracts them from the metadata of
+Microsoft's API reference pages: for each page marked as a DLL export, the
+function name and the DLLs that export it. Nothing else from the pages is used.
+The lists are a selection and rearrangement of that metadata (names only,
+sorted, one per line). One name is added by the script with its reason stated
+there: ntdll's RtlDecompressBuffer, which the documentation records only under
+NtosKrnl.exe.
+
+Sources, pinned by commit:
+
+  MicrosoftDocs/sdk-api
+    https://github.com/MicrosoftDocs/sdk-api
+    commit 9e0d205d747b5e0f08019cc7e202112c3aa1f68c
+  MicrosoftDocs/windows-driver-docs-ddi
+    https://github.com/MicrosoftDocs/windows-driver-docs-ddi
+    commit 7515063cea4c9e98db6a92986c5b4ddb0463fd16
+
+Copyright (c) Microsoft Corporation.
+
+The documentation is licensed under the Creative Commons Attribution 4.0
+International Public License (CC BY 4.0):
+https://creativecommons.org/licenses/by/4.0/legalcode
+
+The material is provided as-is, without warranties of any kind, as stated in
+section 5 of that licence.
+
+
+-------------------------------------------------------------------------------
+1v. delharc LHA reader, MIT OR Apache-2.0 (source derivative)
+-------------------------------------------------------------------------------
+
+crates/exav-unpack/src/formats/lha_header.rs and formats/lzh/ read LHA headers
+and decode the LHA and PMarc methods after the layouts of the `delharc` crate
+(version 0.8.0), and lzh/pm.rs carries its PMarc tables. Used under the MIT
+License, the terms of which are given above for other MIT components.
+
+Upstream: https://github.com/royaltm/rust-delharc
+Copyright 2023 Rafal Michalski
+
+crates/exav-unpack/tests/fixtures/lha/ holds test archives copied from the same
+repository, some of them from `lhasa` (ISC, Copyright (c) 2011, 2012 Simon
+Howard); the README.md there gives the terms. They are not in any package.
+
+`delharc` itself is a development dependency of exav-unpack only.
+
+
+-------------------------------------------------------------------------------
+1w. BetterOffice 0.7.1, Apache-2.0 (modified source copy)
+-------------------------------------------------------------------------------
+
+The Word, Excel and PowerPoint pages that exav-render draws are laid out by a
+modified copy of BetterOffice, in crates/exav-office, crates/exav-office-base and
+crates/exav-office-word. Every copied Rust file was changed;
+crates/exav-office/UPSTREAM.md lists how. The copy stays under the Apache License
+2.0 (section 4). Fonts that upstream bundles are not included.
+
+Upstream: https://github.com/openooxml/betteroffice
+
+Upstream's NOTICE file reads:
+
+  BetterOffice
+  Copyright 2026 Elia Hilse, The OpenOOXML Project
+
+Upstream's THIRD-PARTY-NOTICES.md says that portions of its TypeScript packages
+derive from the EigenPal docx editor
+(https://github.com/eigenpal/docx-editor), Apache License 2.0, Copyright 2026
+EigenPal Inc. Parts of the Rust code correspond to those packages.
+
+The copy holds data from elsewhere:
+
+- the preset shape definitions and the table styles (presetTableStyles.xml) of
+  ECMA-376: Copyright Ecma International. For the shapes, upstream also refers to
+  Apache POI (https://poi.apache.org, Apache License 2.0, Copyright the Apache
+  Software Foundation);
+- the Adobe Symbol Encoding to Unicode table, unmodified, with its notice in the
+  file: Copyright (c) 1991-2011 Unicode, Inc.;
+- advance widths and line metrics, as numbers, of fonts that ship with Microsoft
+  Office and macOS. No font and no glyph outline is included. The font names are
+  trademarks of their owners.
+
+The modules that stand in for upstream's dependencies are exav's own, with parts
+that follow other projects:
+
+- yrs 0.27.4 (https://github.com/y-crdt/y-crdt), MIT, Copyright (c) 2020 Bartosz
+  Sypytkowski, Kevin Jahns;
+- tiny-skia and tiny-skia-path 0.12.0 (https://github.com/linebender/tiny-skia),
+  BSD-3-Clause, with the terms of section 1 and its holders named there;
+  Copyright (c) 2006 The Android Open Source Project for the Skia code it ports;
+- resvg 0.48.1 (https://github.com/linebender/resvg), Apache-2.0 OR MIT, used
+  under the MIT License, Copyright 2017 and 2018 the Resvg Authors.
+
+
+-------------------------------------------------------------------------------
 2. ISC-licensed components
 -------------------------------------------------------------------------------
 
@@ -899,9 +1098,6 @@ notice it carries:
   TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
   PERFORMANCE OF THIS SOFTWARE.
 
-What it brings with it: g2p, g2gen and g2poly (MIT OR Apache-2.0), lru (MIT,
-2016 Jerome Froelich), hashbrown (MIT OR Apache-2.0) and foldhash (Zlib, 2024
-Orson Peters).
 
 
 -------------------------------------------------------------------------------
@@ -919,8 +1115,9 @@ the distributor's choice. Notable examples:
   clap                                   CLI parsing
   sha1, sha2, md-5, digest (RustCrypto)  hashing
   flate2, miniz_oxide                    DEFLATE / gzip / zlib
-  delharc, lzxd                          LHA/CAB codecs
+  lzxd                                   CAB codec
   elf                                    ELF records for YARA's `elf` module
+  logos                                  the YARA lexer
   bitstream-io                           bit-level readers for decoders
   stringprep                             PDF password normalization
   image                                  image decoding (image hashing)
@@ -930,9 +1127,11 @@ the distributor's choice. Notable examples:
   html5gum                               HTML text in exav-unpack (`text`
                                            feature): the tokenizer; MIT,
                                            2021 Markus Unterwaditzer
-  hayro-interpret, hayro-syntax,         PDF text in exav-unpack (`text-pdf`
-    hayro-cmap, hayro-font,                feature, off by default): Apache-2.0
-    hayro-postscript                       OR MIT, Laurenz Stampfl
+  hayro-postscript                       PDF text in exav-unpack (`text-pdf`
+                                           feature, off by default):
+                                           Apache-2.0 OR MIT, Laurenz Stampfl
+                                           (hayro-syntax, hayro-cmap, hayro-font
+                                           and hayro-interpret are copies, §1t)
   phf                                    glyph-name tables in hayro; MIT,
                                            2014-2022 Steven Fackler, Yuki
                                            Okushi
@@ -940,6 +1139,9 @@ the distributor's choice. Notable examples:
     hayro-ccitt                            exav-render (image hashing) and
                                            @exav/viewer; hayro-jpeg2000's
                                            two ICC profiles are CC0-1.0
+  unicode-script, unicode-segmentation   text layout of Office pages; 2019
+                                           Manish Goregaokar, 2015 The Rust
+                                           Project Developers
   walkdir                                directory traversal
   libc                                   syscall bindings (daemon)
   ureq, ureq-proto, http, rustls,        HTTPS (`http` features only)
@@ -953,25 +1155,37 @@ vendored (§1h3), the LZFSE decoder is ported from Apple's (§1h6) and the tar
 reader is exav's own, written from the POSIX and GNU format descriptions.
 
 MIT-only components (the MIT copyright and permission notice must be retained;
-the MIT text is in the exav LICENSE file): ascii_tree, bcdec_rs (2023 SMG;
+the MIT text is in the exav LICENSE file): bcdec_rs (2023 SMG;
 a port of bcdec, MIT or public domain, 2022 Sergii Kudlai), cfb, color_quant,
 deflate64, fax, fax_derive, lznt1, quick-xml,
 rmp, rmp-serde, ruzstd, simd-adler32, slab,
 strsim, xz4rust, zmij, and bytes (`http` features only). fancy-regex and
 tiff are vendored, and Pillow's resampler ported (§1h5); unshield and explode
-are ported (§1h1).
+are ported (§1h1). brotli-decompressor (`br` content coding, `brotli` feature)
+is offered under BSD-3-Clause or MIT and taken under MIT: "Copyright (c) 2016
+Dropbox, Inc." For Office pages (§1w): harfrust ("Copyright (c) HarfBuzz
+developers", "Copyright (c) 2020 Yevhenii Reizner"), and libm ("Copyright (c)
+2018 Jorge Aparicio"; from musl, "Copyright © 2005-2020 Rich Felker, et al.",
+and CORE-MATH, "Copyright (c) 2021-2022 Alexei Sibidanov"; the math code is also
+Copyright 1993, 2004 Sun Microsystems, 2003-2011 David Schultz, 2003-2009 Steven
+G. Kargl, 2003-2009 Bruce D. Evans, 2008 Stephen L. Moshier, 2017-2018 Arm
+Limited), whose parts from FreeBSD's msun say: "Copyright (C) 1993 by Sun
+Microsystems, Inc. All rights reserved. Permission to use, copy, modify, and distribute this software is
+freely granted, provided that this notice is preserved."
 
-Apache-2.0-only: lzma-rust2 (it ships no NOTICE file of its own; the license
-text is in section 4).
+Apache-2.0-only: lzma-rust2 and unicode-linebreak (Axel Forsman; for Office
+pages). Neither ships a NOTICE file of its own; the license text is in section 4.
 (Apache-2.0 OR MIT) AND BSD-3-Clause: encoding_rs, whose index data is the
 WHATWG Encoding Standard's (BSD-3-Clause).
-BSD-3-Clause: yara-x-parser (§1), and subtle (`http` features only). tlsh2 is
-Apache-2.0 OR BSD-3-Clause.
+BSD-3-Clause: the YARA parser vendored from yara-x (§1), and subtle (`http`
+features only).
 
 RustCrypto crates are MIT OR Apache-2.0. Offered under Zlib among other
-licenses: miniz_oxide, tinyvec, bytemuck. Zlib: zlib-rs (§1k). Unicode-3.0:
-unicode-ident (build-time), and yoke, yoke-derive, zerofrom and
-zerofrom-derive (§1r). Other permissive
+licenses: miniz_oxide, tinyvec, bytemuck. Zlib: zlib-rs (§1k) and foldhash
+(2024 Orson Peters). Unicode-3.0:
+unicode-ident (build-time), and unicode-normalization, unicode-properties, yoke,
+yoke-derive, zerofrom and zerofrom-derive (§1r), and harfrust's tables made from
+Unicode's data (1991-2026 Unicode, Inc.; terms in §1r). Other permissive
 licenses: CDLA-Permissive-2.0 (webpki-roots, TLS root store, `http` features only). The
 dev-only crates add CC0-1.0 / MIT-0 (ppmd-rust) and bzip2-1.0.6
 (libbz2-rs-sys), which reach no shipped artifact.
@@ -1025,7 +1239,7 @@ that a licence scan of the repository has an answer rather than a finding.
 -------------------------------------------------------------------------------
 
 The license of the Apache-2.0 components above. It applies to those components
-only; exav itself is MIT.
+only; exav's own code is MIT.
 
                               Apache License
                         Version 2.0, January 2004

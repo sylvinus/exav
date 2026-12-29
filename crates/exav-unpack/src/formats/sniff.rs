@@ -244,6 +244,24 @@ pub(crate) fn is_in(p: &Probe, fmt: Format) -> bool {
 
         Format::Lrzip => d.starts_with(b"LRZI"),
 
+        // [MS-PST] 2.2.2.6: the magic, the client's own (`SM` for a PST, `SO`
+        // for an OST, `AB` for an address book) and a version of the format.
+        Format::Pst => {
+            d.starts_with(b"!BDN")
+                && matches!(d.get(8..10), Some(b"SM" | b"SO" | b"AB"))
+                && d.get(10..12)
+                    .and_then(|v| v.first_chunk::<2>())
+                    .is_some_and(|v| (14..=37).contains(&u16::from_le_bytes(*v)))
+        }
+
+        // The ZPAQ level 2 specification: a block is `zPQ`, the level and the
+        // type 1. A stream may start with the 13-byte tag that locates a block,
+        // which starts `7kSt`.
+        Format::Zpaq => {
+            let at = if d.starts_with(b"7kSt") { 13 } else { 0 };
+            matches!(d.get(at..at + 5), Some([b'z', b'P', b'Q', 1 | 2, 1]))
+        }
+
         // ZOO's identifying tag is at 20, not 0: the leading "ZOO ?.?? Archive."
         // text is conventional and may be anything. The version byte at 32 must
         // be non-zero, which is what keeps the 4-byte tag from matching noise.
@@ -259,6 +277,10 @@ pub(crate) fn is_in(p: &Probe, fmt: Format) -> bool {
         }
 
         Format::Lzma => lzma_alone_header(d) && starts_decodable(d),
+
+        // Only the deflated transfer syntax; see `formats::dicom`.
+        Format::Dicom => super::dicom::meta_in(&|off, len| p.window(off, len).into_owned(), p.len)
+            .is_some_and(|m| m.syntax == super::dicom::DEFLATED),
 
         // The lead: magic, then the major version of the format (1 to 4).
         // The superblock's magic, in either byte order, and its 96 bytes.

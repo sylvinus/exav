@@ -25,8 +25,8 @@ mod ojpeg;
 mod stream;
 mod tag_reader;
 
-// exav: codecs that only the viewer's reader turns on. What is hashed is what
-// ClamAV's `tiff` reads, which has no Zstandard.
+// exav: codecs that only the viewer's reader turns on. The hashing decoder reads
+// what ClamAV's `tiff` reads, which has no Zstandard.
 thread_local!(static VIEWER_CODECS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 /// Runs `f` with the viewer's codecs (Zstandard) on, for this thread.
@@ -205,7 +205,8 @@ pub enum DecodingBuffer<'a> {
 }
 
 impl<'a> DecodingBuffer<'a> {
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
+    // exav: the viewer's reader takes packed samples as bytes.
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
         match self {
             DecodingBuffer::U8(buf) => buf,
             DecodingBuffer::I8(buf) => bytecast::i8_as_ne_mut_bytes(buf),

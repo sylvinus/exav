@@ -107,6 +107,7 @@ fn finish(
         table: None,
         balance,
         matrix: generic(),
+        render: Default::default(),
     })
 }
 

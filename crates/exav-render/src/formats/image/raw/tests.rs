@@ -203,6 +203,51 @@ fn rgb_dng_edited(with_count: bool, edit: impl Fn(&mut [(u16, u16, u32, u32)])) 
     d
 }
 
+/// 16-bit samples that stay low (a sensor's counts) are scaled to the largest
+/// of them, not shown by their all-zero high byte.
+#[test]
+fn a_16_bit_preview_of_low_values_is_not_black() {
+    let shown = |values: [u16; 6]| {
+        let mut d = rgb_dng_edited(true, |e| {
+            for x in e.iter_mut().filter(|x| x.0 == 0x117) {
+                x.3 = 12;
+            }
+        });
+        // BitsPerSample 16, 16, 16, then the strip.
+        let end = d.len();
+        d.truncate(end - 12);
+        d.extend_from_slice(&[16, 0, 16, 0, 16, 0]);
+        d.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        preview(&d, DECODE_MAX).unwrap().0.samples
+    };
+    assert_eq!(
+        shown([0, 1060, 530, 1060, 0, 53]),
+        Samples::U8(vec![0, 255, 188, 255, 0, 63])
+    );
+    // Values that use the range keep their high byte.
+    assert_eq!(
+        shown([0, 65535, 0x8000, 0x1234, 0, 256]),
+        Samples::U8(vec![0, 255, 128, 18, 0, 1])
+    );
+}
+
+/// A small preview of a larger photograph is marked as a thumbnail.
+#[test]
+fn a_thumbnail_of_a_larger_photo_says_so() {
+    let small = |width: u32| {
+        let d = rgb_dng_edited(true, |e| {
+            // The Exif width of the photo, in place of the strip's byte count
+            // (which a single strip may leave out).
+            for x in e.iter_mut().filter(|x| x.0 == 0x117) {
+                *x = (0xA002, 4, 1, width);
+            }
+        });
+        preview(&d, DECODE_MAX).unwrap().1.thumbnail
+    };
+    assert!(small(6000));
+    assert!(!small(2));
+}
+
 /// The conditions an uncompressed preview is read under: each, left out, gives
 /// the picture; broken, there is none.
 #[test]
@@ -259,4 +304,59 @@ fn a_single_strip_may_leave_out_its_byte_count() {
         );
         assert_eq!(p.samples, Samples::U8(vec![10, 20, 30, 40, 50, 60]));
     }
+}
+
+/// A Fujifilm-signed file whose preview is `rgb` all over, with a segment of
+/// `body` after its start marker.
+#[cfg(feature = "icc")]
+fn preview_with(rgb: [u8; 3], marker: u8, body: &[u8]) -> Vec<u8> {
+    let jpeg = super::build::jpeg(8, 8, &rgb.repeat(64));
+    let mut file = b"FUJIFILMCCD-RAW ".to_vec();
+    file.extend_from_slice(&jpeg[..2]);
+    file.extend([0xFF, marker]);
+    file.extend((body.len() as u16 + 2).to_be_bytes());
+    file.extend_from_slice(body);
+    file.extend_from_slice(&jpeg[2..]);
+    file
+}
+
+#[cfg(feature = "icc")]
+fn shown(file: &[u8]) -> Vec<u8> {
+    match decode(file, DECODE_MAX).unwrap().samples {
+        Samples::U8(v) => v[..3].to_vec(),
+        other => panic!("not 8-bit: {other:?}"),
+    }
+}
+
+#[cfg(feature = "icc")]
+#[test]
+fn a_preview_is_shown_by_its_icc_profile() {
+    use super::super::colour::tests::red_is_green;
+    let mut body = b"ICC_PROFILE\0\x01\x01".to_vec();
+    body.extend(red_is_green());
+    let v = shown(&preview_with([255, 0, 0], 0xE2, &body));
+    assert!(v[0] < 40 && v[1] > 215, "{v:?}");
+}
+
+#[cfg(feature = "icc")]
+#[test]
+fn a_preview_whose_exif_names_adobe_rgb_is_converted() {
+    // Exif, whose directory points at an interoperability directory.
+    let exif = |index: &[u8; 4]| {
+        let mut t = super::build::Tiff::new(true, 42);
+        let interop = vec![t.byte(1, index)];
+        let interop = t.ifd(interop, 0);
+        let sub = vec![t.long(0xA005, &[interop])];
+        let sub = t.ifd(sub, 0);
+        let first = vec![t.long(0x8769, &[sub])];
+        let first = t.ifd(first, 0);
+        let mut body = b"Exif\0\0".to_vec();
+        body.extend(t.finish(first));
+        body
+    };
+    let colour = [100, 200, 100];
+    let srgb = shown(&preview_with(colour, 0xE1, &exif(b"R98\0")));
+    let adobe = shown(&preview_with(colour, 0xE1, &exif(b"R03\0")));
+    assert!(srgb[0].abs_diff(100) < 5, "{srgb:?}");
+    assert!(adobe[0] < 60 && adobe[1] > 195, "{adobe:?}");
 }

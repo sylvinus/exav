@@ -91,6 +91,10 @@ exav --partial-as password-protected=ok,limits-exceeded=found   # per category
 Categories: `limits-exceeded`, `unscannable`, `password-protected`. An
 unrecognised one is a startup error, not a policy that silently never fires.
 
+An object can have several reasons. Each category it falls in is judged, and
+the strictest answer wins, so `password-protected=ok` does not pass a file that
+also has content over a limit.
+
 **`ok` is never silent.** The listener says so at startup, and every such object
 is logged with its category and reason. That is what keeps [never a silent
 clean](https://exav.org/scanner/concepts/design-principles/#never-a-silent-clean) intact
@@ -169,6 +173,14 @@ that header alone and reads a `200` without it as a pass.
 hits, at that cost.
 On a *pass* it is always withheld: the object is being delivered, so claiming an
 infection would be false and would make those clients block it anyway.
+
+### HTTP
+
+`POST /v1/scan` answers the `EXINSTREAM` object; the code is `422` for
+`PARTIAL`, `200` for `OK`, `406` for `FOUND` and `500` for `ERROR`, so
+`--partial-as` changes the code with the status. With `?keepalive=` the code is
+`202` and the body alone says it. A body a gateway cut
+(`x-envoy-auth-partial-body`) is never `OK`, whatever `--partial-as` says.
 
 ### Library (`exav-core`)
 

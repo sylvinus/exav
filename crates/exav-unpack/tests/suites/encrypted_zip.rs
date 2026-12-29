@@ -15,7 +15,9 @@
 //! never silently clean.
 
 use exav_unpack::tree::ReasonKind;
-use exav_unpack::{Budget, Format, Limits, extract};
+use exav_unpack::zip_write::{FileOptions, ZipWriter};
+use exav_unpack::{Budget, Entry, Format, Limits, extract};
+use std::io::Write;
 
 const EICAR_PREFIX: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR";
 
@@ -64,6 +66,123 @@ fn decrypts_with_password() {
             "{name}: EICAR not recovered from decrypted bytes"
         );
     }
+}
+
+/// An AES member its password opens, in a method that is not read (here the
+/// Stored member's method said to be bzip2), is not a member a password would
+/// read: it is unscannable, not password-protected.
+#[test]
+fn an_opened_aes_member_of_a_method_not_read_is_not_password_protected() {
+    let mut blob = fixture("zip_aes256_store.zip");
+    // Every AES extra field: its real method is at byte 9 of the field.
+    let fields: Vec<usize> = blob
+        .windows(8)
+        .enumerate()
+        .filter(|(_, w)| w[..4] == [0x01, 0x99, 7, 0] && w[6..8] == *b"AE")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(fields.len(), 2, "local and central");
+    for at in fields {
+        blob[at + 9..at + 11].copy_from_slice(&12u16.to_le_bytes());
+    }
+    let reasons = |passwords: Vec<String>| {
+        let mut budget = Budget::with_passwords(Limits::default(), passwords);
+        let mut kinds = Vec::new();
+        exav_unpack::walk(
+            Format::Zip,
+            &blob.as_slice(),
+            &mut budget,
+            &mut |m: &exav_unpack::MemberMeta, _, _: &mut Budget| {
+                kinds.extend(exav_unpack::tree::Reason::of_member(m).map(|r| r.kind));
+                None::<()>
+            },
+        )
+        .unwrap();
+        kinds
+    };
+    assert_eq!(reasons(vec!["secret".into()]), [ReasonKind::NotExtracted]);
+    assert_eq!(reasons(vec!["nope".into()]), [ReasonKind::Password]);
+}
+
+/// A member found only by its local header is tried with the passwords as a
+/// listed one is.
+#[test]
+fn a_member_found_by_its_local_header_is_decrypted() {
+    for name in ["zip_aes256_deflate.zip", "zip_zipcrypto_deflate.zip"] {
+        // Without its central directory, the archive is read by local headers.
+        let mut blob = fixture(name);
+        let cd = blob
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("a central directory");
+        blob.truncate(cd);
+        let read = |passwords: Vec<String>| {
+            let mut budget = Budget::with_passwords(Limits::default(), passwords);
+            extract(Format::Zip, &blob, &mut budget).unwrap()
+        };
+        let entries = read(vec!["secret".into()]);
+        assert!(
+            entries.iter().any(|e| has_eicar(&e.data) && e.encrypted),
+            "{name}: not decrypted"
+        );
+        assert!(entries.iter().all(|e| e.unsupported.is_none()), "{name}");
+        let entries = read(vec!["nope".into()]);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.encrypted && e.unsupported.is_some()),
+            "{name}: a wrong password says it"
+        );
+    }
+}
+
+/// The members an OpenDocument manifest gives `encryption-data` for are said
+/// encrypted, their stored bytes scanned all the same, with or without the
+/// central directory.
+#[test]
+fn an_encrypted_open_document_member_is_said() {
+    let manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+ <manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>
+ <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml" manifest:size="9">
+  <manifest:encryption-data manifest:checksum="AAAA"/>
+ </manifest:file-entry>
+</manifest:manifest>"#;
+    let package = |manifest: &str| {
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("content.xml", &b"ciphertext"[..]),
+            ("styles.xml", b"<office:styles/>"),
+            ("META-INF/manifest.xml", manifest.as_bytes()),
+        ] {
+            z.start_file(name, FileOptions::default()).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    };
+    let read = |blob: &[u8]| {
+        let mut budget = Budget::new(Limits::default());
+        extract(Format::Zip, &blob, &mut budget).unwrap()
+    };
+    let said = |entries: &[Entry]| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|e| e.encrypted && e.unsupported == Some("encrypted OpenDocument member"))
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    let whole = package(manifest);
+    let entries = read(&whole);
+    assert_eq!(said(&entries), ["content.xml"]);
+    assert!(entries.iter().any(|e| e.data == b"ciphertext"));
+    let directory = whole.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    assert_eq!(
+        said(&read(&whole[..directory])),
+        ["META-INF/manifest.xml"],
+        "without the central directory"
+    );
+    let plain = package(&manifest.replace("encryption-data", "other-data"));
+    assert!(said(&read(&plain)).is_empty());
 }
 
 /// A decoy password before the real one still finds it (pool is tried in order).

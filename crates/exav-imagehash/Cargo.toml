@@ -25,6 +25,11 @@ name = "exav-imagehash"
 path = "src/main.rs"
 required-features = ["cli"]
 
+# It runs the command.
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
 [dependencies]
 # The decoders, at the versions libclamav 1.5.4 links, so that ClamAV's hash is
 # reproduced bit for bit: the hash is the signature. This crate only hashes the

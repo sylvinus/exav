@@ -124,6 +124,12 @@ impl Drawing {
         out
     }
 
+    /// The references that have content.
+    fn bound_xrefs(&self) -> u64 {
+        let bound = |b: &&Block| b.is_xref() && !b.entities.is_empty();
+        self.blocks.iter().filter(bound).count() as u64
+    }
+
     /// The entities of every block, which a binding is limited by.
     fn entity_count(&self) -> usize {
         self.blocks.iter().map(|b| b.entities.len()).sum()
@@ -131,10 +137,11 @@ impl Drawing {
 
     /// Bind `xref`, the drawing the path `path` names, into every block of
     /// this drawing that refers to that path and has no content. Returns how
-    /// many blocks it filled: none for a path nothing refers to, and for a
-    /// drawing that would bring this one past [`MAX_BOUND_ENTITIES`].
+    /// many blocks it filled: none for a path nothing refers to, for a drawing
+    /// with nothing in its model space, for one that would bring this one past
+    /// [`MAX_BOUND_ENTITIES`], and after 255 bindings.
     pub fn attach_xref(&mut self, path: &str, xref: &Drawing) -> usize {
-        let Some(model) = xref.model_space() else {
+        let Some(model) = xref.model_space().filter(|m| !m.entities.is_empty()) else {
             return 0;
         };
         let targets: Vec<usize> = self
@@ -152,7 +159,8 @@ impl Drawing {
             let Some(prefix) = self.blocks.get(i).map(|b| b.name.clone()) else {
                 continue;
             };
-            let used = self.handle_tags();
+            // A drawing without handles leaves no tag.
+            let used = self.handle_tags().max(self.bound_xrefs());
             if used >= u64::from(u8::MAX) {
                 break;
             }
@@ -166,6 +174,10 @@ impl Drawing {
                 b.entities = content;
             }
             bound += 1;
+        }
+        // What the reader left out of a drawing bound in is left out here too.
+        if bound > 0 && self.limit_reached.is_none() {
+            self.limit_reached.clone_from(&xref.limit_reached);
         }
         bound
     }

@@ -206,9 +206,10 @@ positions it can have reached after each one are kept as a set of intervals, so
 a `{10-}` gap widens an interval instead of multiplying attempts. Backtracking
 is left to PCRE subsignatures with lookaround, backreferences or atomic groups
 (`\R` and possessive quantifiers among them), which the linear engine cannot
-run: they run on a backtracking engine under a step bound. For lookaround, a
-linear prefilter (the pattern with its lookarounds removed, which matches at
-least as much) rules most objects out first.
+run: they run on a backtracking engine under a step bound. For lookaround and
+most backreferences, a linear prefilter (the pattern with its lookarounds
+removed, and each backreference replaced by what its group can match, which
+matches at least as much) rules most objects out first.
 
 ### How far a check reads around a hit
 
@@ -258,8 +259,8 @@ least as much) rules most objects out first.
     <text x="490" y="214">a {n-} gap can reach the end of the object</text>
     <text x="110" y="84">not in the cache: read again</text>
     <text x="8" y="250">Offsets are checked against where the match starts: EOF-n everywhere, EP+n and Sn+n</text>
-    <text x="8" y="268">only on an object held in memory. A ::f body is checked against the byte on each side.</text>
-    <text x="8" y="292">Held: 32 MiB of 1 MiB blocks by default (the sweep reads 1 MiB chunks), least recently used dropped first.</text>
+    <text x="8" y="268">where a PE, ELF or Mach-O layout is read. A ::f body is checked against the byte on each side.</text>
+    <text x="8" y="292">Held: 32 MiB of 1 MiB blocks by default (the sweep reads 1 MiB chunks); passes reuse two of them.</text>
   </g>
 </svg>
 </div>
@@ -272,11 +273,11 @@ the [block cache](/scanner/concepts/streaming-memory/#past-it-through-a-block-ca
 
 Over an object not held in memory, regular expressions (PCRE subsignatures,
 YARA strings) run as lazy DFAs stepped through it, forward to find where a match
-ends and backward from there to find where it starts. A PCRE with lookaround
-runs its lookaround-free superset that way: when that finds nothing, the PCRE
+ends and backward from there to find where it starts. A PCRE with lookaround or
+a backreference runs its prefilter that way: when that finds nothing, the PCRE
 cannot match either; when it finds something, the scan is `LIMITS-EXCEEDED`
-unless something else is found. The same holds for a PCRE with a backreference
-or an atomic group whose trigger holds.
+unless something else is found. A PCRE that has no prefilter (one with an atomic
+group, for example) gives the same answer whenever its trigger holds.
 
 ## Memory and spill files
 

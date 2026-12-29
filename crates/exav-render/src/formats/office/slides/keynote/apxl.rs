@@ -32,10 +32,12 @@
 
 use super::text::ps_font;
 use crate::formats::office::common::xml::{Child, Node};
+use crate::formats::office::slides::cost::{geometry_bytes, paragraph_bytes, run_bytes};
 use crate::formats::office::slides::error::{Error, Result};
 use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
 use crate::formats::office::slides::package::Zip;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 const PT: f64 = 12700.0;
@@ -100,7 +102,17 @@ struct Reader<'a> {
     /// Bytes of pictures read and not yet charged to the budget.
     pending: u64,
     masters: HashMap<&'a str, usize>,
+    props: Found<'a>,
     p: Presentation,
+}
+
+/// The properties looked up so far, by style, its stylesheet and their name.
+type Found<'a> = RefCell<HashMap<(*const Node, usize, &'static str), Option<(&'a Node, usize)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// The searches for a property on this thread, for the test that counts them.
+    static PROPS_SEARCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn read<'a>(root: &'a Node, pkg: Pkg<'a>, budget: &mut Budget) -> Result<Presentation> {
@@ -116,6 +128,7 @@ pub(crate) fn read<'a>(root: &'a Node, pkg: Pkg<'a>, budget: &mut Budget) -> Res
         failed: None,
         pending: 0,
         masters: HashMap::new(),
+        props: Found::default(),
         p: Presentation::default(),
     };
     r.index(root, NONE, 0);
@@ -217,7 +230,21 @@ impl<'a> Reader<'a> {
 
     /// The value of property `name` in `style` or its nearest parent that
     /// sets it, and the stylesheet it is in. `sf:null` is no value.
-    fn prop(&self, style: Option<Sty<'a>>, name: &str) -> Option<(&'a Node, usize)> {
+    fn prop(&self, style: Option<Sty<'a>>, name: &'static str) -> Option<(&'a Node, usize)> {
+        let s = style?;
+        // Every run asks for the same few of the styles it shares.
+        let key = (std::ptr::from_ref(s.node), s.sheet, name);
+        if let Some(&found) = self.props.borrow().get(&key) {
+            return found;
+        }
+        let found = self.find_prop(style, name);
+        self.props.borrow_mut().insert(key, found);
+        found
+    }
+
+    fn find_prop(&self, style: Option<Sty<'a>>, name: &str) -> Option<(&'a Node, usize)> {
+        #[cfg(test)]
+        PROPS_SEARCHED.with(|c| c.set(c.get() + 1));
         let mut cur = style;
         for _ in 0..MAX_CHAIN {
             let s = cur?;
@@ -234,11 +261,11 @@ impl<'a> Reader<'a> {
         None
     }
 
-    fn prop_num(&self, style: Option<Sty<'a>>, name: &str) -> Option<f64> {
+    fn prop_num(&self, style: Option<Sty<'a>>, name: &'static str) -> Option<f64> {
         self.prop(style, name).and_then(|(v, _)| num(v))
     }
 
-    fn prop_style(&self, style: Option<Sty<'a>>, name: &str) -> Option<Sty<'a>> {
+    fn prop_style(&self, style: Option<Sty<'a>>, name: &'static str) -> Option<Sty<'a>> {
         self.prop(style, name)
             .map(|(node, sheet)| Sty { node, sheet })
     }
@@ -400,13 +427,17 @@ impl<'a> Reader<'a> {
         depth: u32,
     ) -> Result<()> {
         if depth > 16 {
+            budget.cut_deep("groups of drawings", 16);
             return Ok(());
         }
-        for c in list.nodes().take(10_000) {
+        for c in budget.first(list.nodes(), "drawings of a slide") {
             let (n, ns) = self.deref(c, sheet);
             let local = n.name.split_once(':').map_or(n.name.as_str(), |x| x.1);
+            // References let a few elements name each other many times: each
+            // visit counts, whatever it finds to draw.
             let shape = match local {
                 "title-placeholder" | "body-placeholder" | "slide-number-placeholder" => {
+                    budget.shape(0)?;
                     match slide {
                         Some(h) => self.placeholder(n, local, ns, number, h, budget)?,
                         None => None,
@@ -420,7 +451,10 @@ impl<'a> Reader<'a> {
                     budget.shape(0)?;
                     self.media_shape(n, ns)?
                 }
-                "group" => self.group(n, ns, number, slide, budget, depth)?,
+                "group" => {
+                    budget.shape(0)?;
+                    self.group(n, ns, number, slide, budget, depth)?
+                }
                 "tabular-info" | "table-info" => {
                     self.p.warn("tables");
                     None
@@ -508,7 +542,6 @@ impl<'a> Reader<'a> {
         let Some(text) = self.text(&frames, style, sheet, number, budget)? else {
             return Ok(None);
         };
-        budget.shape(0)?;
         let mut sp = self.sp_props(style);
         sp.text = Some(text);
         let mut s = Shape::new(ShapeKind::Sp(Box::new(sp)), xf);
@@ -580,6 +613,7 @@ impl<'a> Reader<'a> {
             .child("sf:path")
             .and_then(|p| path_of(p, natural))
             .unwrap_or_default();
+        budget.alloc(geometry_bytes(&sp.geom))?;
         if let Some(frame) = n.child("sf:text") {
             sp.text = self.text(&[(frame, 0)], style, sheet, number, budget)?;
         }
@@ -732,7 +766,7 @@ impl<'a> Headlines<'a> {
         let Some(bullets) = slide.child("key:bullets") else {
             return h;
         };
-        for headline in bullets.all("key:headline").take(1 << 16) {
+        for headline in bullets.all("key:headline") {
             let Some(frame) = headline.child("key:text") else {
                 continue;
             };
@@ -981,6 +1015,7 @@ impl<'a> Reader<'a> {
     ) -> Result<Option<TextBody>> {
         let mut paras = vec![];
         let mut layout = None;
+        budget.alloc(size_of_val(frames) as u64)?;
         for &(frame, forced) in frames {
             let Some(storage) = frame.child("sf:text-storage") else {
                 continue;
@@ -1008,7 +1043,7 @@ impl<'a> Reader<'a> {
             while let Some(n) = stack.pop() {
                 match n.name.as_str() {
                     "sf:p" => {
-                        if paras.len() >= 1 << 16 {
+                        if !budget.item(paras.len(), "paragraphs of a text") {
                             break;
                         }
                         paras.push(self.paragraph(
@@ -1096,12 +1131,12 @@ impl<'a> Reader<'a> {
             .unwrap_or(forced)
             .min(8);
         let base = self.run_props(pstyle, None);
+        budget.alloc(paragraph_bytes(&base))?;
         let props = self.para_props(pstyle, level, base.color);
         let mut runs: Vec<Run> = vec![];
         let last = p.nodes().count();
         let mut seen = 0;
         for c in &p.children {
-            budget.alloc(64)?;
             let (kind, rp) = match c {
                 Child::Text(t) => (RunKind::Text(self.cased(t, pstyle, None)), base.clone()),
                 Child::Node(n) => {
@@ -1126,6 +1161,7 @@ impl<'a> Reader<'a> {
                     }
                 }
             };
+            budget.alloc(run_bytes(&kind, &rp))?;
             match (&kind, runs.last_mut()) {
                 (RunKind::Text(t), _) if t.is_empty() => {}
                 (
@@ -1159,7 +1195,7 @@ impl<'a> Reader<'a> {
     }
 
     fn run_props(&self, para: Option<Sty<'a>>, chr: Option<Sty<'a>>) -> RunProps {
-        let get = |name: &str| {
+        let get = |name: &'static str| {
             self.prop(chr, name)
                 .or_else(|| self.prop(para, name))
                 .map(|(v, _)| v)
@@ -1219,7 +1255,7 @@ impl<'a> Reader<'a> {
     }
 
     fn para_props(&self, para: Option<Sty<'a>>, level: u32, color: Option<Color>) -> ParaProps {
-        let n = |name: &str| self.prop_num(para, name);
+        let n = |name: &'static str| self.prop_num(para, name);
         let pts = |v: f64| (v.clamp(-10_000.0, 10_000.0) * PT).round() as Emu;
         let mut pp = ParaProps {
             level: level.min(8) as u8,
@@ -1240,7 +1276,7 @@ impl<'a> Reader<'a> {
         let list = self.prop_style(para, "sf:listStyle");
         if level > 0 {
             let lv = level as usize;
-            let entry = |name: &str| -> Option<&'a Node> {
+            let entry = |name: &'static str| -> Option<&'a Node> {
                 let (arr, _) = self.prop(list, name)?;
                 arr.nodes().nth(lv).map(|e| self.deref(e, NONE).0)
             };
@@ -1302,4 +1338,32 @@ fn title_case(s: &str) -> String {
         start = !c.is_alphanumeric() && c != '\'';
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::office::common::xml;
+    use crate::formats::office::slides::limits::Limits;
+
+    /// How often a property is searched for in a document of `n` paragraphs
+    /// of one style.
+    fn searches(n: usize) -> u64 {
+        let ps = r#"<sf:p sf:style="base">x<sf:br/></sf:p>"#.repeat(n);
+        let doc = format!(
+            r#"<key:presentation xmlns:key="http://developer.apple.com/namespaces/keynote2" xmlns:sf="http://developer.apple.com/namespaces/sf" xmlns:sfa="http://developer.apple.com/namespaces/sfa"><key:size sfa:w="800" sfa:h="600"/><key:theme-list><key:theme sfa:ID="t"><key:stylesheet sfa:ID="ss"><sf:styles><sf:paragraphstyle sfa:ID="p1" sf:ident="base"><sf:property-map><sf:fontSize><sf:number sfa:number="30"/></sf:fontSize></sf:property-map></sf:paragraphstyle></sf:styles></key:stylesheet></key:theme></key:theme-list><key:slide-list><key:slide sfa:ID="s1"><key:page><sf:layers><sf:layer><sf:drawables><sf:shape><sf:geometry><sf:size sfa:w="100" sfa:h="50"/><sf:position sfa:x="1" sfa:y="1"/></sf:geometry><sf:text><sf:text-storage><sf:stylesheet-ref sfa:IDREF="ss"/><sf:text-body>{ps}</sf:text-body></sf:text-storage></sf:text></sf:shape></sf:drawables></sf:layer></sf:layers></key:page></key:slide></key:slide-list></key:presentation>"#
+        );
+        let root = xml::parse(doc.as_bytes(), &mut xml::within(1 << 24)).unwrap();
+        PROPS_SEARCHED.with(|c| c.set(0));
+        let p = read(&root, Pkg::None, &mut Budget::new(Limits::default())).unwrap();
+        assert_eq!(p.slides[0].shapes.len(), 1);
+        PROPS_SEARCHED.with(|c| c.get())
+    }
+
+    #[test]
+    fn a_property_of_a_style_is_searched_for_once() {
+        let one = searches(1);
+        assert!(one > 0);
+        assert_eq!(searches(50), one);
+    }
 }

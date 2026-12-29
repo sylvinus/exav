@@ -101,6 +101,103 @@ for (const mode of ["sandbox", "page"] as const) {
     mode === "sandbox" ? page.frameLocator(`${within} iframe.exav-viewer-sandbox`) : page.locator(within);
 
   test.describe(mode, () => {
+    test.describe("DICOM", () => {
+      test("a DICOM file shows its frames under the warning, patient data folded", async ({ page }) => {
+        await openSample(page, "phantom-ct.dcm", { lang: "en", ...(mode === "page" && { mode }) });
+        await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+        const dicom = engine(page);
+        await expect(dicom.getByRole("note")).toHaveText(/Not for diagnosis/);
+        const canvas = dicom.locator(".exav-viewer-dicom-stage canvas.exav-viewer-image-picture");
+        await expect(canvas).toHaveAttribute("data-frame", "0");
+        const first = await settled(dicom.locator(".exav-viewer-dicom-stage"));
+        await dicom.getByRole("slider", { name: "Frame 1 of 6" }).fill("4");
+        await expect(canvas).toHaveAttribute("data-frame", "3");
+        expect(difference(first, await settled(dicom.locator(".exav-viewer-dicom-stage")))).toBeGreaterThan(0);
+
+        // A drag changes the window, and "Reset window" brings the file's back.
+        await expect(dicom.getByLabel("Window", { exact: true })).toHaveValue("400");
+        const box = (await canvas.boundingBox())!;
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width / 2 + 60, box.y + box.height / 2, { steps: 5 });
+        await page.mouse.up();
+        await expect(dicom.getByLabel("Window", { exact: true })).not.toHaveValue("400");
+        await dicom.getByRole("button", { name: "Reset window" }).click();
+        await expect(dicom.getByLabel("Window", { exact: true })).toHaveValue("400");
+
+        await dicom.getByRole("button", { name: "Data elements" }).click();
+        const panel = dicom.locator(".exav-viewer-dicom-panel");
+        await expect(panel).toContainText("Modality");
+        await expect(panel).not.toContainText("Not A Patient");
+        await panel.getByText("Everything else, which can identify the patient").click();
+        await expect(panel).toContainText("Not A Patient");
+      });
+
+      test("an encapsulated PDF opens as a PDF, under the warning", async ({ page }) => {
+        const element = (group: number, id: number, vr: string, value: Buffer) => {
+          const padded = value.length % 2 ? Buffer.concat([value, Buffer.from([0])]) : value;
+          const long = vr === "OB";
+          const head = Buffer.alloc(long ? 12 : 8);
+          head.writeUInt16LE(group, 0);
+          head.writeUInt16LE(id, 2);
+          head.write(vr, 4);
+          if (long) head.writeUInt32LE(padded.length, 8);
+          else head.writeUInt16LE(padded.length, 6);
+          return Buffer.concat([head, padded]);
+        };
+        const file = Buffer.concat([
+          Buffer.alloc(128),
+          Buffer.from("DICM"),
+          element(2, 0x10, "UI", Buffer.from("1.2.840.10008.1.2.1")),
+          element(0x42, 0x11, "OB", sample("report.pdf")),
+          element(0x42, 0x12, "LO", Buffer.from("application/pdf")),
+        ]);
+        await openSample(page, "phantom-ct.dcm", { lang: "en", ...(mode === "page" && { mode }) });
+        await page.getByTestId("file-input").setInputFiles({ name: "report.dcm", mimeType: "application/dicom", buffer: file });
+        const dicom = engine(page);
+        await expect(dicom.locator(".exav-viewer-dicom-document canvas").first()).toBeVisible();
+        await expect(dicom.getByRole("note")).toHaveText(/Not for diagnosis/);
+      });
+    });
+
+    test.describe("invoices", () => {
+      test("an electronic invoice is a page of the file's values, its XML and attachment one press away", async ({ page }) => {
+        await openSample(page, "studio-supplies.xml", { lang: "en", ...(mode === "page" && { mode }) });
+        await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+        const invoice = engine(page);
+        await expect(invoice.getByRole("heading", { level: 1 })).toHaveText("Invoice");
+        await expect(invoice.getByRole("table", { name: "Lines" })).toContainText("760.00 EUR");
+        await expect(invoice.locator(".exav-viewer-invoice-page")).toContainText("Germany (DE)");
+        await invoice.getByRole("button", { name: "Show the XML" }).click();
+        await expect(invoice.locator(".exav-viewer-text")).toContainText("cbc:PayableAmount");
+        await invoice.getByRole("button", { name: "Show the invoice" }).click();
+        await invoice.getByRole("button", { name: "Open: hours.csv" }).click();
+        const back = page.getByRole("button", { name: "Back to the invoice" });
+        await expect(back).toBeVisible();
+        await back.click();
+        await expect(invoice.getByRole("heading", { level: 1 })).toBeVisible();
+      });
+
+      test("an amount in an invoice's table stays on one line, however long the description", async ({ page }) => {
+        const xml = sample("studio-supplies.xml")
+          .toString("utf8")
+          .replaceAll(">760.00<", ">123456789012.00<")
+          .replace("Design work", "Design work and more ".repeat(60));
+        await openSample(page, "studio-supplies.xml", { lang: "en", ...(mode === "page" && { mode }) });
+        await page.getByTestId("file-input").setInputFiles({ name: "long.xml", mimeType: "text/xml", buffer: Buffer.from(xml) });
+        const lines = engine(page).getByRole("table", { name: "Lines" });
+        await expect(lines).toContainText("123456789012.00 EUR");
+        const rows = await lines.locator("td.exav-viewer-invoice-column-line-amount > div").evaluateAll((cells) =>
+          cells.map((cell) => {
+            const text = document.createRange();
+            text.selectNodeContents(cell);
+            return new Set([...text.getClientRects()].map((r) => Math.round(r.top))).size;
+          }),
+        );
+        expect(rows).toEqual([1, 1]);
+      });
+    });
+
     test.describe("drawings", () => {
       test("a DWG plan is drawn whole, in its proportions, beside its rails", async ({ page }) => {
         await open(page, "plan.dwg");
@@ -248,16 +345,18 @@ for (const mode of ["sandbox", "page"] as const) {
         await expect(page.locator(".exav-viewer-layer")).toHaveCount(6);
       });
 
-      test("a drawing older than R13 says so instead of failing to draw", async ({ page }) => {
+      test("a drawing older than release 2.1 says so instead of failing to draw", async ({ page }) => {
         await skipWithoutWebGL(page, "plan.dwg");
         // exav-unpack's fixture: the converter's R12 DWG (AC1009) of an
-        // ezdxf drawing.
+        // ezdxf drawing, its version ID made one of release 1.
         const dwg = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "exav-unpack", "tests", "fixtures", "dwg", "pre-r13", "R12.dwg.gz");
+        const old = zlib.gunzipSync(fs.readFileSync(dwg));
+        old.write("AC1.50");
         await page.goto(`./?lang=en${query}`);
-        await page.getByTestId("file-input").setInputFiles({ name: "r12.dwg", mimeType: "", buffer: zlib.gunzipSync(fs.readFileSync(dwg)) });
+        await page.getByTestId("file-input").setInputFiles({ name: "r1.dwg", mimeType: "", buffer: old });
         await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "error");
         await expect(page.locator(".exav-viewer-status-error")).toHaveText(
-          "This drawing is saved in a format older than AutoCAD R13, which cannot be shown here.",
+          "This drawing is saved in a format older than AutoCAD 2.1, which cannot be shown here.",
         );
         // The next drawing opens.
         await pick(page, "plan.dwg");
@@ -599,27 +698,27 @@ for (const mode of ["sandbox", "page"] as const) {
       // Selecting it: selection.spec.ts, in each browser.
       test("a Word document's text lies over the drawn text", async ({ page }) => {
         await open(page, "notes.docx");
-        const runs = engine(page).locator("[data-ooxml-selection-run]");
-        const first = runs.filter({ hasText: /^1\. $/ });
-        const last = runs.filter({ hasText: /^spring\.$/ });
-        await expect(first).toHaveCount(1);
+        const run = engine(page).locator(".exav-viewer-pdf-text span", { hasText: /^1\. The schedule is confirmed for the spring\.$/ });
+        await expect(run).toHaveCount(1);
         await settled(page.locator(".demo-frame .exav-viewer-surface"));
-        const a = (await first.boundingBox())!;
-        const b = (await last.boundingBox())!;
-        // The ink of the line, in its runs' band: it starts and ends where they do.
+        const a = (await run.boundingBox())!;
+        // The ink of the line, in its run's band: it starts and ends where the run does.
         const margin = 40;
-        const strip = decodePng(await page.screenshot({ clip: { x: a.x - margin, y: a.y, width: b.x + b.width - a.x + 2 * margin, height: a.height } }));
+        const strip = decodePng(await page.screenshot({ clip: { x: a.x - margin, y: a.y, width: a.width + 2 * margin, height: a.height } }));
         const line = find(strip, dark).box!;
-        expect(Math.abs(line.minX - margin), "the runs start where the ink does").toBeLessThan(6);
-        expect(Math.abs(line.maxX + 1 - (b.x + b.width - a.x + margin)), "the runs end where the ink does").toBeLessThan(6);
+        expect(Math.abs(line.minX - margin), "the run starts where the ink does").toBeLessThan(6);
+        expect(Math.abs(line.maxX + 1 - (margin + a.width)), "the run ends where the ink does").toBeLessThan(6);
       });
 
       test("two paragraphs of a Word document copy as two lines", async ({ page, context, browserName }) => {
         if (browserName === "chromium") await context.grantPermissions(["clipboard-write"]);
         await open(page, "notes.docx");
-        const runs = engine(page).locator("[data-ooxml-selection-run]");
-        const a = (await runs.filter({ hasText: /^1\. $/ }).boundingBox())!;
-        const b = (await runs.filter({ hasText: /^week\.$/ }).boundingBox())!;
+        const runs = engine(page).locator(".exav-viewer-pdf-text span");
+        const first = runs.filter({ hasText: /^1\. The schedule/ });
+        await expect(first).toHaveCount(1);
+        await settled(page.locator(".demo-frame .exav-viewer-surface"));
+        const a = (await first.boundingBox())!;
+        const b = (await runs.filter({ hasText: /expected next week\.$/ }).boundingBox())!;
         await page.mouse.move(a.x + 1, a.y + a.height / 2);
         await page.mouse.down();
         await page.mouse.move(b.x + b.width - 1, b.y + b.height / 2, { steps: 10 });
@@ -630,22 +729,20 @@ for (const mode of ["sandbox", "page"] as const) {
       test("a Word document's links go to their place in it, or open their address as any link the document follows", async ({ page, context }) => {
         await context.route("https://example.com/**", (route) => route.fulfill({ contentType: "text/plain", body: "minutes" }));
         await open(page, "notes.docx");
-        const runs = engine(page).locator("[data-ooxml-selection-run]");
-        const second = engine(page).locator('[data-ooxml-selection-surface][data-page-index="1"]');
-        await expect(second).not.toBeInViewport();
+        const pages = engine(page).locator(".exav-viewer-pdf-page");
+        const links = pages.nth(0).locator(".exav-viewer-pdf-link");
+        await expect(links).toHaveCount(2);
         // "See the actions on the next page": to the second page's heading.
-        await runs.filter({ hasText: /^actions $/ }).click();
-        await expect(second).toBeInViewport();
+        await links.nth(0).click();
+        await expect(pages.nth(1)).toBeInViewport({ ratio: 0.5 });
         // The address: in the frame, the host asks first; in the page, it opens as any link would.
         const asked: string[] = [];
         page.on("dialog", (d) => {
           asked.push(d.message());
           void d.accept();
         });
-        const link = runs.filter({ hasText: /^https:\/\/example\.com\/minutes$/ });
-        await link.scrollIntoViewIfNeeded();
         const popup = context.waitForEvent("page");
-        await link.click();
+        await links.nth(1).click();
         const opened = await popup;
         expect(opened.url()).toBe("https://example.com/minutes");
         expect(await opened.evaluate(() => window.opener)).toBeNull();
@@ -656,7 +753,7 @@ for (const mode of ["sandbox", "page"] as const) {
       test("a slide's text lies over the drawn text, and its two points copy as two lines", async ({ page, context, browserName }) => {
         if (browserName === "chromium") await context.grantPermissions(["clipboard-write"]);
         await open(page, "visit.pptx");
-        const runs = engine(page).locator("[data-ooxml-selection-run]");
+        const runs = engine(page).locator(".exav-viewer-pdf-text span");
         const first = runs.filter({ hasText: /^Roof inspected\.$/ });
         const second = runs.filter({ hasText: /^Gutter replaced\.$/ });
         await expect(first).toHaveCount(1);
@@ -677,11 +774,11 @@ for (const mode of ["sandbox", "page"] as const) {
         expect(await copied(page, browserName)).toBe("Roof inspected.\nGutter replaced.");
       });
 
-      test("a deck with a byte after its end record, which the engine's strict check refuses, still opens", async ({ page }) => {
+      test("a deck with a byte after its end record still opens", async ({ page }) => {
         await page.goto(`./?lang=en${query}`);
         await page.getByTestId("file-input").setInputFiles({ name: "tail.pptx", mimeType: "", buffer: Buffer.concat([sample("visit.pptx"), Buffer.from("\n")]) });
         await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
-        await expect(engine(page).locator("[data-ooxml-selection-run]", { hasText: /^Roof inspected\.$/ })).toHaveCount(1);
+        await expect(engine(page).locator(".exav-viewer-pdf-text span", { hasText: /^Roof inspected\.$/ })).toHaveCount(1);
       });
 
       test("a Word document with bytes after its end record still opens, its seven paragraphs drawn", async ({ page }) => {
@@ -693,7 +790,7 @@ for (const mode of ["sandbox", "page"] as const) {
 
       test("a slide is shown whole, at its own proportions, centred on the surface, and fitted again when the view changes size", async ({ page }) => {
         await open(page, "visit.pptx");
-        const slide = engine(page).locator("canvas.exav-viewer-office-canvas");
+        const slide = engine(page).locator(".exav-viewer-slides-slide");
         const surface = page.locator(".demo-frame .exav-viewer-surface");
         const check = async () => {
           const s = (await slide.boundingBox())!;
@@ -720,7 +817,9 @@ for (const mode of ["sandbox", "page"] as const) {
       test("a slide's links go to the slide they name, or open their address as any link the document follows", async ({ page, context }) => {
         await context.route("https://example.com/**", (route) => route.fulfill({ contentType: "text/plain", body: "photos" }));
         await open(page, "visit.pptx");
-        const runs = engine(page).locator("[data-ooxml-selection-run]");
+        const runs = engine(page).locator(".exav-viewer-pdf-text span");
+        const links = engine(page).locator(".exav-viewer-pdf-link");
+        await expect(links).toHaveCount(2);
         // The address first: the slide changes after the other.
         const asked: string[] = [];
         page.on("dialog", (d) => {
@@ -728,14 +827,14 @@ for (const mode of ["sandbox", "page"] as const) {
           void d.accept();
         });
         const popup = context.waitForEvent("page");
-        await runs.filter({ hasText: /^Photos: / }).click();
+        await engine(page).locator('.exav-viewer-pdf-link[href="https://example.com/photos"]').click();
         const opened = await popup;
         expect(opened.url()).toBe("https://example.com/photos");
         expect(await opened.evaluate(() => window.opener)).toBeNull();
         expect(asked).toEqual(mode === "sandbox" ? ["The document links to https://example.com/photos. Open it in a new tab?"] : []);
         await opened.close();
         // "See the actions": to the second slide.
-        await runs.filter({ hasText: /^See the actions$/ }).click();
+        await engine(page).locator('.exav-viewer-pdf-link[href="#"]').click();
         await expect(page.getByText("Slide 2 / 2")).toBeVisible();
         await expect(runs.filter({ hasText: /^Actions$/ })).toHaveCount(1);
       });
@@ -778,6 +877,33 @@ for (const mode of ["sandbox", "page"] as const) {
         // Everything hidden: only the grey floor grid is left.
         await page.locator(".exav-viewer-layer", { hasText: "IFCWALL" }).getByRole("checkbox").uncheck();
         expect(find(await settled(canvas), drawn).count).toBe(0);
+      });
+
+      test("a STEP assembly is drawn, lists its parts by their path, and a gzipped one opens too", async ({ page }) => {
+        await open(page, "bracket.step");
+        const parts = ["Knob / Ball", "Knob / Post", "Pin", "Plate"];
+        await expect(page.locator(".exav-viewer-layer")).toHaveText(parts);
+        const canvas = engine(page).locator(".exav-viewer-model-canvas");
+        // The file's colours against the white ground and its pale grid.
+        const drawn = (r: number, g: number, b: number) => Math.max(r, g, b) - Math.min(r, g, b) > 30;
+        const p = await settled(canvas);
+        expect(find(p, drawn).count).toBeGreaterThan(p.width * p.height * 0.05);
+        await canvas.click();
+        await expect(page.locator(".exav-viewer-rail-section .exav-viewer-strong")).toHaveText(/^(Ball|Post|Pin|Plate)$/);
+        // With the plate hidden its blue and yellow are gone, the rest stays.
+        // Not the selection's, which is far bluer.
+        const blue = (r: number, g: number, b: number) => b - r > 25 && b - r < 90 && g - r > 8 && b - g > 8;
+        const before = find(p, blue).count;
+        expect(before).toBeGreaterThan(1000);
+        await page.locator(".exav-viewer-layer", { hasText: "Plate" }).getByRole("checkbox").uncheck();
+        const after = await settled(canvas);
+        expect(find(after, blue).count).toBeLessThan(before / 10);
+        expect(find(after, drawn).count).toBeGreaterThan(500);
+
+        const step = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "demo", "examples", "files", "step", "bracket.step"));
+        await page.getByTestId("file-input").setInputFiles({ name: "packed.stpz", mimeType: "", buffer: zlib.gzipSync(step) });
+        await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+        await expect(page.locator(".exav-viewer-layer")).toHaveText(parts);
       });
 
       test("an IFC model with a beam left a kilometre away is framed on the house, and zooms where the pointer is", async ({ page }) => {
@@ -1133,6 +1259,7 @@ for (const mode of ["sandbox", "page"] as const) {
       });
 
       test("a Markdown link opens its address as any link the document follows", async ({ page, context }) => {
+        await context.route("https://example.com/**", (route) => route.fulfill({ contentType: "text/plain", body: "guide" }));
         await open(page, "survey.md");
         // In the frame the host asks first; in the page it opens as any link would.
         const asked: string[] = [];
@@ -1276,14 +1403,15 @@ for (const mode of ["sandbox", "page"] as const) {
         const loaded = async (marker: string) => (await Promise.all(scripts)).some((s) => s.includes(marker));
         const requests = recordRequests(page);
         await open(page, "report.pdf");
-        for (const marker of ["exav-viewer-cad-canvas", "exav-viewer-model-canvas", "exav-viewer-archive-member", "exav-viewer-office exav-viewer-office-"]) expect(await loaded(marker), marker).toBe(false);
+        for (const marker of ["exav-viewer-cad-canvas", "exav-viewer-model-canvas", "the archive worker stopped", "exav-viewer-slides-stage"]) expect(await loaded(marker), marker).toBe(false);
         // Every file's first bytes go through the detection, whatever its format.
-        expect(requests.filter((u) => /\.wasm$/.test(u) && !u.includes("/pdfjs/") && !u.includes("exav_viewer_sniff"))).toEqual([]);
+        // The PDF's own: exav's module.
+        expect(requests.filter((u) => /\.wasm$/.test(u) && !u.includes("exav_viewer_sniff") && !u.includes("exav_viewer_pdf"))).toEqual([]);
         await pick(page, "plan.dwg");
         await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
         expect(await loaded("exav-viewer-cad-canvas")).toBe(true);
         expect(requests.some((u) => /exav_viewer_dwg_bg.*\.wasm/.test(u))).toBe(true);
-        for (const marker of ["exav-viewer-model-canvas", "exav-viewer-archive-member", "exav-viewer-office exav-viewer-office-"]) expect(await loaded(marker), marker).toBe(false);
+        for (const marker of ["exav-viewer-model-canvas", "the archive worker stopped", "exav-viewer-slides-stage"]) expect(await loaded(marker), marker).toBe(false);
       });
 
       test("the CSV converter's module is fetched for a CSV, not for a PDF", async ({ page }) => {

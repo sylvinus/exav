@@ -1,3 +1,5 @@
+// The hashing decoder alone, without the fallback of `super::decode`.
+use super::decode_as_hashed as decode;
 use super::*;
 
 /// A PNG written by the `png` crate itself, not through `image`.
@@ -159,12 +161,17 @@ fn a_jpeg_decodes_to_the_size_its_frame_header_declares() {
 
 /// Found by the `imagehash` fuzz target: zune-jpeg 0.5.8 asserts in its
 /// upsampler when the components' sampling factors do not nest (here luma 1x2,
-/// a chroma component 2x1). 0.5.15 decodes the file.
+/// a chroma component 2x1). The hash is of the picture as shown.
 #[test]
 fn a_jpeg_whose_sampling_factors_do_not_nest_is_decoded() {
     let jpeg: &[u8] =
         include_bytes!("../../../tests/fixtures/fuzz/jpeg-sampling-factors-that-do-not-nest.jpg");
-    let p = decode(jpeg, Format::Jpeg, DECODE_MAX).unwrap();
+    assert_eq!(
+        decode(jpeg, Format::Jpeg, DECODE_MAX),
+        Err(Error::Undecodable)
+    );
+    let p = super::decode(jpeg, Format::Jpeg, DECODE_MAX).unwrap();
+    assert_eq!(Ok(&p), decode_any(jpeg, DECODE_MAX).as_ref());
     assert_eq!((p.width, p.height), (150, 103));
 }
 
@@ -188,6 +195,82 @@ fn a_jpeg_with_a_scan_for_each_component_is_drawn() {
     assert_eq!(one.len(), each.len());
     assert!(one.iter().any(|&b| b != one[0]), "the picture has detail");
     assert!(one.iter().zip(&each).all(|(a, b)| a.abs_diff(*b) <= 2));
+}
+
+/// The samples of a JPEG as it is shown, on average how far from those of the
+/// same picture without subsampling (`make.py`).
+fn mean_from_the_picture(jpeg: &[u8]) -> f64 {
+    let shown = |jpeg: &[u8]| decode_any(jpeg, DECODE_MAX).unwrap().to_rgba8();
+    let whole = shown(include_bytes!(
+        "../../../tests/fixtures/images/sequential-interleaved.jpg"
+    ));
+    let got = shown(jpeg);
+    assert_eq!(got.len(), whole.len());
+    let sum: f64 = got
+        .iter()
+        .zip(&whole)
+        .map(|(a, b)| f64::from(a.abs_diff(*b)))
+        .sum();
+    sum / got.len() as f64
+}
+
+/// zune-jpeg 0.5.15 put the blocks of 2x2 luma in the wrong places.
+#[test]
+fn a_jpeg_with_2x2_luma_in_a_scan_of_its_own_is_drawn() {
+    let jpeg = include_bytes!("../../../tests/fixtures/images/luma-2x2-non-interleaved.jpg");
+    let one = include_bytes!("../../../tests/fixtures/images/luma-2x2-interleaved.jpg");
+    let shown = |jpeg: &[u8]| decode_any(jpeg, DECODE_MAX).unwrap().to_rgba8();
+    assert!(shown(jpeg) == shown(one));
+    assert!(mean_from_the_picture(jpeg) < 12.0);
+}
+
+/// The coefficients of `luma-2x2-interleaved.jpg`, arithmetic coded.
+#[test]
+fn an_arithmetic_coded_jpeg_is_drawn() {
+    let shown = |jpeg: &[u8]| decode_any(jpeg, DECODE_MAX).unwrap().to_rgba8();
+    let huffman = shown(include_bytes!(
+        "../../../tests/fixtures/images/luma-2x2-interleaved.jpg"
+    ));
+    let sequential = include_bytes!("../../../tests/fixtures/images/arithmetic.jpg");
+    assert!(shown(sequential) == huffman);
+}
+
+#[test]
+fn a_progressive_arithmetic_coded_jpeg_is_drawn() {
+    let shown = |jpeg: &[u8]| decode_any(jpeg, DECODE_MAX).unwrap().to_rgba8();
+    let huffman = shown(include_bytes!(
+        "../../../tests/fixtures/images/luma-2x2-interleaved.jpg"
+    ));
+    let progressive = include_bytes!("../../../tests/fixtures/images/arithmetic-progressive.jpg");
+    assert!(shown(progressive) == huffman);
+}
+
+/// zune-jpeg refuses the file.
+#[test]
+fn a_jpeg_with_a_damaged_segment_between_scans_is_drawn_up_to_it() {
+    let jpeg = include_bytes!("../../../tests/fixtures/images/sequential-non-interleaved.jpg");
+    let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let next = jpeg[scan..].windows(2).position(|w| w == [0xff, 0xc4]);
+    let first = &jpeg[..scan + next.unwrap()];
+    // A quantization table shorter than its own length field.
+    let damaged = [first, &[0xff, 0xdb, 0, 1]].concat();
+    let ended = [first, &[0xff, 0xd9]].concat();
+    let shown = |jpeg: &[u8]| decode_any(jpeg, DECODE_MAX).unwrap().to_rgba8();
+    assert!(shown(&damaged) == shown(&ended));
+}
+
+/// zune-jpeg 0.5.15 gave wrong colours.
+#[test]
+fn a_jpeg_with_luma_sampled_below_chroma_is_drawn() {
+    let jpeg = include_bytes!("../../../tests/fixtures/images/luma-below-chroma.jpg");
+    assert!(mean_from_the_picture(jpeg) < 12.0);
+}
+
+/// zune-jpeg refuses this sampling.
+#[test]
+fn a_jpeg_with_a_horizontal_factor_of_3_is_drawn() {
+    let jpeg = include_bytes!("../../../tests/fixtures/images/luma-3x1.jpg");
+    assert!(mean_from_the_picture(jpeg) < 12.0);
 }
 
 /// Found by the `imagehash` fuzz target: weezl 0.1.10 asserted, in debug
@@ -291,7 +374,7 @@ fn tiff_with(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
 }
 
 /// Palette indices with an alpha sample beside each (SamplesPerPixel 2): the
-/// hash is of nothing, as ClamAV's decoder refuses it; the viewer draws RGBA.
+/// hashing decoder refuses it, as ClamAV's does; the viewer draws RGBA.
 #[test]
 fn a_palette_tiff_with_an_alpha_sample_is_shown() {
     let mut map = vec![0u16; 768];
@@ -680,10 +763,10 @@ fn an_extra_sample_of_no_stated_use_is_not_an_alpha() {
     );
 }
 
-/// Zstandard strips (compression 50000) are the viewer's to read; the hash is
-/// of what ClamAV's decoder reads, which has none.
+/// Zstandard strips (compression 50000) are the viewer's to read; ClamAV's
+/// decoder, and so the hashing one, has none.
 #[test]
-fn a_zstandard_tiff_is_shown_and_not_hashed() {
+fn a_zstandard_tiff_is_shown() {
     let pixels: Vec<u8> = (0..32).map(|i| (i * 8) as u8).collect();
     let strip =
         ruzstd::encoding::compress_to_vec(&pixels[..], ruzstd::encoding::CompressionLevel::Fastest);
@@ -705,7 +788,7 @@ fn a_zstandard_tiff_is_shown_and_not_hashed() {
     let p = decode_any(&file, DECODE_MAX).unwrap();
     assert_eq!((p.width, p.height, p.channels), (8, 4, Channels::Luma));
     assert_eq!(p.samples, Samples::U8(pixels));
-    // The viewer's codecs are off again for what is hashed.
+    // The viewer's codecs are off again for the hashing decoder.
     assert_eq!(
         decode(&file, Format::Tiff, DECODE_MAX),
         Err(Error::Undecodable)
@@ -716,7 +799,7 @@ fn a_zstandard_tiff_is_shown_and_not_hashed() {
 /// by `tests/fixtures/ojpeg/make.py`, and read by libtiff and Pillow too): a
 /// whole JPEG as the strip, a scan with its tables in tags, a JPEG stream the
 /// file points to that the strip lies in, and one that stops short of the scan
-/// header, which starts the strip. The hash path has none.
+/// header, which starts the strip. The hashing decoder reads none.
 #[test]
 fn old_style_jpeg_tiffs_are_shown() {
     for name in ["whole", "tables", "interchange", "scanheader"] {
@@ -751,7 +834,7 @@ fn old_style_jpeg_tiffs_are_shown() {
 
 /// Grey of 12 bits, the values one after another and each row to a byte
 /// (libtiff cannot show them; Pillow reads them as 16-bit): shown stretched,
-/// and reversed when white is zero. The hash path refuses them.
+/// and reversed when white is zero. The hashing decoder refuses them.
 #[test]
 fn a_twelve_bit_grey_tiff_is_shown() {
     // 3 values to a row of 5 bytes (36 bits and 4 of padding).
@@ -887,9 +970,9 @@ fn a_tiff_with_extra_bit_counts_or_no_photometric_is_shown() {
 
 /// LZMA strips (compression 34925) are an xz stream with one LZMA2 block, as
 /// libtiff writes them, behind a delta filter when it predicts; made with
-/// Python's `lzma`. The viewer reads them, the hash path does not.
+/// Python's `lzma`. The viewer reads them, the hashing decoder does not.
 #[test]
-fn an_lzma_tiff_is_shown_and_not_hashed() {
+fn an_lzma_tiff_is_shown() {
     let pixels: Vec<u8> = (0..32).map(|i| (i * 8) as u8).collect();
     for strip in [
         "fd377a585a000000ff12d9410200210100000000372797d601001f0008101820283038404850586068\
@@ -1225,6 +1308,7 @@ fn tiff_strips(
         let size = match kind {
             3 => 2,
             4 => 4,
+            5 => 8,
             _ => 1,
         };
         let count = (bytes.len() / size) as u32;
@@ -1544,7 +1628,7 @@ fn dds_of_other_blocks_sizes_and_layouts_is_shown() {
     .unwrap());
     assert_eq!(v, [9, 8, 7, 255, 1, 2, 3, 128]);
 
-    // Too short a body is damage, and the hash path still refuses the same files.
+    // Too short a body is damage.
     assert!(decode_any(&file[..file.len() - 20], DECODE_MAX).is_err());
 }
 
@@ -1872,6 +1956,109 @@ fn tiffs_of_samples_that_run_into_the_next_byte_are_shown() {
         &[(258, 3, short(5)), (262, 3, short(1)), (277, 3, short(1))],
     );
     assert_eq!(grey(decode_any(&five, DECODE_MAX).unwrap()), [255, 0, 139]);
+}
+
+/// `values` of `bits` bits each, packed from the high bit.
+fn packed(values: &[u32], bits: u32) -> Vec<u8> {
+    let (mut out, mut acc, mut n) = (Vec::new(), 0u64, 0u32);
+    for &v in values {
+        acc = acc << bits | u64::from(v);
+        n += bits;
+        while n >= 8 {
+            out.push((acc >> (n - 8)) as u8);
+            n -= 8;
+        }
+    }
+    if n > 0 {
+        out.push((acc << (8 - n)) as u8);
+    }
+    out
+}
+
+#[test]
+fn rgb_tiffs_of_odd_depths_are_shown() {
+    let tags = |bits: u16| {
+        vec![
+            (258, 3, short(bits).repeat(3)),
+            (262, 3, short(2)),
+            (277, 3, short(3)),
+        ]
+    };
+    let shown = |t: &[u8]| {
+        let p = decode_any(t, DECODE_MAX).unwrap();
+        assert_eq!(p.channels, Channels::Rgb);
+        let Samples::U8(v) = p.samples else { panic!() };
+        v
+    };
+    // Two pixels, chunky then one plane a strip.
+    for (bits, values, want) in [
+        (4, [15, 0, 8, 0, 15, 1], [255, 0, 136, 0, 255, 17]),
+        (12, [4095, 0, 2048, 0, 4095, 16], [255, 0, 128, 0, 255, 1]),
+        (14, [16383, 0, 8192, 0, 16383, 64], [255, 0, 128, 0, 255, 1]),
+    ] {
+        let chunky = tiff_strip(2, 1, &packed(&values, u32::from(bits)), &tags(bits));
+        assert_eq!(shown(&chunky), want, "{bits} bits");
+        let planes: Vec<Vec<u8>> = (0..3)
+            .map(|c| packed(&[values[c], values[c + 3]], u32::from(bits)))
+            .collect();
+        let strips: Vec<&[u8]> = planes.iter().map(Vec::as_slice).collect();
+        let mut entries = tags(bits);
+        entries.push((284, 3, short(2)));
+        let planar = tiff_strips(2, 1, &strips, &entries);
+        assert_eq!(shown(&planar), want, "{bits} bits, planar");
+    }
+    // 24 bits: numbers in the file's byte order.
+    let wide: Vec<u8> = [0xFF_0000u32, 0, 0x80_0000, 0, 0xFF_FFFF, 0x01_0000]
+        .iter()
+        .flat_map(|v| v.to_le_bytes()[..3].to_vec())
+        .collect();
+    assert_eq!(
+        shown(&tiff_strip(2, 1, &wide, &tags(24))),
+        [255, 0, 128, 0, 255, 1]
+    );
+}
+
+#[test]
+fn a_24_bit_grey_tiff_is_shown() {
+    let ramp: Vec<u8> = (0..1000u32)
+        .flat_map(|i| (i * 16_000).to_le_bytes()[..3].to_vec())
+        .collect();
+    let t = tiff_strip(
+        1000,
+        1,
+        &ramp,
+        &[(258, 3, short(24)), (262, 3, short(1)), (277, 3, short(1))],
+    );
+    let p = decode_any(&t, DECODE_MAX).unwrap();
+    let Samples::U8(v) = p.samples else { panic!() };
+    assert_eq!((v[0], v[999]), (0, 255));
+    assert!((126..=129).contains(&v[500]), "{}", v[500]);
+}
+
+/// A bare codestream states no colour: four components of which one has
+/// another depth are not red, green, blue and alpha.
+#[cfg(feature = "jp2")]
+#[test]
+fn a_bare_codestream_of_four_unlike_components_shows_the_first_in_grey() {
+    let jp2 = include_bytes!("../../../tests/fixtures/images/rgba.jp2");
+    let at = jp2
+        .windows(4)
+        .position(|w| w == [0xFF, 0x4F, 0xFF, 0x51])
+        .expect("a codestream");
+    let mut stream = jp2[at..].to_vec();
+    let rgba = decode_any(&stream, DECODE_MAX).unwrap();
+    assert_eq!(rgba.channels, Channels::Rgba);
+    // Ssiz of the fourth component: 7 bits for 8.
+    stream[42 + 9] = 6;
+    let shown = decode_any(&stream, DECODE_MAX).unwrap();
+    assert_eq!(shown.channels, Channels::Luma);
+    let (Samples::U8(grey), Samples::U8(all)) = (&shown.samples, &rgba.samples) else {
+        panic!()
+    };
+    assert!(grey.iter().eq(all.iter().step_by(4)));
+    // What is hashed stays as the decoder gives it.
+    let hashed = decode(&stream, Format::Jpeg2000, DECODE_MAX).unwrap();
+    assert_ne!(hashed.channels, Channels::Luma);
 }
 
 /// A fill order of 2 has the bits of each byte in reverse order (libtiff
@@ -2411,4 +2598,134 @@ fn hex(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
+}
+
+/// TIFF 6.0 section 19: with no SampleFormat tag samples are unsigned
+/// integers. The hashing decoder takes 32-bit ones for floats, and keeps doing
+/// so for the hash.
+#[test]
+fn a_32_bit_rgb_tiff_is_shown_as_unsigned_integers() {
+    let strip: Vec<u8> = [0xff00_0000u32, 0x8000_0000, 0x0100_0000]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let rgb32 = |extra: &[(u16, u16, Vec<u8>)]| {
+        let mut tags = vec![
+            (258, 3, [32, 0].repeat(3)),
+            (262, 3, short(2)),
+            (277, 3, short(3)),
+        ];
+        tags.extend_from_slice(extra);
+        tiff_strip(1, 1, &strip, &tags)
+    };
+    let untagged = rgb32(&[]);
+    assert!(matches!(
+        decode(&untagged, Format::Tiff, DECODE_MAX).unwrap().samples,
+        Samples::F32(_)
+    ));
+    let tagged = rgb32(&[(339, 3, [1, 0].repeat(3))]);
+    for file in [untagged, tagged] {
+        let p = decode_any(&file, DECODE_MAX).unwrap();
+        assert_eq!(p.channels, Channels::Rgb);
+        assert_eq!(p.samples, Samples::U8(vec![255, 128, 1]));
+    }
+}
+
+/// TIFF 6.0 section 20: the black and white codes of each component. Video
+/// range here: black, white and red.
+#[test]
+fn a_ycbcr_tiff_is_shown_over_its_reference_black_and_white() {
+    let range: Vec<u8> = [16u32, 235, 128, 240, 128, 240]
+        .iter()
+        .flat_map(|&v| [v.to_le_bytes(), 1u32.to_le_bytes()].concat())
+        .collect();
+    let file = tiff_strip(
+        3,
+        1,
+        &[16, 128, 128, 235, 128, 128, 81, 90, 240],
+        &[
+            (258, 3, [8, 0].repeat(3)),
+            (262, 3, short(6)),
+            (277, 3, short(3)),
+            (530, 3, [1, 0].repeat(2)),
+            (532, 5, range),
+        ],
+    );
+    let p = decode_any(&file, DECODE_MAX).unwrap();
+    assert_eq!(
+        p.samples,
+        Samples::U8(vec![0, 0, 0, 255, 255, 255, 254, 1, 0])
+    );
+}
+
+/// A GIF three pixels wide whose images are one pixel each: the column, the
+/// palette index and the delay.
+fn gif_of(images: &[(u16, u8, u16)], loops: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+    let mut e = gif::Encoder::new(&mut out, 3, 1, &palette).unwrap();
+    if loops {
+        e.set_repeat(gif::Repeat::Infinite).unwrap();
+    }
+    for &(left, index, delay) in images {
+        e.write_frame(&gif::Frame {
+            left,
+            width: 1,
+            height: 1,
+            delay,
+            buffer: vec![index].into(),
+            ..gif::Frame::default()
+        })
+        .unwrap();
+    }
+    drop(e);
+    out
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const NONE: [u8; 4] = [0, 0, 0, 0];
+
+#[test]
+fn a_gif_of_images_with_no_delay_between_them_is_shown_finished() {
+    let shown = |file: &[u8]| decode_any(file, DECODE_MAX).unwrap().to_rgba8();
+    let tiles = [(0, 0, 0), (1, 1, 0), (2, 2, 0)];
+    let file = gif_of(&tiles, false);
+    assert_eq!(shown(&file), [RED, GREEN, BLUE].concat());
+    // The hash is of the first image.
+    let first = decode(&file, Format::Gif, DECODE_MAX).unwrap().to_rgba8();
+    assert_eq!(first, [RED, NONE, NONE].concat());
+    // The first wait ends the picture.
+    let waits = gif_of(&[(0, 0, 0), (1, 1, 5), (2, 2, 0)], false);
+    assert_eq!(shown(&waits), [RED, GREEN, NONE].concat());
+    // A file that loops and never waits is shown by its first image; one that
+    // waits, as it stands at its first wait.
+    assert_eq!(shown(&gif_of(&tiles, true)), first);
+    let loops = gif_of(&[(0, 0, 0), (1, 1, 5), (2, 2, 0)], true);
+    assert_eq!(shown(&loops), [RED, GREEN, NONE].concat());
+}
+
+/// An extension of a kind GIF89a does not define, before the image.
+#[test]
+fn a_gif_with_an_unknown_extension_is_shown() {
+    let mut file = gif_of(&[(0, 0, 10)], false);
+    let at = 13 + (6 << (file[10] & 7));
+    file.splice(at..at, *b"\x21\x2a\x03abc\x00");
+    assert_eq!(
+        decode(&file, Format::Gif, DECODE_MAX),
+        Err(Error::Undecodable)
+    );
+    let p = decode_any(&file, DECODE_MAX).unwrap();
+    assert_eq!(p.to_rgba8(), [RED, NONE, NONE].concat());
+    // The QR reading goes through the frames.
+    #[cfg(feature = "qr")]
+    {
+        let mut seen = Vec::new();
+        frames::each(&file, DECODE_MAX, None, &mut |f| {
+            seen.push(f.map(|p| p.to_rgba8()));
+            true
+        });
+        assert_eq!(seen, [Ok([RED, NONE, NONE].concat())]);
+    }
 }

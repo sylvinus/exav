@@ -24,6 +24,7 @@
 //! (`Budget::set_verify_checksums`) it is reported instead. The tests compare
 //! decoded members with the files that went in.
 
+use super::crc16;
 use crate::{Budget, Entry, Sink};
 
 /// Every header starts with this marker.
@@ -56,23 +57,6 @@ fn le_u32(d: &[u8], off: usize) -> u32 {
     crate::bytes::at(d, off, 4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .unwrap_or(0)
-}
-
-/// CRC-16/ARC: the reflected `0xA001` polynomial, zero-initialised, taken over
-/// the member's *uncompressed* bytes.
-fn crc16(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &b in data {
-        crc ^= b as u16;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xA001
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
 }
 
 /// Is there a plausible member header at `off`?
@@ -395,13 +379,17 @@ pub(crate) fn extract_arc(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
             }
         } else {
             let decoded = decode(method, body, orig_size);
+            // What decoded before a failure is not known, up to the size said.
+            if decoded.is_none() && matches!(method, 3 | 5..=9) {
+                budget.charge_scan(orig_size as u64)?;
+            }
             // `Some` is the whole body decoded. A CRC-16 or size mismatch after
             // that hides nothing: the bytes are scanned, as a ZIP member's are,
             // and reported only when checksums are verified.
             let entry = match decoded {
                 Some(b)
                     if !budget.should_verify_checksums()
-                        || (b.len() == orig_size && crc16(&b) == crc) =>
+                        || (b.len() == orig_size && crc16::update(0, &b) == crc) =>
                 {
                     // A stored body is as long as the member's packed size,
                     // whatever its original size says.
@@ -417,12 +405,15 @@ pub(crate) fn extract_arc(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
                         Entry::new(name, b)
                     }
                 }
-                Some(_) => Entry::unsupported(
-                    name,
-                    comp_size as u64,
-                    false,
-                    "ARC member did not match its recorded CRC after decoding",
-                ),
+                Some(b) => {
+                    budget.charge_scan(b.len() as u64)?;
+                    Entry::unsupported(
+                        name,
+                        comp_size as u64,
+                        false,
+                        "ARC member did not match its recorded CRC after decoding",
+                    )
+                }
                 None => Entry::unsupported(name, comp_size as u64, false, method_name(method))
                     .of_kind(crate::tree::ReasonKind::Unsupported),
             };

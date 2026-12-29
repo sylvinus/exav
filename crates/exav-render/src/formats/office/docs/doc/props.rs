@@ -512,7 +512,8 @@ pub fn apply_pap(pp: &mut ParaProps, aux: &mut PapAux, p: &Prl) {
         }
         0x244B => aux.inner_cell = p.u8() & 1 != 0,
         0x244C => aux.inner_ttp = p.u8() & 1 != 0,
-        0x6646 => aux.huge = Some(p.u32()),
+        // sprmPHugePapx and sprmPTableProps.
+        0x6646 | 0x646B => aux.huge = Some(p.u32()),
         0x2431 => pp.widow_control = bool8(p.u8()),
         0x2441 => pp.bidi = bool8(p.u8()),
         0x246D => pp.contextual_spacing = bool8(p.u8()),

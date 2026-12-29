@@ -19,6 +19,8 @@ use std::collections::{HashMap, HashSet};
 thread_local! {
     /// The master pages read on this thread, for the tests that count them.
     static MASTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The style ids found taken on this thread.
+    static ID_TRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -50,6 +52,8 @@ pub(crate) struct Odt<'a> {
     pub scope: Scope,
     ids: HashMap<(String, String), String>,
     used_ids: HashSet<String>,
+    /// The number the next style whose id is taken gets, by the id's text.
+    next_id: HashMap<String, u32>,
     applied: HashMap<(Scope, String, String), Applied>,
     pub abstracts: HashMap<String, u32>,
     pub last_num: HashMap<String, u32>,
@@ -142,6 +146,7 @@ fn convert(
         scope: Scope::Content,
         ids: HashMap::new(),
         used_ids: HashSet::new(),
+        next_id: HashMap::new(),
         applied: HashMap::new(),
         abstracts: HashMap::new(),
         last_num: HashMap::new(),
@@ -265,10 +270,12 @@ impl<'a> Odt<'a> {
         } else {
             base.clone()
         };
-        let mut k = 2;
         while !self.used_ids.insert(id.clone()) {
+            #[cfg(test)]
+            ID_TRIES.with(|c| c.set(c.get() + 1));
+            let k = self.next_id.entry(base.clone()).or_insert(2);
             id = format!("{base}{k}");
-            k += 1;
+            *k += 1;
         }
         self.ids
             .insert((family.to_string(), name.to_string()), id.clone());
@@ -773,6 +780,27 @@ mod tests {
             .unwrap()
     }
 
+    /// Names of signs alone give one id, which each style but the first
+    /// numbers without going through the numbers before.
+    #[test]
+    fn styles_whose_names_give_one_id_are_numbered_at_once() {
+        let styles: String = (1..=300)
+            .map(|n| {
+                let name = "-".repeat(n);
+                format!(r#"<style:style style:name="{name}" style:family="paragraph"/>"#)
+            })
+            .collect();
+        let x = format!(
+            r#"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"><office:styles>{styles}</office:styles><office:body><office:text/></office:body></office:document>"#
+        );
+        ID_TRIES.with(|c| c.set(0));
+        let mut b = Budget::new(Limits::default());
+        let d = read_fodt(x.as_bytes(), &mut b).unwrap();
+        let ids: HashSet<&str> = d.styles.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids.len(), 300);
+        assert_eq!(ID_TRIES.with(|c| c.get()), 299);
+    }
+
     fn first_run(p: &Para) -> &Run {
         p.content
             .iter()
@@ -781,6 +809,19 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    /// Found by the `docs_odt` fuzz target: an indent past what an `i32` of
+    /// twips holds was negated.
+    #[test]
+    fn an_indent_of_any_size_is_read() {
+        for (indent, hanging) in [("-99999999999in", true), ("99999999999in", false)] {
+            let p = paragraph_of(&format!(
+                r#"<style:style style:name="C" style:family="paragraph"><style:paragraph-properties fo:text-indent="{indent}"/></style:style>"#
+            ));
+            assert_eq!(p.props.ind_hanging.is_some(), hanging, "{indent}");
+            assert_eq!(p.props.ind_first_line.is_some(), !hanging, "{indent}");
+        }
     }
 
     #[test]

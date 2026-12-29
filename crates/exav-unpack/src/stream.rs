@@ -350,6 +350,12 @@ pub struct MemberMeta {
     /// encrypted ZIP member decrypted, then as it is stored): it counts once,
     /// at one position in the container.
     pub same_member: bool,
+    /// A second layout of the member's bytes, for hash signatures alone: an
+    /// unpacked program as clamscan writes it.
+    pub relaid: Option<std::sync::Arc<crate::Relaid>>,
+    /// Whether the container lists the file and keeps it outside itself (an
+    /// `unpacked` file of an asar): the member is a name, with no bytes.
+    pub elsewhere: bool,
 }
 
 /// When a member was last modified.
@@ -504,13 +510,27 @@ fn walk_unit(
     if !budget.limits().allows(fmt) {
         return Ok(visit_excluded(fmt, src.len() as u64, budget, visit));
     }
+    let scope = budget.enter(fmt);
+    let ended = guarded(&fmt, src, budget, &mut |budget| {
+        dispatch(fmt, src, budget, visit)
+    });
+    budget.leave(scope);
+    ended
+}
+
+/// Run `read`, a reader of the container `src` that `label` names: its panic is
+/// a damaged container, and what it left out or could not read is its end.
+pub(crate) fn guarded(
+    label: &dyn std::fmt::Debug,
+    src: &dyn ByteSource,
+    budget: &mut Budget,
+    read: &mut dyn FnMut(&mut Budget) -> Result<Option<()>, LimitHit>,
+) -> Result<Option<()>, LimitHit> {
     // A member left out for a limit of its own is told by `budget.skipped`,
     // which belongs to the container walked: a walk inside one of its members
     // starts with none and puts it back.
     let outer = budget.skipped.take();
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch(fmt, src, budget, visit)
-    }));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(budget)));
     let skipped = std::mem::replace(&mut budget.skipped, outer);
     // A source that ran out of what a limit allows gave short reads, and what
     // the reader made of them is not what the container holds: the walk ends
@@ -525,20 +545,23 @@ fn walk_unit(
         // a walk that finished may still have missed the rest of the container.
         // One that finished with a member left out ends with the limit of it.
         Ok(Ok(None)) => match (src.read_error(), skipped) {
-            (Some(e), _) => Err(LimitHit::corrupt(format!("{fmt:?}: {e}"))),
+            (Some(e), skipped) => Err(LimitHit::corrupt(format!("{label:?}: {e}")).beside(skipped)),
             (None, Some(hit)) => Err(hit),
             (None, None) => Ok(None),
         },
         // A container that is found damaged where the source failed to give it
-        // is damaged by the failure: that is the reason to report.
-        Ok(Err(hit)) if hit.is_corrupt() => match src.read_error() {
-            Some(e) => Err(LimitHit::corrupt(format!("{fmt:?}: {e}"))),
-            None => Err(hit),
-        },
+        // is damaged by the failure: that is the reason to report. A member
+        // left out for a limit is told beside it.
+        Ok(Err(hit)) if hit.is_corrupt() => Err(match src.read_error() {
+            Some(e) => LimitHit::corrupt(format!("{label:?}: {e}")),
+            None => hit,
+        }
+        .beside(skipped)),
         Ok(r) => r,
-        Err(_) => Err(LimitHit::corrupt(format!(
-            "{fmt:?} decoder panicked on malformed input"
-        ))),
+        Err(_) => Err(
+            LimitHit::corrupt(format!("{label:?} decoder panicked on malformed input"))
+                .beside(skipped),
+        ),
     }
 }
 
@@ -582,6 +605,13 @@ fn dispatch(
     crate::provoke(&src.window(0, PROVOKE_REACH));
     #[allow(unused_imports)]
     use crate::formats as f;
+    // These two are only reported, told from their header whatever their size.
+    if matches!(
+        fmt,
+        Format::Pst | Format::Zpaq | Format::Encrypted | Format::Unread
+    ) {
+        return f::reported::walk(fmt, src, budget, visit);
+    }
     type WalkFn = fn(&dyn ByteSource, &mut Budget, Visit<()>) -> Result<Option<()>, LimitHit>;
     let walk: WalkFn = match fmt {
         #[cfg(feature = "gzip")]
@@ -660,6 +690,12 @@ fn dispatch(
         Format::Vmdk => f::vmdk::walk,
         #[cfg(feature = "diskimage")]
         Format::Vhdx => f::vhdx::walk,
+        #[cfg(feature = "diskimage")]
+        Format::Vdi => f::vdi::walk,
+        #[cfg(feature = "diskimage")]
+        Format::AndroidSparse => f::android_sparse::walk,
+        #[cfg(feature = "asar")]
+        Format::Asar => f::asar::walk,
         #[cfg(feature = "ntfs")]
         Format::Ntfs => f::ntfs::walk,
         #[cfg(feature = "fat")]
@@ -682,6 +718,8 @@ fn dispatch(
         Format::Tiff => f::pictures::walk_tiff,
         #[cfg(feature = "pictures")]
         Format::Raw => f::pictures::walk_raw,
+        #[cfg(feature = "dicom")]
+        Format::Dicom => f::dicom::walk,
         #[cfg(feature = "szdd")]
         Format::Szdd => f::szdd::walk,
         #[cfg(feature = "wim")]
@@ -694,6 +732,8 @@ fn dispatch(
         Format::Email => f::email_stream::walk,
         #[cfg(feature = "rar")]
         Format::Rar => f::rar::walk,
+        #[cfg(feature = "p7m")]
+        Format::P7m => f::p7m::walk,
         Format::CryptFf => f::cryptff::walk,
         _ => return whole(fmt, src, budget, visit),
     };
@@ -863,6 +903,8 @@ pub(crate) fn emit_entry(
         raster: e.raster,
         object_stream: e.object_stream,
         unheld_lines: e.unheld_lines,
+        same_member: e.same_member,
+        relaid: e.relaid,
         ..MemberMeta::default()
     };
     // An unsupported member may still carry what was decoded of it.
@@ -1040,6 +1082,51 @@ pub(crate) fn emit_stream_with_holes(
     Ok(out)
 }
 
+/// A reader that adds what it gives to a count.
+// Dead in a build without the formats that count their input.
+#[allow(dead_code)]
+pub(crate) struct Counted<'a, R>(pub(crate) R, pub(crate) &'a std::cell::Cell<u64>);
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.set(self.1.get().saturating_add(n as u64));
+        Ok(n)
+    }
+}
+
+/// What the members a table of a container places take of it. The entries can
+/// name the same bytes any number of times, and those bytes can decode to
+/// nothing: what is taken past the container's size is charged to the scan.
+// Dead in a build without the formats that have such a table.
+#[allow(dead_code)]
+pub(crate) struct Taken {
+    size: u64,
+    taken: u64,
+}
+
+#[allow(dead_code)]
+impl Taken {
+    /// For a container of `size` bytes.
+    pub(crate) fn of(size: u64) -> Self {
+        Taken { size, taken: 0 }
+    }
+
+    /// A member takes `len` bytes from `start` on, as far as the container goes.
+    pub(crate) fn take(
+        &mut self,
+        start: u64,
+        len: u64,
+        budget: &mut Budget,
+    ) -> Result<(), LimitHit> {
+        let before = self.taken.max(self.size);
+        self.taken = self
+            .taken
+            .saturating_add(len.min(self.size.saturating_sub(start)));
+        budget.charge_scan(self.taken.saturating_sub(before))
+    }
+}
+
 /// [`emit_stream`] for a member whose content is `[offset, offset + len)` of
 /// the source the walk reads, as it stands, `inner` being a reader of those
 /// bytes. The range goes in [`MemberMeta::range`].
@@ -1063,6 +1150,10 @@ pub(crate) fn emit_range(
 pub(crate) enum Region {
     Member(String, u64, u64),
     Unwalked(String, &'static str),
+    /// A file the container lists and keeps outside itself
+    /// ([`MemberMeta::elsewhere`]).
+    #[allow(dead_code)]
+    Elsewhere(String),
 }
 
 impl Region {
@@ -1133,6 +1224,17 @@ fn stored(
                     ..MemberMeta::default()
                 };
                 if let Some(t) = visit(&meta, None, budget) {
+                    return Ok(Some(t));
+                }
+                continue;
+            }
+            Region::Elsewhere(name) => {
+                let meta = MemberMeta {
+                    name,
+                    elsewhere: true,
+                    ..MemberMeta::default()
+                };
+                if let Some(t) = emit_bytes(&meta, Some(Vec::new()), budget, visit)? {
                     return Ok(Some(t));
                 }
                 continue;

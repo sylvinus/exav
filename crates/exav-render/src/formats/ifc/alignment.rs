@@ -14,6 +14,7 @@
 //! buildingSMART gives them).
 
 use std::f64::consts::TAU;
+use std::rc::Rc;
 
 use super::curves::segments;
 use super::math::{V3, Xf, add, cross, len, scale, sub, unit};
@@ -27,6 +28,8 @@ const MAX_SEGMENTS: usize = 1 << 14;
 /// The multiple of the usual chords a curve is sampled with to place
 /// something on it.
 const FINE: usize = 16;
+/// How many curves sampled that way are kept.
+const MAX_KEPT: usize = 16;
 
 /// The nodes and weights of the 5-point Gauss-Legendre rule on -1..1.
 const GAUSS: [(f64, f64); 5] = [
@@ -359,6 +362,26 @@ impl<'a> Reader<'a> {
         Some(out)
     }
 
+    /// The stations of curve `id` to place something on: on the curve, not on
+    /// a chord of it. Those of the last curves are kept, since many placements
+    /// share one; a curve sampled again counts as evaluations.
+    fn fine_stations(&mut self, id: u32) -> Option<Rc<Vec<Station>>> {
+        if let Some((_, stations)) = self.fine.iter().find(|(kept, _)| *kept == id) {
+            return stations.clone();
+        }
+        self.density = FINE;
+        let stations = self.stations(id, 0).map(Rc::new);
+        self.density = 1;
+        if !self.lists_read.insert(id) {
+            self.charge(stations.as_ref().map_or(MAX_POINTS, |s| s.len()))?;
+        }
+        if self.fine.len() >= MAX_KEPT {
+            self.fine.remove(0);
+        }
+        self.fine.push((id, stations.clone()));
+        stations
+    }
+
     /// An `IfcAxis2PlacementLinear` as a transform: the point a distance
     /// along its curve, offset to the left, up and along; its x axis along
     /// the curve's heading, its z axis the global one (`Axis` and
@@ -380,11 +403,7 @@ impl<'a> Reader<'a> {
         };
         let along = pp.first()?.num().filter(|x| x.is_finite())?;
         let (lateral, vertical, longitudinal) = (num(1)?, num(2)?, num(3)?);
-        // A point is placed on the curve, not on a chord of it.
-        self.density = FINE;
-        let stations = self.stations(pp.get(4)?.id()?, 0);
-        self.density = 1;
-        let stations = stations?;
+        let stations = self.fine_stations(pp.get(4)?.id()?)?;
         let k = stations
             .partition_point(|s| s.0 <= along)
             .clamp(1, stations.len() - 1);

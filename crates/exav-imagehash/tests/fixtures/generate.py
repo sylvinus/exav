@@ -9,9 +9,12 @@ the hash reads, small, and released into the public domain (CC0).
     for f in img/*; do printf '%s ' "$(basename $f)"; sigtool --fuzzy-img $f; done
     python3 -c 'import imagehash, PIL.Image, sys; ...'
 
+Also `rounding_sensitive.jpg`, by libjpeg's cjpeg.
+
 Needs Pillow and numpy.
 """
 import os
+import subprocess
 import numpy
 from PIL import Image
 
@@ -69,3 +72,11 @@ with open(os.path.join(OUT, 'rgb16.ppm'), 'wb') as f:
     f.write(f'P6 {w} {h} 65535\n'.encode() + rgb16.tobytes())
 save(rgb, 'rgb.qoi')
 save(rgba, 'rgba.qoi')
+
+ppm = b'P6\n48 40\n255\n' + bytes(
+    v for y in range(40) for x in range(48)
+    for v in ((x * 7 + y) % 256, y % 256, (x * y * 5) % 256))
+subprocess.run(
+    ['cjpeg', '-quality', '60', '-sample', '2x2', '-outfile',
+     os.path.join(os.path.dirname(OUT), 'rounding_sensitive.jpg')],
+    input=ppm, check=True)

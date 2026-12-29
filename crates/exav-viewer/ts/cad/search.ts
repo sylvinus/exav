@@ -18,7 +18,7 @@
  * that is not drawn.
  */
 import { fold, MAX_FIND_QUERY } from "../core/highlights.js";
-import { SEARCH_ONLY_AT, TEXT_RECORD_BYTES } from "./renderer/text-layout.js";
+import { TEXT_RECORD_BYTES } from "./renderer/text-layout.js";
 
 /** A hit's box, `[minX, minY, maxX, maxY]` in the drawing's local coordinates (the camera's). */
 export type Box = [number, number, number, number];
@@ -36,14 +36,19 @@ export interface FindOptions {
   advances?: ReadonlyMap<string, number>;
 }
 
-/** The face byte the engine's `advances` asks for the stroke font by. */
+/**
+ * The face byte of a stroke run in a shape font of unknown widths. The shape
+ * fonts whose widths the engine knows count down from it.
+ */
 export const STROKE_FACE = 255;
+/** No outline face's byte reaches it. */
+const STROKE_FACES_FROM = 250;
 
 /** The key of a character in a face in the map of advances. */
 export const advanceKey = (face: number, ch: string): string => `${face}\u0000${ch}`;
 
-/** The face a record is drawn in, for the advances: a stroke run has none of its own. */
-const faceOf = (view: DataView, o: number): number => (view.getUint8(o + SEARCH_ONLY_AT) === 1 ? STROKE_FACE : view.getUint8(o + 44));
+/** The face a record is drawn in, for the advances. */
+const faceOf = (view: DataView, o: number): number => view.getUint8(o + 44);
 
 /** What a search found: the hits in reading order, and whether more were left unlooked for at `maxHits`. */
 export interface Found {
@@ -63,7 +68,7 @@ const ADVANCE = 0.8;
  * `descent` of text.rs, which places Bottom and Middle text.
  */
 const DESCENT = { stroke: 1 / 3, family: [434 / 1409, 442 / 1341, 615 / 1349] } as const;
-const descentOf = (face: number): number => (face === STROKE_FACE ? DESCENT.stroke : (DESCENT.family[face >> 2] ?? DESCENT.family[0]));
+const descentOf = (face: number): number => (face >= STROKE_FACES_FROM ? DESCENT.stroke : (DESCENT.family[face >> 2] ?? DESCENT.family[0]));
 
 // Alignments of a record (`layoutText` places a run by the same codes).
 const H_CENTER = 1;

@@ -8,10 +8,10 @@
 //   names (a module worker cannot start there), with `import.meta.url` read
 //   from `self.EXAV_SCRIPT`, which the frame sets to that URL;
 // - the wasm modules beside the code that fetches them;
-// - pdf.js's assets under exav-viewer/ (the copy step's layout and manifest);
+// - an asset manifest at exav-viewer/manifest.json, to which a host's copy
+//   step adds its external converter;
 // - the fonts, the stylesheet, the licences, and index.html with the policy
 //   in a meta tag.
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,24 +23,8 @@ const out = path.join(root, "dist", "frame", "app");
 const nodeModules = path.join(root, "node_modules");
 const pkg = (name) => path.dirname(fs.realpathSync(path.join(nodeModules, name, "package.json")));
 
-const { collectAssets, writeAssets } = await import(path.join(root, "dist", "vite", "assets.js"));
-const { FRAME_CSP, OFFICE_STYLE_HASH } = await import(path.join(root, "dist", "frame", "policy.js"));
+const { FRAME_CSP } = await import(path.join(root, "dist", "frame", "policy.js"));
 const { ENGINES, FRAME_FORMATS_META } = await import(path.join(root, "dist", "frame", "engines.js"));
-
-// The spreadsheet engine's stylesheet, which the policy allows by its hash:
-// an engine whose stylesheet changed would be refused it.
-{
-  const dir = path.join(pkg("@silurus/ooxml"), "dist");
-  const found = [];
-  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".js"))) {
-    const m = /"data-xlsx-viewer-styles",\s*\w+\s*=\s*("(?:[^"\\]|\\.)*")/.exec(fs.readFileSync(path.join(dir, f), "utf8"));
-    if (m) found.push(`sha256-${createHash("sha256").update(JSON.parse(m[1])).digest("base64")}`);
-  }
-  if (found.length !== 1 || found[0] !== OFFICE_STYLE_HASH) {
-    console.error(`@silurus/ooxml's stylesheet hashes to ${found.join(", ") || "nothing found"}, not ${OFFICE_STYLE_HASH} (ts/frame/policy.ts)`);
-    process.exit(1);
-  }
-}
 
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
@@ -48,7 +32,8 @@ fs.mkdirSync(out, { recursive: true });
 const common = {
   bundle: true,
   minify: true,
-  target: "es2022",
+  // The oldest browsers supported.
+  target: ["chrome109", "edge109", "firefox115", "safari16.4"],
   platform: "browser",
   legalComments: "none",
   logLevel: "warning",
@@ -107,17 +92,17 @@ const { metafile } = await esbuild.build({
 });
 
 // Each worker, where the code above will ask for it.
-const ooxml = pkg("@silurus/ooxml");
 // No external converter is shipped in the package: the host's build adds
 // its own from its node_modules (`frameFiles(root, name)`), licence included.
-const { assets, manifest } = collectAssets(root);
 const WORKERS = [
   ["cad.worker.js", path.join(root, "ts", "cad", "cad.worker.ts")],
   ["decode.worker.js", path.join(root, "ts", "image", "decode.worker.ts")],
   ["text.worker.js", path.join(root, "ts", "text", "text.worker.ts")],
+  ["invoice.worker.js", path.join(root, "ts", "invoice", "invoice.worker.ts")],
+  ["dicom.worker.js", path.join(root, "ts", "dicom", "dicom.worker.ts")],
   ["model.worker.js", path.join(root, "ts", "model", "model.worker.ts")],
   ["threemf.worker.js", path.join(root, "ts", "model", "threemf.worker.ts")],
-  ["pdfjs.worker.js", path.join(root, "ts", "pdf", "pdfjs.worker.ts")],
+  ["exav.worker.js", path.join(root, "ts", "pdf", "exav", "exav.worker.ts")],
   ["ranges.worker.js", path.join(root, "ts", "archive", "ranges.worker.ts")],
   ["sheets.worker.js", path.join(root, "ts", "office", "sheets.worker.ts")],
   ["slides.worker.js", path.join(root, "ts", "office", "slides.worker.ts")],
@@ -125,11 +110,10 @@ const WORKERS = [
   ["zip.worker.js", path.join(root, "ts", "office", "zip.worker.ts")],
   ["table.worker.js", path.join(root, "ts", "office", "table.worker.ts")],
   ["sniff.worker.js", path.join(root, "ts", "core", "sniff.worker.ts")],
+  ["word.worker.js", path.join(root, "ts", "office", "exav", "word.worker.ts")],
+  ["sheet.worker.js", path.join(root, "ts", "office", "exav", "sheet.worker.ts")],
+  ["deck.worker.js", path.join(root, "ts", "office", "exav", "deck.worker.ts")],
   ["worker.js", path.join(pkg("@exav/unpack-wasm"), "js", "worker.js")],
-  ...fs
-    .readdirSync(path.join(ooxml, "dist", "assets"))
-    .filter((f) => /^render-worker-[\w-]+\.js$/.test(f))
-    .map((f) => [`assets/${f}`, path.join(ooxml, "dist", "assets", f)]),
 ];
 for (const [to, from] of WORKERS) {
   const { metafile: workerMeta } = await esbuild.build({
@@ -151,19 +135,27 @@ const copy = (from, to, peer) => {
   if (peer) credit(peer, to, fs.statSync(from).size);
 };
 
-// The wasm, where each module's glue resolves it from.
-for (const f of fs.readdirSync(path.join(root, "wasm")).filter((f) => /^exav_viewer_\w+_bg\.wasm$/.test(f))) copy(path.join(root, "wasm", f), f);
+// The package's own modules, fonts and PDF tables are not copied, they are in
+// wasm/ and assets/fonts/ already: files.json says where, and `frameFiles`
+// publishes them with the page.
+const shared = {};
+const share = (dir, pattern, to) => {
+  const found = fs.readdirSync(path.join(root, dir)).filter((f) => pattern.test(f)).sort();
+  if (!found.length) throw new Error(`nothing in ${dir}/ for the frame's ${to || "modules"}: run npm run build:wasm`);
+  for (const f of found) shared[`${to}${f}`] = `${dir}/${f}`;
+};
+share("wasm", /^exav_viewer_\w+_bg\.wasm$/, "");
+share("assets/fonts", /\.woff2$/, "fonts/");
+// The predefined CMaps and the standard fonts' substitutes: the frame's PDF
+// engine asks for them beside its fonts.
+share("wasm", /^(cmaps\.brotli|Foxit\w+\.pfb)$/, "fonts/");
 copy(path.join(pkg("@exav/unpack-wasm"), "pkg", "exav_unpack_wasm_bg.wasm"), "exav_unpack_wasm_bg.wasm", "@exav/unpack-wasm");
-for (const f of fs.readdirSync(path.join(ooxml, "dist")).filter((f) => f.endsWith(".wasm"))) copy(path.join(ooxml, "dist", f), f, "@silurus/ooxml");
 
-// pdf.js's assets and the manifest.
-const pdfjsDir = pkg("pdfjs-dist");
-writeAssets(out, assets, (a, file, size) => {
-  if (a.source.startsWith(`${pdfjsDir}${path.sep}`)) credit("pdfjs-dist", file, size);
-});
-fs.writeFileSync(path.join(out, "exav-viewer", "manifest.json"), JSON.stringify(manifest));
+fs.mkdirSync(path.join(out, "exav-viewer"), { recursive: true });
+fs.writeFileSync(path.join(out, "exav-viewer", "manifest.json"), JSON.stringify({ dirs: {}, files: {}, all: [] }));
 
-for (const f of fs.readdirSync(path.join(root, "assets", "fonts")).filter((f) => f.endsWith(".woff2"))) copy(path.join(root, "assets", "fonts", f), `fonts/${f}`);
+copy(path.join(root, "wasm", "cmaps.LICENSE.txt"), "licenses/fonts/cmaps.LICENSE.txt");
+copy(path.join(root, "wasm", "foxit.LICENSE.txt"), "licenses/fonts/foxit.LICENSE.txt");
 copy(path.join(root, "ts", "react", "styles.css"), "styles.css");
 copy(path.join(root, "ts", "frame", "app", "frame.css"), "frame.css");
 
@@ -183,7 +175,6 @@ for (const name of [...new Set(Object.values(ENGINES).flatMap((e) => e.notices ?
   for (const f of files) copy(path.join(dir, f), `licenses/${name}/${f}`);
   notices[name] = [`${name} ${meta.version}: ${meta.license}${files.length ? `, ${files.map((f) => `${name}/${f}`).join(", ")}` : ""}`];
 }
-notices["pdfjs-dist"].push("", "Of pdfjs-dist's wasm/, only its ICC engine (qcms, MIT; LICENSE_QCMS beside it under exav-viewer/pdfjs/) is here.");
 fs.writeFileSync(path.join(out, "licenses", "README.txt"), `${[...noticeHeader, ...Object.values(notices).flat()].join("\n")}\n`);
 
 const html = `<!doctype html>
@@ -213,8 +204,7 @@ fs.writeFileSync(path.join(out, "index.html"), html);
 // engines of the formats a host asks for, and nothing else. A chunk is an
 // engine's when it is reached from the entry modules the table names, without
 // passing through the core or another engine's entries; a file beside the
-// chunks, when the table names it, or when the chunks of the engine name it
-// (the Office engine's render workers).
+// chunks, when the table names it, or when the chunks of the engine name it.
 {
   const files = [];
   const list = (dir) => {
@@ -225,6 +215,7 @@ fs.writeFileSync(path.join(out, "index.html"), html);
     }
   };
   list(out);
+  files.push(...Object.keys(shared));
   const present = new Set(files);
 
   const chunks = new Map();
@@ -273,12 +264,6 @@ fs.writeFileSync(path.join(out, "index.html"), html);
       if (!found.length) throw new Error(`engine ${id}: nothing at ${pattern} in the frame app (ts/frame/engines.ts)`);
       for (const f of found) mine.add(f);
     }
-    // The Office engine starts its renderers from workers it names in its chunks.
-    for (const name of reached) {
-      for (const input of chunks.get(name).inputs.filter((i) => i.includes("node_modules/@silurus/ooxml/"))) {
-        for (const [worker] of fs.readFileSync(path.join(root, input), "utf8").matchAll(/render-worker-[\w-]+\.js/g)) if (present.has(`assets/${worker}`)) mine.add(`assets/${worker}`);
-      }
-    }
     for (const f of mine) if (!present.has(f)) throw new Error(`engine ${id}: ${f} is not in the frame app`);
     claimed[id] = [...mine].sort();
   }
@@ -296,7 +281,7 @@ fs.writeFileSync(path.join(out, "index.html"), html);
   }
   fs.writeFileSync(
     path.join(root, "dist", "frame", "files.json"),
-    `${JSON.stringify({ core: coreFiles.sort(), engines: claimed, packages, notices: { header: noticeHeader, packages: notices } }, null, 1)}\n`,
+    `${JSON.stringify({ core: coreFiles.sort(), engines: claimed, shared, packages, notices: { header: noticeHeader, packages: notices } }, null, 1)}\n`,
   );
 }
 

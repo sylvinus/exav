@@ -267,10 +267,8 @@ fn nurbs(
             if t >= hi {
                 break;
             }
-            let span = (degree..=n)
-                .rev()
-                .find(|&s| u[s] <= t && t < u[s + 1])
-                .unwrap_or(n);
+            // The last knot not past `t`, which is from `lo` to before `hi`.
+            let span = (u.partition_point(|&k| k <= t) - 1).clamp(degree, n);
             let b = basis(span, t, degree, &u);
             let (mut x, mut y, mut sum) = (0.0, 0.0, 0.0);
             for (j, nb) in b.iter().enumerate() {

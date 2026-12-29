@@ -7,6 +7,8 @@ use super::Globals;
 use super::formula;
 use super::stream::Rec;
 use crate::formats::office::common::bytes::{Cur, u16_at};
+use crate::formats::office::sheets::error::Result;
+use crate::formats::office::sheets::limits::Budget;
 use crate::formats::office::sheets::model::*;
 
 /// What a Begin/End block is about.
@@ -58,8 +60,8 @@ pub(crate) fn read_chart(
     g: &Globals,
     recs: &[Rec],
     anchor: Option<Anchor>,
-    wb: &mut Workbook,
-) -> Option<Chart> {
+    budget: &mut Budget,
+) -> Result<Option<Chart>> {
     let ctx = g.book.ctx(&[]);
     let mut stack: Vec<Ctx> = vec![];
     let mut last = Ctx::Other;
@@ -82,7 +84,7 @@ pub(crate) fn read_chart(
     let mut depth = 0;
     let mut plot_next = false;
     let mut axis_line: Option<u16> = None;
-    for r in recs.iter().take(1 << 20) {
+    for r in recs {
         let d = &r.data;
         match r.id {
             id if super::stream::BOF_IDS.contains(&id) => depth += 1,
@@ -97,7 +99,8 @@ pub(crate) fn read_chart(
             0x1033 => {
                 stack.push(last);
                 if stack.len() > 64 {
-                    return None;
+                    budget.cut_deep("charts with parts", 64);
+                    return Ok(None);
                 }
             }
             0x1034 => {
@@ -118,7 +121,9 @@ pub(crate) fn read_chart(
             }
             0x1002 => last = Ctx::Chart,
             0x1003 => {
+                // Excel holds 255.
                 if series.len() >= 256 {
+                    budget.cut("series of a chart past the first 256");
                     last = Ctx::Other;
                     continue;
                 }
@@ -265,7 +270,10 @@ pub(crate) fn read_chart(
                     0x1017 => {
                         let flags = f(4);
                         gr.kind = Some(ChartKind::Bar);
-                        gr.overlap = Some(i32::from(f(0) as i16));
+                        // Excel writes the space between the bars, so -100 for
+                        // the stacked ones, which are drawn one on the other.
+                        // The text of 2.4.15 has the sign the other way round.
+                        gr.overlap = Some(-i32::from(f(0) as i16));
                         gr.gap = Some(u32::from(f(2)));
                         gr.horizontal = flags & 1 != 0;
                         gr.grouping = if flags & 4 != 0 {
@@ -291,9 +299,11 @@ pub(crate) fn read_chart(
                             "standard"
                         };
                     }
-                    0x1019 | 0x1061 => {
+                    // Pie of pie, bar of pie: a pie of all the values.
+                    0x1061 => gr.kind = Some(ChartKind::Pie),
+                    0x1019 => {
                         let hole = f(2);
-                        gr.kind = Some(if hole > 0 && r.id == 0x1019 {
+                        gr.kind = Some(if hole > 0 {
                             ChartKind::Doughnut
                         } else {
                             ChartKind::Pie
@@ -343,7 +353,7 @@ pub(crate) fn read_chart(
                 }
             }
             0x1065 => cache_kind = u16_at(d, 0),
-            0x0203 | 0x0204 | 0x0205 | 0x027E if cache_kind != 0 && cached_vals.len() < 1 << 20 => {
+            0x0203 | 0x0204 | 0x0205 | 0x027E if cache_kind != 0 => {
                 let point = u32::from(u16_at(d, 0));
                 let ser = u32::from(u16_at(d, 2));
                 let mut c = Cur::at(d, 6);
@@ -353,7 +363,8 @@ pub(crate) fn read_chart(
                     0x027E => Value::Number(super::sheet::rk(c.u32())),
                     _ => Value::Empty,
                 };
-                cached_vals.push((cache_kind, point, ser, v));
+                let value = (cache_kind, point, ser, v);
+                budget.push(&mut cached_vals, value, "values of a chart")?;
             }
             0x1021 => {}
             _ => last = Ctx::Other,
@@ -362,8 +373,9 @@ pub(crate) fn read_chart(
     }
     // The chart's kind is its first group's; series of other groups are
     // drawn as theirs.
-    let first = groups.iter().find(|g| g.kind.is_some())?;
-    let kind = first.kind?;
+    let Some((first, kind)) = groups.iter().find_map(|g| Some((g, g.kind?))) else {
+        return Ok(None);
+    };
     let mut chart = Chart::new(
         anchor.unwrap_or(Anchor {
             from: (0, 0, 0, 0),
@@ -424,6 +436,15 @@ pub(crate) fn read_chart(
                 continue;
             }
             let _ = ser;
+            // A point is written with those before it, which it may be the
+            // only one of its series to have.
+            let held = match k {
+                1 => s.vals.len(),
+                2 => s.cat_nums.as_ref().map_or(s.cats.len(), Vec::len),
+                _ => s.sizes.len(),
+            };
+            let more = (p + 1).saturating_sub(held);
+            budget.alloc((more * size_of::<String>()) as u64)?;
             match (k, v) {
                 (1, Value::Number(n)) => put(&mut s.vals, p, Some(*n), None),
                 (2, Value::Number(n)) => match s.cat_nums.as_mut() {
@@ -442,8 +463,7 @@ pub(crate) fn read_chart(
         }
         chart.series.push(s);
     }
-    let _ = wb;
-    Some(chart)
+    Ok(Some(chart))
 }
 
 fn put<T: Clone>(v: &mut Vec<T>, at: usize, x: T, fill: T) {

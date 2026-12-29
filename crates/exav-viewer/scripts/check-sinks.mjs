@@ -26,7 +26,7 @@ export const ALLOWED = [
   {
     file: "ts/frame/index.ts",
     rule: "postMessage to *",
-    code: 'frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL, fields: fieldLimits(frameLimits) } satisfies HelloMessage, "*", [channel.port2])',
+    code: 'frame.contentWindow?.postMessage({ type: HELLO, protocol: PROTOCOL, fields: fieldLimits(limits) } satisfies HelloMessage, "*", [channel.port2])',
     why: "an opaque origin cannot be named: this message carries the port and the host's per-field limits (numbers), nothing else",
   },
   {
@@ -47,6 +47,31 @@ export const ALLOWED = [
     code: 'window.open = (url?: string | URL) => { if (url !== undefined) post({ type: "link", url: String(url) }); return null; }',
     why: "replaces window.open in the frame: a link becomes a request to the host",
   },
+  ...[
+    ["ts/archive/ranged.ts", "open()"],
+    ["ts/office/exav/serve-pages.ts", "open()"],
+    ["ts/office/exav/serve-pages.ts", "open(m.password)"],
+    ["ts/office/exav/sheet.worker.ts", "open(EXCEL_DEFAULT)"],
+    ["ts/office/exav/sheet.worker.ts", "open(r.password)"],
+  ].map(([file, code]) => ({ file, rule: "window.open", code, why: "a function of the file named open, not the window's" })),
+  {
+    file: "ts/office/exav/sheet-view.ts",
+    rule: "window.open",
+    code: 'window.open(url, "_blank", "noopener,noreferrer")',
+    why: "a cell's link the user clicked: http(s) and mailto: only (followTarget)",
+  },
+  {
+    file: "ts/office/exav/slides-renderer.ts",
+    rule: "href from a variable",
+    code: 'a.href = url ?? "#"',
+    why: "a slide's link: http(s) and mailto: only (followTarget)",
+  },
+  {
+    file: "ts/office/exav/slides-renderer.ts",
+    rule: "window.open",
+    code: 'window.open(url, "_blank", "noopener,noreferrer")',
+    why: "a slide's link the user clicked: http(s) and mailto: only (followTarget)",
+  },
   {
     file: "ts/pdf/reader.ts",
     rule: "window.open",
@@ -64,6 +89,12 @@ export const ALLOWED = [
     rule: "window.open",
     code: 'window.open(url, "_blank", "noopener,noreferrer")',
     why: "a Markdown link the user clicked: the reader keeps only absolute http, https and mailto targets without credentials, safeTarget checks the address again with the browser's URL reader, and the click handler is set for http and https alone; in the frame, a request to the host (linkTarget), which asks first",
+  },
+  {
+    file: "ts/core/save.ts",
+    rule: "href from a variable",
+    code: "a.href = url",
+    why: "an object URL of the bytes, typed application/octet-stream so that no browser opens them, on an anchor with `download` that is clicked and removed at once",
   },
   {
     file: "ts/react/ViewerDialog.tsx",

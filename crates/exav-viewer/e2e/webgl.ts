@@ -4,7 +4,7 @@ import { test, type Page } from "@playwright/test";
 export const hasWebGL = (page: Page): Promise<boolean> => page.evaluate(() => !!document.createElement("canvas").getContext("webgl2"));
 
 /** Whether the viewer draws a file of this name with WebGL2: drawings and models. */
-export const drawnWithWebGL = (name: string): boolean => /\.(dwg|dxf|ifc|stl|obj|ply|gltf|glb|3mf)$/i.test(name);
+export const drawnWithWebGL = (name: string): boolean => /\.(dwg|dxf|ifc|stl|obj|ply|gltf|glb|3mf|step|stp|stpz)$/i.test(name);
 
 /** Skips the test, in a browser with no WebGL2, when the file named is drawn with it. */
 export async function skipWithoutWebGL(page: Page, name: string): Promise<void> {

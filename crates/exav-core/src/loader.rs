@@ -13,6 +13,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use crate::cvd;
 use crate::engine::EngineBuilder;
 
@@ -42,6 +44,10 @@ pub fn loads_by_extension(name: &str) -> bool {
     CONTAINER_EXTENSIONS.contains(&ext.as_str()) || SIGNATURE_EXTENSIONS.contains(&ext.as_str())
 }
 
+/// The most one database file may take unless set otherwise, both as read and
+/// as a `.cvd`/`.cld` unpacks.
+pub const DEFAULT_MAX_DATABASE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// An error loading a signature database.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -59,6 +65,8 @@ pub enum LoadError {
     },
     #[error("{path}: database file too large")]
     TooLarge { path: String },
+    #[error("{path}: database file past {limit} bytes (--max-database-bytes)")]
+    PastMaxBytes { path: String, limit: u64 },
     #[error("parsing signature container: {0}")]
     Container(String),
     #[error("loading database {path}: {source}")]
@@ -71,20 +79,20 @@ pub enum LoadError {
 
 /// Read a database file into memory, bounded so a huge or special file (a
 /// FIFO/device reports length 0) can't exhaust memory.
-fn read_capped(path: &Path) -> Result<Vec<u8>, LoadError> {
-    const MAX_DB_FILE: u64 = 2 * 1024 * 1024 * 1024;
+fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, LoadError> {
     let io_err = |e: std::io::Error| LoadError::Io {
         path: path.display().to_string(),
         source: e,
     };
     let f = File::open(path).map_err(io_err)?;
     let mut buf = Vec::new();
-    f.take(MAX_DB_FILE + 1)
+    f.take(max.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(io_err)?;
-    if buf.len() as u64 > MAX_DB_FILE {
-        return Err(LoadError::TooLarge {
+    if buf.len() as u64 > max {
+        return Err(LoadError::PastMaxBytes {
             path: path.display().to_string(),
+            limit: max,
         });
     }
     Ok(buf)
@@ -145,8 +153,14 @@ pub struct Builder {
     /// path. Kept so a directory holding nothing else is an error rather than
     /// the built-in baseline.
     prebuilt_skipped: Option<std::path::PathBuf>,
+    /// [`Scanner::unread_files`].
+    unread: Vec<String>,
     /// Bytes of signature text taken by [`Self::add_path`] so far.
     loaded: u64,
+    /// The most one file, and what a container unpacks to, may take.
+    limits: cvd::CvdLimits,
+    /// The hash of each file taken, with its name: [`Scanner::fingerprint`].
+    parts: Vec<[u8; 32]>,
 }
 
 /// The signature text one builder takes from files. The engine's name, anchor
@@ -187,12 +201,23 @@ impl Builder {
         self.unofficial_suffix = on;
     }
 
+    /// The most one database file may take, both as read and as a `.cvd`/`.cld`
+    /// unpacks. [`DEFAULT_MAX_DATABASE_BYTES`] unless set; `u64::MAX` is no
+    /// limit. Must be set before loading any path.
+    pub fn set_max_database_bytes(&mut self, max: u64) {
+        self.limits.max_tar_bytes = max;
+        self.limits.max_total_bytes = max;
+    }
+
     /// Load a path that is either a single db file/container or a directory.
     /// Directories are scanned **recursively**: db files at any depth are loaded
     /// (entries sorted for deterministic order). Hidden (`.`-prefixed)
     /// sub-directories are skipped (`.git`, caches, editor/backup dirs), so a
     /// nested feed layout loads fully without slurping unrelated files. Recursion
     /// follows symlinks but is depth-capped so a symlink cycle can't loop forever.
+    /// Below `path`, a dangling link, a file or folder that cannot be opened and
+    /// a folder past the cap do not fail the load: each is counted in
+    /// [`Scanner::unsupported_count`] and named in [`Scanner::unread_files`].
     pub fn add_path(&mut self, path: &Path) -> Result<(), LoadError> {
         self.add_path_at(path, 0)
     }
@@ -205,30 +230,64 @@ impl Builder {
             return self.add_file(path);
         }
         if depth > MAX_DEPTH {
+            self.engine
+                .skip_unloadable("signature folder nested too deep", 1);
+            self.unread
+                .push(format!("{}: nested too deep", path.display()));
             return Ok(());
         }
-        let mut entries: Vec<_> = std::fs::read_dir(path)
-            .map_err(|e| LoadError::ReadDir {
-                path: path.display().to_string(),
-                source: e,
-            })?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
+        let listing = std::fs::read_dir(path).map_err(|e| LoadError::ReadDir {
+            path: path.display().to_string(),
+            source: e,
+        })?;
+        let mut entries = Vec::new();
+        for entry in listing {
+            match entry {
+                Ok(e) => entries.push(e.path()),
+                Err(e) => self.leave_out(path, &e),
+            }
+        }
         entries.sort();
         for p in entries {
-            if p.is_dir() {
+            // Follows links, so a dangling one is an error here.
+            let meta = match std::fs::metadata(&p) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.leave_out(&p, &e);
+                    continue;
+                }
+            };
+            let added = if meta.is_dir() {
                 let hidden = p
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with('.'));
-                if !hidden {
-                    self.add_path_at(&p, depth + 1)?;
+                if hidden {
+                    Ok(())
+                } else {
+                    self.add_path_at(&p, depth + 1)
                 }
-            } else if p.is_file() {
-                self.add_file(&p)?;
+            } else if meta.is_file() {
+                self.add_file(&p)
+            } else {
+                Ok(())
+            };
+            // What cannot be opened is left out; what opens and is wrong
+            // fails the load.
+            match added {
+                Err(LoadError::Io { source, .. } | LoadError::ReadDir { source, .. }) => {
+                    self.leave_out(&p, &source)
+                }
+                other => other?,
             }
         }
         Ok(())
+    }
+
+    fn leave_out(&mut self, path: &Path, why: &std::io::Error) {
+        self.engine
+            .skip_unloadable("signature folder entry cannot be read", 1);
+        self.unread.push(format!("{}: {why}", path.display()));
     }
 
     fn add_file(&mut self, path: &Path) -> Result<(), LoadError> {
@@ -242,8 +301,10 @@ impl Builder {
             e if CONTAINER_EXTENSIONS.contains(&e) => {
                 // A `.cvd`/`.cld` is an official (signed) container: its members
                 // keep their names verbatim (no `.UNOFFICIAL`).
-                let data = read_capped(path)?;
-                let (hdr, files) = cvd::read(&data).map_err(LoadError::Container)?;
+                let data = read_capped(path, self.limits.max_total_bytes)?;
+                self.take_part(name, &data);
+                let (hdr, files) =
+                    cvd::read_with_limits(&data, &self.limits).map_err(LoadError::Container)?;
                 self.take_text(path, files.iter().map(|f| f.data.len() as u64).sum())?;
                 // Track the newest container (highest version) so the daemon's
                 // clamd-compatible VERSION reply can report the daily set's
@@ -256,14 +317,15 @@ impl Builder {
                     self.db_version = Some((hdr.version, hdr.build_time.clone()));
                 }
                 for f in files {
-                    self.add_named_bytes(&f.name, &f.data, true);
+                    self.add_named_text(&f.name, &String::from_utf8_lossy(&f.data), true);
                 }
                 Ok(())
             }
             e if SIGNATURE_EXTENSIONS.contains(&e) => {
                 // A loose signature file is unofficial (not a signed container).
-                let data = read_capped(path)?;
+                let data = read_capped(path, self.limits.max_total_bytes)?;
                 self.take_text(path, data.len() as u64)?;
+                self.take_part(name, &data);
                 self.add_named_text(name, &String::from_utf8_lossy(&data), false);
                 Ok(())
             }
@@ -281,9 +343,27 @@ impl Builder {
     /// Route raw bytes from a CVD member by its name/extension. `official` is
     /// true for members of a signed `.cvd`/`.cld`.
     pub fn add_named_bytes(&mut self, name: &str, data: &[u8], official: bool) {
+        self.take_part(name, data);
         // db members are text; lossy decode is fine for signature lines.
         let text = String::from_utf8_lossy(data);
         self.add_named_text(name, &text, official);
+    }
+
+    /// Count a file or member towards the database's fingerprint.
+    fn take_part(&mut self, name: &str, data: &[u8]) {
+        // Not a password file: `build` counts the passwords instead.
+        if name
+            .rsplit('.')
+            .next()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pwdb"))
+        {
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name);
+        h.update(data);
+        self.parts.push(h.finalize().into());
     }
 
     fn add_named_text(&mut self, name: &str, text: &str, official: bool) {
@@ -353,18 +433,30 @@ impl Builder {
             // pairs). Fed to the phishing heuristic (`--alert-phishing`) for
             // brand scoping and false-positive suppression.
             #[cfg(feature = "phishing")]
-            "pdb" | "gdb" | "wdb" => self.phishing.add_text(ext.as_str(), text),
+            "pdb" | "gdb" | "wdb" => {
+                for (kind, n) in self.phishing.add_text(ext.as_str(), text) {
+                    let reason = match kind.as_str() {
+                        "" => format!("{name}: phishing line with no kind not supported"),
+                        k => format!("{name}: phishing `{k}:` line not supported"),
+                    };
+                    self.engine.skip_unloadable(reason, n);
+                }
+            }
             #[cfg(not(feature = "phishing"))]
             "pdb" | "gdb" | "wdb" => {}
             // Authenticode-cert database (`.crb`): block-list of signer certs.
             // We match on the certificate identity (subject-hash + serial). RSA
             // signature *verification* remains out of scope (would reintroduce the
             // excluded `rsa` crate, see docs/DEPENDENCIES.md).
-            "crb" => self.crb.parse_into(text),
-            "yar" | "yara" => self.yara.extend_from_text(text, unofficial),
+            "crb" => {
+                let n = self.crb.parse_into(text);
+                self.engine.skip_unloadable("crb line does not parse", n);
+            }
+            "yar" | "yara" => self.yara.extend_from_file(name, text, unofficial),
             // Whole-file hash allowlist (clears a detection).
             "fp" | "sfp" => {
-                self.allow.extend_from_text(text);
+                let n = self.allow.extend_from_text(text);
+                self.engine.skip_unloadable("fp line does not parse", n);
             }
             // Signature-name ignore lists. `.ign` is `db:line:name`, `.ign2`
             // is just the name; the trailing `:`-field is the name in both.
@@ -418,9 +510,14 @@ impl Builder {
         let mut hashes = self.hashes;
         let mut sections = self.sections;
         let mut allow = self.allow;
-        hashes.finalize();
-        sections.finalize();
-        allow.finalize();
+        // The three share nothing: two threads sort them.
+        crate::database::alongside(
+            || {
+                hashes.finalize();
+                allow.finalize();
+            },
+            || sections.finalize(),
+        );
         // Compile YARA rules now (slow for large rulesets) so the result is
         // stored in the database and scans don't recompile on first use.
         self.yara.finalize();
@@ -432,7 +529,18 @@ impl Builder {
         );
         let engine = self.engine.build();
 
+        // Sorted, so that the order the files were read in does not matter.
+        let mut parts = self.parts;
+        parts.sort_unstable();
+        let mut fingerprint = Sha256::new();
+        fingerprint.update([u8::from(self.detect_pua)]);
+        fingerprint.update((self.passwords.len() as u64).to_le_bytes());
+        for part in &parts {
+            fingerprint.update(part);
+        }
+
         Ok(Scanner {
+            fingerprint: fingerprint.finalize().into(),
             engine,
             hashes,
             sections,
@@ -449,6 +557,7 @@ impl Builder {
             crb: self.crb,
             passwords: self.passwords,
             db_version: self.db_version,
+            unread: self.unread,
             #[cfg(feature = "phishing")]
             phishing: self.phishing,
         })
@@ -539,6 +648,19 @@ pub fn load_with_options(
     detect_pua: bool,
     unofficial_suffix: bool,
 ) -> Result<Scanner, LoadError> {
+    let max = DEFAULT_MAX_DATABASE_BYTES;
+    load_with_limits(path, detect_pua, unofficial_suffix, max)
+}
+
+/// As [`load_with_options`], with `max_database_bytes` as
+/// [`Builder::set_max_database_bytes`] takes it. A prebuilt database is not
+/// bounded by it.
+pub fn load_with_limits(
+    path: &Path,
+    detect_pua: bool,
+    unofficial_suffix: bool,
+    max_database_bytes: u64,
+) -> Result<Scanner, LoadError> {
     if path.is_file() && crate::database::is_database_file(path) {
         return crate::database::load(path).map_err(|e| LoadError::Database {
             path: path.display().to_string(),
@@ -556,6 +678,7 @@ pub fn load_with_options(
     let mut builder = Builder::new();
     builder.set_detect_pua(detect_pua);
     builder.set_unofficial_suffix(unofficial_suffix);
+    builder.set_max_database_bytes(max_database_bytes);
     builder.add_path(path)?;
     let prebuilt = builder.prebuilt_skipped.take();
     let scanner = builder.build()?;
@@ -709,6 +832,29 @@ Sig.C;td;0;cleartext-pw\n"; // duplicate password de-duped
         assert_eq!(db.passwords, vec!["hunter2".to_string()]);
     }
 
+    /// The lines of a `.pdb`/`.gdb` database that are not `H:` ones are counted
+    /// by kind; comments, blank lines and `H:` lines are not.
+    #[cfg(feature = "phishing")]
+    #[test]
+    fn skipped_phishing_lines_are_counted_by_kind() {
+        let mut b = Builder::new();
+        b.add_named_bytes(
+            "x.pdb",
+            b"# note\n\nH:example.com\nR:a\nR:b\nQ:c\nstray\n",
+            false,
+        );
+        b.add_named_bytes("y.gdb", b"H:example.org\n", false);
+        assert_eq!(
+            b.engine.unsupported_reasons(),
+            vec![
+                ("x.pdb: phishing `R:` line not supported", 2),
+                ("x.pdb: phishing `Q:` line not supported", 1),
+                ("x.pdb: phishing line with no kind not supported", 1),
+            ]
+        );
+        assert_eq!(b.engine.unsupported(), 4);
+    }
+
     /// A `.db` line that does not parse is skipped and counted on its own, and
     /// the file's other signatures still load. A `.cbc` program that does not
     /// parse is counted too.
@@ -780,6 +926,56 @@ Sig.C;td;0;cleartext-pw\n"; // duplicate password de-duped
         target_family = "wasm",
         ignore = "host filesystem/tempdir unavailable under WASI"
     )]
+    fn the_fingerprint_follows_the_files_not_their_order_or_folder() {
+        let of = |files: &[(&str, &str)]| {
+            let mut b = Builder::new();
+            for (name, text) in files {
+                b.add_named_bytes(name, text.as_bytes(), false);
+            }
+            *b.build().unwrap().fingerprint()
+        };
+        let a = ("a.ndb", "Sig.A:0:*:deadbeef\n");
+        let b = ("b.ndb", "Sig.B:0:*:cafebabe\n");
+        assert_eq!(of(&[a, b]), of(&[b, a]));
+        // An edited line, the same number of signatures.
+        assert_ne!(of(&[a, b]), of(&[a, ("b.ndb", "Sig.B:0:*:cafebabf\n")]));
+
+        // Of the passwords, the number only, from a database file too.
+        let pw = |text| of(&[a, ("p.pwdb", text)]);
+        assert_eq!(
+            pw("P;Engine:81-255;0;hunter2\n"),
+            pw("P;Engine:81-255;0;x\n")
+        );
+        assert_ne!(pw("P;Engine:81-255;0;hunter2\n"), of(&[a]));
+        let saved = |password: &str| {
+            let mut builder = Builder::new();
+            builder.add_named_bytes(a.0, a.1.as_bytes(), false);
+            let text = format!("P;Engine:81-255;0;{password}\n");
+            builder.add_named_bytes("p.pwdb", text.as_bytes(), false);
+            let dir = crate::tmpfile::TempDir::new().unwrap();
+            let path = dir.path().join("db");
+            crate::database::save(&builder.build().unwrap(), &path).unwrap();
+            let loaded = crate::database::load(&path).unwrap();
+            assert_eq!(loaded.passwords, [password]);
+            let read = crate::database::read(&std::fs::read(&path).unwrap()[..]).unwrap();
+            assert_eq!(read.fingerprint(), loaded.fingerprint());
+            *loaded.fingerprint()
+        };
+        assert_eq!(saved("hunter2"), saved("x"));
+
+        let dir = |name: &str| {
+            let dir = crate::tmpfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join(name), a.1).unwrap();
+            *load(dir.path()).unwrap().fingerprint()
+        };
+        assert_eq!(dir("a.ndb"), of(&[a]));
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_family = "wasm",
+        ignore = "host filesystem/tempdir unavailable under WASI"
+    )]
     fn loads_mixed_dir() {
         let dir = crate::tmpfile::TempDir::new().unwrap();
         std::fs::write(
@@ -840,6 +1036,76 @@ Sig.C;td;0;cleartext-pw\n"; // duplicate password de-duped
             with_hidden, with_nested,
             "a hidden (`.`-prefixed) sub-directory must be skipped, not loaded"
         );
+    }
+
+    /// A false-positive or certificate line that does not parse is counted; one
+    /// for engines of other levels, a comment and a blank line are not.
+    #[test]
+    fn an_unloadable_fp_or_crb_line_is_counted() {
+        let mut b = Builder::new();
+        let hash = "0123456789abcdef0123456789abcdef";
+        b.add_named_bytes(
+            "x.fp",
+            format!("# note\n\n{hash}:5:Good\n{hash}:5:Later:9999\nnothing\n").as_bytes(),
+            false,
+        );
+        b.add_named_bytes("x.crb", b"# note\n\nnothing\n", false);
+        assert_eq!(
+            b.engine.unsupported_reasons(),
+            vec![
+                ("crb line does not parse", 1),
+                ("fp line does not parse", 1)
+            ]
+        );
+    }
+
+    /// The file system refuses a dangling link's metadata, and the folder past
+    /// the depth cap is not listed: both are counted, neither fails the load.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_signature_folder_does_not_give_is_counted() {
+        let dir = crate::tmpfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.ndb"), "Sig.A:0:*:6d616c6f6e65\n").unwrap();
+        std::os::unix::fs::symlink("gone.ndb", dir.path().join("b.ndb")).unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for _ in 0..65 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut b = Builder::new();
+        b.add_path(dir.path()).unwrap();
+        assert_eq!(
+            b.engine.unsupported_reasons(),
+            vec![
+                ("signature folder entry cannot be read", 1),
+                ("signature folder nested too deep", 1),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_opened_is_left_out_and_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::tmpfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.ndb"), "Sig.A:0:*:6d616c6f6e65\n").unwrap();
+        let locked = dir.path().join("b.ndb");
+        std::fs::write(&locked, "Sig.B:0:*:6d616c74776f\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&locked).is_ok() {
+            return; // run as root: nothing is closed to it
+        }
+        let db = load(dir.path()).unwrap();
+        assert_eq!(db.unsupported_count(), 1);
+        let [line] = db.unread_files() else {
+            panic!("{:?}", db.unread_files());
+        };
+        assert!(
+            line.starts_with(&format!("{}: ", locked.display())),
+            "{line}"
+        );
+        // Named by itself, it is what was asked for: an error.
+        assert!(load(&locked).is_err());
     }
 
     #[test]

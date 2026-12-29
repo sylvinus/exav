@@ -16,18 +16,25 @@
 //! finder patterns copies the image once per candidate group).
 //!
 //! A code may also be drawn, not stored as a picture. With the PDF text reader
-//! (feature `text-pdf`), the pages of a PDF are read for the shapes they paint
-//! (exav-unpack's `Scene`), and the places that hold many small shapes of one
-//! size are drawn in grey by [`crate::scene`] and searched as an image is: see
-//! `draw`. The same limits apply, with three of their own for the drawing.
+//! (feature `text-pdf`), each page of a PDF is recorded as a scene, and the
+//! places that hold many small shapes of one size are drawn in grey by
+//! [`crate::draw`] and searched as an image is: see `draw`. The layouts of a
+//! DWG or DXF are searched in the same way. The same limits apply, with three
+//! of their own for the drawing.
+//!
+//! With feature `office-draw`, the pages, sheets and slides of an Office file
+//! are drawn whole and searched as images are: see `office`.
 
 #[cfg(feature = "text-pdf")]
 mod draw;
+#[cfg(feature = "office-draw")]
+mod office;
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use exav_qr::{PreparedImage, SearchLimits, Stop};
+use exav_unpack::text::Access;
 use exav_unpack::{ByteSource, Raster, RasterCodec};
 
 /// What the search in one image (one frame of a file that holds several) may
@@ -55,7 +62,7 @@ pub struct Limits {
     /// `None`: all. The pixels, time and codes limits above apply to what is
     /// drawn from them.
     pub max_shapes: Option<u64>,
-    /// Pages of a PDF whose drawing is read; `None`: all.
+    /// Pages of a PDF or an Office file whose drawing is read; `None`: all.
     pub max_pages: Option<u64>,
     /// Cells (squares of a module's size) of the grid a drawing is read in;
     /// `None`: any.
@@ -97,8 +104,9 @@ pub const DEFAULT_MAX_PAGES: u64 = 32;
 /// Cells of one grid a drawing is read in by default.
 pub const DEFAULT_MAX_CELLS: u64 = 4_000_000;
 
-/// Whether this build reads the codes that the pages of a PDF draw (it has
-/// the PDF text reader), besides the pictures of the file.
+/// Whether this build reads the codes that the pages of a PDF and the layouts
+/// of a DWG or DXF draw (it has the PDF text reader), besides the pictures of
+/// the file.
 pub const READS_DRAWN_PAGES: bool = cfg!(feature = "text-pdf");
 
 /// What the search found.
@@ -109,10 +117,28 @@ pub struct Found {
     /// Why the search stopped before the end, when a limit stopped it: the
     /// image may hold more codes than were read.
     pub cut: Option<String>,
-    /// Why the image was not read at all, when no setting makes it readable: it
-    /// is recognised but does not decode, or is a PDF image that is not read
-    /// (its dictionary, color space, predictor or JBIG2 globals).
+    /// Why the image was not read, or only in part, when no setting makes it
+    /// readable: it is recognised but does not decode to its end, or is a PDF
+    /// image that is not read (its dictionary, color space, predictor or JBIG2
+    /// globals).
     pub unread: Option<String>,
+}
+
+/// Adds what was found in one part of a file: a payload once, and the first
+/// reason of each kind.
+#[cfg(any(feature = "text-pdf", feature = "office-draw"))]
+fn merge(into: &mut Found, part: Found) {
+    for p in part.payloads {
+        if !into.payloads.contains(&p) {
+            into.payloads.push(p);
+        }
+    }
+    if let Some(cut) = part.cut {
+        into.cut.get_or_insert(cut);
+    }
+    if let Some(unread) = part.unread {
+        into.unread.get_or_insert(unread);
+    }
 }
 
 /// The codes in an image of `width` by `height` pixels whose grey level at
@@ -387,6 +413,8 @@ impl Settings {
 
 /// Why an image that is recognised did not decode.
 const NOT_DECODED: &str = "QR codes: the image does not decode";
+/// Why the last rows of a fax were not read.
+const BROKEN_OFF: &str = "QR codes: the image is damaged and was read in part";
 /// Why a PDF image was not built: its dictionary, color space, predictor or
 /// JBIG2 globals are not read.
 const NOT_READ: &str = "QR codes: a PDF image whose dictionary, color space, predictor or JBIG2 \
@@ -406,12 +434,18 @@ pub fn wants(name: &str, src: &dyn ByteSource, raster: Option<&Raster>) -> bool 
     (crate::image::reads(&head) && !is_listed_raw(&head)) || draws_pages(name, src)
 }
 
-/// Whether the object `src` called `name` is a PDF and this build reads the
-/// codes the pages of one draw ([`READS_DRAWN_PAGES`]). A PDF is a container
-/// whose pictures are its members: its pages are read besides them.
+/// Whether the object `src` called `name` is a PDF, a DWG or a DXF and this
+/// build reads the codes its pages or layouts draw ([`READS_DRAWN_PAGES`]), or
+/// an Office file and this build draws those (feature `office-draw`). Such a
+/// file is a container whose pictures are its members: what it draws is read
+/// besides them.
 pub fn draws_pages(name: &str, src: &dyn ByteSource) -> bool {
+    #[cfg(feature = "office-draw")]
+    if office::draws(src) {
+        return true;
+    }
     #[cfg(feature = "text-pdf")]
-    return crate::text::is_pdf(name, src);
+    return crate::text::is_pdf(name, src) || crate::text::is_drawing(name, src);
     #[cfg(not(feature = "text-pdf"))]
     {
         let _ = (name, src);
@@ -427,9 +461,19 @@ pub(crate) fn read_pdf(
     data: &[u8],
     cap: usize,
     settings: &Settings,
-    unpack: &exav_unpack::Limits,
+    unpack: Access<'_>,
 ) -> (exav_unpack::text::Extracted, Found) {
     draw::read_pdf(data, cap, settings, unpack)
+}
+
+/// The codes in what the layouts of a drawing draw. For
+/// [`crate::text::document`].
+#[cfg(feature = "text-pdf")]
+pub(crate) fn read_drawing(
+    model: Result<crate::cad::Drawing, crate::cad::Error>,
+    settings: &Settings,
+) -> Found {
+    draw::read_drawing(model, settings)
 }
 
 /// Whether `head` is a camera RAW file by its signature. Its previews are
@@ -486,18 +530,37 @@ fn over_region_limit(raster: &Raster, data: &[u8], limits: &Limits) -> Option<St
 /// image was not read, why: a limit stopped the reading, or the image is too
 /// large for the buffer limit ([`Found::cut`]), or it does not decode, or is a
 /// PDF image that is not read ([`Found::unread`]).
-pub fn search(
+pub fn search<'a>(
     name: &str,
     data: &[u8],
     raster: Option<&Raster>,
     settings: &Settings,
-    unpack: &exav_unpack::Limits,
+    unpack: impl Into<Access<'a>>,
+) -> Option<Found> {
+    search_object(name, data, raster, settings, unpack.into())
+}
+
+fn search_object(
+    name: &str,
+    data: &[u8],
+    raster: Option<&Raster>,
+    settings: &Settings,
+    unpack: Access<'_>,
 ) -> Option<Found> {
     if !wants(name, &data, raster) {
         return None;
     }
+    #[cfg(feature = "office-draw")]
+    if raster.is_none()
+        && let Some(found) = office::read(data, settings, unpack)
+    {
+        return Some(found);
+    }
     #[cfg(feature = "text-pdf")]
     if raster.is_none() && draws_pages(name, &data) {
+        if let Some(model) = crate::text::drawing_model(name, data, unpack.limits) {
+            return Some(draw::read_drawing(model, settings));
+        }
         // The text is not wanted: a text of no bytes stops its reading.
         return Some(draw::read_pdf(data, 0, settings, unpack).1);
     }
@@ -529,8 +592,13 @@ fn search_image(
                 nothing.cut = Some(cut);
                 return Some(nothing);
             }
-            crate::image::from_raster(raster, data, max_alloc)
-                .map(|px| find_pixels(px, max_alloc, limits, deadline))
+            crate::image::read_raster(raster, data, max_alloc, deadline).map(|(px, damaged)| {
+                let mut found = find_pixels(px, max_alloc, limits, deadline);
+                if damaged {
+                    found.unread.get_or_insert_with(|| BROKEN_OFF.to_string());
+                }
+                found
+            })
         }
         None => find(data, max_alloc, limits),
     };
@@ -554,6 +622,10 @@ fn search_image(
             nothing.cut = Some(format!(
                 "QR codes: an image past the {max_alloc}-byte decode limit"
             ));
+        }
+        crate::image::Error::OutOfTime => {
+            let ms = limits.max_time.map_or(0, |t| t.as_millis());
+            nothing.cut = Some(format!("QR codes: an image took over {ms} ms to decode"));
         }
         crate::image::Error::Unsupported if raster.is_some() => {
             nothing.unread = Some(NOT_READ.to_string());
@@ -609,7 +681,7 @@ pub fn find(data: &[u8], max_alloc: u64, limits: &Limits) -> Result<Found, crate
         return found;
     }
     let deadline = deadline(limits);
-    let px = crate::image::decode_any_strict(data, max_alloc)?;
+    let px = crate::image::decode_any_strict(data, max_alloc, deadline)?;
     let mut found = find_pixels(px, max_alloc, limits, deadline);
     if let Some(why) = crate::image::frames::unread_past_first(data) {
         found.unread.get_or_insert_with(|| why.to_string());

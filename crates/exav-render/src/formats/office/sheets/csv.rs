@@ -237,7 +237,8 @@ mod tests {
         let last = cells.keys().map(|&(r, _)| r).max().map_or(0, |r| r + 1);
         (0..last)
             .map(|r| {
-                let width = cells.keys().filter(|k| k.0 == r).map(|k| k.1 + 1).max();
+                let row = cells.range((r, 0)..=(r, u32::MAX));
+                let width = row.map(|(k, _)| k.1 + 1).next_back();
                 (0..width.unwrap_or(0))
                     .map(|c| {
                         cells

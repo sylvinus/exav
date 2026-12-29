@@ -56,6 +56,10 @@ pub(crate) fn walk(
     // handed over with what they find; every other stream is handed over at
     // once.
     let mut kept = Vec::new();
+    if let Some(e) = rights_managed(&streams, total_len) {
+        budget.count_entry()?;
+        kept.push(e);
+    }
     for s in &streams {
         budget.count_entry()?;
         let name = member_name(s, msi);
@@ -108,6 +112,7 @@ pub(crate) fn walk(
         ));
     }
     append_ole10native_payloads(&mut kept, budget)?;
+    append_compressed_rtf(&mut kept, budget)?;
     append_ppt_embedded_storages(&mut kept, budget)?;
     append_macro_artifacts(&mut kept, budget);
     for e in kept {
@@ -125,9 +130,15 @@ pub(crate) fn walk(
 fn read_by_passes(name: &str) -> bool {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let leaf = leaf.trim_start_matches('\u{1}');
-    ["Ole10Native", "PowerPoint Document", "Workbook", "Book"]
-        .iter()
-        .any(|n| leaf.eq_ignore_ascii_case(n))
+    [
+        "Ole10Native",
+        "PowerPoint Document",
+        "Workbook",
+        "Book",
+        MSG_RTF_STREAM,
+    ]
+    .iter()
+    .any(|n| leaf.eq_ignore_ascii_case(n))
         || !name.starts_with('/')
         || name
             .split(['/', '\\'])
@@ -224,11 +235,36 @@ fn collect_ole_entries(
     }
 
     append_ole10native_payloads(&mut entries, budget)?;
+    append_compressed_rtf(&mut entries, budget)?;
     // Before the macro pass: an embedded storage can itself hold the VBA
     // project, and the artifacts are synthesised from whatever is present.
     append_ppt_embedded_storages(&mut entries, budget)?;
     append_macro_artifacts(&mut entries, budget);
+    if let Some(e) = rights_managed(&streams, total_len) {
+        budget.count_entry()?;
+        entries.push(e);
+    }
     Ok(entries)
+}
+
+/// The member that says a document is rights-managed (MS-OFFCRYPTO 2.2): a
+/// binary one keeps its content encrypted in `\x09DRMContent`, an OOXML one in
+/// an `EncryptedPackage` beside the `\x06DataSpaces` storage, with no
+/// `EncryptionInfo` a password could open.
+fn rights_managed(streams: &[cfb::StreamInfo<'_>], total_len: u64) -> Option<Entry> {
+    let named = |want: &str| streams.iter().any(|s| s.name.eq_ignore_ascii_case(want));
+    let protected = named("\u{9}DRMContent")
+        || (named("EncryptedPackage")
+            && !named("EncryptionInfo")
+            && streams.iter().any(|s| s.path.contains("\u{6}DataSpaces")));
+    protected.then(|| {
+        Entry::unsupported(
+            "rights-managed-content".to_string(),
+            total_len,
+            true,
+            "rights-managed Office document: exav cannot decrypt it",
+        )
+    })
 }
 
 /// The `EncryptionInfo` and `EncryptedPackage` streams of a compound file that
@@ -398,6 +434,23 @@ fn append_ole10native_payloads(
     Ok(())
 }
 
+/// The stream of a message's `PidTagRtfCompressed`, a binary property
+/// ([MS-OXMSG] 2.1.3).
+const MSG_RTF_STREAM: &str = "__substg1.0_10090102";
+
+/// Append the RTF of every compressed RTF body of an Outlook message.
+fn append_compressed_rtf(entries: &mut Vec<Entry>, budget: &mut Budget) -> Result<(), LimitHit> {
+    let mut bodies = Vec::new();
+    for e in entries.iter() {
+        let leaf = e.name.rsplit(['/', '\\']).next().unwrap_or(&e.name);
+        if leaf.eq_ignore_ascii_case(MSG_RTF_STREAM) {
+            bodies.extend(super::rtfcp::member(&e.data, budget)?);
+        }
+    }
+    entries.extend(bodies);
+    Ok(())
+}
+
 /// An embedded storage's bytes, and why they are not all of it when they are not.
 type Storage = (Vec<u8>, Option<&'static str>);
 
@@ -556,14 +609,21 @@ fn append_macro_artifacts(entries: &mut Vec<Entry>, budget: &mut Budget) {
             .iter()
             .map(|e| (e.name.clone(), e.data.as_slice()))
             .collect();
-        let vba = super::vba::build_artifacts(&streams, budget.limits.max_buffer_bytes);
+        let vba = super::vba::build_artifacts(&streams, budget);
         let xlm = super::xlm::xlm_macro_artifact(&streams);
         (vba, xlm)
     };
 
-    if let Some((dump, raw)) = vba_arts {
-        for (name, art) in [("vba_project", dump), ("vba_project_raw", raw)] {
+    if let Some(vba) = vba_arts {
+        for (name, art) in [("vba_project", vba.dump), ("vba_project_raw", vba.raw)] {
             push_artifact(entries, budget, name, art);
+        }
+        if let Some(why) = vba.unread {
+            entries.push(Entry::unsupported("vba_module".to_string(), 0, false, why));
+        }
+        if let Some((kind, why)) = vba.limit {
+            let entry = Entry::unsupported("vba_source".to_string(), 0, false, why);
+            entries.push(entry.of_kind(crate::tree::ReasonKind::Limit(kind)));
         }
     }
 

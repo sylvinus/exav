@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -29,10 +32,11 @@ jobs:
       - run: cargo clippy -p exav-core --all-targets --features unstable-internals -- -D warnings
       - run: cargo clippy -p exav-render --all-targets --features dwg -- -D warnings
       - run: cargo clippy -p exav --all-targets --no-default-features --features yara,zip -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features ifc,stl,obj,ply,gltf -- -D warnings
+      - run: cargo clippy -p exav-render --all-targets --no-default-features --features ifc,step,invoice,dicom,stl,obj,ply,gltf -- -D warnings
       - run: cargo clippy -p exav-render --all-targets --no-default-features --features markdown -- -D warnings
       - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-view -- -D warnings
       - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-pdf -- -D warnings
+      - run: cargo clippy -p exav-render --all-targets --no-default-features --features cli -- -D warnings
       - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-csv -- -D warnings
       - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-sheets -- -D warnings
       - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-slides -- -D warnings
@@ -58,12 +62,16 @@ jobs:
       - run: cargo check --manifest-path fuzz/Cargo.toml --bins
       # The full native test matrix, every feature pass. Defined once in the
       # Makefile so this and a local `make test` can't drift.
+      # The version is the `nextest-version` of scripts/nextest.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
       - run: make test-native
 
-  # The promised floor is `rust-version` in Cargo.toml (1.95, imposed by the
-  # delharc LHA reader). `make msrv` reads it there and installs that toolchain on
-  # demand, so a bump flows through with no edit here, and a contributor on
-  # stable can't land a newer feature without this going red.
+  # The promised floor is `rust-version` in Cargo.toml (1.95, imposed by
+  # delharc, the LHA oracle of the tests). `make msrv` reads it there and
+  # installs that toolchain on demand, so a bump flows through with no edit here,
+  # and a contributor on stable can't land a newer feature without this going red.
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -75,7 +83,9 @@ jobs:
   # The code of exav's crates is compiled once in a binary, not once per type a
   # generic reader is used with (see scripts/compiled-once.py). It reads the
   # release binaries, each built alone as the release workflow builds them, and
-  # the wasm, so it costs four release builds and a wasm one.
+  # the wasm, so it costs five release builds and a wasm one. `exec-check`
+  # reads the same binaries, and two small ones more, for a call that starts a
+  # program (scripts/exec-check.py).
   compiled-once:
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +95,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: make compiled-once
+      - run: make exec-check
 
   # The stack frames of the functions that recurse into nested input, read from
   # release builds (scripts/stack-frames.py): a frame over 16 KiB is held once
@@ -281,7 +292,7 @@ jobs:
           # the masked fixtures are unmasked.
           seeds="$RUNNER_TEMP/fuzz-seeds"
           scripts/fuzz-seeds.sh "$seeds"
-          for t in filetype sigs cvd pe unpack analyze bytecode full_pipeline seekable yara pcre clamd icap volumes authenticode database ndb_compile rar3_ppmd pe_emulator x86_decode parser_recursion imagehash drawing cad_dxf cad_dwg ifc mesh qr_drawn; do
+          for t in filetype sigs cvd pe unpack analyze bytecode full_pipeline seekable yara pcre clamd icap volumes authenticode database ndb_compile rar3_ppmd pe_emulator x86_decode parser_recursion imagehash drawing cad_dxf cad_dwg ifc step invoice dicom mesh qr_drawn pdf_draw pdf_ops woff2 office_docx office_xlsx office_pptx office_package office_shims; do
             mkdir -p "fuzz/corpus/$t"
             extra=""
             [ -d "$seeds/$t" ] && extra="$seeds/$t"
@@ -290,6 +301,15 @@ jobs:
             case "$t" in
               yara|pcre|icap|clamd) dict="-dict=fuzz/dicts/$t.dict" ;;
               full_pipeline|ndb_compile|sigs|cvd) dict="-dict=fuzz/dicts/signatures.dict" ;;
+              pdf_draw|qr_drawn) dict="-dict=fuzz/dicts/pdf.dict" ;;
+              office_docx|office_xlsx|office_pptx) dict="-dict=fuzz/dicts/office.dict" ;;
+            esac
+            # The targets that draw PDF pages, and those that draw Office
+            # files, share one target's time or two.
+            secs=60
+            case "$t" in
+              pdf_draw|pdf_ops) secs=30 ;;
+              office_*) secs=20 ;;
             esac
             # iced-x86, the oracle x86_decode compares against, builds its
             # decoder tables in a `lazy_static` it never frees: the newest
@@ -299,5 +319,5 @@ jobs:
             asan=""
             [ "$t" = x86_decode ] && asan="detect_leaks=0"
             ASAN_OPTIONS="$asan" cargo +nightly fuzz run "$t" "fuzz/corpus/$t" $extra \
-              -- $dict -max_total_time=60 -rss_limit_mb=2048 -timeout=10
+              -- $dict -max_total_time="$secs" -rss_limit_mb=2048 -timeout=10
           done

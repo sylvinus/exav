@@ -13,6 +13,7 @@
  * `SlideConversionError`, `DocConversionError`). A file neither takes ends
  * in a `NeedsConverterError` where no external converter is set.
  */
+import { timeLimit } from "../core/time-limit.js";
 import type { Renderer, RenderContext, ViewerFile } from "../core/types.js";
 import type { ConversionOptions, ConvertedFormat } from "./index.js";
 import { convertDocs, DocConversionError, sniffDocs } from "./docs.js";
@@ -105,19 +106,20 @@ async function byExternal(kind: ConvertedFormat, bytes: Uint8Array, ctx: RenderC
   if (spec === undefined) throw new NeedsConverterError(kind);
   const url = await externalUrl(spec, ctx.assetBase);
   const converter = await loadExternal(url);
+  // Closed while the module was fetched: nothing is converted.
+  ctx.signal.throwIfAborted();
 
   const controller = new AbortController();
   const follow = () => controller.abort(ctx.signal.reason);
-  if (ctx.signal.aborted) follow();
-  else ctx.signal.addEventListener("abort", follow, { once: true });
+  ctx.signal.addEventListener("abort", follow, { once: true });
   const timeoutMs = ctx.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopTimer = () => {};
   const ended = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
+    stopTimer = timeLimit(timeoutMs, () => {
       const error = new ExternalConversionError(kind, "timeout");
       controller.abort(error);
       reject(error);
-    }, timeoutMs);
+    });
     controller.signal.addEventListener("abort", () => reject(controller.signal.reason ?? new DOMException("aborted", "AbortError")), { once: true });
   });
   ended.catch(() => {});
@@ -142,7 +144,7 @@ async function byExternal(kind: ConvertedFormat, bytes: Uint8Array, ctx: RenderC
     if (ctx.signal.aborted || error instanceof ExternalConversionError) throw error;
     throw new ExternalConversionError(kind, "failed", error);
   } finally {
-    clearTimeout(timer);
+    stopTimer();
     ctx.signal.removeEventListener("abort", follow);
   }
 }
@@ -150,8 +152,8 @@ async function byExternal(kind: ConvertedFormat, bytes: Uint8Array, ctx: RenderC
 /** Shows `bytes`, of `format`, in a nested session. */
 function show(host: HTMLElement, ctx: RenderContext<ConversionOptions>, format: "pdf" | "xlsx" | "pptx" | "docx", bytes: Uint8Array) {
   const { highlights, focusHighlight } = ctx.file;
-  // A PDF made by the external converter has pages to find the file's highlights on.
-  const marks = format === "pdf" ? { ...(highlights && { highlights }), ...(focusHighlight !== undefined && { focusHighlight }) } : {};
+  // A sheet has no pages to find the file's highlights on.
+  const marks = format !== "xlsx" ? { ...(highlights && { highlights }), ...(focusHighlight !== undefined && { focusHighlight }) } : {};
   const file: ViewerFile = { id: `${ctx.file.id}#${format}`, name: ctx.file.name, source: { bytes }, format, ...marks };
   const session = ctx.mountNested(host, file, { forward: true });
   return { controllers: {}, resize: () => session.resize(), destroy: () => session.destroy() };

@@ -15,5 +15,6 @@ export function cadWarnings(w: Warnings, previewShown: boolean): Warning[] {
   }
   if (w.sceneTruncated > 0) out.push({ key: "scene_truncated", count: w.sceneTruncated });
   if (w.proxyWithoutGraphics > 0) out.push({ key: "proxy_without_graphics", count: w.proxyWithoutGraphics });
+  if (w.outsideView > 0) out.push({ key: "outside_view", count: w.outsideView });
   return out;
 }

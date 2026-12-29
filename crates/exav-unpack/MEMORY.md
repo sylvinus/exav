@@ -107,8 +107,8 @@ goes through the same pipeline (`scan_object`).
   tree (held, up to `max_buffer_bytes`) are read from where they are; a file
   resource is a `ResourceReader` that reads and decodes a chunk at a time. With
   checksums verified its SHA-1 is checked as it is read, and a mismatch is an
-  error at its end. **xar**: the table of contents is inflated (up to 64 MiB)
-  and each member is a reader over its range of the heap.
+  error at its end. **xar**: the table of contents is inflated (up to
+  `max_buffer_bytes`) and each member is a reader over its range of the heap.
 - **DMG**: the UDIF disk is a `Read + Seek` over its decoded runs, and its
   HFS+/APFS files are read from it (`formats/hfsplus.rs`, `formats/apfs.rs`).
   The directory records of a volume are kept, up to `max_members`, to build
@@ -244,7 +244,7 @@ These copy a slice of their input, which the caller already capped at
 
 Routing these through the knob would only let an operator lower them:
 - `rar5_unpack.rs` `MAX_WINDOW_SIZE` (64 MiB, in the one-call `unpack50`
-  only: the walk bounds a RAR5 window by the buffer limit), the `xar.rs` TOC (64 MiB),
+  only: the walk bounds a RAR5 window by the buffer limit),
   `udif.rs` runs and xz dictionary (64 MiB), the decoded runs `DmgReader`
   keeps (32 MiB), the LZ4 streaming reader's block (8 MiB decoded, 16 MiB
   read);

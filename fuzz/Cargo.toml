@@ -14,6 +14,8 @@ arbitrary = { version = "1", features = ["derive"] }
 # The custom mutator and the input framing, in a crate of their own so that
 # their tests run without this one's sanitizer build.
 exav-fuzz-support = { path = "support" }
+# Compresses the streams of the PDFs `pdf_ops` writes.
+flate2 = "1"
 # Default features off, then what the scanner ships with that matters here: the
 # `yara` feature is the native in-tree engine (no wasmtime), and the targets
 # that scan with `fuzz/db/` and that load signature files reach it. Without it
@@ -31,7 +33,7 @@ exav-core = { path = "../crates/exav-core", default-features = false, features =
 exav-unpack = { path = "../crates/exav-unpack", default-features = false, features = ["all-formats", "decrypt", "checksums", "zip-write"] }
 # The reader the scanner takes a PDF's text from, run against exav-unpack's own
 # (the `pdf_readers` target). The version the scanner builds.
-hayro-syntax = "=0.9.0"
+hayro-syntax = "=0.10.0"
 # The clamd and ICAP parsers, over memory (`exav_cli::fuzzing`): the source of
 # the `exav` binary built as a library, which `exav` itself does not ship.
 exav-cli = { path = "exav-cli" }
@@ -46,17 +48,21 @@ exav-x86 = { path = "../crates/exav-x86" }
 # The image decoders behind `fuzzy_img#`, every format, fuzzed directly: the
 # scan reaches them only when a database has such a signature.
 exav-imagehash = { path = "../crates/exav-imagehash", default-features = false, features = ["webp", "ico", "pnm", "qoi", "dds", "ff", "hdr", "jp2", "jbig2"] }
-# DWG and DXF, which @exav/viewer parses in the browser from whatever a user
-# opens; the scanner does not read them. Its PDF image decoders too (the
-# `imagehash` target), which the viewer runs in place of pdf.js's own.
+# DWG and DXF, which @exav/viewer draws from whatever a user opens and the
+# scanner reads for their text and codes. The decoders of `pdf_image` too (the
+# `imagehash` target), which read a TIFF's strips as well.
 #
 # The office converters too (`office`): XLS, ODS and Numbers to XLSX, PPT, ODP
 # and Keynote to PPTX, DOC, ODT, RTF, Word 2003 XML and Pages to DOCX, which
 # @exav/viewer converts in the browser from whatever a user opens; the
 # scanner does not read them this way. `office-test-util` is the compound file
 # writer the PPT and DOC targets store their input with. `qr` is the reading of
-# the codes a PDF's pages draw (`qr_drawn`), which `--qr` runs.
-exav-render = { path = "../crates/exav-render", default-features = false, features = ["dwg", "image", "raw", "jp2", "jbig2", "ccitt", "jxl", "ifc", "stl", "obj", "ply", "gltf", "threemf", "markdown", "text-pdf", "text-office", "office", "office-test-util", "qr"] }
+# the codes a PDF's pages draw (`qr_drawn`), which `--qr` runs. `pdf` draws a
+# PDF's pages (`pdf_draw`), with the reader of web fonts (`woff2`).
+exav-render = { path = "../crates/exav-render", default-features = false, features = ["dwg", "image", "raw", "jp2", "jbig2", "ccitt", "jxl", "ifc", "step", "invoice", "dicom", "stl","obj", "ply", "gltf", "threemf", "markdown", "text-pdf", "text-office", "office", "office-test-util", "qr", "pdf"] }
+# The Office drawing (`office_*`), and its stand-ins (`office_shims`).
+exav-office = { path = "../crates/exav-office" }
+exav-office-base = { path = "../crates/exav-office-base" }
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
 
 # Keep fuzz binaries debuggable while optimized.
@@ -165,6 +171,13 @@ bench = false
 [[bin]]
 name = "icap"
 path = "fuzz_targets/icap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
 test = false
 doc = false
 bench = false
@@ -313,6 +326,27 @@ doc = false
 bench = false
 
 [[bin]]
+name = "step"
+path = "fuzz_targets/step.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dicom"
+path = "fuzz_targets/dicom.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invoice"
+path = "fuzz_targets/invoice.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "mesh"
 path = "fuzz_targets/mesh.rs"
 test = false
@@ -453,8 +487,64 @@ doc = false
 bench = false
 
 [[bin]]
+name = "pdf_draw"
+path = "fuzz_targets/pdf_draw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_ops"
+path = "fuzz_targets/pdf_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "woff2"
+path = "fuzz_targets/woff2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "qr_drawn"
 path = "fuzz_targets/qr_drawn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "office_docx"
+path = "fuzz_targets/office_docx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "office_xlsx"
+path = "fuzz_targets/office_xlsx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "office_pptx"
+path = "fuzz_targets/office_pptx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "office_package"
+path = "fuzz_targets/office_package.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "office_shims"
+path = "fuzz_targets/office_shims.rs"
 test = false
 doc = false
 bench = false

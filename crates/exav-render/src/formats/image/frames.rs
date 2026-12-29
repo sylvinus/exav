@@ -54,6 +54,13 @@ pub fn each(
     let limit = max_alloc.min(DECODE_MAX);
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(limit);
+    // As a browser reads a GIF, passing over the extensions it does not know.
+    let seen = if Format::detect(data) == Some(Format::Gif) {
+        super::gif_view::known_blocks(data)
+    } else {
+        std::borrow::Cow::Borrowed(data)
+    };
+    let data: &[u8] = &seen;
     let frames: Box<dyn Iterator<Item = Result<Pixels, Error>> + '_> = match Format::detect(data)? {
         Format::Gif => {
             let mut d = image::codecs::gif::GifDecoder::new(Cursor::new(data)).ok()?;
@@ -126,15 +133,18 @@ pub fn unread_past_first(data: &[u8]) -> Option<&'static str> {
         #[cfg(feature = "jxl")]
         Format::Jxl => {
             use zenjxl_decoder::api::{JxlDecoderLimits, read_header_with};
-            let info = read_header_with(data, JxlDecoderLimits::restrictive()).ok()?;
+            let mut limits = JxlDecoderLimits::restrictive();
+            // As the decode, which takes any number of them.
+            limits.max_extra_channels = None;
+            let info = read_header_with(data, limits).ok()?;
             info.info.animation.is_some().then_some(
                 "QR codes: the frames of a JPEG XL animation past the first are not read",
             )
         }
         #[cfg(feature = "jbig2")]
         Format::Jbig2 => {
-            let file = hayro_jbig2::File::new(data, &hayro_jbig2::DecodeSettings { strict: false })
-                .ok()?;
+            let file =
+                hayro_jbig2::File::new(data, &hayro_jbig2::DecodeSettings::default()).ok()?;
             (file.page_count() > 1)
                 .then_some("QR codes: the pages of a JBIG2 file past the first are not read")
         }

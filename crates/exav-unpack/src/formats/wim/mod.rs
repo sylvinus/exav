@@ -444,17 +444,25 @@ pub(crate) fn walk(
     // file resources their names. Failing to read it costs names, not content,
     // so the resources are still emitted below.
     let mut names: HashMap<[u8; HASH_LEN], String> = HashMap::new();
+    let mut taken = crate::stream::Taken::of(src.len() as u64);
+    let mut room = max_buffer;
     for res in resources
         .iter()
         .filter(|r| r.flags & RESOURCE_METADATA != 0)
     {
+        taken.take(res.offset, res.size_in_wim, budget)?;
         match read_resource(src, res, codec, chunk_size, budget) {
-            Ok(meta) if !collect_names(&meta, &mut names, max_members) => {
-                budget.skip(format_args!(
+            Ok(meta) => match collect_names(&meta, &mut names, max_members, &mut room) {
+                Names::Read => {}
+                Names::TooMany => budget.skip(format_args!(
                     "WIM directory has more than {max_members} entries (--max-members), \
                      the names of the rest are not read"
-                ));
-            }
+                )),
+                Names::TooLong => budget.skip(format_args!(
+                    "WIM directory has paths longer than {max_buffer} bytes in all \
+                     (--max-object-bytes), the names of the rest are not read"
+                )),
+            },
             Err(NotRead::Limit(hit)) => return Err(hit),
             _ => {}
         }
@@ -486,6 +494,7 @@ pub(crate) fn walk(
         }
 
         budget.count_entry()?;
+        taken.take(res.offset, res.size_in_wim, budget)?;
         let opened = open_resource(src, res, codec, chunk_size, max_buffer);
         let reader = match opened {
             Ok(r) => r,
@@ -525,18 +534,29 @@ pub(crate) fn walk(
     Ok(None)
 }
 
+/// How far [`collect_names`] went.
+#[derive(Debug, PartialEq)]
+enum Names {
+    Read,
+    TooMany,
+    TooLong,
+}
+
 /// Walk the metadata resource's directory tree, mapping each file's SHA-1 to its
 /// path. Anything unparseable costs a name, never content, so this is
-/// deliberately forgiving. False when the walk stopped at `max_dentries`.
+/// deliberately forgiving. The walk stops at `max_dentries`, and when the paths
+/// it builds take more than `room`: a directory can be inside itself, and a long
+/// name is in the path of all that is below it.
 fn collect_names(
     meta: &[u8],
     out: &mut HashMap<[u8; HASH_LEN], String>,
     max_dentries: usize,
-) -> bool {
+    room: &mut u64,
+) -> Names {
     // The security table comes first: its own length, rounded up to 8.
     let sec_len = le_u32(meta, 0) as usize;
     let Some(root) = sec_len.checked_next_multiple_of(8) else {
-        return true;
+        return Names::Read;
     };
     let mut stack = vec![(root, String::new())];
     let mut walked = 0usize;
@@ -545,7 +565,7 @@ fn collect_names(
         loop {
             walked = walked.saturating_add(1);
             if walked > max_dentries {
-                return false;
+                return Names::TooMany;
             }
             let len = crate::bytes::to_usize(le_u64(meta, off));
             if len < DENTRY_NAME_OFF || len > meta.len().saturating_sub(off) {
@@ -569,6 +589,11 @@ fn collect_names(
                     String::from_utf16_lossy(&units)
                 })
                 .unwrap_or_default();
+            let takes = prefix.len().saturating_add(name.len()) as u64;
+            let Some(left) = room.checked_sub(takes) else {
+                return Names::TooLong;
+            };
+            *room = left;
             let path = if prefix.is_empty() {
                 name.clone()
             } else {
@@ -594,7 +619,7 @@ fn collect_names(
             off = off.saturating_add(padded);
         }
     }
-    true
+    Names::Read
 }
 
 /// XPRESS Huffman (`MS-XCA` §2.2), the lighter of the two classic WIM codecs.
@@ -870,6 +895,32 @@ mod tests {
         [head, entry, body].concat()
     }
 
+    /// A directory inside itself, its name in every path below it: the walk
+    /// ends when the paths have taken the room there is, however many entries
+    /// may be read.
+    #[test]
+    fn a_directory_inside_itself_takes_no_more_than_the_room_for_names() {
+        let mut meta = vec![8u8, 0, 0, 0, 0, 0, 0, 0];
+        let dentry = 104 + 2000;
+        let mut d = vec![0u8; dentry];
+        d[..8].copy_from_slice(&(dentry as u64).to_le_bytes());
+        d[8] = 0x10;
+        d[16] = 8;
+        d[DENTRY_NAME_LEN_OFF..][..2].copy_from_slice(&2000u16.to_le_bytes());
+        d[DENTRY_NAME_OFF..][..2000].fill(b'a');
+        meta.extend_from_slice(&d);
+        meta.extend_from_slice(&[0; 8]);
+        let run = |entries, mut room| {
+            let end = collect_names(&meta, &mut HashMap::new(), entries, &mut room);
+            (end, room)
+        };
+        assert_eq!(run(100, u64::MAX).0, Names::TooMany);
+        let (end, left) = run(2000, 1 << 20);
+        assert_eq!(end, Names::TooLong);
+        assert!(left < 1 << 20);
+        assert_eq!(run(2000, 0).0, Names::TooLong);
+    }
+
     /// A metadata resource is decoded for the names and handed to no one: a
     /// compressed one is charged to the scan as it is decoded, and ends the
     /// walk as the limit where the scan has less. One that is not compressed
@@ -898,6 +949,39 @@ mod tests {
         let (end, charged) = run(&image(500), u64::MAX);
         assert!(end.is_ok(), "{end:?}");
         assert_eq!(charged, 0);
+    }
+
+    /// Entries of the table that name one resource are charged for each
+    /// reading of it: a directory, or a chunk table before no chunk.
+    #[test]
+    fn resources_that_share_their_bytes_are_charged_for_them() {
+        let run = |flags: u8, original: u64, n: usize| {
+            let table_at = 208usize;
+            let body = [0xffu8; 64 * 1024];
+            let body_at = table_at + n * TABLE_ENTRY_LEN;
+            let mut head = vec![0u8; table_at];
+            head[..8].copy_from_slice(b"MSWIM\0\0\0");
+            head[16..20].copy_from_slice(&FLAG_COMPRESS_XPRESS.to_le_bytes());
+            head[48..55].copy_from_slice(&((n * TABLE_ENTRY_LEN) as u64).to_le_bytes()[..7]);
+            head[56..64].copy_from_slice(&(table_at as u64).to_le_bytes());
+            let mut entry = [0u8; TABLE_ENTRY_LEN];
+            entry[..7].copy_from_slice(&(body.len() as u64).to_le_bytes()[..7]);
+            entry[7] = flags;
+            entry[8..16].copy_from_slice(&(body_at as u64).to_le_bytes());
+            entry[16..24].copy_from_slice(&original.to_le_bytes());
+            let blob = [&head[..], &entry.repeat(n), &body].concat();
+            let mut budget = Budget::new(Limits {
+                max_scanned_bytes: 1 << 20,
+                ..Limits::default()
+            });
+            crate::walk::<()>(Format::Wim, &blob, &mut budget, &mut |_, _, _| None)
+        };
+        let chunks = 16 * 1024 * 32 * 1024;
+        for (flags, original) in [(RESOURCE_METADATA, 1), (RESOURCE_COMPRESSED, chunks)] {
+            assert!(run(flags, original, 4).is_ok(), "{flags}");
+            let hit = run(flags, original, 40).expect_err("read 40 times");
+            assert!(!hit.is_corrupt(), "{flags}");
+        }
     }
 
     fn walk_all(blob: &[u8], max_members: u64) -> Result<Option<()>, LimitHit> {

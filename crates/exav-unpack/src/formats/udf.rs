@@ -133,7 +133,7 @@ pub(crate) fn has_udf(data: &[u8]) -> bool {
 }
 
 /// Bytes [`has_udf`] looks at.
-const RECOGNITION_END: usize = (32 * SECTOR) as usize + 6;
+pub(crate) const RECOGNITION_END: usize = (32 * SECTOR) as usize + 6;
 
 /// A UDF name is OSTA CS0: a leading byte says whether the rest is 8-bit or
 /// UTF-16BE.
@@ -1031,12 +1031,7 @@ fn read_fids(dir: &[u8], parent: &str) -> Vec<Fid> {
             && name_len > 0
             && let Some(raw) = crate::bytes::at(dir, name_at, name_len)
         {
-            let name = decode_name(raw);
-            let path = if parent.is_empty() {
-                name
-            } else {
-                format!("{parent}/{name}")
-            };
+            let path = super::vol::join(parent, &decode_name(raw));
             out.push(Fid {
                 path,
                 icb,

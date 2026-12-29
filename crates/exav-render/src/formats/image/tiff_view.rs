@@ -1,8 +1,7 @@
 //! TIFF files to look at that the decoder `fuzzy_img` hashes with does not
 //! read: signed, wide and floating-point grey samples (elevation models,
-//! scientific rasters), palette images, planar ones, CMYK, YCbCr and Zstandard. It is a
-//! fallback of `decode_any`, never of `decode`, so that a hash stays what
-//! ClamAV's would be.
+//! scientific rasters), palette images, planar ones, CMYK, YCbCr and Zstandard. The
+//! hash is of these pixels only where that decoder refuses the file.
 //!
 //! Samples that are not 8-bit are stretched from the 0.5th to the 99.5th
 //! percentile of the values to the grey scale, nodata values left out: the
@@ -10,8 +9,12 @@
 
 use std::io::Cursor;
 
+use super::colour::Profile;
+#[cfg(feature = "icc")]
+use super::colour::Space;
 use super::{Channels, Error, Pixels, Samples, within};
 use crate::image_codecs::tiff::ColorType;
+use crate::image_codecs::tiff::decoder::ifd::Value;
 use crate::image_codecs::tiff::decoder::{
     ChunkType, Decoder, DecodingResult, Limits, with_viewer_codecs,
 };
@@ -20,11 +23,40 @@ use crate::image_codecs::tiff::tags::Tag;
 /// Most values looked at to find the range to stretch.
 const RANGE_SAMPLE: usize = 1 << 20;
 
-pub(super) fn decode(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
-    with_viewer_codecs(|| read(data, max_alloc))
+pub(super) fn decode(
+    data: &[u8],
+    max_alloc: u64,
+    profile: Option<&Profile>,
+) -> Result<Pixels, Error> {
+    with_viewer_codecs(|| read(data, max_alloc, profile))
 }
 
-fn read(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
+/// The profile of the first directory (tag 34675), if it is of the space the
+/// samples are in.
+#[cfg(feature = "icc")]
+pub(super) fn profile(data: &[u8]) -> Option<Profile> {
+    let limits = Limits {
+        ifd_value_size: data.len(),
+        ..Limits::default()
+    };
+    let mut d = Decoder::new(Cursor::new(data)).ok()?.with_limits(limits);
+    let bytes = d.find_tag(Tag::IccProfile).ok()??.into_u8_vec().ok()?;
+    let photometric = d
+        .find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+        .ok()??;
+    let profile = Profile::new(&bytes)?;
+    let fits = match photometric {
+        0 | 1 => profile.space() == Space::Gray,
+        // RGB, palette and YCbCr, which all come out as RGB.
+        2 | 3 | 6 => profile.space() == Space::Rgb,
+        5 => profile.space() == Space::Cmyk,
+        // CIELab samples are converted by their own definition.
+        _ => false,
+    };
+    fits.then_some(profile)
+}
+
+fn read(data: &[u8], max_alloc: u64, profile: Option<&Profile>) -> Result<Pixels, Error> {
     let limits = Limits {
         decoding_buffer_size: usize::try_from(max_alloc).unwrap_or(usize::MAX),
         ..Limits::default()
@@ -46,7 +78,12 @@ fn read(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     };
     let pixels = u64::from(width) * u64::from(height);
     // The samples as they are read, and the grey or RGB bytes made of them.
-    within(pixels.saturating_mul(16), max_alloc)?;
+    let per_pixel = if matches!(color, ColorType::RGB(32) | ColorType::RGBA(32)) {
+        32
+    } else {
+        16
+    };
+    within(pixels.saturating_mul(per_pixel), max_alloc)?;
     #[cfg(feature = "ccitt")]
     if let (ColorType::Gray(1), Some(compression @ 2..=4)) = (
         color,
@@ -54,8 +91,8 @@ fn read(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     ) {
         return fax(&mut d, data, compression, width, height, max_alloc);
     }
-    if let ColorType::RGB(bits @ (8 | 16))
-    | ColorType::RGBA(bits @ (8 | 16))
+    if let ColorType::RGB(bits @ (8 | 16 | 32))
+    | ColorType::RGBA(bits @ (8 | 16 | 32))
     | ColorType::CMYK(bits @ (8 | 16))
     | ColorType::YCbCr(bits @ 8) = color
     {
@@ -63,7 +100,17 @@ fn read(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
             ColorType::RGB(_) | ColorType::YCbCr(_) => 3,
             _ => 4,
         };
-        return bands(&mut d, color, bits, width, height, stored);
+        return bands(&mut d, color, bits, width, height, stored, profile);
+    }
+    // Samples packed a number of bits each, or 24 bits wide.
+    if let ColorType::RGB(bits @ (1..=7 | 9..=15 | 24))
+    | ColorType::RGBA(bits @ (1..=7 | 9..=15 | 24))
+    | ColorType::Gray(bits @ 24) = color
+    {
+        // The samples as read, as numbers and as bytes.
+        within(pixels.saturating_mul(32), max_alloc)?;
+        let little = data.starts_with(b"II");
+        return odd_depth(&mut d, color, bits, little, width, height);
     }
     // Palette indices with an alpha beside each.
     if palette_file
@@ -141,6 +188,7 @@ fn read(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
             width,
             height,
             usize::from(n),
+            profile,
         );
     }
     // A raster of several bands with no colour meaning (a satellite scene):
@@ -447,8 +495,9 @@ fn unpremultiply(mut samples: Vec<u8>, per_pixel: usize) -> Vec<u8> {
 }
 
 /// Whether [`decode`] reads the file differently from the hashing decoder:
-/// which ignores a fill order of 2 (samples of fewer than 8 bits, or Group 4)
-/// and draws premultiplied colours as they are.
+/// which ignores a fill order of 2 (samples of fewer than 8 bits, or Group 4),
+/// draws premultiplied colours as they are and takes 32-bit colour samples for
+/// floats when there is no SampleFormat tag (TIFF 6.0 section 19: unsigned).
 pub(super) fn reads_differently(data: &[u8]) -> bool {
     let Ok(mut d) = Decoder::new(Cursor::new(data)) else {
         return false;
@@ -456,11 +505,16 @@ pub(super) fn reads_differently(data: &[u8]) -> bool {
     let fax = cfg!(feature = "ccitt")
         && d.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(4)
         && d.find_tag_unsigned::<u16>(Tag::FillOrder).ok().flatten() == Some(2);
-    fax || (fill_order_2(&mut d)
-        && matches!(
-            d.colortype(),
-            Ok(ColorType::Gray(1..=7) | ColorType::Palette(1..=7))
-        ))
+    let untagged_32 = d
+        .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
+        .is_ok_and(|f| f.is_none())
+        && matches!(d.colortype(), Ok(ColorType::RGB(32) | ColorType::RGBA(32)));
+    fax || untagged_32
+        || (fill_order_2(&mut d)
+            && matches!(
+                d.colortype(),
+                Ok(ColorType::Gray(1..=7) | ColorType::Palette(1..=7))
+            ))
         || (matches!(extra_sample(&mut d), Some(0 | 1))
             && matches!(
                 d.colortype(),
@@ -472,11 +526,12 @@ pub(super) fn reads_differently(data: &[u8]) -> bool {
             ))
 }
 
-/// RGB, RGBA, CMYK and YCbCr of 8 or 16 bits: those the hashing decoder
-/// refuses when each strip or tile holds one band (planar), and CMYK and
-/// YCbCr, which it does not convert. 16-bit values keep their high byte.
+/// RGB, RGBA, CMYK and YCbCr of 8, 16 or (unsigned RGB and RGBA) 32 bits:
+/// those the hashing decoder refuses when each strip or tile holds one band
+/// (planar), CMYK and YCbCr, which it does not convert, and 32-bit integers.
+/// Wide values keep their high byte.
 /// `stored` is the samples to a pixel in the file; those after the colour
-/// ones are left out.
+/// ones are left out. CMYK is converted by `profile` if it is one for CMYK.
 fn bands(
     d: &mut Decoder<Cursor<&[u8]>>,
     color: ColorType,
@@ -484,6 +539,7 @@ fn bands(
     width: u32,
     height: u32,
     stored: usize,
+    profile: Option<&Profile>,
 ) -> Result<Pixels, Error> {
     let count = if matches!(color, ColorType::RGB(_) | ColorType::YCbCr(_)) {
         3
@@ -491,10 +547,20 @@ fn bands(
         4
     };
     let values = all_values(d, (width, height), stored)?;
+    if matches!(color, ColorType::CMYK(_))
+        && let Some(rgb) = super::colour::cmyk(&values, stored, bits, profile)
+    {
+        return Ok(Pixels {
+            width,
+            height,
+            channels: Channels::Rgb,
+            samples: Samples::U8(rgb),
+        });
+    }
     let bytes: Vec<u8> = values
         .chunks_exact(stored)
         .flat_map(|p| &p[..count])
-        .map(|&v| if bits == 16 { (v >> 8) as u8 } else { v as u8 })
+        .map(|&v| if bits > 8 { (v >> 8) as u8 } else { v as u8 })
         .collect();
     let (channels, samples) = match color {
         ColorType::RGB(_) => (Channels::Rgb, bytes),
@@ -502,7 +568,7 @@ fn bands(
         ColorType::RGBA(_) if unspecified_extra(d) => (Channels::Rgba, opaque(bytes, 4)),
         ColorType::RGBA(_) => (Channels::Rgba, bytes),
         ColorType::CMYK(_) => (Channels::Rgb, cmyk_to_rgb(&bytes)),
-        _ => (Channels::Rgb, super::ycc_to_rgb(bytes)),
+        _ => (Channels::Rgb, super::ycc_to_rgb(full_range(d, bytes))),
     };
     Ok(Pixels {
         width,
@@ -510,6 +576,43 @@ fn bands(
         channels,
         samples: Samples::U8(samples),
     })
+}
+
+/// Y, Cb, Cr samples over the whole byte range, from the range the file's
+/// ReferenceBlackWhite says they use (TIFF 6.0 section 20). Without the tag
+/// they use all of it.
+fn full_range(d: &mut Decoder<Cursor<&[u8]>>, mut samples: Vec<u8>) -> Vec<u8> {
+    let Ok(Some(Value::List(values))) = d.find_tag(Tag::Unknown(532)) else {
+        return samples;
+    };
+    let values: Vec<f64> = values
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::Rational(n, d) if d != 0 => Some(f64::from(n) / f64::from(d)),
+            v => v.into_u64().ok().map(|v| v as f64),
+        })
+        .collect();
+    let Ok([black_y, white_y, black_cb, white_cb, black_cr, white_cr]) =
+        <[f64; 6]>::try_from(values)
+    else {
+        return samples;
+    };
+    // Where each component's black is put, and how far its white is from it.
+    let ranges = [
+        (black_y, white_y, 0.0, 255.0),
+        (black_cb, white_cb, 128.0, 127.0),
+        (black_cr, white_cr, 128.0, 127.0),
+    ];
+    if ranges.iter().any(|&(black, white, _, _)| white <= black) {
+        return samples;
+    }
+    for px in samples.as_chunks_mut::<3>().0 {
+        for (v, (black, white, zero, span)) in px.iter_mut().zip(ranges) {
+            let full = (f64::from(*v) - black) * span / (white - black) + zero;
+            *v = full.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    samples
 }
 
 /// CMYK bytes to RGB the way the hashing decoder does it for chunky ones:
@@ -525,7 +628,13 @@ fn cmyk_to_rgb(cmyk: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Every sample of an 8 or 16-bit image, `count` to a pixel, chunky or planar.
+/// The high 16 bits of each value.
+fn high_halves(values: Vec<u32>) -> Vec<u16> {
+    values.into_iter().map(|v| (v >> 16) as u16).collect()
+}
+
+/// Every sample of an 8, 16 or 32-bit image, `count` to a pixel, chunky or
+/// planar; of a 32-bit one, the high 16 bits.
 fn all_values(
     d: &mut Decoder<Cursor<&[u8]>>,
     (width, height): (u32, u32),
@@ -543,6 +652,7 @@ fn all_values(
         match d.read_image().map_err(|_| Error::Undecodable)? {
             DecodingResult::U8(v) => v.into_iter().map(u16::from).collect(),
             DecodingResult::U16(v) => v,
+            DecodingResult::U32(v) => high_halves(v),
             _ => return Err(Error::Undecodable),
         }
     };
@@ -593,6 +703,161 @@ fn lab_to_rgb(lab: &[u16]) -> Vec<u8> {
             .map(encode)
         })
         .collect()
+}
+
+/// RGB, RGBA or grey whose samples are not 8, 16 or 32 bits wide (TIFF 6.0
+/// section 8 and BitsPerSample): colours keep their high 8 bits, or are spread
+/// over the byte; grey is stretched as other wide samples are. Samples of 24
+/// bits are numbers in the byte order of the file (`little`); the others are
+/// packed from the high bit, each row ending on a byte.
+fn odd_depth(
+    d: &mut Decoder<Cursor<&[u8]>>,
+    color: ColorType,
+    bits: u8,
+    little: bool,
+    width: u32,
+    height: u32,
+) -> Result<Pixels, Error> {
+    let stored = match color {
+        ColorType::Gray(_) => 1,
+        ColorType::RGB(_) => 3,
+        _ => 4,
+    };
+    let values = packed_values(d, (width, height), stored, bits, little)?;
+    if let ColorType::Gray(_) = color {
+        let white_is_zero = d
+            .find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+            .ok()
+            .flatten()
+            == Some(0);
+        let top = (1u32 << bits) - 1;
+        let value = |i: usize| {
+            f64::from(if white_is_zero {
+                top - values[i]
+            } else {
+                values[i]
+            })
+        };
+        return Ok(Pixels {
+            width,
+            height,
+            channels: Channels::Luma,
+            samples: Samples::U8(stretch(values.len(), &value, None)),
+        });
+    }
+    let bytes: Vec<u8> = values
+        .iter()
+        .map(|&v| {
+            if bits > 8 {
+                (v >> (bits - 8)) as u8
+            } else {
+                (v * 255 / ((1 << bits) - 1)) as u8
+            }
+        })
+        .collect();
+    let (channels, samples) = match color {
+        ColorType::RGB(_) => (Channels::Rgb, bytes),
+        _ if associated_alpha(d) => (Channels::Rgba, unpremultiply(bytes, 4)),
+        _ if unspecified_extra(d) => (Channels::Rgba, opaque(bytes, 4)),
+        _ => (Channels::Rgba, bytes),
+    };
+    Ok(Pixels {
+        width,
+        height,
+        channels,
+        samples: Samples::U8(samples),
+    })
+}
+
+/// Every sample of an image of `count` to a pixel and `bits` bits, chunky or
+/// planar.
+fn packed_values(
+    d: &mut Decoder<Cursor<&[u8]>>,
+    (width, height): (u32, u32),
+    count: usize,
+    bits: u8,
+    little: bool,
+) -> Result<Vec<u32>, Error> {
+    let (w, h) = (width as usize, height as usize);
+    let bits = usize::from(bits);
+    let reversed = fill_order_2(d);
+    let planar = d
+        .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
+        .ok()
+        .flatten()
+        == Some(2);
+    // The values of `rows` rows of `columns` values, packed in `bytes`.
+    let unpack = |bytes: &[u8], columns: usize, rows: usize, put: &mut dyn FnMut(usize, u32)| {
+        let row = (columns * bits).div_ceil(8);
+        let byte = |i: usize| {
+            let b = bytes.get(i).copied().unwrap_or(0);
+            u64::from(if reversed { b.reverse_bits() } else { b })
+        };
+        for y in 0..rows {
+            for x in 0..columns {
+                let first = y * row + x * bits / 8;
+                let value = if bits == 24 {
+                    let [a, b, c] = [byte(first), byte(first + 1), byte(first + 2)];
+                    if little {
+                        c << 16 | b << 8 | a
+                    } else {
+                        a << 16 | b << 8 | c
+                    }
+                } else {
+                    // Up to 15 bits, from any bit of a byte: within 3 bytes.
+                    let window = byte(first) << 16 | byte(first + 1) << 8 | byte(first + 2);
+                    (window >> (24 - bits - (x * bits) % 8)) & ((1 << bits) - 1)
+                };
+                put(y * columns + x, value as u32);
+            }
+        }
+    };
+    let total = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(count))
+        .ok_or(Error::TooLarge)?;
+    let mut out = vec![0u32; total];
+    if !planar {
+        let mut image = d.read_image().map_err(|_| Error::Undecodable)?;
+        let buffer = image.as_buffer(0).as_bytes_mut().to_vec();
+        unpack(&buffer, w * count, h, &mut |i, v| out[i] = v);
+        return Ok(out);
+    }
+    let chunks = match d.get_chunk_type() {
+        ChunkType::Strip => d.strip_count(),
+        ChunkType::Tile => d.tile_count(),
+    }
+    .map_err(|_| Error::Undecodable)? as usize;
+    if chunks == 0 || !chunks.is_multiple_of(count) {
+        return Err(Error::Undecodable);
+    }
+    let per_band = chunks / count;
+    let (chunk_width, chunk_height) = d.chunk_dimensions();
+    let (chunk_width, chunk_height) = (chunk_width as usize, chunk_height as usize);
+    if chunk_width == 0 || chunk_height == 0 {
+        return Err(Error::Undecodable);
+    }
+    let across = w.div_ceil(chunk_width);
+    for band in 0..count {
+        for c in 0..per_band {
+            let index = (band * per_band + c) as u32;
+            let (cw, ch) = d.chunk_data_dimensions(index);
+            let (cw, ch) = (cw as usize, ch as usize);
+            let mut chunk = d.read_chunk(index).map_err(|_| Error::Undecodable)?;
+            let buffer = chunk.as_buffer(0).as_bytes_mut().to_vec();
+            let (x0, y0) = match d.get_chunk_type() {
+                ChunkType::Strip => (0, c * chunk_height),
+                ChunkType::Tile => (c % across * chunk_width, c / across * chunk_height),
+            };
+            unpack(&buffer, cw, ch, &mut |i, v| {
+                let (x, y) = (x0 + i % cw, y0 + i / cw);
+                if x < w && y < h {
+                    out[(y * w + x) * count + band] = v;
+                }
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The first of `count` bands as grey bytes: 8-bit values as they are, 16-bit
@@ -651,6 +916,7 @@ fn planes(
             let values: Vec<u16> = match d.read_chunk(index).map_err(|_| Error::Undecodable)? {
                 DecodingResult::U8(v) => v.into_iter().map(u16::from).collect(),
                 DecodingResult::U16(v) => v,
+                DecodingResult::U32(v) => high_halves(v),
                 _ => return Err(Error::Undecodable),
             };
             let (x0, y0) = match d.get_chunk_type() {

@@ -2,14 +2,18 @@
 //! node that has a mesh.
 //!
 //! Read: the scene's node tree with its transforms (`matrix`, or
-//! `translation`, `rotation` and `scale`), the meshes' triangle primitives
-//! with their `POSITION`, `NORMAL`, `COLOR_0` and indices (8, 16 or 32 bits),
+//! `translation`, `rotation` and `scale`), the instances
+//! `EXT_mesh_gpu_instancing` gives a node, the meshes' primitives of
+//! triangles, strips and fans with their `POSITION`, `NORMAL`, `COLOR_0` and
+//! indices (8, 16 or 32 bits), the morph targets at their default `weights`
+//! (the node's, else the mesh's),
 //! positions and normals as floats or as small integers (what
 //! `KHR_mesh_quantization` says the node's scale restores), sparse accessors,
 //! and the material's colour, which with `COLOR_0` colours the vertices: the
 //! `baseColorFactor` (or, with `KHR_materials_pbrSpecularGlossiness`, the
-//! `diffuseFactor`), plus the `emissiveFactor` (times
-//! `KHR_materials_emissive_strength`) of a material with no map. Coordinates
+//! `diffuseFactor`, converted to a base colour when the material has no map),
+//! plus the `emissiveFactor` (times `KHR_materials_emissive_strength`) of a
+//! material with no map. Coordinates
 //! are returned as written: glTF is Y up, in metres.
 //!
 //! The triangles of a material that is more than a colour (a map, `MASK` or
@@ -27,12 +31,13 @@
 //! matrix, and the node's own transform ignored. Two sets of joints and
 //! weights are read, eight influences a vertex.
 //!
-//! Ignored: animations, morph targets, cameras, lights, vertex alpha, and
-//! every extension not named here. Primitives drawn as points, lines,
-//! strips or fans, or compressed (`KHR_draco_mesh_compression`,
-//! `EXT_meshopt_compression`), are counted in `warnings.unsupported`. A
-//! primitive whose accessors do not fit the buffers is dropped and counted
-//! in `warnings.invalid`.
+//! Ignored: animations, cameras, lights, vertex alpha, and every extension
+//! not named here. Primitives drawn as points or lines, or compressed
+//! (`KHR_draco_mesh_compression`, `EXT_meshopt_compression`), are counted in
+//! `warnings.unsupported`. A file that requires an extension not read and of
+//! which no triangle can be drawn is [`Error::Requires`]. A primitive whose
+//! accessors do not fit the buffers is dropped and counted in
+//! `warnings.invalid`.
 //!
 //! Nothing is fetched: a buffer behind a URI other than a base64 `data:` one
 //! is [`Error::External`] if a mesh needs it. The scene's nodes must form a
@@ -40,11 +45,11 @@
 //! is refused. The work is bounded: triangles looked at, instances of a
 //! mesh included, are limited to a multiple of the triangle budget.
 
-mod json;
+use super::json;
 mod material;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -64,6 +69,9 @@ pub enum Error {
     Unsupported(&'static str),
     /// A mesh's data is in a file or at an address, and nothing is fetched.
     External,
+    /// Nothing can be drawn without these required extensions, which are not
+    /// read.
+    Requires(String),
 }
 
 impl fmt::Display for Error {
@@ -73,6 +81,10 @@ impl fmt::Display for Error {
             Error::Invalid(what) => write!(f, "invalid glTF file: {what}"),
             Error::Unsupported(what) => write!(f, "unsupported glTF file: {what}"),
             Error::External => f.write_str("the glTF file references external files"),
+            Error::Requires(names) => write!(
+                f,
+                "unsupported glTF file: it requires extensions that are not read: {names}"
+            ),
         }
     }
 }
@@ -89,6 +101,54 @@ const MAX_ZERO_COUNT: usize = 1 << 22;
 const WORK_FACTOR: u64 = 4;
 const WORK_CAP: u64 = 1 << 26;
 const WORK_MIN: u64 = 1 << 20;
+
+/// Elements of an accessor decoded for the work of one triangle. Three
+/// corners with every attribute read make 27 elements a triangle, and the
+/// budget allows four units of work for each.
+const ELEMENTS_PER_WORK: u64 = 16;
+
+/// Numbers of decoded accessors kept for the next primitive that names them,
+/// for each unit of work: past it they are let go and decoded again.
+const KEPT_PER_WORK: u64 = 4;
+
+/// The extensions that, when a file requires them, do not keep it from being
+/// drawn as it means.
+const READ_EXTENSIONS: &[&str] = &[
+    "EXT_mesh_gpu_instancing",
+    "EXT_texture_webp",
+    "KHR_materials_clearcoat",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_pbrSpecularGlossiness",
+    "KHR_materials_specular",
+    "KHR_materials_unlit",
+    "KHR_mesh_quantization",
+    "KHR_node_visibility",
+    "KHR_texture_transform",
+];
+
+/// Required extensions named in an error, and characters of each name.
+const MAX_NAMED: usize = 8;
+const MAX_EXTENSION_NAME: usize = 64;
+
+/// The required extensions of a document that are not read, as one string.
+fn unread_extensions(root: &Value) -> Option<String> {
+    let names: Vec<String> = root
+        .get("extensionsRequired")
+        .map_or(&[][..], Value::array)
+        .iter()
+        .filter_map(Value::str)
+        .filter(|n| !READ_EXTENSIONS.contains(n))
+        .take(MAX_NAMED)
+        .map(|n| {
+            n.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_EXTENSION_NAME)
+                .collect()
+        })
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
 
 /// A 4x4 matrix, column-major as glTF writes it.
 type Mat = [f64; 16];
@@ -219,6 +279,7 @@ pub fn external_buffers(bytes: &[u8]) -> Result<Vec<String>, Error> {
 pub fn external_images(bytes: &[u8]) -> Result<Vec<String>, Error> {
     let (root, _) = document(bytes)?;
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for uri in root
         .get("images")
         .map_or(&[][..], Value::array)
@@ -226,7 +287,7 @@ pub fn external_images(bytes: &[u8]) -> Result<Vec<String>, Error> {
         .filter_map(|i| i.get("uri").and_then(Value::str))
         .filter(|u| !u.starts_with("data:"))
     {
-        if !out.iter().any(|o| o == uri) {
+        if seen.insert(uri) {
             out.push(uri.to_string());
         }
     }
@@ -259,6 +320,7 @@ pub fn read_with_limits(
         root: &root,
         floats: HashMap::new(),
         indices: HashMap::new(),
+        kept: 0,
         soup: Soup::new(max_triangles),
         unsupported: BTreeMap::new(),
         done: false,
@@ -269,12 +331,22 @@ pub fn read_with_limits(
             .saturating_mul(WORK_FACTOR)
             .clamp(WORK_MIN, WORK_CAP),
     };
-    doc.walk()?;
+    let unread = unread_extensions(&root);
+    match (doc.walk(), &unread) {
+        (Err(Error::External), Some(names)) => return Err(Error::Requires(names.clone())),
+        (walked, _) => walked?,
+    }
     let invalid = doc.soup.invalid;
     let triangles = doc.soup.triangles();
     let unsupported = std::mem::take(&mut doc.unsupported);
     let table = std::mem::take(&mut doc.table);
     let mut scene = doc.soup.finish();
+    if triangles == 0
+        && scene.warnings.truncated == 0
+        && let Some(names) = unread
+    {
+        return Err(Error::Requires(names));
+    }
     if triangles == 0 && invalid > 0 && scene.warnings.truncated == 0 {
         return Err(Error::Invalid("no mesh can be drawn"));
     }
@@ -469,6 +541,16 @@ impl Comp {
         }
     }
 
+    /// One component of an unsigned type, which [`Comp::U8`], [`Comp::U16`]
+    /// and [`Comp::U32`] are. `b` holds at least `size()` bytes.
+    fn unsigned(self, b: &[u8]) -> u32 {
+        match self {
+            Comp::U8 => u32::from(b[0]),
+            Comp::U16 => u32::from(u16::from_le_bytes([b[0], b[1]])),
+            _ => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        }
+    }
+
     /// One component, scaled to 0..1 or -1..1 when `normalized`. `b` holds
     /// at least `size()` bytes.
     fn float(self, b: &[u8], normalized: bool) -> f32 {
@@ -509,6 +591,8 @@ struct Doc<'a> {
     table: material::Table,
     floats: HashMap<usize, Rc<Vec<f32>>>,
     indices: HashMap<usize, Rc<Vec<u32>>>,
+    /// The numbers held in `floats` and `indices`.
+    kept: u64,
     soup: Soup,
     unsupported: BTreeMap<String, u32>,
     done: bool,
@@ -525,6 +609,8 @@ const SKIN_SETS: usize = 2;
 
 /// What a primitive draws with.
 struct Prim {
+    /// Its `mode`: triangles (4), a strip (5) or a fan (6).
+    mode: usize,
     position: Rc<Vec<f32>>,
     normal: Option<Rc<Vec<f32>>>,
     /// And its components, 3 or 4.
@@ -571,6 +657,70 @@ enum Place {
     },
 }
 
+/// The attributes of `EXT_mesh_gpu_instancing`, each for `count` instances.
+struct Instances {
+    count: usize,
+    translation: Option<Rc<Vec<f32>>>,
+    rotation: Option<Rc<Vec<f32>>>,
+    scale: Option<Rc<Vec<f32>>>,
+}
+
+impl Instances {
+    /// The matrix of instance `i`, under the node's.
+    fn matrix(&self, i: usize) -> Option<Mat> {
+        fn part<const N: usize>(v: &Option<Rc<Vec<f32>>>, i: usize, default: [f64; N]) -> [f64; N] {
+            v.as_ref().map_or(default, |v| {
+                std::array::from_fn(|k| f64::from(v[i * N + k]))
+            })
+        }
+        trs(
+            part(&self.translation, i, [0.0; 3]),
+            part(&self.rotation, i, [0.0, 0.0, 0.0, 1.0]),
+            part(&self.scale, i, [1.0; 3]),
+        )
+    }
+}
+
+/// The matrix of a translation, a rotation as a quaternion and a scale;
+/// `None` for a quaternion that is not finite.
+fn trs(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> Option<Mat> {
+    let len = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !len.is_finite() {
+        return None;
+    }
+    // All zeros is not a rotation; some exporters write it for none.
+    let (x, y, z, w) = if len <= 1e-9 {
+        (0.0, 0.0, 0.0, 1.0)
+    } else {
+        (q[0] / len, q[1] / len, q[2] / len, q[3] / len)
+    };
+    let r = [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + z * w),
+            2.0 * (x * z - y * w),
+        ],
+        [
+            2.0 * (x * y - z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + x * w),
+        ],
+        [
+            2.0 * (x * z + y * w),
+            2.0 * (y * z - x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ];
+    let mut m = IDENTITY;
+    for (c, col) in r.iter().enumerate() {
+        for (row, v) in col.iter().enumerate() {
+            m[c * 4 + row] = v * s[c];
+        }
+    }
+    m[12..15].copy_from_slice(&t);
+    Some(m)
+}
+
 /// Joints of one skin. A joint index is at most a `u16`'s.
 const MAX_JOINTS: usize = 1 << 16;
 
@@ -597,6 +747,18 @@ impl<'a> Doc<'a> {
             return false;
         }
         true
+    }
+
+    /// Charges an accessor of `count` elements about to be decoded into
+    /// `numbers` numbers, and makes room to keep them.
+    fn decode(&mut self, count: usize, numbers: usize) {
+        self.charge(count as u64 / ELEMENTS_PER_WORK);
+        self.kept = self.kept.saturating_add(numbers as u64);
+        if self.kept > self.max_work.saturating_mul(KEPT_PER_WORK) {
+            self.floats.clear();
+            self.indices.clear();
+            self.kept = numbers as u64;
+        }
     }
 
     /// `count` elements of `elem` bytes at `offset` in a buffer view,
@@ -714,57 +876,70 @@ impl<'a> Doc<'a> {
             }
         }
         if let Some(s) = a.get("sparse") {
-            let bad = Error::Invalid("sparse accessor");
-            let n = s.get("count").and_then(Value::usize).ok_or(bad.clone())?;
-            if n > count {
-                return Err(bad);
-            }
-            let ix = s.get("indices").ok_or(bad.clone())?;
-            let vx = s.get("values").ok_or(bad.clone())?;
-            let ix_comp = ix
-                .get("componentType")
-                .and_then(Value::usize)
-                .and_then(Comp::from)
-                .filter(|c| matches!(c, Comp::U8 | Comp::U16 | Comp::U32))
-                .ok_or(bad.clone())?;
-            let view_of = |v: &Value| {
-                v.get("bufferView")
-                    .and_then(Value::usize)
-                    .ok_or(bad.clone())
-            };
-            let positions = self.run(
-                view_of(ix)?,
-                optional(ix.get("byteOffset"))?,
-                ix_comp.size(),
-                n,
-                Some(ix_comp.size()),
-            )?;
-            let values = self.run(
-                view_of(vx)?,
-                optional(vx.get("byteOffset"))?,
-                elem,
-                n,
-                Some(elem),
-            )?;
-            for j in 0..n {
-                let p = positions.at(j);
-                let target = match ix_comp {
-                    Comp::U8 => usize::from(p[0]),
-                    Comp::U16 => usize::from(u16::from_le_bytes([p[0], p[1]])),
-                    _ => u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize,
-                };
-                if target >= count {
-                    return Err(bad);
-                }
+            let (targets, values) = self.sparse(s, count, elem)?;
+            for (j, target) in targets.into_iter().enumerate() {
                 let e = values.at(j);
                 for k in 0..width {
                     out[target * width + k] = comp.float(&e[k * comp.size()..], normalized);
                 }
             }
         }
+        self.decode(count, out.len());
         let out = Rc::new(out);
         self.floats.insert(index, out.clone());
         Ok((out, width))
+    }
+
+    /// What a sparse accessor of `count` elements of `elem` bytes writes
+    /// over: the elements' numbers, each below `count`, and their values.
+    fn sparse(
+        &self,
+        sparse: &Value,
+        count: usize,
+        elem: usize,
+    ) -> Result<(Vec<usize>, Run<'_>), Error> {
+        let bad = Error::Invalid("sparse accessor");
+        let n = sparse
+            .get("count")
+            .and_then(Value::usize)
+            .ok_or(bad.clone())?;
+        if n > count {
+            return Err(bad);
+        }
+        let ix = sparse.get("indices").ok_or(bad.clone())?;
+        let vx = sparse.get("values").ok_or(bad.clone())?;
+        let ix_comp = ix
+            .get("componentType")
+            .and_then(Value::usize)
+            .and_then(Comp::from)
+            .filter(|c| matches!(c, Comp::U8 | Comp::U16 | Comp::U32))
+            .ok_or(bad.clone())?;
+        let view_of = |v: &Value| {
+            v.get("bufferView")
+                .and_then(Value::usize)
+                .ok_or(bad.clone())
+        };
+        let positions = self.run(
+            view_of(ix)?,
+            optional(ix.get("byteOffset"))?,
+            ix_comp.size(),
+            n,
+            Some(ix_comp.size()),
+        )?;
+        let values = self.run(
+            view_of(vx)?,
+            optional(vx.get("byteOffset"))?,
+            elem,
+            n,
+            Some(elem),
+        )?;
+        let targets = (0..n)
+            .map(|j| {
+                let target = ix_comp.unsigned(positions.at(j)) as usize;
+                (target < count).then_some(target).ok_or(bad.clone())
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((targets, values))
     }
 
     /// A SCALAR accessor of unsigned integers.
@@ -774,7 +949,7 @@ impl<'a> Doc<'a> {
         }
         let bad = Error::Invalid("index accessor");
         let a = self.list("accessors").get(index).ok_or(bad.clone())?;
-        if a.get("type").and_then(Value::str) != Some("SCALAR") || a.get("sparse").is_some() {
+        if a.get("type").and_then(Value::str) != Some("SCALAR") {
             return Err(bad);
         }
         let comp = a
@@ -785,35 +960,38 @@ impl<'a> Doc<'a> {
             .ok_or(bad.clone())?;
         let count = a.get("count").and_then(Value::usize).ok_or(bad.clone())?;
         let offset = optional(a.get("byteOffset"))?;
-        let view = a.get("bufferView").and_then(Value::usize).ok_or(bad)?;
-        let run = self.run(view, offset, comp.size(), count, None)?;
-        let list: Vec<u32> = (0..run.count)
-            .map(|i| {
-                let b = run.at(i);
-                match comp {
-                    Comp::U8 => u32::from(b[0]),
-                    Comp::U16 => u32::from(u16::from_le_bytes([b[0], b[1]])),
-                    _ => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                }
-            })
-            .collect();
+        let mut list: Vec<u32> = match a.get("bufferView") {
+            Some(view) => {
+                let view = view.usize().ok_or(bad)?;
+                let run = self.run(view, offset, comp.size(), count, None)?;
+                (0..run.count).map(|i| comp.unsigned(run.at(i))).collect()
+            }
+            // Zeros, for a sparse list to write over.
+            None if count <= MAX_ZERO_COUNT => vec![0; count],
+            None => return Err(bad),
+        };
+        if let Some(s) = a.get("sparse") {
+            let (targets, values) = self.sparse(s, count, comp.size())?;
+            for (j, target) in targets.into_iter().enumerate() {
+                list[target] = comp.unsigned(values.at(j));
+            }
+        }
+        self.decode(count, list.len());
         let list = Rc::new(list);
         self.indices.insert(index, list.clone());
         Ok(list)
     }
 
     /// A primitive's data; `None` where it is not drawn here.
-    fn prim(&mut self, p: &Value, skinned: bool) -> Result<Option<Prim>, Error> {
+    fn prim(&mut self, p: &Value, skinned: bool, weights: &[f64]) -> Result<Option<Prim>, Error> {
         let mode = match p.get("mode") {
             Some(m) => m.usize().ok_or(Error::Invalid("mode"))?,
             None => 4,
         };
-        if mode != 4 {
+        if !(4..=6).contains(&mode) {
             self.unsupported(match mode {
                 0 => "points",
                 1..=3 => "lines",
-                5 => "triangle strips",
-                6 => "triangle fans",
                 _ => "mode",
             });
             return Ok(None);
@@ -838,6 +1016,24 @@ impl<'a> Doc<'a> {
             .and_then(|i| self.floats(i, &[3]).ok())
             .map(|(n, _)| n)
             .filter(|n| n.len() / 3 == vertices);
+        let (mut position, mut normal) = (position, normal);
+        let targets = p.get("targets").map_or(&[][..], Value::array);
+        for (target, &weight) in targets.iter().zip(weights) {
+            if weight == 0.0 || !weight.is_finite() {
+                continue;
+            }
+            // Each instance of the mesh is morphed again.
+            if !self.charge(1 + vertices as u64 / ELEMENTS_PER_WORK) {
+                return Ok(None);
+            }
+            let by = |name: &str| target.get(name).and_then(Value::usize);
+            if let Some(i) = by("POSITION") {
+                self.morph(&mut position, i, weight as f32)?;
+            }
+            if let (Some(i), Some(normal)) = (by("NORMAL"), normal.as_mut()) {
+                self.morph(normal, i, weight as f32)?;
+            }
+        }
         let color = attribute("COLOR_0")
             .and_then(|i| self.floats(i, &[3, 4]).ok())
             .filter(|(c, w)| c.len() / w == vertices);
@@ -876,6 +1072,7 @@ impl<'a> Doc<'a> {
             skin.push((joints, weights));
         }
         Ok(Some(Prim {
+            mode,
             position,
             normal,
             color,
@@ -887,6 +1084,51 @@ impl<'a> Doc<'a> {
             uv,
             skin,
         }))
+    }
+
+    /// Adds `weight` times the accessor `target` to `values`, which gets a
+    /// copy of its own: the decoded accessor is shared.
+    fn morph(
+        &mut self,
+        values: &mut Rc<Vec<f32>>,
+        target: usize,
+        weight: f32,
+    ) -> Result<(), Error> {
+        let (delta, _) = self.floats(target, &[3])?;
+        if delta.len() != values.len() {
+            return Err(Error::Invalid("morph target"));
+        }
+        for (v, d) in Rc::make_mut(values).iter_mut().zip(delta.iter()) {
+            *v += weight * d;
+        }
+        Ok(())
+    }
+
+    /// The instances of a node's `EXT_mesh_gpu_instancing`.
+    fn instances(&mut self, instancing: &Value) -> Result<Instances, Error> {
+        let bad = Error::Invalid("instancing");
+        let attributes = instancing.get("attributes").ok_or(bad.clone())?;
+        let mut count = None;
+        let mut read = |doc: &mut Self, name: &str, width: usize| {
+            let Some(index) = attributes.get(name) else {
+                return Ok(None);
+            };
+            let index = index.usize().ok_or(bad.clone())?;
+            let (values, _) = doc.floats(index, &[width])?;
+            if *count.get_or_insert(values.len() / width) != values.len() / width {
+                return Err(bad.clone());
+            }
+            Ok(Some(values))
+        };
+        let translation = read(self, "TRANSLATION", 3)?;
+        let rotation = read(self, "ROTATION", 4)?;
+        let scale = read(self, "SCALE", 3)?;
+        Ok(Instances {
+            count: count.ok_or(bad)?,
+            translation,
+            rotation,
+            scale,
+        })
     }
 
     /// The parent of each node, as the `children` say.
@@ -1013,7 +1255,13 @@ impl<'a> Doc<'a> {
 
     /// Triangulates the primitives of a mesh under `world`, or, for a node
     /// with a `skin`, by the skin's joints.
-    fn mesh(&mut self, mesh: usize, world: &Mat, skin: Option<usize>) -> Result<(), Error> {
+    fn mesh(
+        &mut self,
+        mesh: usize,
+        world: &Mat,
+        skin: Option<usize>,
+        weights: &[f64],
+    ) -> Result<(), Error> {
         let primitives = self
             .list("meshes")
             .get(mesh)
@@ -1036,7 +1284,7 @@ impl<'a> Doc<'a> {
             if !self.charge(1) {
                 break;
             }
-            let read = self.prim(p, skin.is_some());
+            let read = self.prim(p, skin.is_some(), weights);
             let Some(Some(prim)) = self.skip(read)? else {
                 continue;
             };
@@ -1068,7 +1316,12 @@ impl<'a> Doc<'a> {
                 }
             };
             self.soup.material(prim.material, prim.sets);
-            let total = prim.indices.as_ref().map_or(vertices, |i| i.len()) / 3 * 3;
+            let listed = prim.indices.as_ref().map_or(vertices, |i| i.len());
+            let total = if prim.mode == 4 {
+                listed / 3
+            } else {
+                listed.saturating_sub(2)
+            };
             let corner = |i: u32| -> Option<Corner> {
                 let i = i as usize;
                 if i >= vertices {
@@ -1160,16 +1413,24 @@ impl<'a> Doc<'a> {
                     }
                 }
             };
-            let mut at = 0;
-            while at < total {
+            for k in 0..total {
                 if !self.charge(1) {
                     break;
                 }
-                let t = match &prim.indices {
-                    Some(list) => [list[at], list[at + 1], list[at + 2]],
-                    None => [at as u32, at as u32 + 1, at as u32 + 2],
+                let at = match prim.mode {
+                    4 => [3 * k, 3 * k + 1, 3 * k + 2],
+                    5 => [k, k + 1 + k % 2, k + 2 - k % 2],
+                    _ => [k + 1, k + 2, 0],
                 };
-                at += 3;
+                let t = match &prim.indices {
+                    Some(list) => at.map(|i| list[i]),
+                    None => at.map(|i| i as u32),
+                };
+                // Strips are stitched together with triangles that name a
+                // vertex twice.
+                if prim.mode != 4 && (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) {
+                    continue;
+                }
                 let t = if mirrored(t[0]) {
                     [t[0], t[2], t[1]]
                 } else {
@@ -1207,41 +1468,13 @@ impl<'a> Doc<'a> {
         let t = vector("translation", 3, &[0.0, 0.0, 0.0])?;
         let q = vector("rotation", 4, &[0.0, 0.0, 0.0, 1.0])?;
         let s = vector("scale", 3, &[1.0, 1.0, 1.0])?;
-        let len = q.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if !len.is_finite() {
-            return Err(bad);
-        }
-        // All zeros is not a rotation; some exporters write it for none.
-        let (x, y, z, w) = if len <= 1e-9 {
-            (0.0, 0.0, 0.0, 1.0)
-        } else {
-            (q[0] / len, q[1] / len, q[2] / len, q[3] / len)
-        };
-        let r = [
-            [
-                1.0 - 2.0 * (y * y + z * z),
-                2.0 * (x * y + z * w),
-                2.0 * (x * z - y * w),
-            ],
-            [
-                2.0 * (x * y - z * w),
-                1.0 - 2.0 * (x * x + z * z),
-                2.0 * (y * z + x * w),
-            ],
-            [
-                2.0 * (x * z + y * w),
-                2.0 * (y * z - x * w),
-                1.0 - 2.0 * (x * x + y * y),
-            ],
-        ];
-        let mut m = IDENTITY;
-        for (c, col) in r.iter().enumerate() {
-            for (row, v) in col.iter().enumerate() {
-                m[c * 4 + row] = v * s[c];
-            }
-        }
-        m[12..15].copy_from_slice(&t);
-        Ok(m)
+        // `vector` gave each the length it was asked for.
+        trs(
+            std::array::from_fn(|i| t[i]),
+            std::array::from_fn(|i| q[i]),
+            std::array::from_fn(|i| s[i]),
+        )
+        .ok_or(bad)
     }
 
     fn walk(&mut self) -> Result<(), Error> {
@@ -1332,7 +1565,43 @@ impl<'a> Doc<'a> {
                     .and_then(Value::str)
                     .unwrap_or("");
                 self.soup.begin(name);
-                self.mesh(m, &world, skin)?;
+                let weights: Vec<f64> = node
+                    .get("weights")
+                    .or_else(|| self.list("meshes").get(m).and_then(|m| m.get("weights")))
+                    .map_or(&[][..], Value::array)
+                    .iter()
+                    .map(|w| w.f64().unwrap_or(0.0))
+                    .collect();
+                let instancing = node
+                    .get("extensions")
+                    .and_then(|e| e.get("EXT_mesh_gpu_instancing"));
+                let instances = match instancing {
+                    // Joints place a skinned mesh, not its node.
+                    Some(_) if skin.is_some() => {
+                        self.unsupported("EXT_mesh_gpu_instancing");
+                        None
+                    }
+                    Some(i) => {
+                        let read = self.instances(i);
+                        self.skip(read)?
+                    }
+                    None => None,
+                };
+                match instances {
+                    Some(instances) => {
+                        for i in 0..instances.count {
+                            if self.done || !self.charge(1) {
+                                break;
+                            }
+                            let Some(local) = instances.matrix(i) else {
+                                self.soup.invalid = self.soup.invalid.saturating_add(1);
+                                continue;
+                            };
+                            self.mesh(m, &mul(&world, &local), None, &weights)?;
+                        }
+                    }
+                    None => self.mesh(m, &world, skin, &weights)?,
+                }
             }
             stack.push(Frame {
                 node: Some(index),

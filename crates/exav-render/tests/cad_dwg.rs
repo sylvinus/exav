@@ -350,27 +350,33 @@ fn quick<T>(what: &str, f: impl FnOnce() -> T) -> T {
 /// or fails quickly, without a panic.
 #[test]
 fn damaged_files_return_quickly() {
-    for version in VERSIONS {
-        for source in SOURCES {
-            let bytes = dwg(version, source);
-            let step = (bytes.len() / 300).max(1);
-            for cut in (0..bytes.len()).step_by(step) {
-                let _ = quick(&format!("{version} {source} cut at {cut}"), || {
-                    read_dwg(&bytes[..cut])
-                });
-            }
-            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-            for _ in 0..300 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let mut b = bytes.clone();
-                let at = (seed as usize) % b.len();
-                b[at] ^= 1 << (seed >> 61);
-                let r = quick(&format!("{version} {source} flip at {at}"), || read_dwg(&b));
-                if let Ok(d) = r {
-                    assert!(d.warnings.len() <= Limits::default().max_warnings);
-                }
+    std::thread::scope(|s| {
+        for version in VERSIONS {
+            s.spawn(move || damaged_files_of(version));
+        }
+    });
+}
+
+fn damaged_files_of(version: &str) {
+    for source in SOURCES {
+        let bytes = dwg(version, source);
+        let step = (bytes.len() / 300).max(1);
+        for cut in (0..bytes.len()).step_by(step) {
+            let _ = quick(&format!("{version} {source} cut at {cut}"), || {
+                read_dwg(&bytes[..cut])
+            });
+        }
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..300 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut b = bytes.clone();
+            let at = (seed as usize) % b.len();
+            b[at] ^= 1 << (seed >> 61);
+            let r = quick(&format!("{version} {source} flip at {at}"), || read_dwg(&b));
+            if let Ok(d) = r {
+                assert!(d.warnings.len() <= Limits::default().max_warnings);
             }
         }
     }
@@ -393,13 +399,12 @@ fn what_is_not_a_dwg_this_reads_is_an_error() {
     assert_eq!(read_dwg(&zeros).err(), Some(Error::NotDwg));
 }
 
-/// A DWG of R12 or older is refused by its version, not as "not a DWG": the
-/// viewer can then say why it is not shown. R12 is the ODA File Converter's
-/// DWG of an ezdxf drawing (`exav-unpack/tests/fixtures/dwg/pre-r13`); an
-/// R2.10 file's version ID does not start `AC10`, and its header is built
-/// here as such files lay it out.
+/// R12 is the ODA File Converter's DWG of an ezdxf drawing
+/// (`exav-unpack/tests/fixtures/dwg/pre-r13`), of a line, a circle and a
+/// text. A release before 2.1 is refused by its version, not as "not a DWG":
+/// the viewer can then say why it is not shown.
 #[test]
-fn a_drawing_older_than_r13_is_refused_by_its_version() {
+fn a_drawing_older_than_r13_is_read() {
     use exav_render::dwg::Document;
     let gz = std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -407,18 +412,27 @@ fn a_drawing_older_than_r13_is_refused_by_its_version() {
     )
     .expect("fixture");
     let r12 = common::gunzip(&gz);
+    let d = read_dwg(&r12).expect("reads");
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    let model = d.blocks.iter().find(|b| b.is_model_space()).expect("model");
+    let kinds: Vec<_> = model.entities.iter().map(|e| e.type_name()).collect();
+    assert_eq!(kinds, ["LINE", "CIRCLE", "TEXT"]);
+    assert!(Document::parse(&r12).is_ok());
+    assert!(exav_render::cad::looks_like_dwg(&r12[..1024]));
+    assert_eq!(exav_render::cad::unsupported_dwg_version(&r12), None);
+
+    let mut r1 = r12;
+    r1[..6].copy_from_slice(b"AC1.50");
     assert_eq!(
-        read_dwg(&r12).err(),
-        Some(Error::Unsupported("AC1009".to_string()))
+        exav_render::cad::unsupported_dwg_version(&r1),
+        Some("AC1.50")
     );
-    let mut r2 = b"AC2.10\0\0\0\0\0\0\0\x03\0\x05\0\x53\0\0".to_vec();
-    r2.extend_from_slice(&741u32.to_le_bytes());
-    r2.extend_from_slice(&935u32.to_le_bytes());
-    r2.resize(935, 0);
-    for (bytes, id) in [(r12, "AC1009"), (r2, "AC2.10")] {
-        let e = Document::parse(&bytes).err().expect("refused").0;
-        assert!(e.contains(id) && e.contains("not supported"), "{id}: {e}");
-    }
+    assert_eq!(
+        read_dwg(&r1).err(),
+        Some(Error::Unsupported("AC1.50".to_string()))
+    );
+    let e = Document::parse(&r1).err().expect("refused").0;
+    assert!(e.contains("AC1.50") && e.contains("not supported"), "{e}");
 }
 
 /// What the compressed sections of an R2004 to R2018 file expand to is

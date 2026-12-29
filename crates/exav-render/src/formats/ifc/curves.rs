@@ -3,26 +3,18 @@
 //! B-splines (rational or not).
 
 use std::f64::consts::TAU;
+use std::rc::Rc;
 
 use super::math::{self, V3, Xf, add, cross, dot, len, scale, sub, unit};
 use super::step::Value;
 use super::{MAX_DEPTH, Reader, coords};
+use crate::formats::brep::sample_bspline;
 
-/// Chords per full turn of a circle.
-pub const SEGMENTS_PER_TURN: f64 = 32.0;
+pub use crate::formats::brep::{SEGMENTS_PER_TURN, segments};
+
 /// Most points one curve may have: a B-spline is sampled from its control
 /// points, an arc from its angle; nothing else multiplies the file's own.
 const MAX_SAMPLES: usize = 1 << 16;
-
-/// Chords for an arc of `sweep` radians.
-/// At least four for any visible arc: a shallow arc of a large radius (a
-/// curved curtain wall) would otherwise be one straight chord.
-pub fn segments(sweep: f64) -> usize {
-    let min = if sweep.abs() > 0.05 { 4.0 } else { 1.0 };
-    ((sweep.abs() / TAU) * SEGMENTS_PER_TURN)
-        .ceil()
-        .clamp(min, 4.0 * SEGMENTS_PER_TURN) as usize
-}
 
 /// Appends `pts`, without the first if it repeats the last one there.
 fn join(out: &mut Vec<V3>, pts: &[V3]) {
@@ -91,8 +83,23 @@ impl<'a> Reader<'a> {
         v?.list()?.iter().map(|p| self.point(p.id()?)).collect()
     }
 
-    /// `IfcCartesianPointList2D`/`3D` coordinates.
-    pub fn point_list(&self, id: u32) -> Option<Vec<V3>> {
+    /// `IfcCartesianPointList2D`/`3D` coordinates. The last list is kept: the
+    /// items of a file may share one.
+    pub fn point_list(&mut self, id: u32) -> Option<Rc<Vec<V3>>> {
+        if let Some((kept, points)) = &self.points
+            && *kept == id
+        {
+            return Some(Rc::clone(points));
+        }
+        let points = Rc::new(self.read_point_list(id)?);
+        if !self.lists_read.insert(id) {
+            self.charge(points.len() / 64 + 1)?;
+        }
+        self.points = Some((id, Rc::clone(&points)));
+        Some(points)
+    }
+
+    fn read_point_list(&self, id: u32) -> Option<Vec<V3>> {
         let (ty, p) = self.get(id)?;
         if !super::is(
             ty,
@@ -185,7 +192,7 @@ impl<'a> Reader<'a> {
         (pts.len() >= 2 && pts.len() <= MAX_SAMPLES).then_some(pts)
     }
 
-    fn indexed_poly_curve(&self, p: &[Value]) -> Option<Vec<V3>> {
+    fn indexed_poly_curve(&mut self, p: &[Value]) -> Option<Vec<V3>> {
         let pts = self.point_list(p.first()?.id()?)?;
         let at = |i: &Value| -> Option<V3> {
             pts.get(usize::try_from(i.int()?.checked_sub(1)?).ok()?)
@@ -193,7 +200,7 @@ impl<'a> Reader<'a> {
         };
         let segments = match p.get(1) {
             Some(v) if !v.is_null() => v.list()?,
-            _ => return Some(pts),
+            _ => return Some(pts.to_vec()),
         };
         let mut out: Vec<V3> = Vec::new();
         for s in segments {
@@ -352,14 +359,22 @@ impl<'a> Reader<'a> {
                 };
                 let param = |t: &Trim| match t {
                     Trim::Param(v) => *v,
+                    // The parameter of the point of the chords nearest `q`,
+                    // the first one where two are as near.
                     Trim::Point(q) => samples
-                        .iter()
-                        .min_by(|a, b| {
-                            len(sub(a.1, *q))
-                                .partial_cmp(&len(sub(b.1, *q)))
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                        .array_windows()
+                        .map(|[a, b]| {
+                            let ab = sub(b.1, a.1);
+                            let l = dot(ab, ab);
+                            let f = if l > 0.0 {
+                                (dot(sub(*q, a.1), ab) / l).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            (len(sub(*q, math::lerp(a.1, b.1, f))), a.0 + f * (b.0 - a.0))
                         })
-                        .map_or(0.0, |s| s.0),
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map_or(0.0, |s| s.1),
                 };
                 let (s, e) = (param(&t1[i1]), param(&t2[i2]));
                 let (lo, hi) = (s.min(e), s.max(e));
@@ -393,9 +408,7 @@ impl<'a> Reader<'a> {
 
     /// A B-spline curve sampled, with each sample's parameter.
     pub(super) fn bspline(&self, p: &[Value]) -> Option<Vec<(f64, V3)>> {
-        let degree = usize::try_from(p.first()?.int()?)
-            .ok()
-            .filter(|d| (1..=16).contains(d))?;
+        let degree = usize::try_from(p.first()?.int()?).ok()?;
         let ctrl = self.points(p.get(1))?;
         let mults: Vec<usize> = p
             .get(5)?
@@ -413,80 +426,12 @@ impl<'a> Reader<'a> {
             Some(w) => Some(w.list()?.iter().map(Value::num).collect::<Option<_>>()?),
             None => None,
         };
-        let n = ctrl.len();
-        let total = mults.iter().try_fold(0usize, |a, &m| a.checked_add(m))?;
-        if mults.len() != knots.len() || total > n + 3 * degree + 1 || n <= degree {
-            return None;
-        }
-        let u: Vec<f64> = knots
-            .iter()
-            .zip(&mults)
-            .flat_map(|(k, &m)| std::iter::repeat_n(*k, m))
-            .collect();
-        if u.len() < n + degree + 1 || u.array_windows().any(|[a, b]| b < a) {
-            return None;
-        }
-        if weights
-            .as_ref()
-            .is_some_and(|w| w.len() != n || w.iter().any(|v| *v <= 0.0))
-        {
-            return None;
-        }
-        let (lo, hi) = (u[degree], u[n]);
-        // The parser keeps no NaN: knots are finite.
-        if hi <= lo {
-            return None;
-        }
-        let count = (n * 8).clamp(8, 1024);
-        let mut out = Vec::with_capacity(count + 1);
-        for k in 0..=count {
-            let t = lo + (hi - lo) * k as f64 / count as f64;
-            out.push((t, de_boor(degree, &ctrl, weights.as_deref(), &u, t)?));
-        }
-        Some(out)
+        sample_bspline(degree, &ctrl, &mults, &knots, weights.as_deref())
     }
 }
 
 pub fn conic_point(pos: &Xf, a: f64, b: f64, t: f64) -> V3 {
     pos.point([a * t.cos(), b * t.sin(), 0.0])
-}
-
-/// The point at `t` (de Boor's algorithm, in homogeneous coordinates when
-/// weighted).
-pub fn de_boor(p: usize, ctrl: &[V3], w: Option<&[f64]>, u: &[f64], t: f64) -> Option<V3> {
-    let n = ctrl.len();
-    // The span: u[k] <= t < u[k + 1], k in p..n.
-    let mut k = p;
-    while k + 1 < n && u[k + 1] <= t {
-        k += 1;
-    }
-    let mut d: Vec<[f64; 4]> = (0..=p)
-        .map(|j| {
-            let i = k + j - p;
-            let wi = w.map_or(1.0, |w| w[i]);
-            let c = ctrl[i];
-            [c[0] * wi, c[1] * wi, c[2] * wi, wi]
-        })
-        .collect();
-    for r in 1..=p {
-        for j in (r..=p).rev() {
-            let i = k + j - p;
-            let den = u[i + p + 1 - r] - u[i];
-            let a = if den.abs() > 0.0 {
-                (t - u[i]) / den
-            } else {
-                0.0
-            };
-            let prev = d[j - 1];
-            for (c, v) in d[j].iter_mut().enumerate() {
-                *v = (1.0 - a) * prev[c] + a * *v;
-            }
-        }
-    }
-    let h = d[p];
-    (h[3].abs() > 1e-300)
-        .then(|| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
-        .filter(|q| q.iter().all(|v| v.is_finite()))
 }
 
 #[cfg(test)]
@@ -504,21 +449,5 @@ mod tests {
         // The other way round: through the bottom.
         let pts = arc3([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0]);
         assert!(pts.iter().all(|p| p[1] <= 1e-12));
-    }
-
-    #[test]
-    fn a_quadratic_bspline_is_a_parabola() {
-        // Bezier control points: (0,0), (1,2), (2,0): y = 2t(1-t)*2 at x = 2t.
-        let ctrl = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [2.0, 0.0, 0.0]];
-        let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let p = de_boor(2, &ctrl, None, &u, 0.5).unwrap();
-        assert!((p[0] - 1.0).abs() < 1e-12 && (p[1] - 1.0).abs() < 1e-12);
-        // A rational quarter circle.
-        let ctrl = [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
-        let w = [1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0];
-        for k in 0..=10 {
-            let p = de_boor(2, &ctrl, Some(&w), &u, k as f64 / 10.0).unwrap();
-            assert!((len(p) - 1.0).abs() < 1e-12);
-        }
     }
 }

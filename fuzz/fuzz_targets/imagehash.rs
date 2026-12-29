@@ -5,6 +5,7 @@
 //! JPXDecode, JBIG2Decode and CCITTFaxDecode decoders @exav/viewer gives
 //! pdf.js, with parameters taken from the input's length (JBIG2 with and
 //! without a globals stream).
+use exav_fuzz_support::alloc::bounded;
 use exav_imagehash::{Hasher, Params};
 use exav_render::pdf_image::{CcittParams, JpxParams, decode_ccitt, decode_jbig2, decode_jpx};
 use libfuzzer_sys::fuzz_target;
@@ -17,8 +18,15 @@ const BUDGET: u64 = 64 << 20;
 /// still get `BUDGET` through `decode_any` below.
 const HASH_BUDGET: u64 = 4 << 20;
 
+/// The largest budget in its decoded and converted forms, and some room.
+const HELD: usize = 224 << 20;
+
 fuzz_target!(|data: &[u8]| {
     exav_fuzz_support::panics::contained_panics();
+    bounded(HELD, || run(data));
+});
+
+fn run(data: &[u8]) {
     for p in [Params::CLAMAV, Params::IMAGEHASH_PHASH] {
         let h = Hasher::with_params(Params {
             max_decode_bytes: HASH_BUDGET,
@@ -63,4 +71,4 @@ fuzz_target!(|data: &[u8]| {
         rows: if n & 8 != 0 { 0 } else { 61 },
     };
     let _ = decode_ccitt(data, fax, BUDGET);
-});
+}

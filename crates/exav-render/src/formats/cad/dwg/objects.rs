@@ -5,7 +5,7 @@
 //! multileader styles (20.4.87). Every object of these types in the object
 //! map is read, the root dictionary first; others are left alone.
 
-use exav_unpack::dwg::{BitError, BitResult, Object, Version};
+use exav_unpack::dwg::{BitError, BitResult, Object, Text, Version};
 
 use super::Ctx;
 use super::blocks::number_viewports;
@@ -241,6 +241,81 @@ pub(crate) fn annotative_columns(ctx: &mut Ctx<'_, '_>, xdictionary: u64) -> Opt
         }
     }
     first.flatten()
+}
+
+/// The MTEXT string an older-format save keeps beside the one it writes: its
+/// extension dictionary's `ACAD_MTEXT_2008_RT` XRECORD. Found on an AutoCAD
+/// 2013 drawing whose converter DXF has this string and not the entity's.
+pub(crate) fn mtext_round_trip(ctx: &mut Ctx<'_, '_>, xdictionary: u64) -> Option<String> {
+    // The converter's own DXF calls it `ACAD_MTEXT_RT`.
+    let record = entries_of(ctx, xdictionary)
+        .into_iter()
+        .find(|(n, _)| {
+            n.eq_ignore_ascii_case("ACAD_MTEXT_2008_RT") || n.eq_ignore_ascii_case("ACAD_MTEXT_RT")
+        })?
+        .1;
+    let mut o = ctx.object(record.0, "round-trip record")?;
+    if ctx.dwg.type_name(o.type_code).as_deref() != Some("XRECORD") {
+        return None;
+    }
+    match record_text(ctx, &mut o) {
+        Ok(text) => text,
+        Err(e) => {
+            ctx.warn(
+                WarningKind::Malformed,
+                format!("round-trip record {:X} could not be read: {e}", record.0),
+            );
+            None
+        }
+    }
+}
+
+/// The group 1 strings of an XRECORD (spec 20.4.104), joined. Its data is a
+/// byte count and then plain (RS group code, value) pairs; only the strings
+/// and reals this record has are read.
+fn record_text(ctx: &mut Ctx<'_, '_>, o: &mut Object<'_>) -> BitResult<Option<String>> {
+    let unicode = ctx.version >= Version::R2007;
+    let b = &mut o.data;
+    let size = u64::try_from(b.bl()?).map_err(|_| BitError::Invalid)?;
+    if size > b.remaining() / 8 {
+        return Err(BitError::Invalid);
+    }
+    let end = b.position() + size * 8;
+    let mut text: Option<String> = None;
+    while o.data.position() + 16 <= end {
+        let b = &mut o.data;
+        match b.rs()? {
+            code @ 0..=9 => {
+                let len = usize::from(b.rs()? as u16);
+                let part = if unicode {
+                    let units: Vec<u16> = b
+                        .bytes(len * 2)?
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect();
+                    Text::Unicode(String::from_utf16_lossy(&units))
+                } else {
+                    b.rc()?; // code page
+                    Text::Bytes(b.bytes(len)?)
+                };
+                if code == 1 {
+                    let part = ctx.string(part);
+                    let text = text.get_or_insert_default();
+                    if text.len().saturating_add(part.len()) > ctx.limits.max_string_bytes {
+                        return Ok(None);
+                    }
+                    text.push_str(&part);
+                }
+            }
+            38..=59 => {
+                b.rd()?;
+            }
+            _ => break,
+        }
+    }
+    Ok(text)
 }
 
 /// An insert's XCLIP boundary: its extension dictionary's ACAD_FILTER

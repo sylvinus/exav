@@ -17,11 +17,13 @@
 //!
 //! This product includes DNG technology under license by Adobe.
 
+use exav_unpack::jpeg::Rounding;
 use exav_unpack::raw as reader;
 use exav_unpack::raw::{Candidate, Cost, Evidence, Head, Source};
 
 #[cfg(test)]
 use super::DECODE_MAX;
+use super::colour as carried;
 use super::{Channels, Error, Pixels, Samples};
 use crate::image_codecs;
 
@@ -31,35 +33,21 @@ mod colour;
 mod develop;
 mod dng;
 mod families;
-mod ljpeg;
+mod opcodes;
 mod raster;
+mod tone;
 
-/// Why the sensor data of a file is not shown as a picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Why {
-    /// A layout, compression or variant the developer does not read.
-    Unsupported(&'static str),
-    /// The data contradicts itself or ends too soon.
-    Damaged(&'static str),
-    /// The data does not fit the room allowed.
-    TooLarge,
-}
-
-impl std::fmt::Display for Why {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Why::Unsupported(s) => write!(f, "unsupported: {s}"),
-            Why::Damaged(s) => write!(f, "damaged: {s}"),
-            Why::TooLarge => f.write_str("too large"),
-        }
-    }
-}
+use crate::formats::ljpeg::{self, Why};
 
 /// A preview whose longer side is under this many pixels is a thumbnail, and
 /// the developed picture (half the sensor, a few thousand pixels) is shown
 /// instead where there is one. The 1024-pixel previews that converters write
 /// are not.
 pub const SMALL_PREVIEW: u32 = 1024;
+
+/// 16-bit samples that all stay under this hold low values: see
+/// [`wide_samples`].
+const LOW_TOP: u16 = 1 << 12;
 
 /// Previews tried before giving up on a file.
 const MAX_TRIES: usize = 8;
@@ -189,6 +177,13 @@ pub struct Info {
     /// The picture was developed from the sensor data, at half its size
     /// (`width` and `height` are then the picture's): no preview was shown.
     pub developed: bool,
+    /// What is shown is a preview under [`SMALL_PREVIEW`] of a photograph at
+    /// least twice its size (or of a size the file does not state where it is
+    /// read).
+    pub thumbnail: bool,
+    /// The developed picture lacks a correction the file says is required (a
+    /// mandatory DNG opcode that was not applied).
+    pub uncorrected: bool,
 }
 
 /// The picture of a RAW file as 8-bit pixels with the orientation applied: the
@@ -215,7 +210,7 @@ pub fn preview(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
 pub fn develop(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
     std::panic::catch_unwind(|| {
         let opened = opened(data).ok_or(Error::Unsupported)?;
-        let p = develop_file(data, &opened, max_alloc).map_err(|why| match why {
+        let (p, missed) = develop_file(data, &opened, max_alloc).map_err(|why| match why {
             Why::Unsupported(_) => Error::Unsupported,
             Why::Damaged(_) => Error::Undecodable,
             Why::TooLarge => Error::TooLarge,
@@ -229,6 +224,8 @@ pub fn develop(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
             jpeg: false,
             found: 0,
             developed: true,
+            thumbnail: false,
+            uncorrected: missed > 0,
         };
         Ok((orient(p, main), info))
     })
@@ -260,7 +257,7 @@ fn read(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
         return shown;
     }
     match develop_file(data, &opened, limit) {
-        Ok(p) => {
+        Ok((p, missed)) => {
             let info = Info {
                 kind: opened.kind,
                 width: p.width,
@@ -269,6 +266,8 @@ fn read(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
                 jpeg: false,
                 found: found.len(),
                 developed: true,
+                thumbnail: false,
+                uncorrected: missed > 0,
             };
             Ok((orient(p, main), info))
         }
@@ -286,8 +285,24 @@ fn is_small(width: u32, height: u32) -> bool {
     width.max(height) < SMALL_PREVIEW
 }
 
+/// The longer side of the photograph, from the sizes the directories and the
+/// Exif state. `None` for a file that states none there (CRW).
+fn photo_side(data: &[u8], opened: &Opened) -> Option<u32> {
+    const EXIF_SIZE: [u16; 2] = [0xA002, 0xA003];
+    let scan = opened.scan.as_ref()?;
+    scan.ifds
+        .iter()
+        .flat_map(|i| {
+            let dir = reader::Dir::open(&data, 0, scan.header.le, i.at, data.len());
+            let exif = EXIF_SIZE.map(|tag| dir.as_ref().and_then(|d| d.get(tag)?.u(0)));
+            [i.width, i.height, exif[0], exif[1]]
+        })
+        .flatten()
+        .max()
+}
+
 /// The picture developed from the sensor data of a file.
-fn develop_file(data: &[u8], opened: &Opened, limit: u64) -> Result<Pixels, Why> {
+fn develop_file(data: &[u8], opened: &Opened, limit: u64) -> Result<(Pixels, u32), Why> {
     let mosaic = match (opened.kind, &opened.scan) {
         (Kind::Dng, Some(scan)) => dng::mosaic(data, scan, limit)?,
         (kind, scan) => families::mosaic(data, kind, scan.as_ref(), limit)?,
@@ -319,6 +334,7 @@ fn show_preview(
         let Some(decoded) = decode_candidate(data, c, limit) else {
             continue;
         };
+        let decoded = carried::convert(decoded, preview_profile(data, opened, c).as_ref());
         let info = Info {
             kind: opened.kind,
             width: c.width,
@@ -327,6 +343,9 @@ fn show_preview(
             jpeg: matches!(c.source, Source::Jpeg { .. }),
             found: found.len(),
             developed: false,
+            thumbnail: is_small(c.width, c.height)
+                && photo_side(data, opened).is_none_or(|s| s / 2 >= c.width.max(c.height)),
+            uncorrected: false,
         };
         return Ok((orient(decoded, orientation), info));
     }
@@ -371,13 +390,28 @@ fn main_orientation(data: &[u8], opened: &Opened) -> u8 {
     o.unwrap_or(1)
 }
 
+/// The colour profile a JPEG preview is shown by.
+fn preview_profile(data: &[u8], opened: &Opened, c: &Candidate) -> Option<carried::Profile> {
+    #[cfg(feature = "icc")]
+    if let Source::Jpeg { at, len } = c.source {
+        let jpeg = data.get(at..at.checked_add(len)?)?;
+        return carried::of_preview(jpeg, || {
+            let scan = opened.scan.as_ref()?;
+            carried::names_adobe(data, scan.header.le, scan.ifds.first()?.at)
+        });
+    }
+    #[cfg(not(feature = "icc"))]
+    let _ = (data, opened, c);
+    None
+}
+
 fn decode_candidate(data: &[u8], c: &Candidate, limit: u64) -> Option<Pixels> {
     match &c.source {
         Source::Jpeg { at, len } => {
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(limit);
             let slice = data.get(*at..at.checked_add(*len)?)?;
-            let img = image_codecs::jpeg::JpegDecoder::new(slice)
+            let img = image_codecs::jpeg::JpegDecoder::new(slice, Rounding::Libjpeg)
                 .and_then(|d| image_codecs::decode(d, limits))
                 .ok()?;
             let p = Pixels::from_dynamic(img);
@@ -390,21 +424,18 @@ fn decode_candidate(data: &[u8], c: &Candidate, limit: u64) -> Option<Pixels> {
             } else {
                 Channels::Luma
             };
-            // 16-bit samples are shown by their high byte.
-            let wide = strips.wide;
-            let total: usize = strips.ranges.iter().map(|&(a, b)| b - a).sum();
+            let held = strips
+                .ranges
+                .iter()
+                .map(|&(from, to)| data.get(from..to))
+                .collect::<Option<Vec<_>>>()?;
             // The strips hold all of it, so the allocation is no larger than
             // the data it is read from.
-            let mut out = Vec::with_capacity(total / if wide { 2 } else { 1 });
-            let mut k = 0usize;
-            for &(from, to) in &strips.ranges {
-                for &b in data.get(from..to)? {
-                    if !wide || k.is_multiple_of(2) != strips.le {
-                        out.push(b);
-                    }
-                    k += 1;
-                }
-            }
+            let out = if strips.wide {
+                wide_samples(&held, strips.le)
+            } else {
+                held.concat()
+            };
             Some(Pixels {
                 width: c.width,
                 height: c.height,
@@ -415,9 +446,34 @@ fn decode_candidate(data: &[u8], c: &Candidate, limit: u64) -> Option<Pixels> {
     }
 }
 
+/// 16-bit samples as 8-bit ones: the high byte. A picture whose largest sample
+/// is under [`LOW_TOP`] would be black that way: these are a sensor's linear
+/// counts (Kodak DCS), scaled to the largest and given sRGB's curve.
+fn wide_samples(strips: &[&[u8]], le: bool) -> Vec<u8> {
+    let values = || {
+        let mut bytes = strips.iter().flat_map(|s| s.iter().copied());
+        std::iter::from_fn(move || {
+            let pair = [bytes.next()?, bytes.next()?];
+            Some(if le {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            })
+        })
+    };
+    let top = values().max().unwrap_or(0);
+    if top == 0 || top >= LOW_TOP {
+        return values().map(|v| (v >> 8) as u8).collect();
+    }
+    let table: Vec<u8> = (0..=top)
+        .map(|v| (develop::gamma(f32::from(v) / f32::from(top)) * 255.0 + 0.5) as u8)
+        .collect();
+    values().map(|v| table[usize::from(v)]).collect()
+}
+
 /// `pixels` turned and mirrored as Exif orientation `orientation` says (1 is
 /// as stored; 5 to 8 swap width and height).
-fn orient(pixels: Pixels, orientation: u8) -> Pixels {
+pub(crate) fn orient(pixels: Pixels, orientation: u8) -> Pixels {
     let Samples::U8(src) = &pixels.samples else {
         return pixels;
     };

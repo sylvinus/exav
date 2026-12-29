@@ -21,8 +21,8 @@ Most can. A file on disk is never loaded past `--max-object-bytes`, so what a
 scan holds does not grow with the file. The time does: a file past the limit is
 read several times over, and each pass goes through the whole signature
 database, so a 20 GB file takes minutes with a handful of signatures and longer
-with a full database. Served over HTTP and scanned with only the four built-in
-signatures, 20 GB objects of text, RAR, OLE and PDF took from 2 to 21 minutes
+with a full database. Served over HTTP and scanned with only the built-in
+test signature, 20 GB objects of text, RAR, OLE and PDF took from 2 to 21 minutes
 and held 50 to 61 MB at their peak ([the figures](/scanner/guides/sizing/#what-this-host-scans-and-what-to-change-to-scan-more)).
 A real database is the larger part of the memory:
 [sizing a server](/scanner/guides/sizing/) works through a 4 GiB machine.
@@ -33,10 +33,10 @@ What happens past `--max-object-bytes` (256 MiB), by kind of input:
 |---|---|---|---|
 | A file on disk: executable, script, document, raw disk or filesystem image | Block cache, 32 MiB | No | Every signature on its bytes is matched. A PE is [parsed](#past-it-through-a-block-cache) from its image (the headers and sections, up to the end of the last section's data), and YARA's `elf` module reads an ELF's own image, so a small executable with a large overlay gets every check; a PE whose image is past the limit, and an ELF or Mach-O past it for the packer checks, are `LIMITS-EXCEEDED` if nothing is found |
 | ZIP, tar, CAB, ISO, LHA, `ar`, cpio, 7z, WIM, xar, RAR (and RAR volume sets), CHM, OLE (MSI included), email and mailboxes, the single-stream compressors, self-extracting executables, and the formats built on them | One member, up to 256 MiB | Only for a compressed member over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Scanned member by member. A [stored member](#archive-members) over 256 MiB is read where it lies, with no copy, no disk and no spill ceiling (`--max-matcher-bytes` counts it). A compressed member past the spill ceiling, or with `--spill-dir off`, is scanned whole without being written anywhere: it is [decoded again](#decoded-again) from its start for each read that goes back, and what is decoded again counts toward `--max-matcher-bytes`, past which the file is `LIMITS-EXCEEDED`. A RAR with encrypted headers, encrypted members or RAR5 links is read in place too: decrypted as it goes, a link decoded again from the member it names |
-| Disk images (VHD, VHDX, QCOW2, VMDK, DMG) and the filesystems inside them or on their own: FAT, exFAT, NTFS, ext, SquashFS, cramfs, romfs, EROFS, HFS+, APFS | A cache of up to 32 MiB, and one file up to 256 MiB | Only for a file over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Walked in place, each file read from where the volume has it, and one past 256 MiB goes to a spill file as a ZIP member does. A file stored compressed is read a unit at a time: a block of HFS+ and APFS (decmpfs), an extent of EROFS, a compression unit of NTFS. A raw image's own bytes are matched as part of the image |
+| Disk images (VHD, VHDX, QCOW2, VMDK, VDI, Android sparse, DMG) and the filesystems inside them or on their own: FAT, exFAT, NTFS, ext, SquashFS, cramfs, romfs, EROFS, HFS+, APFS | A cache of up to 32 MiB, and one file up to 256 MiB | Only for a file over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Walked in place, each file read from where the volume has it, and one past 256 MiB goes to a spill file as a ZIP member does. A file stored compressed is read a unit at a time: a block of HFS+ and APFS (decmpfs), an extent of EROFS, a compression unit of NTFS. A raw image's own bytes are matched as part of the image |
 | PDF, ARJ and the other formats [read whole](/scanner/reference/formats/#size-what-is-read-as-it-goes-and-what-is-read-whole) | Not held: the container is not opened | No | The file's own bytes are scanned, its members are not unpacked, and the result is `LIMITS-EXCEEDED` unless something is found. Raising `--max-object-bytes` to cover it takes that much RAM |
 | Stdin, `INSTREAM`, an ICAP body | 16 MiB | Yes: the stream is written to a temporary file to make it seekable | The first 2 GiB is scanned and the result is `LIMITS-EXCEEDED PARTIAL`. With `--spill-dir off`, the first 16 MiB. Raise `--max-spill-bytes` and give it the disk, or hand the daemon a path instead |
-| An `http(s)://` URL | See [HTTP sources](#http-sources) | No | Scanned in full, over the network about twice |
+| An `http(s)://` URL | See [HTTP sources](#http-sources) | No, unless the server does not answer range requests | Scanned in full, for at least its size in transfer |
 
 Two other limits apply whatever the memory. `--max-scan-secs` stops a daemon
 job after 120 seconds by default (a one-shot run has no time limit), and a
@@ -228,11 +228,13 @@ Which setting to change:
 What each setting did against a local server that waits before answering each
 request, so the delay stands for the round trip. The first object is a 300 MB
 file under a database with a pattern, a logical signature with a gap and the
-hash of that size. It is read about 4.4 times over, and 300 MB is past
-`--max-object-bytes`, so it goes through the cache. Block, cache and request
-sizes in the first three columns. These two tables were measured when the cache
-dropped the least recently used block in every case, before passes were
-streamed through it (below):
+hash of that size. It is past `--max-object-bytes`, so it goes through the
+cache. Block, cache and request
+sizes in the first three columns. These two tables were measured when each
+check made a pass of its own (this file was read about 4.4 times over) and the
+cache dropped the least recently used block in every case, before passes were
+streamed through it (below). They show what each setting changes, not what a
+scan costs today:
 
 | Block | Cache | Request | Requests | Fetched | No delay | 20 ms | 100 ms |
 |---|---|---|---|---|---|---|---|
@@ -289,12 +291,10 @@ the same two paths as a file, with the network in place of the disk:
 - **Up to `--max-object-bytes`:** fetched in full into memory, once. A 100 MB
   object cost 16 requests, 1.0 times its size on the wire, and a 226 MB peak.
 - **Past it:** read through the [block cache](#the-block-cache), so every pass
-  over the file fetches it again. A 300 MB object, under a database with a hash
-  of that size, a gap signature and a pattern, cost 4.4 times its size on the
-  wire (1.33 GB in 176 requests). How many passes there are depends on the
-  database: detection and the signature sweep make two at least, and rules that
-  need more (YARA's prefilter reads the file twice more) transfer more. So a
-  20 GB object is tens of gigabytes of egress or more. To pay in disk instead,
+  over the file fetches it again. The checks that need every byte share one
+  pass; a signature with an unbounded gap, a PE's image and the members of an
+  archive add reads. A 20 GB object is therefore at least 20 GB of egress, and
+  often 1.5 times that or more. To pay in disk instead,
   `--http-spill` downloads it once into a [spill file](#spill-files), up to
   `--max-spill-bytes`, and scans it from there; one that does not fit is read
   by range requests. `--object-cache-block-bytes`, `--object-cache-bytes` and
@@ -309,6 +309,9 @@ What the source must and must not do:
   `--max-input-bytes` only the bytes up to it are kept and the transfer stops
   there. `--http-spill` does not download an object past that limit either:
   its head is read by range requests.
+- A range answer must be the object's own bytes, the ones its `Content-Range`
+  says, with no `Content-Encoding`. exav asks for `identity`; a compressed
+  answer is an error. A chunked answer is read.
 - Each request has a timeout of its own, `--http-timeout-secs` (120 s, from
   connecting to the last byte of the body). `--max-scan-secs` bounds the scan
   as a whole (set by default for a daemon job, off for a one-shot run).

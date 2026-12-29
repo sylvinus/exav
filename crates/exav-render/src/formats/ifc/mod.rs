@@ -25,13 +25,9 @@ mod faces;
 mod framing;
 mod grid;
 mod items;
-mod math;
 mod profiles;
 mod props;
 mod solids;
-mod spline;
-pub mod step;
-mod triangulate;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -41,7 +37,10 @@ use self::math::{V3, Xf, cross, unit};
 pub use self::props::{Details, Item, Limits as PropertyLimits, Props, Set, SetKind, TypeInfo};
 pub use self::step::is_ifc;
 use self::step::{StepFile, Value};
+use super::brep::{Budget, Color, Mesh, Piece, first_proj_axis};
+use super::brep::{math, spline, triangulate};
 use super::mesh::{DEFAULT_MAX_TRIANGLES, Element, Node, Part, Scene, SceneBuilder, Warnings};
+pub use super::part21 as step;
 
 /// How much a reader may produce.
 #[derive(Debug, Clone, Copy)]
@@ -75,191 +74,11 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// RGBA in 0..1.
-pub(crate) type Color = [f32; 4];
-
 /// Deepest chain of representation items (booleans, mapped items) and of
 /// curves inside curves.
 const MAX_DEPTH: u32 = 32;
 /// Deepest chain of object placements.
 const MAX_PLACEMENT_DEPTH: usize = 256;
-/// Most surface and curve evaluations in one file (about 500 operations
-/// each).
-const MAX_OPS: usize = 20_000_000;
-
-/// Triangles in `f64`, in some coordinate system.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Mesh {
-    pub p: Vec<V3>,
-    pub t: Vec<[u32; 3]>,
-}
-
-impl Mesh {
-    pub fn transform(&mut self, x: &Xf) {
-        for p in &mut self.p {
-            *p = x.point(*p);
-        }
-        if x.det() < 0.0 {
-            for t in &mut self.t {
-                t.swap(1, 2);
-            }
-        }
-    }
-
-    pub fn append(&mut self, o: &Mesh) {
-        let base = self.p.len() as u32;
-        self.p.extend_from_slice(&o.p);
-        self.t
-            .extend(o.t.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
-    }
-
-    /// Six times the signed volume (divergence theorem).
-    pub fn volume6(&self) -> f64 {
-        self.t
-            .iter()
-            .map(|t| {
-                let (a, b, c) = (
-                    self.p[t[0] as usize],
-                    self.p[t[1] as usize],
-                    self.p[t[2] as usize],
-                );
-                math::dot(a, cross(b, c))
-            })
-            .sum()
-    }
-
-    /// Turns a closed mesh outward (positive volume).
-    pub fn orient_outward(&mut self) {
-        if self.volume6() < 0.0 {
-            for t in &mut self.t {
-                t.swap(1, 2);
-            }
-        }
-    }
-
-    /// Whether the mesh has triangles and every edge of it is on exactly two,
-    /// which is what a solid is.
-    pub fn is_closed(&self) -> bool {
-        let mut edges: std::collections::HashMap<(u32, u32), u8> =
-            std::collections::HashMap::with_capacity(self.t.len() * 3 / 2 + 1);
-        for t in &self.t {
-            for k in 0..3 {
-                let (a, b) = (t[k], t[(k + 1) % 3]);
-                let n = edges.entry((a.min(b), a.max(b))).or_insert(0);
-                *n = n.saturating_add(1);
-            }
-        }
-        !edges.is_empty() && edges.values().all(|&n| n == 2)
-    }
-
-    /// Makes the triangles that share edges face the same way round, as the
-    /// faces of a shell written by a careless exporter do not, and then
-    /// turns every closed piece outward. A piece that is not closed keeps the
-    /// way its first triangle faces. Edges shared by other than two
-    /// triangles join nothing.
-    pub fn orient_consistently(&mut self) {
-        let n = self.t.len();
-        // Edge (low, high) -> the triangles on it and whether each runs it
-        // low to high.
-        let mut edges: std::collections::HashMap<(u32, u32), Vec<(u32, bool)>> =
-            std::collections::HashMap::with_capacity(n * 3 / 2 + 1);
-        for (i, t) in self.t.iter().enumerate() {
-            for k in 0..3 {
-                let (a, b) = (t[k], t[(k + 1) % 3]);
-                if a != b {
-                    edges
-                        .entry((a.min(b), a.max(b)))
-                        .or_default()
-                        .push((i as u32, a < b));
-                }
-            }
-        }
-        // Per triangle: the neighbours across its edges, with whether they
-        // must be turned when it is not.
-        let mut next: Vec<Vec<(u32, bool)>> = vec![Vec::new(); n];
-        let mut open = vec![false; n];
-        for users in edges.values() {
-            if let [(a, da), (b, db)] = users[..] {
-                // Two triangles agree when they run their edge in opposite ways.
-                let opposite = da != db;
-                next[a as usize].push((b, !opposite));
-                next[b as usize].push((a, !opposite));
-            } else {
-                for &(i, _) in users {
-                    open[i as usize] = true;
-                }
-            }
-        }
-        let mut turn = vec![None::<bool>; n];
-        let mut stack = Vec::new();
-        for seed in 0..n {
-            if turn[seed].is_some() {
-                continue;
-            }
-            turn[seed] = Some(false);
-            let mut members = vec![seed];
-            stack.push(seed);
-            while let Some(i) = stack.pop() {
-                let here = turn[i].unwrap_or(false);
-                for &(j, flips) in &next[i] {
-                    let j = j as usize;
-                    if turn[j].is_none() {
-                        turn[j] = Some(here != flips);
-                        members.push(j);
-                        stack.push(j);
-                    }
-                }
-            }
-            // A closed piece faces outward: six times its volume is positive.
-            let closed = members.iter().all(|&i| !open[i]);
-            if closed {
-                let volume: f64 = members
-                    .iter()
-                    .map(|&i| {
-                        let t = self.t[i];
-                        let (a, b, c) = (
-                            self.p[t[0] as usize],
-                            self.p[t[1] as usize],
-                            self.p[t[2] as usize],
-                        );
-                        let v = math::dot(a, cross(b, c));
-                        if turn[i] == Some(true) { -v } else { v }
-                    })
-                    .sum();
-                if volume < 0.0 {
-                    for &i in &members {
-                        turn[i] = turn[i].map(|x| !x);
-                    }
-                }
-            }
-        }
-        for (t, turn) in self.t.iter_mut().zip(&turn) {
-            if *turn == Some(true) {
-                t.swap(1, 2);
-            }
-        }
-    }
-
-    pub fn bounds(&self) -> Option<(V3, V3)> {
-        let mut lo = [f64::INFINITY; 3];
-        let mut hi = [f64::NEG_INFINITY; 3];
-        for p in &self.p {
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-        (lo[0] <= hi[0]).then_some((lo, hi))
-    }
-}
-
-/// A coloured mesh, closed (a solid) or not.
-#[derive(Debug, Clone)]
-pub(crate) struct Piece {
-    pub color: Option<Color>,
-    pub mesh: Mesh,
-    pub solid: bool,
-}
 
 /// The reader's state while one file is read.
 pub(crate) struct Reader<'a> {
@@ -269,22 +88,24 @@ pub(crate) struct Reader<'a> {
     /// Radians per plane angle unit.
     pub angle: f64,
     pub warnings: Warnings,
-    /// Triangles still allowed to be made, intermediate ones included.
-    pub work: usize,
+    /// The triangles and evaluations still allowed.
+    pub budget: Budget,
     /// Items and profiles still allowed to be read. An instance that lists
     /// the next one twice, thirty levels down, is four billion visits of
     /// thirty instances; the depth limit alone does not stop it.
     visits: usize,
-    /// Surface and curve evaluations still allowed, for the work that
-    /// triangles do not count: projecting boundary points on a surface,
-    /// sampling curves for a station.
-    ops: usize,
     /// Axis -> grid, made when a grid placement first asks.
     grids: Option<HashMap<u32, u32>>,
     /// Multiplier of the chords a curve segment is sampled with.
     density: usize,
     placements: HashMap<u32, Xf>,
     maps: HashMap<u32, Rc<Vec<Piece>>>,
+    /// The point list last read.
+    points: Option<(u32, Rc<Vec<V3>>)>,
+    /// The last curves sampled to place something on them.
+    fine: Vec<(u32, Option<Rc<Vec<alignment::Station>>>)>,
+    /// Every point list and curve kept so far in one of the two above.
+    lists_read: HashSet<u32>,
     /// Item -> style, from `IfcStyledItem`.
     styled: HashMap<u32, u32>,
     style_colors: HashMap<u32, Option<Color>>,
@@ -303,13 +124,15 @@ impl<'a> Reader<'a> {
             length: 1.0,
             angle: 1.0,
             warnings: Warnings::default(),
-            work,
+            budget: Budget::new(f.len(), work),
             visits: f.len().saturating_add(64).saturating_mul(64),
-            ops: f.len().saturating_add(64).saturating_mul(256).min(MAX_OPS),
             grids: None,
             density: 1,
             placements: HashMap::new(),
             maps: HashMap::new(),
+            points: None,
+            fine: Vec::new(),
+            lists_read: HashSet::new(),
             styled: HashMap::new(),
             style_colors: HashMap::new(),
             material_colors: HashMap::new(),
@@ -342,14 +165,12 @@ impl<'a> Reader<'a> {
 
     /// Takes `n` evaluations from the evaluation budget.
     pub fn charge(&mut self, n: usize) -> Option<()> {
-        self.ops = self.ops.checked_sub(n)?;
-        Some(())
+        self.budget.charge(n)
     }
 
     /// Takes `n` triangles from the work budget.
     pub fn spend(&mut self, n: usize) -> Option<()> {
-        self.work = self.work.checked_sub(n)?;
-        Some(())
+        self.budget.spend(n)
     }
 
     pub fn point(&self, id: u32) -> Option<V3> {
@@ -747,17 +568,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// `IfcFirstProjAxis`: `arg` (or x) made perpendicular to `z`.
-pub(crate) fn first_proj_axis(z: V3, arg: Option<V3>) -> V3 {
-    let v = arg.unwrap_or(if z == [1.0, 0.0, 0.0] {
-        [0.0, 1.0, 0.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    });
-    let x = math::sub(v, math::scale(z, math::dot(v, z)));
-    unit(x).unwrap_or_else(|| math::any_perpendicular(z))
-}
-
 /// `IfcSecondProjAxis`.
 fn second_proj_axis(z: V3, x: V3, arg: Option<V3>) -> V3 {
     let v = arg.unwrap_or([0.0, 1.0, 0.0]);
@@ -827,11 +637,15 @@ fn read_file(f: &StepFile<'_>, limits: &Limits) -> Scene {
     let mut r = Reader::new(f, work);
     let mut out = SceneBuilder::new(limits.max_triangles);
     out.scene.warnings.damaged = f.damaged;
+    // What an earlier read on this thread left.
+    triangulate::take_given_up();
 
     // Relations, in one pass.
     let mut contained: HashMap<u32, u32> = HashMap::new();
     let mut parent_of: HashMap<u32, u32> = HashMap::new();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    // What each part is aggregated under.
+    let mut aggregate_of: HashMap<u32, u32> = HashMap::new();
     let mut voids: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut material_of: HashMap<u32, u32> = HashMap::new();
     let mut type_of: HashMap<u32, u32> = HashMap::new();
@@ -850,11 +664,16 @@ fn read_file(f: &StepFile<'_>, limits: &Limits) -> Scene {
             b"IFCRELDEFINESBYTYPE",
             b"IFCMATERIALDEFINITIONREPRESENTATION",
             b"IFCPRODUCTDEFINITIONSHAPE",
+            // A where-rule asks for the subtype; some writers give this.
+            b"IFCPRODUCTREPRESENTATION",
         ];
         if !is(ty, wanted) {
             continue;
         }
-        if ty == b"IFCPRODUCTDEFINITIONSHAPE" {
+        if is(
+            ty,
+            &[b"IFCPRODUCTDEFINITIONSHAPE", b"IFCPRODUCTREPRESENTATION"],
+        ) {
             shapes.insert(id);
             continue;
         }
@@ -885,6 +704,9 @@ fn read_file(f: &StepFile<'_>, limits: &Limits) -> Scene {
                         parent_of.entry(e).or_insert(s);
                     }
                     if ty == b"IFCRELAGGREGATES" {
+                        for &e in &kids {
+                            aggregate_of.entry(e).or_insert(s);
+                        }
                         children.entry(s).or_default().extend(kids);
                     }
                 }
@@ -1000,7 +822,10 @@ fn read_file(f: &StepFile<'_>, limits: &Limits) -> Scene {
             alignments += u32::from(ty == b"IFCALIGNMENT");
             continue;
         }
-        if let Some(openings) = voids.get(&id) {
+        // Openings of the element and of what it is a part of: a wall made
+        // of layers holds them, not its layers.
+        let wholes = std::iter::successors(Some(id), |e| aggregate_of.get(e).copied()).take(32);
+        for openings in wholes.filter_map(|e| voids.get(&e)) {
             let to_local = world.inverse();
             for &o in openings {
                 let (Some(to_local), Some(mut cutter)) = (to_local, r.opening(o)) else {
@@ -1068,6 +893,7 @@ fn read_file(f: &StepFile<'_>, limits: &Limits) -> Scene {
     warnings.truncated = warnings
         .truncated
         .saturating_add(out.scene.warnings.truncated);
+    warnings.inexact_faces = triangulate::take_given_up();
     warnings.damaged |= out.scene.warnings.damaged;
     out.scene.warnings = warnings;
     out.scene

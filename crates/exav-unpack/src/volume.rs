@@ -24,7 +24,8 @@ mod sets;
 
 pub use bytespan::ByteSpan;
 pub use sets::{
-    Fetch, Open, Parts, Resolved, SetKind, SetPlan, State, join, plan, rejoin_byte_split, set_name,
+    Fetch, Open, Parts, Resolved, SetKind, SetPlan, State, join, plan, plan_byte_split,
+    rejoin_byte_split, set_name,
 };
 
 /// How a set names its volumes.

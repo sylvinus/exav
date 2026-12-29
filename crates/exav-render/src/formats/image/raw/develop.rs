@@ -4,9 +4,9 @@
 //! The picture is made at half the sensor's size by taking each cell of the
 //! colour filter array (2 by 2 for a Bayer filter) as one pixel, which needs no
 //! interpolation. That is the DNG specification's chain (chapter 6) from the
-//! linearization table to linear sRGB, then the sRGB transfer curve.
+//! linearization table to linear sRGB, then the tones (`tone`).
 
-use super::Why;
+use super::{Why, opcodes, tone};
 use crate::image::{Channels, Pixels, Samples};
 
 /// Sensor samples, and what turns them into colour.
@@ -38,6 +38,22 @@ pub(super) struct Mosaic {
     pub balance: Option<[f32; 3]>,
     /// From the balanced colours to linear sRGB.
     pub matrix: [[f32; 3]; 3],
+    /// What a DNG says of the rest of its development.
+    pub render: Render,
+}
+
+#[derive(Default)]
+pub(super) struct Render {
+    /// The opcodes for the demosaiced picture (`OpcodeList3`), and the size of
+    /// the active area their coordinates are in.
+    pub after_demosaic: opcodes::List,
+    pub active: (usize, usize),
+    /// The exposure the file states, in EV. A file that states none is
+    /// brightened by a guess.
+    pub exposure: Option<f64>,
+    pub curve: Option<Vec<f32>>,
+    /// Mandatory opcodes of the earlier lists that were not applied.
+    pub missed: u32,
 }
 
 pub(super) struct Black {
@@ -123,7 +139,7 @@ pub(super) fn fits(
 }
 
 /// sRGB's transfer curve of a linear value in 0 to 1.
-fn gamma(v: f32) -> f32 {
+pub(super) fn gamma(v: f32) -> f32 {
     if v <= 0.003_130_8 {
         12.92 * v
     } else {
@@ -131,8 +147,8 @@ fn gamma(v: f32) -> f32 {
     }
 }
 
-/// The half-size picture of `m`.
-pub(super) fn develop(m: &Mosaic) -> Result<Pixels, Why> {
+/// The half-size picture of `m`, and the mandatory opcodes it was made without.
+pub(super) fn develop(m: &Mosaic) -> Result<(Pixels, u32), Why> {
     let b = cell(m.spp, &m.cfa).ok_or(Why::Unsupported("colour filter array"))?;
     let [left, top, right, bottom] = m.area;
     if left >= right || top >= bottom || right > m.width || bottom > m.height {
@@ -201,6 +217,22 @@ pub(super) fn develop(m: &Mosaic) -> Result<Pixels, Why> {
         let big = g[0].max(g[1]).max(g[2]);
         [0, 1, 2].map(|k| ((big / g[k]) as f32).clamp(0.25, 4.0))
     });
+    let mut missed = m.render.missed;
+    if !m.render.after_demosaic.ops.is_empty() || m.render.after_demosaic.missed > 0 {
+        let mut img = opcodes::Image {
+            data: &mut half,
+            stride: w * 3,
+            width: w,
+            height: h,
+            planes: 3,
+            full: m.render.active,
+            off: (left - m.origin.0, top - m.origin.1),
+            step: b,
+            unit: 65535.0,
+            bayer: false,
+        };
+        missed += opcodes::apply(&m.render.after_demosaic, &mut img);
+    }
     for px in half.as_chunks_mut::<3>().0 {
         let c = [0, 1, 2].map(|k| (f32::from(px[k]) / 65535.0 * balance[k]).min(1.0));
         for (out, r) in px.iter_mut().zip(&m.matrix) {
@@ -208,14 +240,30 @@ pub(super) fn develop(m: &Mosaic) -> Result<Pixels, Why> {
             *out = (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
         }
     }
-    // Brightens a dark picture so that its highlights reach the top, never the
-    // reverse: the sensor's range is not the scene's.
+    let gain = match m.render.exposure {
+        Some(ev) => (ev.clamp(-16.0, 16.0) as f32).exp2(),
+        None => guessed_gain(&half),
+    };
+    let samples = tone::render(&half, gain, m.render.curve.as_deref());
+    let pixels = Pixels {
+        width: w as u32,
+        height: h as u32,
+        channels: Channels::Rgb,
+        samples: Samples::U8(samples),
+    };
+    Ok((pixels, missed))
+}
+
+/// For a file that states no exposure: brightens a dark picture so that its
+/// highlights reach the top, never the reverse (the sensor's range is not the
+/// scene's).
+fn guessed_gain(linear: &[u16]) -> f32 {
     let mut hist = [0u32; 4096];
-    for px in half.as_chunks::<3>().0 {
+    for px in linear.as_chunks::<3>().0 {
         let top = px[0].max(px[1]).max(px[2]);
         hist[usize::from(top >> 4)] += 1;
     }
-    let keep = (w * h) as u64 * 995 / 1000;
+    let keep = (linear.len() / 3) as u64 * 995 / 1000;
     let (mut seen, mut level) = (0u64, 4095usize);
     for (i, &n) in hist.iter().enumerate() {
         seen += u64::from(n);
@@ -225,18 +273,5 @@ pub(super) fn develop(m: &Mosaic) -> Result<Pixels, Why> {
         }
     }
     let bright = ((level as f32 + 1.0) / 4096.0).max(1.0 / 16.0);
-    let gain = (0.95 / bright).clamp(1.0, 16.0);
-    let lut: Vec<u8> = (0..=u16::MAX)
-        .map(|v| {
-            let lin = (f32::from(v) / 65535.0 * gain).min(1.0);
-            (gamma(lin) * 255.0 + 0.5) as u8
-        })
-        .collect();
-    let samples = half.iter().map(|&v| lut[usize::from(v)]).collect();
-    Ok(Pixels {
-        width: w as u32,
-        height: h as u32,
-        channels: Channels::Rgb,
-        samples: Samples::U8(samples),
-    })
+    (0.95 / bright).clamp(1.0, 16.0)
 }

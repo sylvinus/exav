@@ -1,8 +1,8 @@
 import { mismatchOf } from "../core/mismatch.js";
 import { planRect, type RectPlan } from "../core/pictures.js";
 import { bitmapOf, createCanvas, createPictures, release } from "../core/raster.js";
-import { derived } from "../core/store.js";
-import type { DetailSource, Detector, RasterRect, Renderer, SourceReader, Viewport, ViewportController, ViewerFile } from "../core/types.js";
+import { derived, writable } from "../core/store.js";
+import type { DetailSource, Detector, RasterRect, Renderer, SourceReader, Viewport, ViewportController, ViewerFile, Warning } from "../core/types.js";
 import { decodeInWorker, toCanvas } from "./decode.js";
 import type { ImageOptions } from "./index.js";
 import { createSurface, SURFACE_DEFAULTS, type SurfaceOptions } from "./surface.js";
@@ -13,6 +13,17 @@ type Picture = {
   natural: { width: number; height: number };
   /** An SVG the browser draws, at any size. */
   vector: boolean;
+  /** A camera RAW file's thumbnail, far smaller than the photo. */
+  smallPreview?: boolean;
+  /** A camera RAW file developed without a mandatory lens or sensor correction. */
+  uncorrected?: boolean;
+};
+
+const warningsOf = (p: Picture): readonly Warning[] => {
+  const keys: Warning["key"][] = [];
+  if (p.smallPreview) keys.push("raw_small_preview");
+  if (p.uncorrected) keys.push("raw_uncorrected");
+  return keys.map((key) => ({ key, count: 1 }));
 };
 
 /** The host's detail source, or for an SVG one that draws it again at the zoom's resolution. */
@@ -96,6 +107,8 @@ async function pictureOf(
   let picture: HTMLImageElement | HTMLCanvasElement;
   let natural: { width: number; height: number };
   let vector = false;
+  let smallPreview = false;
+  let uncorrected = false;
   try {
     // An `<img>` cannot send `init` (headers, credentials): such a URL is
     // fetched by the source and shown from an object URL. Nor does it sniff
@@ -133,9 +146,11 @@ async function pictureOf(
     picture = toCanvas(decoded);
     vector = false;
     natural = { width: decoded.width, height: decoded.height };
+    smallPreview = decoded.smallPreview;
+    uncorrected = decoded.uncorrected;
   }
   if (!natural.width || !natural.height) throw new Error("the image has no size");
-  return { picture, natural, vector };
+  return { picture, natural, vector, smallPreview, uncorrected };
 }
 
 export const renderer: Renderer<ImageOptions<unknown>> = {
@@ -199,7 +214,9 @@ export const renderer: Renderer<ImageOptions<unknown>> = {
       if (!(right > left && bottom > top)) return null;
       return { space: "pixels", page: 1, region: { x: left * width, y: top * height, width: (right - left) * width, height: (bottom - top) * height } };
     });
-    const controllers = { image: surface, zoom: surface.zoom, pictures, viewport };
+    // Only exav-render's decoders say anything about a picture.
+    const warnings = o.wasmDecoders ? writable<readonly Warning[]>(warningsOf(first)) : undefined;
+    const controllers = { image: surface, zoom: surface.zoom, pictures, viewport, ...(warnings && { warnings }) };
     // Before "ready", as the plugin contract says: a plugin that shows this one
     // in a nested session follows the controllers from the status.
     ctx.controllers(controllers);
@@ -218,6 +235,7 @@ export const renderer: Renderer<ImageOptions<unknown>> = {
         surface.replacePicture(incoming.picture, incoming.natural);
         shown = incoming;
         picture = incoming.picture;
+        warnings?.set(warningsOf(incoming));
         overlay = o.overlay?.(file)?.mount(surface);
       },
       destroy() {

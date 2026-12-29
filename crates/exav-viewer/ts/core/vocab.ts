@@ -13,6 +13,7 @@
  */
 export const ERROR_CODES = [
   "pdf",
+  "pdf_engine",
   "image",
   "image_no_preview",
   "drawing",
@@ -44,6 +45,9 @@ export const LOAD_STEPS = ["file", "engine", "start", "read", "convert", "render
 
 /** Why an archive's member is not shown; the message of each is under the same key. */
 export const ARCHIVE_REFUSALS = ["archive_no_reader", "archive_failed_member", "archive_member_encrypted", "archive_member_unsupported"] as const;
+
+/** Why a file inside a PDF is not shown or saved; the message of each is under the same key. */
+export const ATTACHMENT_FAILURES = ["archive_no_reader", "archive_failed_member", "attachment_too_big"] as const;
 
 /** The coordinate spaces of a picture's region (`RegionSpace`, documented in types.ts). */
 export const REGION_SPACES = ["page", "pixels", "drawing", "camera", "frame"] as const;

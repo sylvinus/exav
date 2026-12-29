@@ -58,9 +58,9 @@ makes the filesystem read-only, so add `CacheDirectory=exav` with
 `systemctl edit exav`, which creates `/var/cache/exav` for the unit's user.
 
 - `--max-total-spill-bytes 12G` is per process, and three processes spill here:
-  the two workers, and the ICAP child once [ICAP is added](#adding-icap).
-  Keeping 4 GB spare, 36 GB over three is 12 GB each. The default, 8 GB per
-  process, would let the three use 24 GB.
+  the two workers, and the clamd child, which receives the streams. Keeping
+  4 GB spare, 36 GB over three is 12 GB each. The default, 8 GB per process,
+  would let the three use 24 GB. [ICAP](#adding-icap) adds a fourth.
 - `--max-spill-bytes 4G` is the most one stream or one member may take. A text
   member also needs its normalised views beside it, which came to more than the
   member again in the [measurements below](#archives-past-the-spill-ceiling), so
@@ -93,12 +93,11 @@ exav: 64 workers x 256 MiB per job, plus the 512 MiB database, is more than the 
 Use `--workers` (`EXAV_WORKERS`) with fewer workers, or in a container a CPU
 limit, which lowers the default count, or more memory.
 
-The job's time limit, `--max-scan-secs` (120 s), starts when the worker has read
-the command, so the time a client takes to send an `INSTREAM` counts. A slow
-client is answered `LIMITS-EXCEEDED`, and a stream of the 4G that
-`--max-spill-bytes` allows here needs a client sending about 34 MiB a second to
-arrive within it. An ICAP object is received in full before a worker takes it, so
-its upload is not counted.
+The job's time limit, `--max-scan-secs` (120 s), starts when a worker takes the
+job. A clamd command and its data, and an ICAP object, are received first by the
+process that holds the connection, so the time a client takes to send them does
+not count; `?request-secs=` bounds it. What that process holds of the uploads in
+memory takes no more than one worker's `--max-process-bytes`, the rest spills.
 
 ## Where the 4 GiB goes
 
@@ -125,8 +124,9 @@ run one worker: the figures are the scan's, not a guess about what is free.
 The database is counted at its address space rather than what is resident,
 because the address space is what each worker's kernel limit (`RLIMIT_AS`)
 counts. Workers are forked after it loads and share it copy-on-write, so two
-workers do not cost two databases. A prefork pool of N workers shows N+1
-processes of about 0.8 GB resident each in `top`; the real total is one
+workers do not cost two databases. A prefork pool of N workers with a clamd
+address shows N+2 processes of about 0.8 GB resident each in `top` (the
+supervisor, the workers and the one holding the connections); the real total is one
 database plus what the scans use (the `Pss` line of `/proc/<pid>/smaps_rollup`
 shows each process's share).
 
@@ -241,10 +241,10 @@ with the member: 270 MB is one 204 MiB object and the block caches.
 5. **Spill**, for streams (`INSTREAM`, ICAP bodies). Each connection holds up to
    `--spill-threshold-bytes` (16 MiB) in RAM, and the rest on disk. Point
    `--spill-dir` at a filesystem with room. `--max-total-spill-bytes` is per
-   process, and every worker and the ICAP child counts separately, so set it to
-   what the disk can spare divided by the number of processes, and no lower
-   than `--max-spill-bytes`: 12G each above lets the 2 workers and the ICAP
-   child use 36G together. Do not leave it on a small `/tmp` held in RAM (`tmpfs`),
+   process, and every worker and every process holding connections counts
+   separately, so set it to what the disk can spare divided by the number of
+   processes, and no lower than `--max-spill-bytes`: 12G each above lets the 2
+   workers and the clamd child use 36G together. Do not leave it on a small `/tmp` held in RAM (`tmpfs`),
    which is memory again.
 
 6. **`--max-input-bytes`**, if the clients should not send anything larger. The
@@ -284,8 +284,10 @@ exav --listen /run/clamav/clamd.ctl \
      --object-cache-bytes 32M \
      --spill-threshold-bytes 16M \
      --spill-dir /var/cache/exav \
-     --max-spill-bytes 4G --max-total-spill-bytes 12G
+     --max-spill-bytes 3G --max-total-spill-bytes 9G
 ```
+
+Four processes spill now, so each gets 9 GB of the 36.
 
 A lower `--spill-threshold-bytes` spills sooner and holds less in the child, at
 the price of a temporary file for more objects. A connection past the 16 gets a

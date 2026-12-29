@@ -135,6 +135,13 @@ fn odf(
     )
 }
 
+/// The cells of the longest row, which every row is written with. `None` when
+/// that makes more than [`MAX_CELLS`].
+fn width(values: &[Vec<Option<f64>>]) -> Option<usize> {
+    let width = values.iter().map(Vec::len).max()?;
+    (width.saturating_mul(values.len()) <= MAX_CELLS).then_some(width)
+}
+
 /// A chart as a shape. `None` when its data is missing or cannot be
 /// converted.
 pub fn chart(r: &mut Reader, m: Msg, budget: &mut Budget) -> Result<Option<Shape>> {
@@ -176,13 +183,15 @@ pub fn chart(r: &mut Reader, m: Msg, budget: &mut Budget) -> Result<Option<Shape
                 .collect()
         })
         .collect();
-    let cells: usize = values.iter().map(Vec::len).sum();
-    if values.is_empty() || cells == 0 || cells > MAX_CELLS {
+    if values.iter().all(Vec::is_empty) {
         return Ok(None);
     }
     // The table's columns are the series: those of the grid when its rows
     // are the series' categories (series by column), else its rows.
-    let width = values.iter().map(Vec::len).max().unwrap_or(0);
+    let Some(width) = width(&values) else {
+        r.p.warn("charts too large to convert");
+        return Ok(None);
+    };
     let (names, categories, series): (Vec<String>, Vec<String>, Vec<Vec<Option<f64>>>) = if by_row {
         // Each row is a series; the columns are the categories.
         let cats: Vec<String> = (0..width)
@@ -223,6 +232,17 @@ pub fn chart(r: &mut Reader, m: Msg, budget: &mut Budget) -> Result<Option<Shape
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One long row makes every other as long: the bound is on the table
+    /// written, not on the values there are.
+    #[test]
+    fn a_table_is_as_wide_as_its_longest_row() {
+        let mut values = vec![vec![Some(1.0)]; 255];
+        values.push(vec![None; 256]);
+        assert_eq!(width(&values), Some(256));
+        values.push(vec![None; 257]);
+        assert_eq!(width(&values), None);
+    }
 
     #[test]
     fn types_map_to_classes() {

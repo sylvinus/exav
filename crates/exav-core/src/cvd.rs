@@ -5,6 +5,7 @@
 //! same header followed by an uncompressed tar. [`read`] returns the header
 //! and the contained files for the loaders to consume.
 
+use crate::unpack::tree::ReasonKind;
 use crate::unpack::{self, Budget, Limits};
 
 /// Parsed CVD header fields (colon-separated, first 512 bytes).
@@ -54,8 +55,6 @@ pub struct CvdLimits {
     pub max_tar_bytes: u64,
     /// Cap on the summed size of all extracted members.
     pub max_total_bytes: u64,
-    /// Cap on the number of members.
-    pub max_files: usize,
 }
 
 impl Default for CvdLimits {
@@ -64,9 +63,8 @@ impl Default for CvdLimits {
         // members total a few hundred MB) while still bounding a hostile or
         // malformed container.
         Self {
-            max_tar_bytes: 2 * 1024 * 1024 * 1024,
-            max_total_bytes: 2 * 1024 * 1024 * 1024,
-            max_files: 100_000,
+            max_tar_bytes: crate::loader::DEFAULT_MAX_DATABASE_BYTES,
+            max_total_bytes: crate::loader::DEFAULT_MAX_DATABASE_BYTES,
         }
     }
 }
@@ -105,35 +103,42 @@ pub fn read_with_limits(
     // oversized database; the ratio/scan-byte/recursion bomb defenses (for hostile
     // scan input) are disabled.
     let tar_bytes: Vec<u8> = if payload.starts_with(&[0x1f, 0x8b]) {
-        let mut budget = cvd_budget(limits.max_tar_bytes, 2);
+        let mut budget = cvd_budget(limits.max_tar_bytes);
         unpack::extract(unpack::Format::Gzip, &payload, &mut budget)
-            .map_err(|h| format!("cvd gunzip: {}", h.reason))?
+            .map_err(|h| not_whole("gunzip", &h.reason, !h.is_corrupt()))?
             .into_iter()
             .next()
             .ok_or_else(|| "cvd: empty gzip payload".to_string())
-            .and_then(|e| match (e.unsupported, e.reason_kind) {
-                // Left out for its size: the database is not whole.
-                (Some(why), Some(_)) => Err(format!("cvd gunzip: {why}")),
-                _ => Ok(e.data),
+            .and_then(|e| match e.unsupported {
+                Some(why) => Err(not_whole(
+                    "gunzip",
+                    why,
+                    matches!(e.reason_kind, Some(ReasonKind::Limit(_))),
+                )),
+                None => Ok(e.data),
             })?
     } else {
         if payload.len() as u64 > limits.max_tar_bytes {
             return Err(format!(
-                "cvd payload exceeds {} bytes",
+                "cvd payload exceeds {} bytes (--max-database-bytes)",
                 limits.max_tar_bytes
             ));
         }
         payload.to_vec()
     };
 
-    let mut budget = cvd_budget(limits.max_total_bytes, limits.max_files as u64);
+    let mut budget = cvd_budget(limits.max_total_bytes);
     let files = unpack::extract(unpack::Format::Tar, &tar_bytes, &mut budget)
-        .map_err(|h| format!("cvd tar: {}", h.reason))?
+        .map_err(|h| not_whole("tar", &h.reason, !h.is_corrupt()))?
         .into_iter()
         .filter(|e| !e.name.is_empty())
-        .map(|e| match (e.unsupported, e.reason_kind) {
-            (Some(why), Some(_)) => Err(format!("cvd tar: {}: {why}", e.name)),
-            _ => Ok(DbFile {
+        .map(|e| match e.unsupported {
+            Some(why) => Err(not_whole(
+                &format!("tar: {}", e.name),
+                why,
+                matches!(e.reason_kind, Some(ReasonKind::Limit(_))),
+            )),
+            None => Ok(DbFile {
                 name: e.name,
                 data: e.data,
             }),
@@ -142,19 +147,31 @@ pub fn read_with_limits(
     Ok((header, files))
 }
 
+/// Why the container was not unpacked whole, naming the setting when its size
+/// is the reason.
+fn not_whole(step: &str, why: &str, too_large: bool) -> String {
+    let setting = if too_large {
+        " (--max-database-bytes)"
+    } else {
+        ""
+    };
+    format!("cvd {step}: {why}{setting}")
+}
+
 fn md5_hex(data: &[u8]) -> String {
     use md5::{Digest, Md5};
     crate::hexsig::encode_hex(&Md5::digest(data))
 }
 
 /// A permissive [`Budget`] for unpacking the TRUSTED CVD/CLD container: it caps
-/// total bytes + file count (so a corrupt or maliciously-oversized database is
-/// rejected rather than OOMing the loader) but disables the ratio / scan-byte /
-/// recursion bomb defenses, which exist for hostile *scan* input, not the DB.
-fn cvd_budget(max_bytes: u64, max_members: u64) -> Budget {
+/// total bytes (so a corrupt or maliciously-oversized database is rejected
+/// rather than OOMing the loader) but disables the member count and the ratio /
+/// scan-byte / recursion bomb defenses, which exist for hostile *scan* input,
+/// not the DB. A member costs at least a tar header of the capped payload.
+fn cvd_budget(max_bytes: u64) -> Budget {
     let mut limits = Limits::default();
     limits.max_recursion = 0;
-    limits.max_members = max_members;
+    limits.max_members = u64::MAX;
     limits.max_extracted_bytes = max_bytes;
     limits.max_compression_ratio = u64::MAX;
     limits.max_buffer_bytes = max_bytes;
@@ -251,8 +268,29 @@ mod tests {
             max_total_bytes: 150,
             ..Default::default()
         };
-        assert!(read_with_limits(&cvd, &limits).is_err());
+        let why = read_with_limits(&cvd, &limits).err().unwrap();
+        assert!(why.contains("--max-database-bytes"), "{why}");
         assert!(read(&cvd).is_ok()); // default limits accept it
+    }
+
+    /// A damaged body is not told as a size: no setting would let it load.
+    #[test]
+    fn a_damaged_body_does_not_name_the_size_setting() {
+        let mut body = make_cvd().split_off(512);
+        // The reserved block type, first in the deflate stream.
+        body[10] = 0b111;
+        let e = read(&header_for(&body, 3)).err().unwrap();
+        assert!(e.starts_with("cvd "), "{e}");
+        assert!(!e.contains("--max-database-bytes"), "{e}");
+    }
+
+    // The bytes bound a database, not the number of its members.
+    #[test]
+    fn a_cvd_of_many_members_is_read_whole() {
+        let names: Vec<String> = (0..100_001).map(|i| format!("{i}.ndb")).collect();
+        let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let (_, files) = read(&cvd_with(&members)).unwrap();
+        assert_eq!(files.len(), members.len());
     }
 
     // A database cut short or damaged in place loads fewer signatures without

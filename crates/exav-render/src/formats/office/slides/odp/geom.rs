@@ -6,6 +6,7 @@
 
 use crate::formats::office::common::xml::Node;
 use crate::formats::office::slides::model::{Geometry, Path, PathCmd};
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 /// Path units per view box unit, so that small view boxes keep precision.
@@ -556,29 +557,29 @@ struct Env<'a> {
     /// The shape's size in 1/100 mm (logwidth, logheight).
     log: (f64, f64),
     modifiers: Vec<f64>,
-    equations: &'a [(String, String)],
-    values: Vec<Option<f64>>,
+    /// Formulas by name.
+    equations: HashMap<&'a str, &'a str>,
+    values: HashMap<&'a str, f64>,
+    /// The equations, parentheses and signs being evaluated.
     depth: u32,
 }
 
+/// How deep equations nest, through each other and in their parentheses and
+/// signs together.
+const MAX_DEPTH: u32 = 256;
+
 impl Env<'_> {
     fn equation(&mut self, name: &str) -> f64 {
-        let Some(i) = self.equations.iter().position(|e| e.0 == name) else {
+        let Some((&name, &formula)) = self.equations.get_key_value(name) else {
             return 0.0;
         };
-        if let Some(v) = self.values[i] {
+        if let Some(&v) = self.values.get(name) {
             return v;
         }
-        if self.depth > 64 {
-            return 0.0;
-        }
-        self.depth += 1;
         // A cycle reads as zero.
-        self.values[i] = Some(0.0);
-        let f = self.equations[i].1.clone();
-        let v = self.eval(&f);
-        self.values[i] = Some(v);
-        self.depth -= 1;
+        self.values.insert(name, 0.0);
+        let v = self.eval(formula);
+        self.values.insert(name, v);
         v
     }
 
@@ -589,7 +590,7 @@ impl Env<'_> {
             i: 0,
             env: self,
         };
-        let v = p.expr(0);
+        let v = p.expr();
         if v.is_finite() { v } else { 0.0 }
     }
 
@@ -673,26 +674,23 @@ struct Parser<'t, 'e, 'a> {
 }
 
 impl Parser<'_, '_, '_> {
-    fn expr(&mut self, depth: u32) -> f64 {
-        if depth > 64 {
-            return 0.0;
-        }
-        let mut v = self.term(depth);
+    fn expr(&mut self) -> f64 {
+        let mut v = self.term();
         while let Some(Tok::Op(o @ ('+' | '-'))) = self.t.get(self.i) {
             let o = *o;
             self.i += 1;
-            let r = self.term(depth);
+            let r = self.term();
             v = if o == '+' { v + r } else { v - r };
         }
         v
     }
 
-    fn term(&mut self, depth: u32) -> f64 {
-        let mut v = self.unary(depth);
+    fn term(&mut self) -> f64 {
+        let mut v = self.unary();
         while let Some(Tok::Op(o @ ('*' | '/'))) = self.t.get(self.i) {
             let o = *o;
             self.i += 1;
-            let r = self.unary(depth);
+            let r = self.unary();
             v = if o == '*' {
                 v * r
             } else if r == 0.0 {
@@ -704,21 +702,29 @@ impl Parser<'_, '_, '_> {
         v
     }
 
-    fn unary(&mut self, depth: u32) -> f64 {
-        match self.t.get(self.i) {
+    /// Every nesting passes here: a sign, a parenthesis, an argument and
+    /// another equation.
+    fn unary(&mut self) -> f64 {
+        if self.env.depth >= MAX_DEPTH {
+            return 0.0;
+        }
+        self.env.depth += 1;
+        let v = match self.t.get(self.i) {
             Some(Tok::Op('-')) => {
                 self.i += 1;
-                -self.unary(depth + 1)
+                -self.unary()
             }
             Some(Tok::Op('+')) => {
                 self.i += 1;
-                self.unary(depth + 1)
+                self.unary()
             }
-            _ => self.atom(depth),
-        }
+            _ => self.atom(),
+        };
+        self.env.depth -= 1;
+        v
     }
 
-    fn args(&mut self, depth: u32) -> Vec<f64> {
+    fn args(&mut self) -> Vec<f64> {
         let mut v = vec![];
         if let Some(Tok::Op('(')) = self.t.get(self.i) {
             self.i += 1;
@@ -727,7 +733,7 @@ impl Parser<'_, '_, '_> {
                     self.i += 1;
                     break;
                 }
-                v.push(self.expr(depth + 1));
+                v.push(self.expr());
                 match self.t.get(self.i) {
                     Some(Tok::Op(',')) => self.i += 1,
                     Some(Tok::Op(')')) => {
@@ -744,7 +750,7 @@ impl Parser<'_, '_, '_> {
         v
     }
 
-    fn atom(&mut self, depth: u32) -> f64 {
+    fn atom(&mut self) -> f64 {
         let Some(t) = self.t.get(self.i).cloned() else {
             return 0.0;
         };
@@ -752,7 +758,7 @@ impl Parser<'_, '_, '_> {
         match t {
             Tok::Num(v) => v,
             Tok::Op('(') => {
-                let v = self.expr(depth + 1);
+                let v = self.expr();
                 if let Some(Tok::Op(')')) = self.t.get(self.i) {
                     self.i += 1;
                 }
@@ -764,7 +770,7 @@ impl Parser<'_, '_, '_> {
                 match id.as_str() {
                     "abs" | "sqrt" | "sin" | "cos" | "tan" | "atan" | "atan2" | "min" | "max"
                     | "if" => {
-                        let v = self.args(depth);
+                        let v = self.args();
                         match id.as_str() {
                             "abs" => a(&v, 0).abs(),
                             "sqrt" => a(&v, 0).max(0.0).sqrt(),
@@ -791,12 +797,12 @@ impl Parser<'_, '_, '_> {
     }
 }
 
-/// A draw:custom-shape's geometry from its draw:enhanced-geometry, or
-/// `None` when it has no path.
 /// A custom shape's geometry, whether it is mirrored horizontally and
 /// vertically, and its text area (see below).
 pub type Enhanced = (Geometry, bool, bool, Option<[f64; 4]>);
 
+/// A draw:custom-shape's geometry from its draw:enhanced-geometry, or
+/// `None` when it has no path.
 pub fn enhanced(eg: &Node, w_emu: i64, h_emu: i64) -> Option<Enhanced> {
     // The extended path (with OOXML arcs) where its writer gave one.
     let path = eg
@@ -808,16 +814,12 @@ pub fn enhanced(eg: &Node, w_emu: i64, h_emu: i64) -> Option<Enhanced> {
         None => [0.0, 0.0, 21600.0, 21600.0],
         Some(v) => view_box(Some(v)).unwrap_or([0.0, 0.0, log.0.max(1.0), log.1.max(1.0)]),
     };
-    let equations: Vec<(String, String)> = eg
-        .all("draw:equation")
-        .take(4096)
-        .filter_map(|e| {
-            Some((
-                e.attr("draw:name")?.to_string(),
-                e.attr("draw:formula")?.to_string(),
-            ))
-        })
-        .collect();
+    let mut equations = HashMap::new();
+    for e in eg.all("draw:equation") {
+        if let (Some(name), Some(formula)) = (e.attr("draw:name"), e.attr("draw:formula")) {
+            equations.entry(name).or_insert(formula);
+        }
+    }
     let modifiers = eg
         .attr("draw:modifiers")
         .map(|m| {
@@ -831,8 +833,8 @@ pub fn enhanced(eg: &Node, w_emu: i64, h_emu: i64) -> Option<Enhanced> {
         vb,
         log,
         modifiers,
-        values: vec![None; equations.len()],
-        equations: &equations,
+        values: HashMap::new(),
+        equations,
         depth: 0,
     };
     let mut b = Builder::new(vb);
@@ -1010,6 +1012,37 @@ mod tests {
         // Small view boxes are scaled up.
         let g = svg_path("M1 1L2 2", [1.0, 1.0, 10.0, 10.0], false).unwrap();
         assert_eq!(cmds(&g), vec!["Move(0, 0)", "Line(10000, 10000)"]);
+    }
+
+    /// Signs, parentheses and equations that name each other nest together:
+    /// each formula is short, the chain of them is not.
+    #[test]
+    fn equations_nest_to_one_depth() {
+        let env = |formula: &dyn Fn(usize) -> String| {
+            let named: Vec<(String, String)> = (0..100)
+                .map(|i| (format!("f{i}"), formula(i)))
+                .chain([("last".to_string(), "7".to_string())])
+                .collect();
+            let mut env = Env {
+                vb: [0.0; 4],
+                log: (0.0, 0.0),
+                modifiers: vec![],
+                equations: named.iter().map(|(n, f)| (&n[..], &f[..])).collect(),
+                values: HashMap::new(),
+                depth: 0,
+            };
+            env.equation("f0")
+        };
+        let next = |i: usize| match i {
+            99 => "?last".to_string(),
+            i => format!("?f{}", i + 1),
+        };
+        // A chain as long as a preset's is evaluated.
+        assert_eq!(env(&next), 7.0);
+        let signs = "-".repeat(4000);
+        assert_eq!(env(&|i| format!("{signs}{}", next(i))), 0.0);
+        let open = "(".repeat(60);
+        assert_eq!(env(&|i| format!("{open}{}", next(i))), 0.0);
     }
 
     #[test]

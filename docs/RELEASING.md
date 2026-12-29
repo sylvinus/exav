@@ -25,7 +25,10 @@ rewritten at the end of this step.
 
 - `cargo update` (workspace), then in each excluded workspace too:
   `fuzz`, `crates/exav-unpack-wasm`, `crates/exav-viewer`. Read what moved
-  (`git diff Cargo.lock`), not just that the build passes.
+  (`git diff Cargo.lock`), not just that the build passes. Cargo 1.100 and
+  later leave out versions published less than 14 days ago
+  (`.cargo/config.toml`); for a fix that cannot wait, `cargo update -p <crate>
+  --precise <version>` with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`.
 - The pins stay on purpose, each with its reason and what lets it go in
   [dependencies.toml](dependencies.toml) (the image decoders at the versions
   libclamav links, `hayro-*`, `html5gum`, `wasm-bindgen` equal to the CLI's).
@@ -91,7 +94,7 @@ rewritten at the end of this step.
 ## 4. Fuzzing
 
 - CI's `fuzz-smoke` (60 seconds a target) and the nightly campaign
-  (`fuzz-nightly`, three hours) must be green on the commit to release.
+  (`fuzz-nightly`) must be green on the commit to release.
 - A longer round before a release that touched a reader:
   `TOTAL=14400 scripts/fuzz-campaign.sh`, or `TARGETS="..."` for the targets of
   the readers that changed. It builds every target first and stops if one does
@@ -114,6 +117,12 @@ rewritten at the end of this step.
 - Crate READMEs (`crates/*/README.md`) and the docs under `docs/` that quote a
   version, a flag or a limit: grep for the old version number (step 7) and for
   each option the release adds, renames or removes.
+- ClamAV's changelog since the previous exav release: its `NEWS.md` at the new
+  tags and on `main`, and the release notes, nothing else of ClamAV (the
+  clean-room rule of [CONTRIBUTING.md](../CONTRIBUTING.md)). One row per entry
+  against what exav does (signature formats, file types, detection names,
+  limits, clamd, the databases); a difference nothing documents becomes a
+  BACKLOG item or a line of GAPS.md.
 
 ## 6. Changelog
 
@@ -132,8 +141,8 @@ rewritten at the end of this step.
 One edit of each, all to the same number:
 
 - `Cargo.toml` (`[workspace.package]` version), and the `version = "..."` of
-  every path dependency in `crates/*/Cargo.toml` (they are checked by
-  `cargo publish`, not by the build).
+  every path dependency in `crates/*/Cargo.toml` (a build fails if one is left
+  behind).
 - `crates/exav-unpack-wasm/Cargo.toml` and `package.json` (the release
   workflow fails if `package.json` differs from the tag), `crates/exav-viewer/Cargo.toml`
   and `package.json`.
@@ -141,6 +150,12 @@ One edit of each, all to the same number:
 - The snippets in the docs that show a version:
   `grep -rn "<old version>" --exclude-dir=target --exclude-dir=node_modules .`
   (`crates/exav/src/main.rs`, `docs/DATABASE.md`, `www/src/content/docs`...).
+- `@exav/fonts` (`packages/fonts`) is apart: it has its own version, raised
+  only when what it ships changes (`cut.py`, its sources, `fonts.json`, the
+  licence or the README). Raise the patch number for the same files under the
+  same names; raise the minor number when a file name or the shape of
+  `fonts.json` changes, and then the range the viewer documents
+  (`crates/exav-viewer/README.md`, the site's `viewer/api.md`).
 - The Helm chart (`deploy/helm`, version 0.0.0 in the repository) takes the
   tag's version when it is packaged; the `helm` workflow fails if the tag and
   the workspace version differ.
@@ -152,14 +167,19 @@ plugged in (a laptop on battery runs slower) and doing nothing else:
 
 - `python3 -I scripts/stats.py candidate` builds what the release workflow
   builds (each binary for this machine's musl target, the WASI module, both
-  npm packages), counts HEAD as `release` counts a tag, measures its `exav`
-  in the same run as every release's against clamscan, and prints every
-  figure of each release and of the new version side by side, with the change
-  from the last release (`scripts/stats.py compare` prints it again). It needs
+  npm packages), counts HEAD as `release` counts a tag, times its `exav` in
+  the same run as the last release's (`--against` for another) and clamscan,
+  and prints every figure of each release and of the new version side by side,
+  with the change from the last release (`scripts/stats.py compare` prints it
+  again). The new version's times and memory, and clamscan's, are the last
+  release's figures of `bench.json` times the ratio measured in the run; where
+  `bench.json` has no such figure, the measured one is used and named in the
+  output. `--versions` times exactly the releases named instead, and places
+  nothing. It needs
   `rustup target add <arch>-unknown-linux-musl`, what the npm builds need
   (wasm-pack, wasm-bindgen-cli, wasm-opt, and `npm ci` run on this machine in
-  both package directories) and what `bench` needs, and takes about three
-  hours. It builds with the rustc the previous release was built with, read
+  both package directories) and what `bench` needs, and runs long, mostly in
+  `bench`. It builds with the rustc the previous release was built with, read
   from that release's binary (`readelf -p .comment exav`), so that sizes and
   times compare: the workflow builds with the latest stable, which moves between
   two releases, and a newer rustc changes both. Install that toolchain first,
@@ -167,10 +187,11 @@ plugged in (a laptop on battery runs slower) and doing nothing else:
   minimal --target <arch>-unknown-linux-musl,wasm32-wasip1,wasm32-unknown-unknown`.
   Without it the script builds with the default toolchain, prints both rustc
   versions, marks the sizes and times NOT COMPARABLE and exits with status 1.
-  The start, `--build-db` and `.exavdb` load timings are the median of five
-  rounds (`--rounds`), each round running every engine once in turn, and print
-  user and system CPU time beside wall time; on a loaded machine the user time
-  is the steadiest of the three.
+  Each timing is the median of nine rounds (`--runs` of the scan, `--rounds` of
+  the start, `--build-db` and `.exavdb` load), each round running every engine
+  once, the first one a place further each round. The start, build and load
+  print user and system CPU time beside wall time; on a loaded machine the
+  user time is the steadiest of the three.
 - Each figure that got worse (slower, more memory, larger, more crates or
   `unsafe`, fewer tests or formats) is fixed or understood before the gate:
   every release improves on the previous one on every figure, and a worse
@@ -189,6 +210,10 @@ plugged in (a laptop on battery runs slower) and doing nothing else:
 
 ## 9. Gate and publish
 
+The Office crates (`exav-office-base`, `exav-office-word`, `exav-office`) are
+published in that order, after `exav-unpack` and before `exav-render`, as the
+`CRATES` list of `scripts/release.sh` has them.
+
 - `scripts/release.sh --gate-only`, then `make publish-check` (the gate and
   `cargo publish --dry-run` of every crate), then `make publish`.
   The gate checks the tree is clean, the version is free on crates.io, fmt and
@@ -198,16 +223,37 @@ plugged in (a laptop on battery runs slower) and doing nothing else:
   only a package's own), that the published tarballs build on their own, that
   no crate tarball or the binary built from them holds a path of the machine
   (see below), and that no EICAR literal is in a tarball or in the tracked
-  tree. It stops for a human before the first upload.
-- Tag `vX.Y.Z` and push the tag: `.github/workflows/release.yml` builds the
+  tree. It stops for a human before the first upload. It also checks, before
+  anything else is built, that the two npm packages carry the version, that
+  their lock files are up to date and that the changelog has a section for it.
+- If a publish stops partway and the tree needs no change (a network, token or
+  rate limit error), the crates already up stay. Tag that commit, without
+  pushing the tag (`git tag -a vX.Y.Z -m 'exav X.Y.Z'`), and run
+  `scripts/release.sh --resume`. It runs the gate again (`--skip-tests` if the
+  tests already passed on this commit), checks that each crate already on
+  crates.io is this version, not yanked, and was packaged from the tagged
+  commit, passes those over and sends the others in the same order. It refuses
+  a tree that is not at the tag. If something in the tree has to change, bump
+  the version instead.
+- Tag `vX.Y.Z` (unless done above) and push the tag: `.github/workflows/release.yml` builds the
   binaries, the WASI module and the two npm tarballs (`@exav/unpack-wasm`,
-  `@exav/viewer`), `docker.yml` the image. The npm packages are published from
-  those tarballs, downloaded from the release page, and never built or packed
-  on another machine, so that npm and the release carry the same bytes:
-  `npm publish exav-unpack-wasm-X.Y.Z.tgz`, then `npm publish
-  exav-viewer-X.Y.Z.tgz` (the workflow ran the `prepublishOnly` checks of both
-  before packing; publishing a tarball does not run them).
-- After: install from the registry in a clean directory (`cargo install exav`,
+  `@exav/viewer`), `docker.yml` the image and `helm.yml` the chart. The npm
+  packages are published from those tarballs, downloaded from the release page,
+  and never built or packed on another machine, so that npm and the release
+  carry the same bytes: `npm publish exav-unpack-wasm-X.Y.Z.tgz`, then `npm
+  publish exav-viewer-X.Y.Z.tgz` (the workflow ran the `prepublishOnly` checks of
+  both before packing; publishing a tarball does not run them).
+- If a job of the release fails, use "Re-run failed jobs". Running all jobs
+  again builds and replaces the files of the release, and once the npm packages
+  are published the two no longer carry the same bytes.
+- `@exav/fonts` needs nothing by hand: the `fonts-pack` and `fonts` jobs of
+  `release.yml` cut the files and publish them when the version of `packages/fonts/package.json`
+  is not on npm. It uses npm's trusted publishing, which is set in the
+  package's settings on npmjs.com (repository `sylvinus/exav`, workflow
+  `release.yml`) and can only be set once the package exists: the first version
+  is published by hand, from a tarball cut as `cut.py`'s header says. Do it
+  before the tag is pushed, or the `fonts` job fails.
+- After: install from the registry in a clean directory (`cargo install exav --locked`,
   `npm install @exav/viewer`), run `exav --version` and scan the EICAR test
   file; check the release page's assets and the image. Each npm package is the
   release's tarball: `npm pack @exav/viewer@X.Y.Z` in a clean directory gives a
@@ -226,10 +272,7 @@ zips, a saved image); `--source` is for crate tarballs, whose tests name
 from them), in the release workflow (the archives of the binaries before the first
 upload, the npm tarballs and the WASI module), in `docker.yml` (the binaries the
 image is made of, in the job that builds them and in the one that pushes) and in
-`helm.yml` (the chart). A build made by hand without the flags fails it. The
-viewer ships three wasm parsers of `@silurus/ooxml` and pdf.js's worker as they
-were published, and the gate lists them by name (`--except`); a new version of
-either that holds a path of its own is a decision, not a gate to loosen.
+`helm.yml` (the chart). A build made by hand without the flags fails it.
 `scripts/test-build-paths.sh` tests the script (it is in `make test-native`).
 - Once the site is deployed, the viewer again on every file of the demo, as
   the deployed server sends them (its headers and compression are not the
@@ -246,8 +289,10 @@ nothing else:
 - `python3 -I scripts/stats.py release X.Y.Z` writes
   `www/src/data/stats/X.Y.Z.json` (lines, crates, `unsafe`, tests, formats,
   sizes), from the tag and what was published.
-- `python3 -I scripts/stats.py bench` measures every release again against
-  clamscan and rewrites `bench.json` (about two hours; the corpus and the
-  signatures of `freshclam` are needed, and `--work` has to be on a local
-  disk).
+- `python3 -I scripts/stats.py bench` times clamscan, the new release and the
+  one before, and rewrites `bench.json`: the earlier releases keep their
+  figures, and the new release's and clamscan's are placed by their ratio to
+  the one before (the corpus and the signatures of `freshclam` are needed, and
+  `--work` has to be on a local disk). To time every release again in one run,
+  name them all: `--versions 0.0.1 0.0.2 ...`.
 - Commit both: the site's Stats page reads them when it is built.

@@ -42,6 +42,7 @@ pub(super) fn decode_block_reader<'a>(
     password: Option<crate::kdf::Pass<'_>>,
     max_buffer: u64,
 ) -> Result<Box<dyn Read + 'a>, LimitHit> {
+    super::decode::check_dictionaries(block, max_buffer)?;
     let mut current = pack_data;
     for coder_idx in ordered_coder_iter(block) {
         let coder = &block.coders[coder_idx];
@@ -198,6 +199,7 @@ fn graph_reader<'a>(
         packed.push((at, end));
         at = end;
     }
+    super::decode::check_dictionaries(block, max_buffer)?;
     let final_coder = (0..block.coders.len())
         .find(|&i| !block.bind_pairs.iter().any(|b| b.out_index == out_base[i]))
         .ok_or_else(|| LimitHit::corrupt("7z: no terminal coder".to_string()))?;
@@ -215,6 +217,36 @@ fn graph_reader<'a>(
 /// The reader of block `block`'s decoded bytes, from its packed streams laid
 /// end to end in `pack_range` of `src`. `total` is the folder's size.
 fn block_reader<'a>(
+    block: &super::header::Block,
+    src: &'a dyn crate::source::ByteSource,
+    pack_range: (usize, usize),
+    pack_sizes: &[u64],
+    total: u64,
+    password: Option<crate::kdf::Pass<'_>>,
+    max_buffer: u64,
+) -> Result<Box<dyn Read + 'a>, LimitHit> {
+    let reader = open_block(
+        block, src, pack_range, pack_sizes, total, password, max_buffer,
+    )?;
+    #[cfg(feature = "test-util")]
+    let reader: Box<dyn Read + 'a> = Box::new(Decoded(reader));
+    Ok(reader)
+}
+
+/// A folder's decoder, its output counted as [`crate::work::Work::SevenzDecoded`].
+#[cfg(feature = "test-util")]
+struct Decoded<R>(R);
+
+#[cfg(feature = "test-util")]
+impl<R: Read> Read for Decoded<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(out)?;
+        crate::work::note(crate::work::Work::SevenzDecoded, n);
+        Ok(n)
+    }
+}
+
+fn open_block<'a>(
     block: &super::header::Block,
     src: &'a dyn crate::source::ByteSource,
     pack_range: (usize, usize),
@@ -309,41 +341,55 @@ fn proof_of(archive: &super::header::Archive, before: &[u64], block_idx: usize) 
 /// a CRC for the member, the bytes it reads must match it. A decoder that
 /// fails or ends early did not open the folder.
 ///
-/// The bytes of the password that opens the folder are read again to be
-/// scanned and charged then. Those of a password that does not are charged
-/// here, so that a list of them is bounded by the scan budget, and a member
-/// the scan has not enough budget left to read is not decoded for nothing.
-fn opens(reader: &mut dyn Read, proof: &Proof, budget: &mut Budget) -> Result<bool, LimitHit> {
+/// The bytes of a password that does not are charged here, so that a list of
+/// them is bounded by the scan budget, and a member the scan has not enough
+/// budget left to read is not decoded for nothing. The bytes of the password
+/// that does are charged when they are scanned: they are given back (`Some`)
+/// as far as the end of the member when that is within the buffer limit, so
+/// that the folder is not decoded again from its start; else `Some` is empty.
+fn opens(
+    reader: &mut dyn Read,
+    proof: &Proof,
+    budget: &mut Budget,
+) -> Result<Option<Vec<u8>>, LimitHit> {
     let end = proof.start.saturating_add(proof.size);
     if end > budget.remaining_scan() {
         return Err(budget.scan_spent());
     }
-    let (opened, read) = read_proof(reader, proof, end);
+    let keep = end <= budget.limits.max_buffer_bytes;
+    let (opened, read, kept) = read_proof(reader, proof, end, keep);
     if !opened {
         budget.charge_scan(read)?;
     }
-    Ok(opened)
+    Ok(opened.then_some(kept))
 }
 
-/// [`opens`] without the budget: whether the folder is opened, and how much of
-/// it was read.
-fn read_proof(reader: &mut dyn Read, proof: &Proof, end: u64) -> (bool, u64) {
+/// [`opens`] without the budget: whether the folder is opened, how much of it
+/// was read, and, with `keep`, what was read (empty when it could not be
+/// held, or when the folder is not opened).
+fn read_proof(reader: &mut dyn Read, proof: &Proof, end: u64, keep: bool) -> (bool, u64, Vec<u8>) {
     let mut crc = crc32fast::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut kept = Vec::new();
+    let keep = keep && usize::try_from(end).is_ok_and(|end| kept.try_reserve_exact(end).is_ok());
     let mut at = 0u64;
     while at < end {
         let want = usize::try_from(end - at).map_or(buf.len(), |r| r.min(buf.len()));
         let n = match reader.read(&mut buf[..want]) {
-            Ok(0) => return (false, at),
+            Ok(0) => return (false, at, Vec::new()),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return (false, at),
+            Err(_) => return (false, at, Vec::new()),
         };
         let member = usize::try_from(proof.start.saturating_sub(at)).map_or(n, |s| s.min(n));
         crc.update(&buf[member..n]);
+        if keep {
+            kept.extend_from_slice(&buf[..n]);
+        }
         at += n as u64;
     }
-    (proof.crc.is_none_or(|want| crc.finalize() == want), at)
+    let opened = proof.crc.is_none_or(|want| crc.finalize() == want);
+    (opened, at, if opened { kept } else { Vec::new() })
 }
 
 /// One member of a block's decoded bytes: at most `left` bytes of `inner`,
@@ -486,29 +532,37 @@ fn stream_sevenz(
         Ok(a) => a,
         Err(e) => {
             let reason = e.reason.as_str();
-            let is_encrypted = reason.contains("unsupported codec")
-                || reason.contains("unsupported 7z codec")
-                || reason.contains("AES")
-                || reason.contains("encrypted header");
-            if is_encrypted {
-                budget.count_entry()?;
-                let stopped = kdf.refusals() > tried;
-                let meta = MemberMeta {
-                    name: "encrypted.7z".to_string(),
-                    comp_size: src.len() as u64,
-                    size: None,
-                    encrypted: true,
-                    unsupported: Some(if stopped {
-                        KDF_STOPPED
-                    } else {
-                        "7z: encrypted header, unsupported codec"
-                    }),
-                    reason_kind: stopped.then_some(crate::tree::ReasonKind::KDF_BOUND),
-                    ..MemberMeta::default()
-                };
-                return Ok(visit(&meta, None, budget));
+            let encrypted = reason.contains("AES") || reason.contains("encrypted header");
+            if !encrypted && !reason.contains("unsupported codec") {
+                return Err(e);
             }
-            return Err(e);
+            budget.count_entry()?;
+            let stopped = kdf.refusals() > tried;
+            let (name, why, kind) = if stopped {
+                (
+                    "encrypted.7z",
+                    KDF_STOPPED,
+                    Some(crate::tree::ReasonKind::KDF_BOUND),
+                )
+            } else if encrypted {
+                ("encrypted.7z", "7z: encrypted header", None)
+            } else {
+                (
+                    "header.7z",
+                    "7z: header in an unsupported codec",
+                    Some(crate::tree::ReasonKind::Unsupported),
+                )
+            };
+            let meta = MemberMeta {
+                name: name.to_string(),
+                comp_size: src.len() as u64,
+                size: None,
+                encrypted,
+                unsupported: Some(why),
+                reason_kind: kind,
+                ..MemberMeta::default()
+            };
+            return Ok(visit(&meta, None, budget));
         }
     };
     let passwords: Vec<String> = budget.passwords.clone();
@@ -561,8 +615,9 @@ fn stream_sevenz(
                 name,
                 comp_size: file.size,
                 size: Some(file.size),
-                encrypted: true,
+                encrypted: aes,
                 unsupported: Some(reason),
+                reason_kind: (!aes).then_some(crate::tree::ReasonKind::Unsupported),
                 ..MemberMeta::default()
             };
             if let Some(r) = visit(&meta, None, budget) {
@@ -600,8 +655,9 @@ fn stream_sevenz(
         // An encrypted folder is opened by the first password that decodes its
         // first member to the CRC the header gives it: nothing else tells a
         // right key from a wrong one. It is read as any other folder after
-        // that, so that the first member is decoded twice, and each member is
-        // checked against its CRC as it ends. A folder with no CRC at all is
+        // that, from the bytes that decoding gave (when they fit the buffer
+        // limit) and on, and each member is checked against its CRC as it
+        // ends. A folder with no CRC at all is
         // read with the first password that decodes it, and its members are
         // reported: that password may be wrong.
         let mut word: Option<&str> = None;
@@ -643,7 +699,21 @@ fn stream_sevenz(
                         Some(pass),
                         max_buffer,
                     ) {
-                        Ok(mut r) => opens(r.as_mut(), proof, budget)?,
+                        Ok(mut r) => match opens(r.as_mut(), proof, budget)? {
+                            Some(kept) => {
+                                // What was read is scanned from here, then
+                                // the decoder goes on.
+                                if !kept.is_empty() {
+                                    solid = Some(Solid {
+                                        block: block_idx,
+                                        reader: Box::new(std::io::Cursor::new(kept).chain(r)),
+                                        pos: 0,
+                                    });
+                                }
+                                true
+                            }
+                            None => false,
+                        },
                         Err(_) => false,
                     };
                     state.stopped |= kdf.refusals() > tried;

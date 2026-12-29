@@ -13,6 +13,7 @@
 //!
 //! Seeds: `fuzz/seeds/installers` (written by the script in that directory),
 //! via `scripts/fuzz-seeds.sh`.
+use exav_fuzz_support::alloc::bounded;
 use exav_fuzz_support::extreme;
 use exav_unpack::source::BlockCache;
 use exav_unpack::{Budget, ByteSource, Format, LimitHit, Limits, Member, walk};
@@ -75,7 +76,13 @@ fn found(fmt: Format, src: &dyn ByteSource) -> Found {
     (out, end.map(|_| ()))
 }
 
-fuzz_target!(|data: &[u8]| {
+/// The limits above allow a few MiB, for up to 400 members, walked three
+/// times; and an LZMA dictionary, which may be 64 MiB whatever the limits.
+const HELD: usize = 96 << 20;
+
+fuzz_target!(|data: &[u8]| bounded(HELD, || run(data)));
+
+fn run(data: &[u8]) {
     let Some((&pick, file)) = data.split_first() else {
         return;
     };
@@ -101,4 +108,4 @@ fuzz_target!(|data: &[u8]| {
             "{fmt:?}: a second walk found something else"
         );
     }
-});
+}

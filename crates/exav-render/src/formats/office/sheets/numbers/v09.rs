@@ -607,7 +607,6 @@ pub(crate) fn read(xml: &[u8], budget: &mut Budget) -> Result<Workbook> {
         .child("ls:workspace-array")
         .into_iter()
         .flat_map(|a| a.all("ls:workspace"))
-        .take(4096)
         .enumerate()
     {
         sheets.push(
@@ -1034,9 +1033,6 @@ fn text_of(n: &Node) -> Option<String> {
         let mut kids: Vec<&Node> = x.nodes().collect();
         kids.reverse();
         stack.extend(kids);
-        if out.len() > 4096 {
-            break;
-        }
     }
     (!out.is_empty()).then(|| out.join("\n"))
 }

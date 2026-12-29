@@ -56,11 +56,10 @@ VEX (`C4`/`C5`), EVEX (`62`) and AMD's XOP (`8F`). No REX, no RIP-relative
 addressing, no 64-bit forms.
 
 Operands are modelled for the general-purpose and x87 encodings, and for the
-SIMD maps each operand carries the register file it names (`Op::Xmm`, `Op::Mmx`,
-general-purpose registers at their real width) and each memory operand its true
-access width. Where a register file is not modelled at all (a vector index
-register in a gather, for instance), no operand is reported, rather than one
-that names the wrong file.
+`0F` SIMD encodings whose shape is in the generated table, which report their
+register file (`Op::Xmm`, `Op::Mmx`) and memory width. Elsewhere in the SIMD
+maps (VEX, EVEX, XOP) a register operand is not reported, and a vector index
+register never is, rather than one that names the wrong file.
 
 ## How it is checked
 

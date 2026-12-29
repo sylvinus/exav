@@ -66,7 +66,7 @@ export function portRanges(post: (m: FrameMessage) => void, size: number, head: 
       if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0) throw new RangeError(`no bytes ${offset}+${length}`);
       const end = Math.min(size, offset + length);
       if (end <= offset) return new Uint8Array(0);
-      // A copy: pdf.js may transfer what it is given.
+      // A copy: the engine may transfer what it is given.
       if (end <= head.length) return head.slice(offset, end);
       const parts: Promise<Uint8Array>[] = [];
       for (let at = offset; at < end; at += READS.maxLength) parts.push(piece(at, Math.min(READS.maxLength, end - at), signal));

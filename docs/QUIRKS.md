@@ -102,7 +102,7 @@ into a miss. It only ever flagged files ClamAV also called clean.
 
 ### The ClamAV-compat default limits (public facts)
 
-For drop-in behavior exav matches ClamAV's documented default limits, while
+For drop-in behavior `--clamav-compat` matches ClamAV's documented default limits, while
 *reporting* rather than *silently passing* when one is hit:
 
 | Limit | Default | On exceed |
@@ -248,7 +248,7 @@ bytes, every time, and for a while it did not.
 `(module, name)`. The trap table is a hash map, whose iteration order depends on
 a seed chosen per process, and more than one entry can match (a module created
 twice under two spellings of its name, or an alias resolved after the export
-table was built. The winner therefore varied from run to run. Because the
+table was built). The winner therefore varied from run to run. Because the
 address is written into the **import table the stub rebuilds**, it landed inside
 the recovered image: 45 of 276 corpus samples produced a different dump on
 different runs of the same binary, differing by a handful of bytes in the IAT.

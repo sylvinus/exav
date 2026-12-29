@@ -10,6 +10,7 @@
 use super::shapes::{color, shadow};
 use super::{Props, Reader, ty};
 use crate::formats::office::common::iwa::proto::Msg;
+use crate::formats::office::slides::cost::{paragraph_bytes, run_bytes};
 use crate::formats::office::slides::error::Result;
 use crate::formats::office::slides::limits::Budget;
 use crate::formats::office::slides::model::*;
@@ -17,24 +18,16 @@ use crate::formats::office::slides::model::*;
 const PT: f64 = 12700.0;
 
 /// A table's entries: (character index, object reference).
-fn table(m: Option<Msg>) -> Vec<(u32, Option<u64>)> {
-    m.map(|t| {
-        t.msgs(1)
-            .take(1 << 20)
-            .map(|e| (e.uint(1).unwrap_or(0) as u32, e.reference(2)))
-            .collect()
-    })
-    .unwrap_or_default()
+fn table(m: Option<Msg>, budget: &mut Budget) -> Vec<(u32, Option<u64>)> {
+    let entries = m.into_iter().flat_map(|t| t.msgs(1));
+    let entries = entries.map(|e| (e.uint(1).unwrap_or(0) as u32, e.reference(2)));
+    budget.first(entries, "style changes of a text")
 }
 
-fn data_table(m: Option<Msg>) -> Vec<(u32, u32)> {
-    m.map(|t| {
-        t.msgs(1)
-            .take(1 << 20)
-            .map(|e| (e.uint(1).unwrap_or(0) as u32, e.uint(2).unwrap_or(0) as u32))
-            .collect()
-    })
-    .unwrap_or_default()
+fn data_table(m: Option<Msg>, budget: &mut Budget) -> Vec<(u32, u32)> {
+    let entries = m.into_iter().flat_map(|t| t.msgs(1));
+    let entries = entries.map(|e| (e.uint(1).unwrap_or(0) as u32, e.uint(2).unwrap_or(0) as u32));
+    budget.first(entries, "list levels of a text")
 }
 
 /// A table read at characters in increasing order, in one pass.
@@ -339,14 +332,14 @@ pub fn body(
             _ => None,
         })
         .collect();
-    let chars: Vec<char> = text.chars().take(1 << 20).collect();
-    budget.alloc(chars.len() as u64 * 16)?;
-    let para_styles = table(st.msg(5));
-    let list_styles = table(st.msg(7));
-    let char_styles = table(st.msg(8));
-    let attachments = table(st.msg(9));
-    let fields = table(st.msg(11));
-    let levels = data_table(st.msg(6));
+    budget.alloc(text.chars().count() as u64 * 16)?;
+    let chars: Vec<char> = text.chars().collect();
+    let para_styles = table(st.msg(5), budget);
+    let list_styles = table(st.msg(7), budget);
+    let char_styles = table(st.msg(8), budget);
+    let attachments = table(st.msg(9), budget);
+    let fields = table(st.msg(11), budget);
+    let levels = data_table(st.msg(6), budget);
     let default_para = r.find(shape_style, Props::Text, |p| p.reference(10));
     let mut para_at = Cursor::new(&para_styles);
     let mut level_at = Cursor::new(&levels);
@@ -365,31 +358,17 @@ pub fn body(
         let level = level_at.at(start as u32).unwrap_or(0).min(8);
         let list = list_at.at(start as u32).flatten();
         let base = run_props(r, ps, None);
+        budget.alloc(paragraph_bytes(&base))?;
         let props = para_props(r, ps, level, list, base.color);
         let mut runs: Vec<Run> = vec![];
         // The properties of the last character style, read once for its run.
         let mut last: Option<(Option<u64>, RunProps)> = None;
+        // The character style and the field of the last run.
+        let mut of_run = None;
         let mut i = start;
         while i < end {
             let cs = char_at.at(i as u32).flatten();
-            let mut rp = match &last {
-                Some((k, rp)) if *k == cs => rp.clone(),
-                _ => {
-                    let rp = run_props(r, ps, cs);
-                    last = Some((cs, rp.clone()));
-                    rp
-                }
-            };
-            let link = field_at
-                .at(i as u32)
-                .flatten()
-                .and_then(|id| match r.store.get(id) {
-                    Some((2032, f)) => f.string(2).and_then(|u| Link::url(&u)),
-                    _ => None,
-                });
-            if link.is_some() {
-                rp.link = link;
-            }
+            let field = field_at.at(i as u32).flatten();
             let c = chars[i];
             let kind = match c {
                 '\u{2028}' | '\u{000B}' => RunKind::Break,
@@ -405,6 +384,33 @@ pub fn body(
                 c if (c as u32) < 0x20 => RunKind::Text(String::new()),
                 c => RunKind::Text(c.to_string()),
             };
+            i += 1;
+            if let RunKind::Text(t) = &kind
+                && of_run == Some((cs, field))
+                && let Some(Run {
+                    kind: RunKind::Text(prev),
+                    ..
+                }) = runs.last_mut()
+            {
+                prev.push_str(t);
+                continue;
+            }
+            of_run = Some((cs, field));
+            let mut rp = match &last {
+                Some((k, rp)) if *k == cs => rp.clone(),
+                _ => {
+                    let rp = run_props(r, ps, cs);
+                    last = Some((cs, rp.clone()));
+                    rp
+                }
+            };
+            let link = field.and_then(|id| match r.store.get(id) {
+                Some((2032, f)) => f.string(2).and_then(|u| Link::url(&u)),
+                _ => None,
+            });
+            if link.is_some() {
+                rp.link = link;
+            }
             match (&kind, runs.last_mut()) {
                 (
                     RunKind::Text(t),
@@ -413,16 +419,18 @@ pub fn body(
                         props,
                     }),
                 ) if *props == rp => prev.push_str(t),
-                _ => runs.push(Run { kind, props: rp }),
+                _ => {
+                    budget.alloc(run_bytes(&kind, &rp))?;
+                    runs.push(Run { kind, props: rp });
+                }
             }
-            i += 1;
         }
         paras.push(Paragraph {
             props,
             runs,
             end: base,
         });
-        if end >= chars.len() || paras.len() >= 1 << 16 {
+        if end >= chars.len() || !budget.item(paras.len(), "paragraphs of a text") {
             break;
         }
         start = end + 1;

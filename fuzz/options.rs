@@ -12,6 +12,14 @@
 
 use exav_core::ScanOptions;
 
+/// The most one scan under `o` may hold: a fixed part for the decoders'
+/// dictionaries (a 7z folder's may be four times 64 MiB whatever the limits)
+/// and the matching, and four times what an object held whole may take.
+pub fn held(o: &ScanOptions) -> usize {
+    let buffer = usize::try_from(o.limits.max_buffer_bytes).unwrap_or(usize::MAX);
+    buffer.saturating_mul(4).saturating_add(288 << 20)
+}
+
 /// Tight bounds unless both of bits 12 and 13 are set, so that three
 /// executions in four stay short and one in four runs under the limits a
 /// production scan has.
@@ -41,7 +49,6 @@ pub fn scan_options(bits: u16) -> ScanOptions {
         // the sanitizer's wall clock is spent on, is a few hundred ms.
         l.max_extracted_bytes = 2 << 20;
         l.max_compression_ratio = 200;
-        l.max_buffer_bytes = 1 << 20;
         l.max_scanned_bytes = 4 << 20;
         l.max_pe_emulation_steps = 2_000_000;
         // PCRE over megabytes of text is the sanitizer's seconds, in all-match

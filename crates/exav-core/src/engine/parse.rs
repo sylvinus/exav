@@ -54,6 +54,12 @@ pub(super) fn classify_failure_reason(s: &str) -> &'static str {
     if s.contains('(') && s.contains('|') {
         return "ldb: unsupported alternation in pattern body";
     }
+    if let Some((body, flags)) = s.split_once("::")
+        && flags.contains('f')
+        && parse_subsig(body).is_some()
+    {
+        return "ldb: fullword (::f) on a pattern of too many widths";
+    }
     "ldb: subsignature body has no usable literal anchor"
 }
 
@@ -288,13 +294,23 @@ pub(super) fn parse_subsig(s: &str) -> Option<Vec<Compiled>> {
 
     let allow_internal = matches!(offset, Offset::Any);
     let mut out = Vec::new();
+    let mut push = |(elems, anchor, prefix): (Vec<Elem>, Vec<u8>, Prefix), word: Fullword| {
+        if !fullword {
+            out.push((elems, anchor, prefix, nocase, offset.clone(), Fullword::No));
+            return Some(());
+        }
+        for elems in fixed_forms(&elems)? {
+            let (elems, anchor, prefix) = anchored(elems, allow_internal)?;
+            out.push((elems, anchor, prefix, nocase, offset.clone(), word));
+        }
+        Some(())
+    };
     if ascii {
-        let (e, a, p) = compile_body(body, allow_internal)?;
-        out.push((e, a, p, nocase, offset.clone(), fullword));
+        push(compile_body(body, allow_internal)?, Fullword::Ascii)?;
     }
     if wide {
         match compile_wide(body, allow_internal) {
-            Some((e, a, p)) => out.push((e, a, p, nocase, offset, fullword)),
+            Some(compiled) => push(compiled, Fullword::Wide)?,
             // A wide pattern we can't widen (non-literal): keep the ascii
             // variant if we made one, otherwise the subsig is unsupported.
             None if ascii => {}
@@ -311,18 +327,7 @@ pub(super) fn parse_subsig(s: &str) -> Option<Vec<Compiled>> {
 /// Compile the wide (UTF-16LE) form of a hex body: each byte is interleaved
 /// with `0x00`, wildcards each match one wide char, and gaps count wide chars.
 pub(super) fn compile_wide(body: &str, allow_internal: bool) -> Option<(Vec<Elem>, Vec<u8>, Prefix)> {
-    let elems = widen_elems(parse_elems(body)?);
-    let prefix = pick_anchor(&elems, allow_internal, None)?;
-    let anchor_idx = match prefix {
-        Prefix::Fixed { anchor_idx, .. }
-        | Prefix::Floating { anchor_idx }
-        | Prefix::Internal { anchor_idx } => anchor_idx,
-    };
-    let anchor = match &elems[anchor_idx as usize] {
-        Elem::Bytes(b) => b.clone(),
-        _ => return None,
-    };
-    Some((elems, anchor, prefix))
+    anchored(widen_elems(parse_elems(body)?), allow_internal)
 }
 
 /// Transform a token program into its UTF-16LE form.
@@ -382,7 +387,11 @@ pub(super) fn widen_elems(elems: Vec<Elem>) -> Vec<Elem> {
 /// Compile a hex body to (elements, anchor literal, prefix classification).
 /// Returns `None` if it uses an unsupported construct or has no usable anchor.
 pub(super) fn compile_body(hex: &str, allow_internal: bool) -> Option<(Vec<Elem>, Vec<u8>, Prefix)> {
-    let elems = parse_elems(hex)?;
+    anchored(parse_elems(hex)?, allow_internal)
+}
+
+/// `elems` with the literal picked as its anchor, `None` when it has none.
+fn anchored(elems: Vec<Elem>, allow_internal: bool) -> Option<(Vec<Elem>, Vec<u8>, Prefix)> {
     let prefix = pick_anchor(&elems, allow_internal, None)?;
     let anchor_idx = match prefix {
         Prefix::Fixed { anchor_idx, .. }
@@ -678,7 +687,7 @@ pub(super) fn parse_offset(s: &str) -> Option<Offset> {
         return Some(Offset::Any);
     }
     let (spec, shift) = match s.split_once(',') {
-        Some((a, b)) => (a.trim(), b.trim().parse().unwrap_or(0)),
+        Some((a, b)) => (a.trim(), b.trim().parse().ok()?),
         None => (s, 0),
     };
     let boxed = |k: OffsetKind| Offset::Constrained(Box::new(k));
@@ -745,15 +754,20 @@ pub(super) fn is_pua(name: &str) -> bool {
 /// (1.4.x ⇒ 213), so we load exactly the sigs ClamAV would, skipping ones meant
 /// for a newer engine (features we may lack) and also *deprecated* ones
 /// (`max < 213`) that ClamAV no longer runs, which would otherwise false-positive.
-pub(crate) const EXAV_FLEVEL: u32 = 213;
+pub(crate) const EXAV_FLEVEL: u64 = 213;
 
 /// Whether `EXAV_FLEVEL` falls within a sig's `[min, max]` engine window.
-pub(crate) fn flevel_ok(min: u32, max: u32) -> bool {
-    EXAV_FLEVEL >= min && EXAV_FLEVEL <= max
+pub(crate) fn flevel_ok(min: u64, max: u64) -> bool {
+    (min..=max).contains(&EXAV_FLEVEL)
 }
 
-/// Parse an LDB `Engine:min-max` TDB attribute into `(min, max)`; absent or
-/// unparseable ⇒ `(0, u32::MAX)` (no constraint).
+/// [`flevel_ok`] of the optional `min` and `max` fields that end a database
+/// line; a blank or unreadable one is no bound.
+pub(crate) fn flevel_fields_ok(min: Option<&str>, max: Option<&str>) -> bool {
+    let bound = |f: Option<&str>| f.and_then(|s| s.trim().parse().ok());
+    flevel_ok(bound(min).unwrap_or(0), bound(max).unwrap_or(u64::MAX))
+}
+
 /// The `TargetDescriptionBlock` attributes exav evaluates. Anything else in a
 /// TDB means the signature carries a constraint this engine cannot apply.
 pub(super) const TDB_IMPLEMENTED: &[&str] = &[
@@ -873,31 +887,18 @@ fn digits_or_empty(s: &str) -> Option<u64> {
     Some(s.parse().unwrap_or(u64::MAX))
 }
 
-pub(super) fn parse_tdb_engine(tdb: &str) -> (u32, u32) {
-    for field in tdb.split(',') {
-        if let Some(v) = field.trim().strip_prefix("Engine:")
-            && let Some((a, b)) = v.trim().split_once('-') {
-                return (
-                    a.trim().parse().unwrap_or(0),
-                    b.trim().parse().unwrap_or(u32::MAX),
-                );
-            }
-    }
-    (0, u32::MAX)
-}
-
-pub(super) fn parse_tdb_target(tdb: &str) -> u8 {
+/// The `Target:` TDB attribute, 0 (any file) when absent. `Err` when it is not
+/// a number of a target.
+pub(super) fn parse_tdb_target(tdb: &str) -> Result<u8, ()> {
     for field in tdb.split(',') {
         if let Some(v) = field.trim().strip_prefix("Target:") {
-            return v.trim().parse().unwrap_or(0);
+            return v.trim().parse().map_err(|_| ());
         }
     }
-    0
+    Ok(0)
 }
 
-/// Parse a `FileSize:min-max` TDB attribute into an inclusive `(min, max)`
-/// range. Accepts `n` (exact), `n-m`, `n-` (min only), and `-m` (max only).
-/// Returns `None` if absent or unparseable (treated as "no constraint").
+/// The `FileSize:` TDB attribute, a range as [`parse_tdb_range`] reads it.
 pub(super) fn parse_tdb_filesize(tdb: &str) -> TdbRange {
     parse_tdb_range(tdb, "FileSize")
 }

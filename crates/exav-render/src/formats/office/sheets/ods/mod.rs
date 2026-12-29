@@ -389,24 +389,19 @@ fn read_doc(
     let settings = read_settings(settings);
     let mut wb = Workbook::new(st.style("Default"));
 
-    let mut null = (1899, 12, 30);
-    if let Some(v) = ss
+    // Dates are written in one of XLSX's two systems, whatever day the
+    // document counts its own from.
+    wb.date1904 = ss
         .child("table:calculation-settings")
         .and_then(|cs| cs.child("table:null-date"))
         .and_then(|nd| nd.attr("table:date-value"))
-    {
-        let p: Vec<i64> = v.split('-').filter_map(|x| x.parse().ok()).collect();
-        if p.len() == 3
-            && (1..=12).contains(&p[1])
-            && (1..=31).contains(&p[2])
-            && p[0].abs() < 10_000
-        {
-            null = (p[0], p[1], p[2]);
-        }
-    }
-    if null == (1904, 1, 1) {
-        wb.date1904 = true;
-    }
+        .and_then(|v| v.split('T').next())
+        == Some("1904-01-01");
+    let null = if wb.date1904 {
+        (1904, 1, 1)
+    } else {
+        (1899, 12, 30)
+    };
     let mut doc = Doc {
         st,
         fc: formula::Converter::default(),
@@ -519,7 +514,11 @@ fn read_doc(
     for (i, list) in pending_charts.into_iter().enumerate() {
         for (anchor, href, fallback) in list {
             let chart = match parts.get(&format!("{href}/content.xml")) {
-                Some(xml) => chart::read(xml, anchor, &wb.sheets, &mut budget.tree())?,
+                Some(xml) => {
+                    // Read for each frame that shows it.
+                    budget.alloc(xml.len() as u64)?;
+                    chart::read(xml, anchor, &wb.sheets, &mut budget.tree())?
+                }
                 None => None,
             };
             match chart {
@@ -532,7 +531,8 @@ fn read_doc(
     let add_names = |ne: &Node,
                      scope: Option<usize>,
                      wb: &mut Workbook,
-                     fc: &mut formula::Converter| {
+                     fc: &mut formula::Converter,
+                     budget: &mut Budget| {
         for n in ne.nodes() {
             let Some(name) = n.attr("table:name") else {
                 continue;
@@ -545,7 +545,7 @@ fn read_doc(
                 _ => None,
             };
             if let Some(f) = f.filter(|f| !f.is_empty())
-                && wb.names.len() < 1 << 16
+                && budget.item(wb.names.len(), "defined names")
             {
                 wb.names.push(DefinedName {
                     name: name.to_string(),
@@ -557,11 +557,11 @@ fn read_doc(
         }
     };
     if let Some(ne) = ss.child("table:named-expressions") {
-        add_names(ne, None, &mut wb, &mut doc.fc);
+        add_names(ne, None, &mut wb, &mut doc.fc, budget);
     }
     for (ti, t) in tables.iter().enumerate() {
         if let Some(ne) = t.child("table:named-expressions") {
-            add_names(ne, Some(ti), &mut wb, &mut doc.fc);
+            add_names(ne, Some(ti), &mut wb, &mut doc.fc, budget);
         }
     }
     if let Some(dr) = ss.child("table:database-ranges") {
@@ -823,6 +823,95 @@ mod tests {
             .map(|r| r.font.as_ref().map_or(1000, |f| f.size_centipt))
             .collect();
         assert_eq!(sizes, [1000, 1500]);
+    }
+
+    /// XLSX counts days from 1899-12-30 or from 1904: a document that counts
+    /// its own from another day keeps its dates.
+    #[test]
+    fn dates_do_not_move_with_the_null_date() {
+        let read_from = |null: &str| {
+            let fods = fods_of(
+                "",
+                "",
+                r#"<table:table-row><table:table-cell office:value-type="date" office:date-value="2020-01-01"/></table:table-row>"#,
+            )
+            .replace(
+                "<office:spreadsheet>",
+                &format!(r#"<office:spreadsheet><table:calculation-settings><table:null-date table:date-value="{null}"/></table:calculation-settings>"#),
+            );
+            let wb = read(&fods, Default::default()).unwrap();
+            (wb.date1904, wb.sheets[0].cells[&(0, 0)].value.clone())
+        };
+        assert_eq!(read_from("1899-12-30"), (false, Value::Number(43831.0)));
+        assert_eq!(read_from("1900-01-01"), (false, Value::Number(43831.0)));
+        assert_eq!(read_from("1904-01-01"), (true, Value::Number(42369.0)));
+    }
+
+    const DRAWN: &str = r#"xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0""#;
+
+    /// A spreadsheet with the shapes given and the parts they name.
+    fn drawn(shapes: &str, parts: &HashMap<String, Vec<u8>>, max_memory: u64) -> Result<Workbook> {
+        let xml = format!(
+            r#"<office:document-content {NS} {DRAWN}><office:body><office:spreadsheet><table:table table:name="S"><table:shapes>{shapes}</table:shapes></table:table></office:spreadsheet></office:body></office:document-content>"#
+        );
+        let doc = xml::parse(xml.as_bytes(), &mut xml::within(1 << 24)).unwrap();
+        let limits = crate::formats::office::sheets::limits::Limits::default();
+        let mut budget = Budget::new(limits.with_max_memory(max_memory));
+        read_doc(&doc, None, None, parts, &mut budget)
+    }
+
+    #[test]
+    fn a_picture_in_a_group_is_a_picture() {
+        let parts = HashMap::from([("Pictures/a.png".to_string(), b"\x89PNG....".to_vec())]);
+        let size = r#"svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm""#;
+        let wb = drawn(
+            &format!(
+                r#"<draw:g><draw:g><draw:frame {size}><draw:image xlink:href="Pictures/a.png"/></draw:frame></draw:g><draw:rect {size}/></draw:g>"#
+            ),
+            &parts,
+            1 << 30,
+        )
+        .unwrap();
+        assert_eq!(wb.sheets[0].images.len(), 1);
+        assert_eq!(wb.sheets[0].shapes.len(), 1);
+    }
+
+    /// Frames that show one object each hold its picture and read its chart.
+    #[test]
+    fn an_object_shown_many_times_counts_each_time() {
+        let frame = r#"<draw:frame><draw:object xlink:href="./Object 1"/><draw:image xlink:href="ObjectReplacements/1"/></draw:frame>"#;
+        let mut picture = b"\x89PNG".to_vec();
+        picture.resize(100_000, 0);
+        let picture = HashMap::from([("ObjectReplacements/1".to_string(), picture)]);
+        assert_eq!(
+            drawn(&frame.repeat(50), &picture, 1 << 30).unwrap().sheets[0]
+                .images
+                .len(),
+            50
+        );
+        let refused = Some(Error::TooLarge("memory"));
+        assert_eq!(drawn(&frame.repeat(50), &picture, 1 << 20).err(), refused);
+        let chart = format!("<a>{}</a>", " ".repeat(100_000)).into_bytes();
+        let chart = HashMap::from([("Object 1/content.xml".to_string(), chart)]);
+        assert!(drawn(&frame.repeat(50), &chart, 1 << 30).is_ok());
+        assert_eq!(drawn(&frame.repeat(50), &chart, 1 << 20).err(), refused);
+    }
+
+    /// The colour of a point says how many points it is for.
+    #[test]
+    fn point_colours_are_no_more_than_the_points() {
+        let xml = format!(
+            r##"<office:document-content {NS} {DRAWN}><office:automatic-styles><style:style style:name="c" style:family="chart"><style:graphic-properties draw:fill-color="#ff0000"/></style:style></office:automatic-styles><office:body><office:chart><chart:chart chart:class="chart:circle"><chart:plot-area><chart:series chart:values-cell-range-address="local-table.A1:.A3"><chart:data-point/>{}</chart:series></chart:plot-area></chart:chart></office:chart></office:body></office:document-content>"##,
+            r#"<chart:data-point chart:repeated="4096" chart:style-name="c"/>"#.repeat(100)
+        );
+        let anchor = Anchor {
+            from: (0, 0, 0, 0),
+            to: (1, 1, 0, 0),
+        };
+        let chart = chart::read(xml.as_bytes(), anchor, &[], &mut |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chart.series[0].point_colors, [(1, 0xFF0000), (2, 0xFF0000)]);
     }
 
     #[test]

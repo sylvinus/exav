@@ -149,13 +149,14 @@ pub struct Tree<'a> {
     shapes_of: HashMap<u32, HashMap<Key<u32>, &'a Sheet>>,
     memo: RefCell<HashMap<(usize, String), Option<Val>>>,
     steps: StdCell<u32>,
+    /// How deep the formula being evaluated is nested.
     depth: StdCell<u32>,
 }
 
 /// Formula evaluations for one page.
 const MAX_EVALS: u32 = 2_000_000;
 /// Nesting of groups and of masters instantiated in masters.
-const MAX_NESTING: u32 = 48;
+const MAX_NESTING: u32 = super::sheet::MAX_NESTING;
 
 /// Adds the shapes down the tree to `out` by id, the first of each in the
 /// order of a search from the top, as far as groups nest.
@@ -487,15 +488,18 @@ impl<'a> Tree<'a> {
             return v.clone();
         }
         let steps = self.steps.get();
-        if steps >= MAX_EVALS || self.depth.get() >= 32 {
+        if steps >= MAX_EVALS {
             return None;
         }
         self.steps.set(steps + 1);
         // A formula that depends on itself finds this and fails.
         self.memo.borrow_mut().insert(k.clone(), None);
-        self.depth.set(self.depth.get() + 1);
-        let v = formula::eval(f, &mut NodeEnv { t: self, node: n });
-        self.depth.set(self.depth.get() - 1);
+        let v = formula::eval(f, &mut NodeEnv { t: self, node: n }, self.depth.get());
+        // A text kept counts as the evaluations of numbers that take as much.
+        if let Some(Val::Str(s)) = &v {
+            let more = u32::try_from(s.len() / 32).unwrap_or(MAX_EVALS);
+            self.steps.set(self.steps.get().saturating_add(more));
+        }
         self.memo.borrow_mut().insert(k, v.clone());
         v
     }
@@ -763,7 +767,7 @@ struct NodeEnv<'t, 'a> {
 }
 
 impl Env for NodeEnv<'_, '_> {
-    fn cell(&mut self, sheet: Option<u32>, path: &str) -> Option<Val> {
+    fn cell(&mut self, sheet: Option<u32>, path: &str, depth: u32) -> Option<Val> {
         let target = match sheet {
             None => self.node,
             Some(id) => {
@@ -771,7 +775,10 @@ impl Env for NodeEnv<'_, '_> {
                 *self.t.by_master.get(&(m, id))?
             }
         };
-        self.t.path_val(target, path)
+        let outer = self.t.depth.replace(depth + 1);
+        let v = self.t.path_val(target, path);
+        self.t.depth.set(outer);
+        v.filter(|v| !matches!(v, Val::Str(s) if s.len() > formula::MAX_TEXT))
     }
 
     fn themeval(&mut self, args: &[Val]) -> Option<Val> {
@@ -795,8 +802,9 @@ pub(crate) mod tests {
     pub fn shapes(x: &str) -> Vec<Sheet> {
         let n = xml::parse(x.as_bytes(), &mut xml::within(1 << 24)).unwrap();
         let rels = HashMap::new();
+        let mut budget = crate::formats::office::common::limits::Budget::new(Limits::default());
         n.nodes()
-            .map(|s| parse(s, &Rels(&rels), &mut 0, 0))
+            .map(|s| parse(s, &Rels(&rels), &mut 0, 0, &mut budget))
             .collect()
     }
 
@@ -952,6 +960,54 @@ pub(crate) mod tests {
         // The loop is cut where it closes, with the value the cell holds.
         assert_eq!(t.num(n, "Width"), Some(2.0));
         assert_eq!(t.num(n, "Height"), Some(2.0));
+    }
+
+    /// The Width of a shape whose cells User.C0 to User.C49 are `formula` of
+    /// the number of the next, and User.C50 is `last`.
+    fn chain(formula: &dyn Fn(usize) -> String, last: &str) -> Option<Val> {
+        let rows: String = (0..50)
+            .map(|i| {
+                format!(
+                    "<Row N='C{i}'><Cell N='Value' F='{}'/></Row>",
+                    formula(i + 1)
+                )
+            })
+            .collect();
+        let master = shapes(&format!(
+            "<S><Shape ID='1'><Cell N='Width' F='User.C0'/><Section N='User'>{rows}<Row N='C50'><Cell N='Value' V='{last}'/></Row></Section></Shape></S>"
+        ));
+        let masters: HashMap<u32, Master> = [(1, Master { shapes: master })].into();
+        let d = Doc::default();
+        let page = shapes("<S><Shape ID='5' Master='1'/></S>");
+        let t = tree(&d, &masters, &page);
+        t.val(t.roots[0], "Width")
+    }
+
+    /// Formulas that name each other nest together with their parentheses:
+    /// on 1 MB of stack, as a browser gives.
+    #[test]
+    fn formulas_nest_to_one_depth() {
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                assert_eq!(chain(&|i| format!("User.C{i}"), "7"), Some(Val::Num(7.0)));
+                let (open, close) = ("(".repeat(40), ")".repeat(40));
+                assert_eq!(chain(&|i| format!("{open}User.C{i}{close}"), "7"), None);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Cells that join each other twice would make a text of 2^50 bytes.
+    #[test]
+    fn a_text_joined_from_cells_is_bounded() {
+        assert_eq!(chain(&|i| format!("User.C{i}&amp;User.C{i}"), "x"), None);
+        assert_eq!(chain(&|i| format!("CAT(User.C{i},User.C{i})"), "x"), None);
+        assert_eq!(
+            chain(&|i| format!("User.C{i}&amp;\"y\""), "x"),
+            Some(Val::Str(format!("x{}", "y".repeat(50))))
+        );
     }
 
     #[test]

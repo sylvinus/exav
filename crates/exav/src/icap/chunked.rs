@@ -1,16 +1,19 @@
-//! Chunked transfer decoding for encapsulated bodies.
+//! Chunked transfer decoding, for ICAP's encapsulated bodies and for the HTTP
+//! scan listener's requests.
 //!
-//! ICAP always chunk-encodes the body it carries, whatever the original HTTP
-//! message used. The decoder here is deliberately its own thing rather than a
-//! borrowed HTTP one, because ICAP adds a terminator HTTP does not have: inside
-//! a preview, `0; ieof` means "that last chunk was the entire object", and a
-//! decoder that treats it as a plain end-of-body cannot tell a complete small
-//! object from the head of a large one.
+//! ICAP adds a terminator HTTP does not have: inside a preview, `0; ieof` means
+//! "that last chunk was the entire object", and a decoder that treats it as a
+//! plain end-of-body cannot tell a complete small object from the head of a
+//! large one. The HTTP framing is read strictly
+//! ([`read_http_chunked_body`]): CRLF line ends, and nothing left out.
 //!
 //! Every limit below exists because the sender is not trusted: a chunk header
 //! is read into a bounded buffer, a chunk length is checked against the body
 //! ceiling *before* anything is allocated for it, and the trailer section is
 //! bounded the same way as the head.
+#![forbid(unsafe_code)]
+// Each of the two listeners leaves part of this to the other.
+#![cfg_attr(not(all(feature = "icap", feature = "http-listen")), allow(dead_code))]
 
 use std::io::{self, BufRead, Read, Write};
 
@@ -53,8 +56,8 @@ impl Body {
         self.len
     }
 
-    /// The head that is in RAM, for the preview scan. Everything when the body
-    /// never spilled, which is every preview worth the name.
+    /// The part that is in RAM.
+    #[cfg(test)]
     pub(super) fn head(&self) -> &[u8] {
         &self.ram
     }
@@ -113,7 +116,7 @@ pub(super) enum BodyEnd {
 pub(super) enum BodyError {
     /// The chunk framing is not valid.
     Malformed(&'static str),
-    /// The transport or the temp filesystem failed.
+    /// The transport failed.
     Io(io::Error),
 }
 
@@ -145,9 +148,16 @@ pub(super) struct BodyOutcome {
     /// the client mid-send, and answering into a socket that still has unread
     /// bytes makes the kernel reset the connection, taking the verdict with it.
     pub(super) rejected: Option<String>,
+    /// `rejected` is not a budget's but the temp filesystem's failure: what was
+    /// held is not to be scanned either.
+    pub(super) failed: bool,
     /// The body's size as the chunk headers declared it, kept or not. A lower
     /// bound when `abandoned`.
     pub(super) total: u64,
+    /// The SHA-256 of the body, kept or not; none when `abandoned`. Only the
+    /// HTTP decoders compute it.
+    #[cfg(feature = "http-listen")]
+    pub(super) sha256: Option<[u8; 32]>,
 }
 
 impl std::error::Error for BodyError {}
@@ -235,72 +245,127 @@ pub(super) fn read_chunked_body<R: BufRead>(
     drain_limit: u64,
     out: &mut Body,
 ) -> Result<BodyOutcome, BodyError> {
-    let limit = limit.unwrap_or(u64::MAX);
-    let mut over_limit = false;
-    let mut drained: u64 = 0;
-    let mut rejected: Option<String> = None;
-    let mut total: u64 = 0;
-    // One buffer reused for every discarded chunk: discarding exists so the
-    // bytes are not held.
-    let mut sink = [0u8; 16 * 1024];
+    read_chunks(r, false, Intake::new(limit, drain_limit), out)
+}
 
-    loop {
-        let line = read_line(r, MAX_CHUNK_LINE)?
-            .ok_or(BodyError::Malformed("stream ended before the last chunk"))?;
-        let line = trim_eol(&line);
-        let (size_text, ext) = match line.iter().position(|&b| b == b';') {
-            Some(i) => (&line[..i], &line[i + 1..]),
-            None => (line, &b""[..]),
-        };
-        let size = parse_chunk_size(size_text)?;
+/// [`read_chunked_body`] for an HTTP request (RFC 9112 7.1): every line ends
+/// in CRLF with no other CR, a size is hexadecimal digits alone, and the body
+/// has its closing blank line.
+#[cfg(feature = "http-listen")]
+pub(super) fn read_http_chunked_body<R: BufRead>(
+    r: &mut R,
+    limit: Option<u64>,
+    drain_limit: u64,
+    out: &mut Body,
+) -> Result<BodyOutcome, BodyError> {
+    read_chunks(r, true, Intake::hashing(limit, drain_limit), out)
+}
 
-        if size == 0 {
-            let end = if has_ieof(ext) {
-                BodyEnd::Ieof
-            } else {
-                BodyEnd::Eof
-            };
-            read_trailer(r)?;
-            return Ok(BodyOutcome {
-                end,
-                over_limit,
-                abandoned: false,
-                rejected,
-                total,
-            });
+/// A body of `length` bytes, kept and discarded as
+/// [`read_chunked_body`] does.
+#[cfg(feature = "http-listen")]
+pub(super) fn read_sized_body<R: BufRead>(
+    r: &mut R,
+    length: u64,
+    limit: Option<u64>,
+    drain_limit: u64,
+    out: &mut Body,
+) -> Result<BodyOutcome, BodyError> {
+    const SHORT: &str = "the body ended before its Content-Length";
+    let mut intake = Intake::hashing(limit, drain_limit);
+    // The part that is kept first: the discard of the rest is charged whole
+    // before it is read, and past its ceiling nothing more is.
+    let head = length.min(intake.limit);
+    let abandoned =
+        !intake.take(r, head, SHORT, out)? || !intake.take(r, length - head, SHORT, out)?;
+    Ok(intake.outcome(BodyEnd::Eof, abandoned))
+}
+
+/// What has become of a body so far.
+struct Intake {
+    limit: u64,
+    drain_limit: u64,
+    drained: u64,
+    over_limit: bool,
+    rejected: Option<String>,
+    failed: bool,
+    total: u64,
+    #[cfg(feature = "http-listen")]
+    hash: Option<sha2::Sha256>,
+}
+
+impl Intake {
+    /// [`Self::new`], with the body's SHA-256 computed.
+    #[cfg(feature = "http-listen")]
+    fn hashing(limit: Option<u64>, drain_limit: u64) -> Self {
+        let mut intake = Self::new(limit, drain_limit);
+        intake.hash = Some(sha2::Digest::new());
+        intake
+    }
+
+    /// Bytes of the body as they are read.
+    fn seen(&mut self, _bytes: &[u8]) {
+        #[cfg(feature = "http-listen")]
+        if let Some(hash) = &mut self.hash {
+            sha2::Digest::update(hash, _bytes);
         }
-        total = total.saturating_add(size);
+    }
 
-        // Split the chunk at the ceiling: what fits is kept so it can still be
-        // scanned, the rest is read and dropped. Keeping the head matters
-        // because a detection in the part that fitted is a detection, and
-        // refusing by size without looking would throw it away. Once a budget
-        // has refused the object nothing more is kept at all.
-        let mut keep = if rejected.is_some() {
+    fn new(limit: Option<u64>, drain_limit: u64) -> Self {
+        Self {
+            limit: limit.unwrap_or(u64::MAX),
+            drain_limit,
+            drained: 0,
+            over_limit: false,
+            rejected: None,
+            failed: false,
+            total: 0,
+            #[cfg(feature = "http-listen")]
+            hash: None,
+        }
+    }
+
+    /// Whether `n` more bytes may be read and thrown away.
+    fn charge_drain(&mut self, n: u64) -> bool {
+        if n == 0 {
+            return true;
+        }
+        self.drained = self.drained.saturating_add(n);
+        self.drained <= self.drain_limit
+    }
+
+    /// Read the next `size` bytes of the body, the body ending before them
+    /// being `short`. `false`: the discard passed its ceiling, and the stream
+    /// is left inside the body.
+    fn take<R: BufRead>(
+        &mut self,
+        r: &mut R,
+        size: u64,
+        short: &'static str,
+        out: &mut Body,
+    ) -> Result<bool, BodyError> {
+        self.total = self.total.saturating_add(size);
+        // One buffer for what is kept and what is discarded: discarding exists
+        // so the bytes are not held.
+        let mut sink = [0u8; 16 * 1024];
+
+        // Split at the ceiling: what fits is kept so it can still be scanned,
+        // the rest is read and dropped. Keeping the head matters because a
+        // detection in the part that fitted is a detection, and refusing by
+        // size without looking would throw it away. Once a budget has refused
+        // the object nothing more is kept at all.
+        let mut keep = if self.rejected.is_some() {
             0
         } else {
-            limit.saturating_sub(out.len()).min(size)
+            self.limit.saturating_sub(out.len()).min(size)
         };
         let mut discard = size - keep;
         // Charged before a byte is read, so a chunk header claiming 4 GiB is
         // answered by the header alone.
-        let charge_drain = |n: u64, drained: &mut u64| -> bool {
-            if n == 0 {
-                return true;
-            }
-            *drained = drained.saturating_add(n);
-            *drained <= drain_limit
-        };
         if discard > 0 {
-            over_limit = true;
-            if !charge_drain(discard, &mut drained) {
-                return Ok(BodyOutcome {
-                    end: BodyEnd::Eof,
-                    over_limit: true,
-                    abandoned: true,
-                    rejected,
-                    total,
-                });
+            self.over_limit = true;
+            if !self.charge_drain(discard) {
+                return Ok(false);
             }
         }
 
@@ -311,28 +376,23 @@ pub(super) fn read_chunked_body<R: BufRead>(
             let want = keep.min(sink.len() as u64) as usize;
             let got = r.read(&mut sink[..want])?;
             if got == 0 {
-                return Err(BodyError::Malformed("chunk shorter than its declared size"));
+                return Err(BodyError::Malformed(short));
             }
+            self.seen(&sink[..got]);
             match out.write(&sink[..got]) {
                 Ok(()) => keep -= got as u64,
-                Err(SpillError::Io(e)) => return Err(BodyError::Io(e)),
                 // Nowhere to put the rest. Stop keeping, keep *reading*: the
                 // verdict is decided but it still has to be delivered, and that
                 // needs the stream to reach the next request boundary.
-                Err(SpillError::Budget(reason)) => {
-                    rejected = Some(reason);
-                    over_limit = true;
+                Err(e) => {
+                    self.failed = matches!(e, SpillError::Io(_));
+                    self.rejected = Some(e.to_string());
+                    self.over_limit = true;
                     let unread = keep - got as u64;
                     keep = 0;
                     discard += unread;
-                    if !charge_drain(unread, &mut drained) {
-                        return Ok(BodyOutcome {
-                            end: BodyEnd::Eof,
-                            over_limit: true,
-                            abandoned: true,
-                            rejected,
-                            total,
-                        });
+                    if !self.charge_drain(unread) {
+                        return Ok(false);
                     }
                 }
             }
@@ -341,16 +401,89 @@ pub(super) fn read_chunked_body<R: BufRead>(
             let want = discard.min(sink.len() as u64) as usize;
             let got = r.read(&mut sink[..want])?;
             if got == 0 {
-                return Err(BodyError::Malformed("chunk shorter than its declared size"));
+                return Err(BodyError::Malformed(short));
             }
+            self.seen(&sink[..got]);
             discard -= got as u64;
+        }
+        Ok(true)
+    }
+
+    fn outcome(self, end: BodyEnd, abandoned: bool) -> BodyOutcome {
+        BodyOutcome {
+            end,
+            over_limit: self.over_limit,
+            abandoned,
+            rejected: self.rejected,
+            failed: self.failed,
+            total: self.total,
+            #[cfg(feature = "http-listen")]
+            sha256: self
+                .hash
+                .filter(|_| !abandoned)
+                .map(|hash| sha2::Digest::finalize(hash).into()),
+        }
+    }
+}
+
+/// A line of the chunk framing without its end. `None` at end of stream.
+fn framing_line<R: BufRead>(
+    r: &mut R,
+    max: usize,
+    strict: bool,
+) -> Result<Option<Vec<u8>>, BodyError> {
+    let Some(mut line) = read_line(r, max)? else {
+        return Ok(None);
+    };
+    let length = if strict {
+        match line.strip_suffix(b"\r\n") {
+            Some(l) if !l.contains(&b'\r') => l.len(),
+            _ => return Err(BodyError::Malformed("a line that does not end in CRLF")),
+        }
+    } else {
+        trim_eol(&line).len()
+    };
+    line.truncate(length);
+    Ok(Some(line))
+}
+
+fn read_chunks<R: BufRead>(
+    r: &mut R,
+    strict: bool,
+    mut intake: Intake,
+    out: &mut Body,
+) -> Result<BodyOutcome, BodyError> {
+    loop {
+        let line = framing_line(r, MAX_CHUNK_LINE, strict)?
+            .ok_or(BodyError::Malformed("stream ended before the last chunk"))?;
+        let (size_text, ext) = match line.iter().position(|&b| b == b';') {
+            Some(i) => (&line[..i], &line[i + 1..]),
+            None => (&line[..], &b""[..]),
+        };
+        if strict && size_text != size_text.trim_ascii() {
+            return Err(BodyError::Malformed("malformed chunk size"));
+        }
+        let size = parse_chunk_size(size_text)?;
+
+        if size == 0 {
+            let end = if has_ieof(ext) {
+                BodyEnd::Ieof
+            } else {
+                BodyEnd::Eof
+            };
+            read_trailer(r, strict)?;
+            return Ok(intake.outcome(end, false));
+        }
+        if !intake.take(r, size, "chunk shorter than its declared size", out)? {
+            return Ok(intake.outcome(BodyEnd::Eof, true));
         }
 
         // The CRLF that closes the chunk data. Its absence means the length and
         // the data disagree, which is the framing confusion that lets one byte
         // stream be read two ways.
-        let eol = read_line(r, 64)?.ok_or(BodyError::Malformed("chunk not terminated"))?;
-        if !trim_eol(&eol).is_empty() {
+        let eol =
+            framing_line(r, 64, strict)?.ok_or(BodyError::Malformed("chunk not terminated"))?;
+        if !eol.is_empty() {
             return Err(BodyError::Malformed(
                 "chunk data overruns its declared size",
             ));
@@ -383,16 +516,20 @@ fn has_ieof(ext: &[u8]) -> bool {
 
 /// Consume the trailer section that follows the last chunk, up to and including
 /// its blank line.
-fn read_trailer<R: BufRead>(r: &mut R) -> Result<(), BodyError> {
+fn read_trailer<R: BufRead>(r: &mut R, strict: bool) -> Result<(), BodyError> {
     for _ in 0..MAX_TRAILER_LINES {
-        // A stream that stops right after `0\r\n` is a client that framed its
-        // body badly, but the body itself is complete and already decoded;
-        // treating that as a decode failure would throw away a good scan.
-        let line = match read_line(r, MAX_CHUNK_LINE)? {
+        // Over ICAP, a stream that stops right after `0\r\n` is a client that
+        // framed its body badly, but the body itself is complete and already
+        // decoded; treating that as a decode failure would throw away a good
+        // scan.
+        let line = match framing_line(r, MAX_CHUNK_LINE, strict)? {
             Some(l) => l,
+            None if strict => {
+                return Err(BodyError::Malformed("stream ended before the last line"));
+            }
             None => return Ok(()),
         };
-        if trim_eol(&line).is_empty() {
+        if line.is_empty() {
             return Ok(());
         }
     }
@@ -410,8 +547,8 @@ pub(super) fn encode_into<W: Write>(w: &mut W, payload: &StreamPayload) -> io::R
     /// enough to be an unremarkable allocation.
     const BLOCK: usize = 64 * 1024;
 
-    let mut src: Box<dyn Read> = match payload {
-        StreamPayload::Mem(v) => Box::new(io::Cursor::new(v.clone())),
+    let mut src: Box<dyn Read + '_> = match payload {
+        StreamPayload::Mem(v) => Box::new(v.as_slice()),
         // A fresh handle positioned at 0; the payload owns the file.
         StreamPayload::Disk(tmp, _) => Box::new(tmp.reopen()?),
         // Made by a pool worker alone, which answers no ICAP request.

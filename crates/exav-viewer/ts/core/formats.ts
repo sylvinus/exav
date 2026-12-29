@@ -178,8 +178,16 @@ export const MATCHERS: Record<BuiltinFormat, FormatMatcher> = {
   /** What browsers play. Listing what they cannot decode buys a black rectangle. */
   video: matcher("video"),
   audio: matcher("audio"),
-  /** `.ifczip` is an archive: its model opens as a member. */
-  ifc: matcher("ifc"),
+  /**
+   * `.ifczip` is an archive: its model opens as a member. `application/x-step`
+   * names any STEP Part 21 file, so only the extension answers over it.
+   */
+  ifc: matcher("ifc", { extensionOverrides: ["application/x-step"] }),
+  /** A `.stpz` is gzipped; a zipped one opens as an archive. */
+  step: matcher("step", { extensionOverrides: ["application/x-step", "application/gzip", "application/x-gzip"] }),
+  /** By the type the bytes give (the root element and its namespace): no extension is an invoice's alone. */
+  invoice: matcher("invoice"),
+  dicom: matcher("dicom"),
   stl: matcher("stl"),
   /**
    * Text with no signature: only the extension names it. `application/x-tgif`
@@ -267,11 +275,14 @@ export const BUILTIN_ORDER: readonly BuiltinFormat[] = [
   "video",
   "audio",
   "ifc",
+  "step",
   "stl",
   "obj",
   "ply",
   "gltf",
   "3mf",
+  "invoice",
+  "dicom",
   "docx",
   "xlsx",
   "pptx",

@@ -239,32 +239,40 @@ fn a_decrypted_7z_member_is_still_reported_as_encrypted() {
 // --- alert-macros ----------------------------------------------------------
 
 /// Build a minimal, valid OLE2 (Compound File Binary) document carrying a VBA
-/// project: a `VBA/dir` stream holding an (uncompressed) MS-OVBA compressed
-/// container with a single `MODULENAME` record. exav's OLE extractor decompresses
-/// this, finds one module, and emits the `vba_project` text artifact, the signal
-/// the `--alert-macros` heuristic keys on.
+/// project: a `VBA/dir` stream naming one module, and the stream of that
+/// module, its source at offset 0. exav's OLE extractor finds
+/// the module and emits the `vba_project` text artifact, the signal the
+/// `--alert-macros` heuristic keys on.
 fn macro_ole2() -> Vec<u8> {
-    // A single MS-OVBA `dir` record: MODULENAME (id 0x0019), size 6, "Macros".
+    // Two MS-OVBA `dir` records, each an id, a size and "Macros": MODULENAME
+    // (0x0019) and MODULESTREAMNAME (0x001A), whose UTF-16 name is left empty.
     let mut dir_records: Vec<u8> = Vec::new();
-    dir_records.extend_from_slice(&0x0019u16.to_le_bytes()); // record id
-    dir_records.extend_from_slice(&6u32.to_le_bytes()); // record size
-    dir_records.extend_from_slice(b"Macros"); // module name (6 bytes)
+    for id in [0x0019u16, 0x001A] {
+        dir_records.extend_from_slice(&id.to_le_bytes());
+        dir_records.extend_from_slice(&6u32.to_le_bytes());
+        dir_records.extend_from_slice(b"Macros");
+    }
+    dir_records.extend_from_slice(&0x0032u16.to_le_bytes());
+    dir_records.extend_from_slice(&0u32.to_le_bytes());
 
-    // Wrap in an MS-OVBA CompressedContainer with one *raw* (uncompressed) chunk:
+    // An MS-OVBA CompressedContainer with one *raw* (uncompressed) chunk:
     //   [0x01] signature byte, then a chunk header u16 with
     //   compressed=0, chunk-signature=0b011 (bits 12..15), size=len-1 (bits 0..12).
-    let mut dir_stream: Vec<u8> = vec![0x01];
-    let header: u16 = (0b011 << 12) | ((dir_records.len() as u16) - 1);
-    dir_stream.extend_from_slice(&header.to_le_bytes());
-    dir_stream.extend_from_slice(&dir_records);
+    let container = |data: &[u8]| -> Vec<u8> {
+        let header: u16 = (0b011 << 12) | ((data.len() as u16) - 1);
+        [&[0x01], &header.to_le_bytes()[..], data].concat()
+    };
 
     let cursor = std::io::Cursor::new(Vec::<u8>::new());
     let mut cf = cfb::CompoundFile::create(cursor).expect("create cfb");
     cf.create_storage("/VBA").expect("create /VBA storage");
-    {
-        let mut s = cf.create_stream("/VBA/dir").expect("create /VBA/dir");
-        s.write_all(&dir_stream).expect("write dir stream");
-        s.flush().expect("flush dir stream");
+    for (path, data) in [
+        ("/VBA/dir", &dir_records[..]),
+        ("/VBA/Macros", b"Sub Hello()\r\nEnd Sub\r\n"),
+    ] {
+        let mut s = cf.create_stream(path).expect("create stream");
+        s.write_all(&container(data)).expect("write stream");
+        s.flush().expect("flush stream");
     }
     cf.flush().expect("flush cfb");
     cf.into_inner().into_inner()

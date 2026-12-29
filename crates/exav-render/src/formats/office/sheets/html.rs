@@ -521,9 +521,6 @@ fn options(c: &str, o: &mut Options) {
             let e = v.find(&close).unwrap_or(v.len());
             out.push(html::unescape(v[..e].trim()));
             rest = &v[e..];
-            if out.len() > 4096 {
-                break;
-            }
         }
         out
     };
@@ -1010,8 +1007,8 @@ const BLOCKS: &[&str] = &[
     "caption",
 ];
 
-fn flush_text(loose: &mut Runs, done: &mut Vec<Block>) {
-    if !loose.text().is_empty() && done.len() < 1 << 20 {
+fn flush_text(loose: &mut Runs, done: &mut Vec<Block>, budget: &mut Budget) {
+    if !loose.text().is_empty() && budget.item(done.len(), "paragraphs of a page") {
         done.push(Block::Text(std::mem::replace(
             loose,
             Runs {
@@ -1078,10 +1075,10 @@ fn build_tables(
                     continue;
                 }
                 if stack.is_empty() && BLOCKS.contains(&n) {
-                    flush_text(&mut loose, &mut done);
+                    flush_text(&mut loose, &mut done, budget);
                 }
                 if stack.is_empty() && n == "br" {
-                    flush_text(&mut loose, &mut done);
+                    flush_text(&mut loose, &mut done, budget);
                 }
                 if fonts.is_empty() && stack.last().is_none_or(|o| o.cell.is_none()) {
                     fonts.push((String::new(), base.font.clone()));
@@ -1092,7 +1089,7 @@ fn build_tables(
                             return Err(Error::Malformed("tables nested too deep".into()));
                         }
                         if stack.is_empty() {
-                            flush_text(&mut loose, &mut done);
+                            flush_text(&mut loose, &mut done, budget);
                         }
                         let strings = get(attrs, "x:str").is_some();
                         let mut d = vec![];
@@ -1199,7 +1196,9 @@ fn build_tables(
                             .or_else(|| get(attrs, "height").and_then(|h| css::length_pt(h, "px")))
                             .map(|h| h / f64::from(n));
                         let hidden = d.iter().any(|x| x.0 == "display" && x.1.trim() == "none");
-                        if (h.is_some() || hidden) && o.table.rows.len() < 1 << 20 {
+                        if (h.is_some() || hidden)
+                            && budget.item(o.table.rows.len(), "row heights of a table")
+                        {
                             budget.alloc(32 * u64::from(n))?;
                             for k in 0..n {
                                 o.table.rows.push((r.saturating_add(k), h, hidden));
@@ -1420,7 +1419,7 @@ fn build_tables(
                     continue;
                 }
                 if stack.is_empty() && BLOCKS.contains(&n) {
-                    flush_text(&mut loose, &mut done);
+                    flush_text(&mut loose, &mut done, budget);
                 }
                 match n {
                     "table" => {
@@ -1512,7 +1511,7 @@ fn build_tables(
             done.push(Block::Table(o.table));
         }
     }
-    flush_text(&mut loose, &mut done);
+    flush_text(&mut loose, &mut done, budget);
     Ok(done)
 }
 

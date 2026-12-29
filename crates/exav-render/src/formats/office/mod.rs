@@ -9,9 +9,11 @@
 #[cfg(feature = "_office")]
 pub(crate) mod common;
 #[cfg(feature = "_office")]
-pub(crate) mod detect;
+pub mod detect;
 #[cfg(feature = "office-docs")]
 pub mod docs;
+#[cfg(any(feature = "thumbnail", feature = "office-draw"))]
+pub mod open;
 #[cfg(any(feature = "office-sheets", feature = "office-csv"))]
 pub mod sheets;
 // Presentations write their ODF charts with the spreadsheets' chart writer;

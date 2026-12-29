@@ -1,6 +1,6 @@
 //! The searches for the payloads a text carries encoded, as the text goes by
-//! in windows: [`Base64Scan`] (an executable or an archive in a base64 run)
-//! and [`MarkupScan`] (a `data:` URI or element body of a page) and
+//! in windows: [`Base64Scan`] (an executable or an archive in a base64 run),
+//! [`MarkupScan`] (the `data:` URIs and element bodies of a page) and
 //! [`ScriptScan`] (an encoded script). One
 //! implementation serves an object held in memory (fed whole), a source read
 //! in windows ([`crate::base64_payloads_capped`]) and the one read of an
@@ -8,6 +8,8 @@
 //! windows. What is returned does not depend on where the windows end.
 
 use base64::Engine;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
 fn is_b64(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'+' || b == b'/'
@@ -59,6 +61,11 @@ struct Run {
     gate: bool,
     /// Past the size a payload may have: the run is no longer kept.
     big: bool,
+    /// The run is the start of a script's `atob("...")` string.
+    atob: bool,
+    /// The characters at [`DISC_AT`], held apart so that a run too large to
+    /// keep can still be told from a disc image.
+    disc: [u8; HEAD],
     /// The run's base64 characters, while it is kept.
     kept: Vec<u8>,
 }
@@ -70,6 +77,8 @@ impl Run {
             head: [0; HEAD],
             gate: false,
             big: false,
+            atob: false,
+            disc: [0; HEAD],
             kept: Vec::new(),
         }
     }
@@ -87,6 +96,13 @@ impl Run {
             }
             return;
         }
+        if let Some(c) = self
+            .n
+            .checked_sub(DISC_AT)
+            .and_then(|i| self.disc.get_mut(i))
+        {
+            *c = b;
+        }
         self.n += 1;
         if self.gate && !self.big {
             self.kept.push(b);
@@ -101,7 +117,7 @@ impl Run {
 /// The base64 runs of a text that decode to an executable or an archive
 /// ([`crate::base64_payloads_capped`] is its answer over a source). A run is
 /// base64 characters with white space between them (a wrapped blob), and at
-/// least 1400 of them.
+/// least 1400 of them, or any number at the start of an `atob("...")` string.
 pub struct Base64Scan {
     cap: u64,
     most: usize,
@@ -113,6 +129,8 @@ pub struct Base64Scan {
     attempts: usize,
     run: Option<Run>,
     stopped: bool,
+    /// The last 16 bytes before the current window, the newest lowest.
+    tail: u128,
 }
 
 impl Base64Scan {
@@ -132,6 +150,7 @@ impl Base64Scan {
             attempts: 0,
             run: None,
             stopped: false,
+            tail: 0,
         }
     }
 
@@ -153,10 +172,12 @@ impl Base64Scan {
                 Some(run) => run,
                 None => {
                     let Some(p) = w[i..].iter().position(|&b| is_b64(b)) else {
-                        return;
+                        break;
                     };
                     i += p;
-                    self.run.insert(Run::new())
+                    let mut run = Run::new();
+                    run.atob = after_atob(w, i, self.tail);
+                    self.run.insert(run)
                 }
             };
             let mut ended = false;
@@ -176,6 +197,9 @@ impl Base64Scan {
                 i += 1;
             }
         }
+        for &b in &w[w.len().saturating_sub(16)..] {
+            self.tail = self.tail << 8 | u128::from(b);
+        }
     }
 
     /// The runs found and whether the search left a run out for a limit: one
@@ -191,7 +215,12 @@ impl Base64Scan {
         let Some(run) = self.run.take() else {
             return;
         };
-        if run.n < Self::MIN_RUN || !run.gate {
+        if (run.n < Self::MIN_RUN && !run.atob) || !run.gate {
+            return;
+        }
+        // A run of `A` starts like an image of a disc, and like much else that
+        // is not: its descriptor is looked at before it counts as a payload.
+        if run.head == [b'A'; HEAD] && !is_disc_descriptor(&run.disc) {
             return;
         }
         // Another run worth decoding, with the limits already reached: the
@@ -226,53 +255,280 @@ impl Base64Scan {
     }
 }
 
+/// Whether the byte at `w[at]` is the first of a string handed to `atob`: a
+/// quote, `(` and the name before it, white space between them. `tail` is the
+/// bytes before `w`.
+fn after_atob(w: &[u8], at: usize, tail: u128) -> bool {
+    let mut before = (1..=16).map(|back: usize| match at.checked_sub(back) {
+        Some(i) => w[i],
+        None => (tail >> (8 * (back - at - 1))) as u8,
+    });
+    if !matches!(before.next(), Some(b'"' | b'\'' | b'`')) {
+        return false;
+    }
+    let mut before = before.skip_while(u8::is_ascii_whitespace);
+    before.next() == Some(b'(')
+        && before
+            .skip_while(u8::is_ascii_whitespace)
+            .take(4)
+            .eq(*b"bota")
+}
+
+/// The character of a run where byte 32769 of what it encodes starts, a whole
+/// group of 4: where a disc image has its descriptor's name.
+const DISC_AT: usize = 43692;
+
+/// Whether the characters of a run at [`DISC_AT`] are those of an ISO 9660 or
+/// UDF descriptor.
+fn is_disc_descriptor(chars: &[u8; HEAD]) -> bool {
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(chars)
+        .is_ok_and(|d| d.starts_with(b"CD001") || d.starts_with(b"BEA01"))
+}
+
 /// Whether the start of a run is that of an executable or an archive.
 fn gate(head: &[u8; HEAD]) -> bool {
     head_bytes(head)
         .is_some_and(|p| crate::starts_executable_magic(&p) || crate::starts_archive_magic(&p))
 }
 
-/// The `data:` URIs and element bodies of a page that decode to an image, an
-/// executable, an OLE file or an archive
-/// ([`crate::markup_embedded_payloads_capped`] is its answer over a source).
-/// A run is base64 characters only, at least 64 of them, and is looked at
-/// only when a `;base64,` or a `>` stands right before it.
+/// The payloads a page carries encoded
+/// ([`crate::markup_embedded_payloads_capped`] is its answer over a source):
+/// - a base64 `data:` URI, or any run after `;base64,`, whatever it decodes
+///   to: it declares itself;
+/// - a percent-encoded `data:` URI with at least one `%XX` (without one, its
+///   bytes are in the page as they are);
+/// - an element body of at least 64 base64 characters that decodes to an
+///   image, an executable, an OLE file or an archive.
+///
+/// The same bytes found twice are given once.
 pub struct MarkupScan {
-    cap: u64,
     most: usize,
     out: Vec<Vec<u8>>,
+    /// Where each of `out` is, by a hash of its bytes.
+    seen: HashMap<u64, Vec<usize>>,
+    hasher: RandomState,
+    stopped: bool,
+    finder: Finder,
+}
+
+/// The searches of a [`MarkupScan`], which hand over what they decode with
+/// where in the page it ended.
+struct Finder {
+    cap: u64,
+    /// From this many characters a run is longer than a payload may be.
+    most_chars: usize,
     capped: bool,
     /// The last 8 bytes seen before the current window, the newest lowest.
     tail: u64,
-    state: Markup,
-    stopped: bool,
+    /// Bytes of the page before the current window.
+    pos: u64,
+    element: Element,
+    base64_mark: Mark,
+    base64: Option<Base64Uri>,
+    percent: Percent,
+    found: Vec<(u64, Vec<u8>)>,
 }
 
-enum Markup {
+/// An element body.
+enum Element {
     Outside,
     /// In a run that may be a payload (`Some`) or is not looked at (`None`).
     Run(Option<Run>),
     /// After a run kept: the `=` of its padding, up to two, so that a
-    /// well-formed URI decodes whole.
+    /// well-formed body decodes whole.
     Padding(Run, usize),
+}
+
+/// How much of `;base64,` has been read: spaces may stand after the `;` and
+/// before the `,`, and the letters are in either case.
+#[derive(Clone, Copy, Default)]
+struct Mark(u8);
+
+impl Mark {
+    const WORD: &[u8; 6] = b"base64";
+
+    /// Whether `c` ends the mark.
+    fn step(&mut self, c: u8) -> bool {
+        let at = usize::from(self.0);
+        self.0 = match c {
+            b';' => 1,
+            b' ' if at == 1 || at == 7 => self.0,
+            b',' if at == 7 => {
+                self.0 = 0;
+                return true;
+            }
+            _ if (1..7).contains(&at) && c.to_ascii_lowercase() == Self::WORD[at - 1] => self.0 + 1,
+            _ => 0,
+        };
+        false
+    }
+}
+
+/// A `%XX` being read.
+#[derive(Clone, Copy, Default)]
+struct Escape(Option<(u8, Option<u8>)>);
+
+/// What an escape makes of a byte.
+enum Unescaped {
+    /// Part of an escape.
+    Held,
+    Byte(u8),
+    /// The escape was none: what it held, then the byte to be read again.
+    Broken(Vec<u8>),
+}
+
+impl Escape {
+    fn step(&mut self, c: u8) -> Unescaped {
+        match self.0 {
+            None if c == b'%' => {
+                self.0 = Some((b'%', None));
+                Unescaped::Held
+            }
+            None => Unescaped::Byte(c),
+            Some((_, high)) => {
+                let Some(v) = (c as char).to_digit(16) else {
+                    return Unescaped::Broken(self.flush());
+                };
+                match high {
+                    None => {
+                        self.0 = Some((b'%', Some(c)));
+                        Unescaped::Held
+                    }
+                    Some(h) => {
+                        self.0 = None;
+                        let h = (h as char).to_digit(16).unwrap_or(0);
+                        Unescaped::Byte((h * 16 + v) as u8)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bytes of an escape that was never finished.
+    fn flush(&mut self) -> Vec<u8> {
+        match self.0.take() {
+            None => Vec::new(),
+            Some((percent, None)) => vec![percent],
+            Some((percent, Some(high))) => vec![percent, high],
+        }
+    }
+}
+
+/// The base64 after a `;base64,`: the characters of the alphabet, its padding
+/// and white space between them, any of them percent-encoded.
+#[derive(Default)]
+struct Base64Uri {
+    chars: Vec<u8>,
+    pad: usize,
+    escape: Escape,
+    big: bool,
+}
+
+impl Base64Uri {
+    /// Whether `c` goes on with the run.
+    fn push(&mut self, c: u8, most: usize) -> bool {
+        let c = match self.escape.step(c) {
+            Unescaped::Held => return true,
+            Unescaped::Byte(c) => c,
+            Unescaped::Broken(_) => return false,
+        };
+        match c {
+            _ if is_b64(c) && self.pad == 0 => {
+                if !self.big {
+                    self.chars.push(c);
+                    if self.chars.len() >= most {
+                        self.big = true;
+                        self.chars = Vec::new();
+                    }
+                }
+                true
+            }
+            b'=' if self.pad < 2 => {
+                self.pad += 1;
+                true
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0c => true,
+            _ => false,
+        }
+    }
+}
+
+/// Where a percent-encoded `data:` URI has been read to.
+enum Percent {
+    Seek,
+    /// Between `data:` and its `,`.
+    Header {
+        /// What ends the URI, by what stands before `data:`.
+        end: UriEnd,
+        base64: Mark,
+        /// A `;` came, after a media type with a `/` or after nothing.
+        params: bool,
+        /// The media type has a `/`.
+        typed: bool,
+        empty: bool,
+    },
+    Body {
+        end: UriEnd,
+        bytes: Vec<u8>,
+        escape: Escape,
+        escaped: bool,
+        big: bool,
+    },
+}
+
+/// What ends a URI that is not base64.
+#[derive(Clone, Copy)]
+enum UriEnd {
+    /// The quote that opened it.
+    Quote(u8),
+    /// Unquoted: white space, a quote, a bracket or a parenthesis.
+    Bare,
+}
+
+impl UriEnd {
+    fn after(c: u8) -> Self {
+        match c {
+            b'"' | b'\'' => UriEnd::Quote(c),
+            _ => UriEnd::Bare,
+        }
+    }
+
+    fn ends(self, c: u8) -> bool {
+        match self {
+            UriEnd::Quote(q) => c == q,
+            UriEnd::Bare => matches!(
+                c,
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'<' | b'>' | b')'
+            ),
+        }
+    }
 }
 
 impl MarkupScan {
     /// A decoded payload may have `cap` bytes; at most `most` are returned.
     pub fn new(cap: u64, most: u64) -> Self {
+        let most_chars = cap.saturating_mul(2).saturating_add(1);
         MarkupScan {
-            cap,
             most: usize::try_from(most).unwrap_or(usize::MAX),
             out: Vec::new(),
-            capped: false,
-            tail: 0,
-            state: Markup::Outside,
+            seen: HashMap::new(),
+            hasher: RandomState::new(),
             stopped: false,
+            finder: Finder {
+                cap,
+                most_chars: usize::try_from(most_chars).unwrap_or(usize::MAX),
+                capped: false,
+                tail: 0,
+                pos: 0,
+                element: Element::Outside,
+                base64_mark: Mark::default(),
+                base64: None,
+                percent: Percent::Seek,
+                found: Vec::new(),
+            },
         }
     }
-
-    /// Shortest run worth decoding; below it cannot be an asset.
-    const MIN_RUN: usize = 64;
 
     /// Whether the search has all it can use: more of the page changes
     /// nothing.
@@ -280,50 +536,91 @@ impl MarkupScan {
         self.stopped
     }
 
-    /// What introduces a run that starts at `w[at]`, from the 8 bytes before.
-    fn introduced(&self, w: &[u8], at: usize) -> bool {
-        let mut tail = self.tail;
-        for &b in &w[at.saturating_sub(8)..at] {
-            tail = tail << 8 | u64::from(b);
-        }
-        tail & 0xff == u64::from(b'>') || tail == u64::from_be_bytes(*b";base64,")
-    }
-
     /// The next bytes of the page.
     pub fn feed(&mut self, w: &[u8]) {
+        if self.stopped {
+            return;
+        }
+        let f = &mut self.finder;
+        f.element(w);
+        f.base64(w);
+        f.percent(w);
+        for &b in &w[w.len().saturating_sub(8)..] {
+            f.tail = f.tail << 8 | u64::from(b);
+        }
+        f.pos += w.len() as u64;
+        self.take();
+    }
+
+    /// Keep what the searches handed over, in the order it ended in the page.
+    fn take(&mut self) {
+        let mut found = std::mem::take(&mut self.finder.found);
+        found.sort_by_key(|f| f.0);
+        for (_, payload) in found {
+            let hash = self.hasher.hash_one(&payload);
+            let same = self.seen.entry(hash).or_default();
+            if same.iter().any(|&i| self.out[i] == payload) {
+                continue;
+            }
+            // Another payload, with the number returned already at its limit:
+            // the rest of the page is not read.
+            if self.out.len() >= self.most {
+                self.finder.capped = true;
+                self.stopped = true;
+                return;
+            }
+            same.push(self.out.len());
+            self.out.push(payload);
+        }
+    }
+
+    /// The payloads found and whether the search left one out for a limit:
+    /// one behind the limit on assets, or one larger than `cap`.
+    pub fn finish(mut self) -> (Vec<Vec<u8>>, bool) {
+        if !self.stopped {
+            self.finder.finish();
+            self.take();
+        }
+        (self.out, self.finder.capped)
+    }
+}
+
+impl Finder {
+    /// Shortest element body worth decoding; below it cannot be an asset.
+    const MIN_RUN: usize = 64;
+
+    /// The byte `back` before `w[at]`, 1 to 8 of them: 0 before the start.
+    fn before(&self, w: &[u8], at: usize, back: usize) -> u8 {
+        match at.checked_sub(back) {
+            Some(i) => w[i],
+            None => (self.tail >> (8 * (back - at - 1))) as u8,
+        }
+    }
+
+    fn element(&mut self, w: &[u8]) {
         let mut i = 0;
-        // From this many characters a run is longer than a payload may be.
-        let most = self.cap.saturating_mul(2).saturating_add(1);
-        let most = usize::try_from(most).unwrap_or(usize::MAX);
-        while i < w.len() && !self.stopped {
-            match &mut self.state {
-                Markup::Outside => {
+        while i < w.len() {
+            match &mut self.element {
+                Element::Outside => {
                     let Some(p) = w[i..].iter().position(|&b| is_b64(b)) else {
                         break;
                     };
                     i += p;
-                    // The byte before is the cheap test, the 8 before it the
-                    // whole one.
-                    let behind = if i > 0 {
-                        w[i - 1]
-                    } else {
-                        (self.tail & 0xff) as u8
-                    };
-                    let kept = (behind == b'>' || behind == b',') && self.introduced(w, i);
-                    self.state = Markup::Run(kept.then(Run::new));
+                    let kept = self.before(w, i, 1) == b'>';
+                    self.element = Element::Run(kept.then(Run::new));
                 }
-                Markup::Run(run) => {
+                Element::Run(run) => {
                     while i < w.len() && is_b64(w[i]) {
                         if let Some(run) = run {
-                            run.push(w[i], gate_asset, most);
+                            run.push(w[i], gate_asset, self.most_chars);
                         }
                         i += 1;
                     }
                     if i < w.len() {
-                        self.end_run();
+                        self.end_element_run();
                     }
                 }
-                Markup::Padding(_, pad) => {
+                Element::Padding(_, pad) => {
                     let complete = if w[i] == b'=' && *pad < 2 {
                         *pad += 1;
                         i += 1;
@@ -332,78 +629,211 @@ impl MarkupScan {
                         true
                     };
                     if complete {
-                        self.decode();
+                        self.end_element(self.pos + i as u64);
                     }
                 }
             }
         }
-        for &b in &w[w.len().saturating_sub(8)..] {
-            self.tail = self.tail << 8 | u64::from(b);
-        }
     }
 
-    /// The assets found and whether the search left a run out for a limit:
-    /// one behind the limit on assets, or one larger than `cap`.
-    pub fn finish(mut self) -> (Vec<Vec<u8>>, bool) {
-        if !self.stopped {
-            if matches!(self.state, Markup::Run(_)) {
-                self.end_run();
-            }
-            if matches!(self.state, Markup::Padding(..)) {
-                self.decode();
-            }
-        }
-        (self.out, self.capped)
-    }
-
-    /// A run ended at a byte that is not base64.
-    fn end_run(&mut self) {
-        let Markup::Run(run) = std::mem::replace(&mut self.state, Markup::Outside) else {
+    /// An element body run ended at a byte that is not base64.
+    fn end_element_run(&mut self) {
+        let Element::Run(run) = std::mem::replace(&mut self.element, Element::Outside) else {
             return;
         };
-        let Some(run) = run.filter(|r| r.n >= Self::MIN_RUN && r.gate) else {
-            return;
-        };
-        // Another run worth decoding, with the number returned already at its
-        // limit: the rest of the page is not read.
-        if self.out.len() >= self.most {
-            self.capped = true;
-            self.stopped = true;
-            return;
+        if let Some(run) = run.filter(|r| r.n >= Self::MIN_RUN && r.gate) {
+            self.element = Element::Padding(run, 0);
         }
-        self.state = Markup::Padding(run, 0);
     }
 
-    /// The run and its padding are complete.
-    fn decode(&mut self) {
-        let Markup::Padding(run, pad) = std::mem::replace(&mut self.state, Markup::Outside) else {
+    /// The run and its padding are complete, at `end` of the page.
+    fn end_element(&mut self, end: u64) {
+        let Element::Padding(run, pad) = std::mem::replace(&mut self.element, Element::Outside)
+        else {
             return;
         };
         if (run.n + pad) as u64 > self.cap.saturating_mul(2) {
             self.capped = true;
             return;
         }
-        let bare = run.n;
-        let mut text = run.kept;
-        text.resize(text.len() + pad, b'=');
-        let engine = base64::engine::general_purpose::STANDARD;
-        let plain = base64::engine::general_purpose::STANDARD_NO_PAD;
-        // Unpadded or damaged: the characters before any `=`, less a single
-        // leftover one, which encodes no whole byte.
-        let decoded = engine
-            .decode(&text)
-            .or_else(|_| plain.decode(&text[..bare - usize::from(bare % 4 == 1)]));
-        if let Ok(dec) = decoded
-            && !dec.is_empty()
+        if let Some(dec) = decode_base64(run.kept, pad)
             && (!crate::starts_archive_magic(&dec) || crate::is_archive_payload(&dec))
         {
-            if dec.len() as u64 <= self.cap {
-                self.out.push(dec);
-            } else {
-                self.capped = true;
+            self.keep(end, dec);
+        }
+    }
+
+    fn keep(&mut self, end: u64, payload: Vec<u8>) {
+        if payload.len() as u64 > self.cap {
+            self.capped = true;
+        } else if !payload.is_empty() {
+            self.found.push((end, payload));
+        }
+    }
+
+    fn base64(&mut self, w: &[u8]) {
+        let mut i = 0;
+        while i < w.len() {
+            if let Some(uri) = &mut self.base64 {
+                while i < w.len() && uri.push(w[i], self.most_chars) {
+                    i += 1;
+                }
+                if i == w.len() {
+                    break;
+                }
+                self.end_base64(self.pos + i as u64);
+            }
+            if self.base64_mark.0 == 0 {
+                let Some(p) = memchr::memchr(b';', &w[i..]) else {
+                    break;
+                };
+                i += p;
+            }
+            if self.base64_mark.step(w[i]) {
+                self.base64 = Some(Base64Uri::default());
+            }
+            i += 1;
+        }
+    }
+
+    fn end_base64(&mut self, end: u64) {
+        let Some(uri) = self.base64.take() else {
+            return;
+        };
+        if uri.big {
+            self.capped = true;
+        } else if let Some(dec) = decode_base64(uri.chars, uri.pad) {
+            self.keep(end, dec);
+        }
+    }
+
+    fn percent(&mut self, w: &[u8]) {
+        let mut i = 0;
+        while i < w.len() {
+            let c = w[i];
+            match &mut self.percent {
+                Percent::Seek => {
+                    let Some(p) = memchr::memchr(b':', &w[i..]) else {
+                        break;
+                    };
+                    i += p;
+                    let data = (1..=4).rev().map(|back| self.before(w, i, back));
+                    if data.map(|b| b.to_ascii_lowercase()).eq(*b"data") {
+                        self.percent = Percent::Header {
+                            end: UriEnd::after(self.before(w, i, 5)),
+                            base64: Mark::default(),
+                            params: false,
+                            typed: false,
+                            empty: true,
+                        };
+                    }
+                    i += 1;
+                }
+                Percent::Header {
+                    end,
+                    base64,
+                    params,
+                    typed,
+                    empty,
+                } => {
+                    let is_base64 = base64.step(c);
+                    match c {
+                        b',' if !is_base64 && (*empty || *typed || *params) => {
+                            self.percent = Percent::Body {
+                                end: *end,
+                                bytes: Vec::new(),
+                                escape: Escape::default(),
+                                escaped: false,
+                                big: false,
+                            };
+                        }
+                        b',' | b'<' | b'>' | b'"' | b'\'' => self.percent = Percent::Seek,
+                        // Nothing before the first `;`, or a media type.
+                        b';' if *empty || *typed => *params = true,
+                        b';' if !*params => self.percent = Percent::Seek,
+                        b'/' if !*params => (*typed, *empty) = (true, false),
+                        b' ' => {}
+                        _ => *empty = false,
+                    }
+                    i += 1;
+                }
+                Percent::Body {
+                    end,
+                    bytes,
+                    escape,
+                    escaped,
+                    big,
+                } => {
+                    if end.ends(c) {
+                        self.end_percent(self.pos + i as u64);
+                    } else {
+                        let in_escape = escape.0.is_some();
+                        match escape.step(c) {
+                            Unescaped::Held => {}
+                            Unescaped::Byte(b) => {
+                                *escaped |= in_escape;
+                                bytes.push(b);
+                            }
+                            Unescaped::Broken(held) => {
+                                bytes.extend_from_slice(&held);
+                                continue;
+                            }
+                        }
+                        if bytes.len() as u64 > self.cap {
+                            *big = true;
+                            bytes.clear();
+                        }
+                    }
+                    i += 1;
+                }
             }
         }
     }
+
+    fn end_percent(&mut self, end: u64) {
+        let Percent::Body {
+            mut bytes,
+            mut escape,
+            escaped,
+            big,
+            ..
+        } = std::mem::replace(&mut self.percent, Percent::Seek)
+        else {
+            return;
+        };
+        if !escaped {
+            return;
+        }
+        if big {
+            self.capped = true;
+            return;
+        }
+        bytes.extend(escape.flush());
+        self.keep(end, bytes);
+    }
+
+    /// The page ended: what was still being read ends there.
+    fn finish(&mut self) {
+        let end = self.pos;
+        self.end_element_run();
+        self.end_element(end);
+        self.end_base64(end);
+        self.end_percent(end);
+    }
+}
+
+/// `chars`, base64 characters, and `pad` of padding, decoded. Unpadded or
+/// damaged, the characters before any `=`, less a single leftover one, which
+/// encodes no whole byte.
+fn decode_base64(mut chars: Vec<u8>, pad: usize) -> Option<Vec<u8>> {
+    let bare = chars.len();
+    chars.resize(bare + pad, b'=');
+    let engine = base64::engine::general_purpose::STANDARD;
+    let plain = base64::engine::general_purpose::STANDARD_NO_PAD;
+    engine
+        .decode(&chars)
+        .or_else(|_| plain.decode(&chars[..bare - usize::from(bare % 4 == 1)]))
+        .ok()
 }
 
 /// Whether the start of a run is that of an asset or an archive.
@@ -449,32 +879,46 @@ impl ScriptScan {
     #[cfg_attr(not(feature = "screnc"), allow(unused_variables))]
     pub fn feed(&mut self, w: &[u8]) {
         #[cfg(feature = "screnc")]
-        if !self.stopped {
-            let Self {
-                blobs,
-                out,
-                most,
-                capped,
-                stopped,
-                ..
-            } = self;
-            blobs.feed(w, &mut |script| {
-                // Another script worth decoding, with the number returned
-                // already at its limit: the rest of the text is not read.
-                if out.len() >= *most {
-                    *capped = true;
-                    *stopped = true;
-                    return false;
-                }
-                out.push(script);
-                true
-            });
+        self.search(Some(w));
+    }
+
+    /// Read the next window of the text, or its end (`None`).
+    #[cfg(feature = "screnc")]
+    fn search(&mut self, w: Option<&[u8]>) {
+        if self.stopped {
+            return;
+        }
+        let Self {
+            blobs,
+            out,
+            most,
+            capped,
+            stopped,
+            ..
+        } = self;
+        let mut found = |script| {
+            // Another script worth decoding, with the number returned already
+            // at its limit: the rest of the text is not read.
+            if out.len() >= *most {
+                *capped = true;
+                *stopped = true;
+                return false;
+            }
+            out.push(script);
+            true
+        };
+        match w {
+            Some(w) => blobs.feed(w, &mut found),
+            None => blobs.finish(&mut found),
         }
     }
 
     /// The scripts found and whether the search left a script out for a limit:
     /// one behind the limit on scripts, or one larger than `cap`.
-    pub fn finish(self) -> (Vec<Vec<u8>>, bool) {
+    #[cfg_attr(not(feature = "screnc"), allow(unused_mut))]
+    pub fn finish(mut self) -> (Vec<Vec<u8>>, bool) {
+        #[cfg(feature = "screnc")]
+        self.search(None);
         #[cfg(feature = "screnc")]
         let capped = self.capped || self.blobs.skipped();
         #[cfg(not(feature = "screnc"))]
@@ -488,71 +932,10 @@ mod tests {
     use super::*;
     use crate::source::{Bytes, Indexed};
 
-    /// The two searches as they were written over an object by index, which
-    /// the push machines above must answer as.
+    /// The search for runs as it was written over an object by index, which
+    /// the push machine above must answer as.
     mod before {
         use super::*;
-
-        pub fn markup(data: &mut Indexed, cap: u64, most: usize) -> (Vec<Vec<u8>>, bool) {
-            let engine = base64::engine::general_purpose::STANDARD;
-            let plain = base64::engine::general_purpose::STANDARD_NO_PAD;
-            let mut out = Vec::new();
-            let mut capped = false;
-            let mut i = 0usize;
-            let n = data.len();
-            while i < n {
-                if !is_b64(data.at(i)) {
-                    i += 1;
-                    continue;
-                }
-                let before = data.range(i.saturating_sub(96), i);
-                let introduced = before.ends_with(b";base64,") || before.last() == Some(&b'>');
-                let start = i;
-                let mut j = i;
-                while j < n && is_b64(data.at(j)) {
-                    j += 1;
-                }
-                i = j.max(start + 1);
-                if !introduced || j - start < 64 {
-                    continue;
-                }
-                match plain.decode(data.range(start, start + 8)) {
-                    Ok(head)
-                        if crate::starts_asset_magic(&head)
-                            || crate::starts_archive_magic(&head) => {}
-                    _ => continue,
-                }
-                if out.len() >= most {
-                    capped = true;
-                    break;
-                }
-                let mut end = j;
-                while end < n && end - j < 2 && data.at(end) == b'=' {
-                    end += 1;
-                }
-                i = i.max(end);
-                if (end - start) as u64 > cap.saturating_mul(2) {
-                    capped = true;
-                    continue;
-                }
-                let run = data.range(start, end);
-                let bare = j - start;
-                let decoded = engine
-                    .decode(&run)
-                    .or_else(|_| plain.decode(&run[..bare - usize::from(bare % 4 == 1)]));
-                if let Ok(dec) = decoded
-                    && !dec.is_empty()
-                    && (!crate::starts_archive_magic(&dec) || crate::is_archive_payload(&dec))
-                {
-                    if dec.len() as u64 <= cap {
-                        out.push(dec);
-                    } else {
-                        capped = true;
-                    }
-                }
-            }
-            (out, capped)
-        }
 
         pub fn base64(
             data: &mut Indexed,
@@ -708,7 +1091,7 @@ mod tests {
         let mut doc = Vec::new();
         for _ in 0..2 + rng.below(8) {
             let marker = vec![b'm'; rng.below(4)];
-            let piece = match rng.below(12) {
+            let piece = match rng.below(14) {
                 0 => "lorem ipsum dolor sit amet, consectetur adipiscing\n".to_string(),
                 1 => format!("<img src=\"data:image/png;base64,{}\">", b64(&png(&marker))),
                 2 => format!("<w:binData>{}</w:binData>", b64(&png(&marker))),
@@ -730,6 +1113,15 @@ mod tests {
                 }
                 9 => format!("v={};w={}", b64(&pe(3, 6000)), b64(&pe(4, 1300))),
                 10 => ";base64,>,;base64,====>\n".to_string(),
+                11 => format!(
+                    "<a href=\"data:text/html,%3Cp%3E{}%41 %zz %4\">data:,%{}</a>",
+                    "x".repeat(rng.below(40)),
+                    rng.below(100)
+                ),
+                12 => format!(
+                    "url(data:font/woff2 ; BASE64 ,{}%3D%0A) data: {{a:1}},",
+                    wrapped(&b64(&png(&marker)), 9)
+                ),
                 _ => {
                     let mut bytes: Vec<u8> =
                         (0..rng.below(200)).map(|_| rng.next() as u8).collect();
@@ -774,7 +1166,8 @@ mod tests {
             for cap in [u64::MAX, 1 << 20, 6000, 1199, 1200, 300, 64, 3, 0] {
                 for (most, tries) in [(100, 100), (0, 100), (1, 100), (2, 1), (100, 0), (100, 2)] {
                     let want_b = before::base64(&mut Indexed(&doc), cap, most, tries);
-                    let want_m = before::markup(&mut Indexed(&doc), cap, most);
+                    // The page in one window.
+                    let want_m = markup_in_pieces(&doc, doc.len().max(1), cap, most as u64);
                     found.0 += want_b.0.len();
                     found.1 += want_m.0.len();
                     for at in [1, 2, 3, 7, 8, 9, 13, 64, 100, 4096, doc.len().max(1)] {
@@ -796,14 +1189,30 @@ mod tests {
     #[test]
     fn an_introducer_and_a_padding_cut_by_a_seam_are_still_seen() {
         let asset = png(b"m");
-        for text in [
-            format!("<img src=\"data:image/png;base64,{}\">", b64(&asset)),
-            format!("<b>{}</b>", b64(&asset)),
-            format!("<b>{}</b>", b64(&png(b"")[..99])),
+        for (text, payload) in [
+            (
+                format!("<img src=\"data:image/png;base64,{}\">", b64(&asset)),
+                asset.clone(),
+            ),
+            (format!("<b>{}</b>", b64(&asset)), asset.clone()),
+            (
+                format!("<b>{}</b>", b64(&png(b"")[..99])),
+                png(b"")[..99].to_vec(),
+            ),
+            (
+                format!(
+                    "<a href=\"data:image/png ; base64 ,{}\">",
+                    wrapped(&b64(&asset), 30).replace('=', "%3d")
+                ),
+                asset.clone(),
+            ),
+            (
+                "url('data:text/plain,a%20\"b\"')".to_string(),
+                b"a \"b\"".to_vec(),
+            ),
         ] {
             let doc = text.as_bytes();
-            let want = before::markup(&mut Indexed(doc), 1 << 20, 100);
-            assert_eq!(want.0.len(), 1);
+            let want = (vec![payload], false);
             for at in 1..doc.len().min(160) {
                 for cut in 0..at {
                     let mut scan = MarkupScan::new(1 << 20, 100);

@@ -41,9 +41,10 @@ scanner, the extractor and the viewer do with each format side by side.
 | cramfs · romfs | the small read-only filesystems of boot images; cramfs in both byte orders, with room for boot code and with holes; romfs with its hard links read as the files they name |
 | EROFS | files stored plain, with their tail after the inode, in chunks with holes, or compressed (LZ4, LZMA, DEFLATE, Zstandard; the full and the compact index), read an extent at a time; a file whose tail is in the packed inode (fragments) is reported |
 | ZOO | Rahul Dhesi's 1986 archiver, both codecs (LZD, a 13-bit LZW, and LZH). A member failing its CRC-16 is still returned, as in ZIP. Deleted members are extracted too: ZOO flags them and leaves the bytes in place |
-| NTFS | files inside a disk image, walked through the MFT: reassembled from their data runs (including across `$ATTRIBUTE_LIST`), read in place when resident, LZNT1-decompressed when compressed. Data runs short of the declared size are reported. The MFT walk also surfaces deleted-but-resident records a directory walk cannot see |
+| NTFS | files inside a disk image, walked through the MFT: reassembled from their data runs (including across `$ATTRIBUTE_LIST`), read in place when resident, LZNT1-decompressed when compressed. A file's alternate data streams are members too. Data runs short of the declared size are reported. The MFT walk also surfaces deleted-but-resident records a directory walk cannot see |
 | WIM (`.wim`/`.esd`) | Windows imaging format: file resources with their paths, uncompressed, XPRESS or LZX. When checksums are verified (the `checksums` feature), a resource failing its SHA-1 delivers its bytes and then ends its stream with an error; LZMS resources are reported |
-| VHD · VHDX · QCOW2 · VMDK | virtual disks, reconstructed to the guest disk, then opened in turn: VHD fixed and dynamic, VHDX through its block allocation table, QCOW2 including deflate-compressed clusters, VMDK sparse and streamOptimized (the shape inside an OVA). Delta images against a parent (differencing VHD/VHDX, QCOW2 with a backing file) are reported, not skipped |
+| `asar` | Electron's archive, its files stored as they are. A file kept beside the archive (`unpacked`) is listed by name and not extracted; a file the archive should hold and does not is reported |
+| VHD · VHDX · QCOW2 · VMDK · VDI · Android sparse | virtual disks, reconstructed to the guest disk, then opened in turn: VHD fixed and dynamic, VHDX through its block allocation table, QCOW2 including deflate-compressed clusters, VMDK sparse and streamOptimized (the shape inside an OVA), VirtualBox's VDI, and the sparse images Android is flashed with. Delta images against a parent (differencing VHD, VHDX and VDI, QCOW2 with a backing file) are reported, not skipped |
 
 ALZ and EGG matter for Korean-language targets, where ALZip is common, and so
 does HWP3 (under [Documents](#documents--email)), the Korean government's
@@ -93,7 +94,7 @@ in the source, so the archive is never held.
 Disk images are walked at any size, and a file in one comes out as a stream,
 read from where the volume has it, when it is past the bound; a file within it
 is held. That covers a DMG (an encrypted one is decrypted whole under the same
-bound), the virtual disks VHD, VHDX, QCOW2 and VMDK, which are read as a
+bound), the virtual disks VHD, VHDX, QCOW2, VMDK, VDI and Android sparse images, which are read as a
 seekable disk (a unit is fetched when a read reaches it, and decoded units are
 cached up to `--object-cache-bytes`, 32 MiB), and the partition maps and filesystems on them or on
 their own: FAT, exFAT, NTFS, ext, SquashFS, cramfs, romfs, EROFS, HFS+ and APFS,
@@ -155,9 +156,10 @@ unexamined, rather than getting the compressed bytes as if they were content.
 | 7z BCJ ARMT / PPC / SPARC / IA64 / RISC-V | Minor architectures |
 | 7z Deflate64 / Zstandard coders | The Zstandard coder is a 7-Zip ZS fork extension |
 | PKWARE Strong Encryption | Rare, proprietary; reported encrypted |
+| Outlook data files (PST, OST), ZPAQ, UHARC, FreeArc, lzop, Apple Archive, Expert Witness (E01) images, LVM2 volumes, XFS and btrfs, signed or compressed binary PGP messages, the files that PyInstaller and .NET single-file programs carry | Recognised, no reader written |
 
 They are listed because [an attacker picks a format by what the victim can open](/unpack/how-it-works/#the-parity-principle),
-so they are gaps against 7-Zip, WinRAR and The Unarchiver. For ACE and StuffIt
+so they are gaps against the tools that open them. For ACE and StuffIt
 the blocker is [validation](/unpack/how-it-works/#validating-a-decoder):
 with no trustworthy implementation to check against, a subtly wrong decoder emits
 plausible bytes rather than errors.
@@ -206,12 +208,10 @@ it would be, with the strips it lists read from where they are. A JPEG or TIFF
 with no picture besides its own has no member. A camera file's sensor data is
 not a picture and is not listed. The readers are public as `exav_unpack::raw`.
 
-lrzip and the `ISc(` cabinet stay at recognition for licensing reasons. Neither
-has a published specification: lrzip's long-range match stream is defined only
-by its GPL source, and the only `ISc(` implementation is the LGPL `unshield` C
-project (not the MIT crate of the same name). exav's clean-room rule forbids
-reading either, and inferring an exact bitstream from black-box behaviour is not
-something to claim. Reporting the format tells the caller there is a gap,
+lrzip stays at recognition for a licensing reason. It has no published
+specification: its long-range match stream is defined only by its GPL source,
+which exav's clean-room rule forbids reading, and inferring an exact bitstream
+from black-box behaviour is not something to claim. Reporting the format tells the caller there is a gap,
 where a guessed decoder would produce plausible bytes and no sign of one.
 
 Still unrecognised, each for a stated reason:
@@ -271,9 +271,10 @@ are still returned. The command joins a volume set it is given
 intervals missing.
 
 **Disk images:** ISO 9660 + Joliet, UDF, DMG (HFS+/APFS, LZFSE/LZVN, encrypted),
-VHD, VHDX, QCOW2, VMDK, FAT12/16/32, exFAT, NTFS, ext2/3/4, SquashFS, cramfs,
+VHD, VHDX, QCOW2, VMDK, VDI, Android sparse, FAT12/16/32, exFAT, NTFS,
+ext2/3/4, SquashFS, cramfs,
 romfs and EROFS. Images whose payload
-lives in a parent file (differencing VHD/VHDX, QCOW2 with a backing file) are
+lives in a parent file (differencing VHD, VHDX and VDI, QCOW2 with a backing file) are
 reported rather than partially reconstructed.
 
 ### CAB Quantum
@@ -309,10 +310,11 @@ it reads back as a valid PE. See [PE stub emulation](/scanner/concepts/pe-emulat
 |---|---|
 | OLE2 (legacy Office, MSI) | streams, VBA-macro decompression, Excel 4.0 (XLM) macros |
 | OOXML | the modern Office ZIP container |
-| PDF | object streams (FlateDecode, LZW, ASCII85, ASCIIHex, RunLength and filter chains), JavaScript, URI and launch-action harvesting; [decryption](#encryption-support) |
+| PDF | object streams (FlateDecode, LZW, ASCII85, ASCIIHex, RunLength, Brotli and filter chains), JavaScript, URI and launch-action harvesting; [decryption](#encryption-support) |
 | HWP3 (Hangul Word Processor 3) | the deflate-compressed body |
 | RTF | embedded hex objects |
 | MIME email | decoded attachments and parts, named `email-part-N` (in a mailbox, `mbox-K/email-part-N` for message K, counted from 0), and those of attached messages, as deep as the nesting setting (`--max-unpack-depth`; so are the multiparts nested in a message, and past it the scan stops at a limit); past the buffer limit the same, read part by part. A message has no magic bytes: a file is one when it is typed as one by the [scanner](/scanner/reference/formats/) (`From `, `Received: ` or another mail header first, or a header block with a MIME header), and a script with a `From:` line is not. The headers of a message are not a member: `exav-grep` searches them as `file!headers` |
+| S/MIME and CMS envelopes (`.p7m`, `.p7z`) | the content a signed or compressed envelope holds, in binary or base64; the signature is not checked, and an encrypted envelope is reported |
 | TNEF (`winmail.dat`) · OneNote · Adobe XDP | embedded-file carriers |
 
 ## Executables
@@ -326,7 +328,7 @@ Formats that are not archives but still carry a payload:
 
 | Carrier | What exav extracts |
 |---|---|
-| NSIS, SFX installers | the installer's packaged files |
+| NSIS, SFX installers, AppImage | the packaged files |
 | AutoIt (EA05, EA06) | the script, a compiled one as text in the form ClamAV writes it, and the files it installs |
 | MS-SZDD / KWAJ | the original file from SZDD, and from KWAJ stored or XOR members (other KWAJ methods are reported) |
 | BinHex, uuencode | the decoded binary |
@@ -336,10 +338,11 @@ Formats that are not archives but still carry a payload:
 | Java `.class` | constant-pool strings |
 | SWF (FWS / CWS / ZWS) | the decompressed Flash tag stream |
 | HTML, Word/Excel 2003 flat XML | inline base64 assets (a `data:` URI image, a base64 element body), through `markup_embedded_payloads` rather than `walk` |
-| AI models | Python pickle opcodes (surfaced, never executed) and the safetensors header |
+| AI models | Python pickle opcodes (surfaced, never executed), in a `.npy` file or a zlib-compressed joblib model too, and the safetensors header |
+| DICOM | the data set of the deflated transfer syntax, inflated |
 | Microsoft Script Encoder | the plaintext of `#@~^`-encoded VBScript/JScript |
 | AutoCAD DXF (ASCII and binary, R12 to 2018) | the object an OLE2FRAME embeds, which the file holds as hexadecimal (the compound file, then opened as OLE), and any other binary chunk that is a whole file of a known kind |
-| AutoCAD DWG (R13, R14, 2000, 2004, 2007, 2010, 2013, 2018) | the preview images: the bitmap, which the file holds without the header of a BMP file, as a BMP file; a Windows metafile or PNG as it is. The object each OLE2FRAME embeds, as its compound file; a drawing whose objects cannot be read is reported as not fully examined, as is a drawing of a release before R13 (R12 and older) |
+| AutoCAD DWG (R13, R14, 2000, 2004, 2007, 2010, 2013, 2018) | the preview images: the bitmap, which the file holds without the header of a BMP file, as a BMP file; a Windows metafile or PNG as it is. The object each OLE2FRAME embeds, as its compound file; a drawing whose objects cannot be read is reported as not fully examined. A drawing of AutoCAD 2.1 to R12 embeds none of these: it is read, its links to other drawings (R11 on) are told, and one that is damaged or holds an entity of an unknown type is reported; an older one is reported as not examined |
 
 ## Encryption support
 
@@ -354,13 +357,16 @@ built-in ones where the table names some:
 | PDF | standard security handler, RC4 and AES | the empty user password, first |
 | DMG | encrypted UDIF | none |
 | Office | legacy Excel `.xls` (RC4, RC4 CryptoAPI, XOR obfuscation); OOXML `.docx`/`.xlsx`/`.pptx` (AES, standard and agile) | `VelvetSweatshop` (Excel's no-prompt default) and the empty password |
-| ARJ | garbled (`arj -g`) and GOST-40 members, checked against the member's CRC-32 | none |
+| ARJ | garbled (`arj -g`) and GOST-40 members, checked against the member's CRC-32 | `infected`, `virus`, `malware`, `password`, `123456` (with the `decrypt` feature) |
 
 Content that is still encrypted after that comes back as an unsupported
 member marked encrypted, never as ciphertext passed off as content. That
 covers a wrong or missing password, and the schemes exav-unpack detects but
 does not decrypt: RAR 2.0's own cipher, PKWARE Strong Encryption, encrypted
-ALZ and EGG members, ARJ GOST-256, and encrypted legacy Word `.doc`.
+ALZ and EGG members, ARJ GOST-256, encrypted legacy Word `.doc`, encrypted
+OpenDocument files, S/MIME and PGP encrypted messages, rights-managed Office
+files and messages (`.rpmsg`), and LUKS, BitLocker and Apple Encrypted Archive
+images.
 
 The passwords are `Budget::passwords` in the crate, `-P` on the command
 (repeatable). The scanner's pool, built from its flags and `.pwdb` databases,

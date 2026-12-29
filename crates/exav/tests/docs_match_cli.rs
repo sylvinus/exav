@@ -410,6 +410,10 @@ fn every_flag_named_in_a_message_exists() {
     let mut bad: Vec<String> = Vec::new();
     let mut checked: BTreeSet<String> = BTreeSet::new();
     for path in &files {
+        // A test module in a file of its own.
+        if path.file_name().is_some_and(|n| n == "tests.rs") {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
@@ -608,7 +612,7 @@ fn every_variable_is_a_flag_or_a_debug_one() {
         .output()
         .expect("run exav --help");
     let help = String::from_utf8_lossy(&out.stdout);
-    let flags: BTreeSet<String> = help
+    let mut flags: BTreeSet<String> = help
         .lines()
         .filter_map(|l| l.trim_start().strip_prefix("[env: "))
         .map(|rest| {
@@ -622,6 +626,17 @@ fn every_variable_is_a_flag_or_a_debug_one() {
         "only {} flag variables parsed",
         flags.len()
     );
+    // The flags of exav-render, a command of its own.
+    let render = repo_root().join("crates/exav-render/src/main.rs");
+    let before = flags.len();
+    flags.extend(
+        std::fs::read_to_string(render)
+            .unwrap()
+            .split("env = \"")
+            .skip(1)
+            .map(|rest| rest.chars().take_while(|c| *c != '"').collect()),
+    );
+    assert!(flags.len() > before, "no variable of exav-render parsed");
     // Read only to tell whoever still sets it what replaced it.
     let removed = ["EXAV_MAX_EXTRACTED_BYTES", "EXAV_BUILD_SHARD_BYTES"];
 

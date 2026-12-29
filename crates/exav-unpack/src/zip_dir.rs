@@ -15,14 +15,11 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use crate::Mtime;
 use crate::formats::package::ReadSeek;
 use crate::formats::zip::LFH_LEN;
-use crate::zip_end::EndRecord;
+use crate::zip_end::{EndRecord, Zip64End, Zip64Locator};
 
 const CENTRAL_SIG: &[u8; 4] = b"PK\x01\x02";
 const CENTRAL_LEN: usize = Header::LEN;
-const LOCATOR_SIG: &[u8; 4] = b"PK\x06\x07";
-const LOCATOR_LEN: u64 = 20;
-const ZIP64_END_SIG: &[u8; 4] = b"PK\x06\x06";
-const ZIP64_END_LEN: usize = 56;
+const LOCATOR_LEN: u64 = Zip64Locator::LEN as u64;
 /// An end record starts at most this far from the end of the file to be
 /// taken: the longest comment (65535), the record (22) and 15 bytes more.
 const END_REACH: u64 = 65_572;
@@ -172,6 +169,34 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 impl Entry {
+    /// The entry that the local header `head` (30 bytes) at `at` makes on its
+    /// own, for an archive whose directory does not open. The sizes are those
+    /// the caller read of it.
+    pub(crate) fn of_local(
+        head: &[u8; 30],
+        name: &[u8],
+        aes: Option<(u8, u16)>,
+        (compressed, size): (u64, u64),
+        at: u64,
+    ) -> Entry {
+        let le16 = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
+        Entry {
+            name: name.into(),
+            flags: le16(6),
+            method: le16(8),
+            crc: u32_at(head, 14),
+            compressed,
+            size,
+            header: at,
+            made_by: 0,
+            external: 0,
+            date: le16(12),
+            time: le16(10),
+            stamp: None,
+            aes,
+        }
+    }
+
     /// The entry of `head`, `name` and `extra`, its local header offset still
     /// counted from the archive's start.
     ///
@@ -269,8 +294,9 @@ impl Entry {
                         }
                     }
                 }
+                // Flag bit 0: the modification time is there.
                 0x5455 => {
-                    if body.len() >= 5 {
+                    if body.len() >= 5 && body[0] & 1 != 0 {
                         used = 5;
                         if entry.stamp.is_none() {
                             entry.stamp = Some(Mtime::Unix(i64::from(u32_at(body, 1))));
@@ -287,6 +313,7 @@ impl Entry {
                 }
                 0x7075
                     if body.len() >= 5
+                        && body[0] == 1
                         && u32_at(body, 1) == crc32(name)
                         && std::str::from_utf8(&body[5..]).is_ok() =>
                 {
@@ -673,11 +700,24 @@ fn directory_of(
         Some(offset) => zip64_directory(r, len, seen, rec.at, offset, origin)?,
         None => classic_directory(r, len, seen, rec, origin)?,
     };
+    // A classic record counts the entries on its disk and in all. `unzip`
+    // goes by the second: take that many when they are there, else the first.
+    let total = u64::from(rec.entries);
+    let taken = match (locator, total > count) {
+        (None, true) => match seen.entries(r, len, start, total, archive_start) {
+            Err(Error::Invalid(_)) => seen.entries(r, len, start, count, archive_start),
+            taken => taken,
+        },
+        _ => seen.entries(r, len, start, count, archive_start),
+    };
     let Taken {
-        entries,
+        mut entries,
         first: entries_start,
         end: entries_end,
-    } = seen.entries(r, len, start, count, archive_start)?;
+    } = taken?;
+    for entry in &mut entries {
+        sizes_of_local_header(r, entry)?;
+    }
     if let (Origin::Detect, Some(first)) = (origin, entries.first()) {
         // Bytes of the first member's local header, and of where the archive
         // starts, are asked of the source, which a source of the end of a file
@@ -708,23 +748,48 @@ fn directory_of(
     })
 }
 
+/// A size left at 0xFFFFFFFF with no ZIP64 value for it is the local
+/// header's, as `unzip` takes it.
+fn sizes_of_local_header(r: &mut dyn ReadSeek, entry: &mut Entry) -> Result<(), Error> {
+    const DEFERRED: u64 = u32::MAX as u64;
+    if entry.compressed != DEFERRED && entry.size != DEFERRED {
+        return Ok(());
+    }
+    let mut head = [0u8; LFH_LEN];
+    r.seek(SeekFrom::Start(entry.header))?;
+    match r.read_exact(&mut head) {
+        Err(e) if missing(&e) => return Err(e.into()),
+        Err(_) => return Ok(()),
+        Ok(()) => {}
+    }
+    // With flag bit 3 the sizes follow the data, and these are zero.
+    if !head.starts_with(b"PK\x03\x04") || head[6] & 0x08 != 0 {
+        return Ok(());
+    }
+    for (size, at) in [(&mut entry.compressed, 18), (&mut entry.size, 22)] {
+        if *size == DEFERRED {
+            *size = u64::from(u32_at(&head, at));
+        }
+    }
+    Ok(())
+}
+
 /// The offset of the ZIP64 end record, from the locator that ends where the
 /// end record at `at` starts; `None` when there is no locator.
 fn locator_before(r: &mut dyn ReadSeek, at: u64) -> Result<Option<u64>, Error> {
     let Some(from) = at.checked_sub(LOCATOR_LEN) else {
         return Ok(None);
     };
-    let mut b = [0u8; LOCATOR_LEN as usize];
+    let mut b = [0u8; Zip64Locator::LEN];
     r.seek(SeekFrom::Start(from))?;
     r.read_exact(&mut b)?;
-    if !b.starts_with(LOCATOR_SIG) {
+    let Some(locator) = Zip64Locator::parse(&b) else {
         return Ok(None);
-    }
-    // Disk with the ZIP64 end record, and number of disks.
-    if u32_at(&b, 4) != 0 || u32_at(&b, 16) > 1 {
+    };
+    if locator.disk != 0 || locator.disks > 1 {
         return Err(Error::Invalid("ZIP64 archive over several disks"));
     }
-    Ok(Some(u64_at(&b, 8)))
+    Ok(Some(locator.offset))
 }
 
 /// `(entries, where the directory starts, where the archive starts)` from the
@@ -741,24 +806,27 @@ fn zip64_directory(
 ) -> Result<(u64, u64, u64), Error> {
     let bad = || Error::Invalid("invalid ZIP64 end of central directory record");
     let locator = at - LOCATOR_LEN;
-    let mut b = [0u8; ZIP64_END_LEN];
+    let mut b = [0u8; Zip64End::LEN];
     let mut from = offset;
-    let rec_at = loop {
+    let (rec_at, record) = loop {
         let found = match origin {
             Origin::Known(n) => offset.checked_add(n),
             Origin::Detect => seen
                 .zip64
-                .first(r, len, ZIP64_END_SIG, from)?
+                .first(r, len, Zip64End::SIG, from)?
                 .filter(|q| q + 4 <= locator),
         };
         let rec_at = found.ok_or(Error::Invalid("no ZIP64 end of central directory record"))?;
         r.seek(SeekFrom::Start(rec_at))?;
         r.read_exact(&mut b)?;
-        let ends_at = rec_at
-            .checked_add(12)
-            .and_then(|e| e.checked_add(u64_at(&b, 4)));
-        if b.starts_with(ZIP64_END_SIG) && ends_at == Some(locator) {
-            break rec_at;
+        let record = Zip64End::parse(&b).filter(|rec| {
+            rec_at
+                .checked_add(12)
+                .and_then(|e| e.checked_add(rec.record_size))
+                == Some(locator)
+        });
+        if let Some(record) = record {
+            break (rec_at, record);
         }
         if matches!(origin, Origin::Known(_)) {
             return Err(bad());
@@ -767,12 +835,12 @@ fn zip64_directory(
     };
     // The disk it is on and the one the directory starts on, which are the
     // first, and the entries on this disk, which are no more than all of them.
-    if u32_at(&b, 16) != 0 || u32_at(&b, 20) != 0 || u64_at(&b, 24) > u64_at(&b, 32) {
+    if record.disk != 0 || record.directory_disk != 0 || record.entries_here > record.entries {
         return Err(Error::Invalid("ZIP64 archive over several disks"));
     }
     let archive = rec_at - offset;
-    let count = u64_at(&b, 32);
-    let declared = u64_at(&b, 48);
+    let count = record.entries;
+    let declared = record.offset;
     // Room for the headers before the record.
     let room = count
         .checked_mul(CENTRAL_LEN as u64)
@@ -787,7 +855,7 @@ fn zip64_directory(
 }
 
 /// `(entries, where the directory starts, where the archive starts)` from the
-/// fields of `rec` itself. The entries read are those held on this disk. With
+/// fields of `rec` itself; the number returned is that of this disk. With
 /// no entries in all the directory is empty and ends at the record. Otherwise
 /// the directory is at its offset, counted from the archive's start when that
 /// is known, or else at the first central header from the offset on that ends
@@ -1654,6 +1722,48 @@ mod tests {
         );
     }
 
+    /// `unzip` goes by the count of all entries, not of those on this disk,
+    /// which is what is left when there are fewer headers than the first says.
+    #[test]
+    fn the_count_of_all_entries_is_taken_over_that_of_the_disk() {
+        let (body, at) = two();
+        let size = body.len() as u32 - at;
+        for (here, total) in [(1u16, 2u16), (2, 5)] {
+            let mut zip = body.clone();
+            let mut record = end(total, size, at, b"");
+            record[8..10].copy_from_slice(&here.to_le_bytes());
+            zip.extend(record);
+            let d = read_bytes(zip, Origin::Detect).unwrap();
+            assert_eq!(d.entries.len(), 2, "{here} of {total}");
+        }
+    }
+
+    #[test]
+    fn a_size_left_to_a_zip64_field_that_is_not_there_is_the_local_headers() {
+        let mut body = local(b"a", b"xyz");
+        let at = body.len() as u32;
+        let mut central = plain(b"a", 0);
+        central[20..28].fill(0xFF);
+        body.extend(&central);
+        body.extend(end(1, central.len() as u32, at, b""));
+        let d = read_bytes(body, Origin::Detect).unwrap();
+        assert_eq!((d.entries[0].compressed, d.entries[0].size), (3, 3));
+    }
+
+    /// `unzip` reads a time only when the flag for it is set, and a Unicode
+    /// path only of version 1.
+    #[test]
+    fn a_field_unzip_ignores_is_not_read() {
+        let mut unset = stamp(7);
+        unset[4] = 0;
+        let dos = one_with(&base(), b"a", b"").mtime();
+        assert_eq!(one_with(&base(), b"a", &unset).mtime(), dos);
+        let mut path = b"up\x06\0\x02".to_vec();
+        path.extend_from_slice(&crc32(b"a").to_le_bytes());
+        path.push(b'b');
+        assert_eq!(&one_with(&base(), b"a", &path).name[..], b"a");
+    }
+
     #[test]
     fn a_unicode_path_with_no_room_for_a_name_is_passed_over() {
         let raw = b"caf\xe9.txt";
@@ -1709,8 +1819,11 @@ mod tests {
         assert!(counted(0, 0, 2, 0).is_err());
         assert!(counted(0, 0, 0, 1).is_err());
         assert!(counted(0, 2, 2, 0).is_err());
-        // The entries on this disk are the ones read.
-        assert_eq!(names(&counted(1, 2, 2, 0).unwrap()), [b"a"]);
+        // The count of all entries is taken, not that of this disk.
+        assert_eq!(
+            names(&counted(1, 2, 2, 0).unwrap()),
+            [b"a".as_slice(), b"b"]
+        );
         // A ZIP64 end record or locator on another disk is still refused.
         for (record_disk, locator_disk) in [(1u32, 0u32), (0, 1)] {
             let (mut b, at) = two();

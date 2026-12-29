@@ -21,6 +21,8 @@
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(feature = "http-update")]
+use std::time::Instant;
 
 use crate::Cli;
 
@@ -207,29 +209,146 @@ fn wait_for_db(dir: &Path, timeout: Duration) {
     eprintln!("exav: no signatures after {}s", timeout.as_secs());
 }
 
+/// The servers and sources that refused a check, and until when they are left
+/// alone. A server that rate limits is not asked for its other sources either;
+/// a `403` with no `Retry-After` may be about one file, and holds that source
+/// only.
+#[cfg(feature = "http-update")]
+#[derive(Clone)]
+struct Holds {
+    /// The longest a source is left alone, whatever its server asks
+    /// (`--update-max-backoff-secs`); `Duration::MAX` for no bound.
+    longest: Duration,
+    held: std::collections::HashMap<String, Hold>,
+}
+
+#[cfg(feature = "http-update")]
+#[derive(Clone, Copy)]
+struct Hold {
+    /// `None`: a wait past what the clock can count.
+    until: Option<Instant>,
+    /// Refusals in a row.
+    refusals: u32,
+}
+
+#[cfg(feature = "http-update")]
+const DEFAULT_UPDATE_MAX_BACKOFF_SECS: u64 = 24 * 3600;
+
+#[cfg(feature = "http-update")]
+impl Default for Holds {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(DEFAULT_UPDATE_MAX_BACKOFF_SECS))
+    }
+}
+
+#[cfg(feature = "http-update")]
+impl Holds {
+    fn new(longest: Duration) -> Self {
+        Self {
+            longest,
+            held: Default::default(),
+        }
+    }
+
+    /// Whether `url` is not to be asked at `now`.
+    fn holds(&self, url: &str, now: Instant) -> bool {
+        [origin(url), url.to_string()].iter().any(|key| {
+            self.held
+                .get(key)
+                .is_some_and(|hold| hold.until.is_none_or(|until| now < until))
+        })
+    }
+
+    /// Notes that `url` was refused, and returns how long it is left alone: as
+    /// long as the server asks, else twice the `interval` between checks, and
+    /// twice as long at each further refusal.
+    fn refused(
+        &mut self,
+        url: &str,
+        refused: &exav_update::Refused,
+        interval: Duration,
+        now: Instant,
+    ) -> Duration {
+        let key = if refused.status == 403 && refused.retry_after.is_none() {
+            url.to_string()
+        } else {
+            origin(url)
+        };
+        let refusals = self
+            .held
+            .get(&key)
+            .map_or(0, |h| h.refusals)
+            .saturating_add(1);
+        let wait = refused
+            .retry_after
+            .unwrap_or_else(|| interval.saturating_mul(1 << refusals.min(16)))
+            .min(self.longest);
+        let until = now.checked_add(wait);
+        self.held.insert(key, Hold { until, refusals });
+        wait
+    }
+
+    /// Notes that `url` was answered.
+    fn answered(&mut self, url: &str) {
+        self.held.remove(url);
+        self.held.remove(&origin(url));
+    }
+}
+
+/// The scheme, host and port of `url`, in lower case, without credentials.
+#[cfg(feature = "http-update")]
+fn origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}").to_ascii_lowercase()
+}
+
 /// Fetch each signature source into `sigdir` (change-checked, validated, atomic),
 /// tracking per-URL validators across calls. Returns true if anything was
 /// installed (so the caller can trigger a reload). Best-effort: a per-source
-/// failure is logged and the rest still run.
+/// failure is logged and the rest still run. `interval` is the time between two
+/// checks.
 #[cfg(feature = "http-update")]
 fn update_signatures(
     urls: &[String],
     sigdir: &Path,
     validators: &mut std::collections::HashMap<String, Option<String>>,
+    holds: &mut Holds,
+    limits: &exav_update::FetchLimits,
+    interval: Duration,
 ) -> bool {
     let name_of = |url: &str| exav_update::url_basename(url).unwrap_or_else(|| "<source>".into());
     let mut updated = false;
     for url in urls {
+        if holds.holds(url, Instant::now()) {
+            eprintln!(
+                "exav: {} not checked: its server refused an earlier request",
+                name_of(url)
+            );
+            continue;
+        }
         let prev = validators.get(url).cloned().flatten();
-        match exav_update::fetch_signature_if_changed(url, sigdir, prev.as_deref()) {
+        match exav_update::fetch_signature_with_limits(url, sigdir, prev.as_deref(), limits) {
             Ok(f) => {
+                holds.answered(url);
                 if f.is_updated() {
                     eprintln!("exav: updated signature {}", name_of(url));
                     updated = true;
                 }
                 validators.insert(url.clone(), f.validator().map(String::from));
             }
-            Err(e) => eprintln!("exav: fetch {} failed: {e}", name_of(url)),
+            Err(e) => match exav_update::Refused::of(&e) {
+                Some(refused) => {
+                    let wait = holds.refused(url, refused, interval, Instant::now());
+                    eprintln!(
+                        "exav: fetch {} failed: {e}; not asked again for {}s",
+                        name_of(url),
+                        wait.as_secs()
+                    );
+                }
+                None => eprintln!("exav: fetch {} failed: {e}", name_of(url)),
+            },
         }
     }
     // Garbage-collect exav's `env/` subtree: a source removed from the config
@@ -314,6 +433,12 @@ pub(crate) struct AutoUpdate {
     /// What is fetched, and what the fetches so far learned of it.
     #[cfg(feature = "http-update")]
     fetch: Fetch,
+    /// Who refused a check, and until when.
+    #[cfg(feature = "http-update")]
+    holds: Holds,
+    /// The bounds of each fetch.
+    #[cfg(feature = "http-update")]
+    limits: exav_update::FetchLimits,
     /// Time between re-checks; `None` when they are off.
     interval: Option<Duration>,
     /// How an installed update reaches the running server.
@@ -339,6 +464,31 @@ enum Fetch {
         dest: PathBuf,
         validator: Option<String>,
     },
+}
+
+/// The bounds of each fetch, from `--update-max-bytes` and
+/// `--update-timeout-secs`; `0` is what `off` parses to.
+#[cfg(feature = "http-update")]
+pub(crate) fn fetch_limits(cli: &Cli) -> exav_update::FetchLimits {
+    let mut limits = exav_update::FetchLimits::default();
+    if let Some(max) = cli.update_max_bytes {
+        limits.max_bytes = if max == 0 { u64::MAX } else { max };
+    }
+    if let Some(secs) = cli.update_timeout_secs {
+        limits.timeout = (secs != 0).then(|| Duration::from_secs(secs));
+    }
+    limits
+}
+
+/// The holds of refused sources, bounded by `--update-max-backoff-secs`; `0` is
+/// what `off` parses to.
+#[cfg(feature = "http-update")]
+fn new_holds(cli: &Cli) -> Holds {
+    match cli.update_max_backoff_secs {
+        None => Holds::default(),
+        Some(0) => Holds::new(Duration::MAX),
+        Some(secs) => Holds::new(Duration::from_secs(secs)),
+    }
 }
 
 /// How often the sources are re-checked, from `--update-interval-secs`;
@@ -441,10 +591,11 @@ pub(crate) fn start(cli: &mut Cli, reload: Reload) -> Result<Option<AutoUpdate>,
         let name = exav_update::url_basename(url).unwrap_or_default();
         if !exav_core::loader::loads_by_extension(&name) {
             eprintln!(
-                "exav: {url} saves as `{name}`, which the loader does not recognise as a \
+                "exav: {} saves as `{name}`, which the loader does not recognise as a \
                  database: it will be fetched and not loaded. Signatures are routed by \
                  extension: name the URL after the file it serves (.cvd, .cld, .ndb, .hdb, \
-                 .ldb, .yar, …)."
+                 .ldb, .yar, …).",
+                redact_url(url)
             );
         }
     }
@@ -463,13 +614,25 @@ pub(crate) fn start(cli: &mut Cli, reload: Reload) -> Result<Option<AutoUpdate>,
     {
         let mut validators = std::collections::HashMap::new();
         eprintln!("exav: fetching {} signature source(s) ...", sources.len());
-        update_signatures(&sources, &dir, &mut validators);
+        let limits = fetch_limits(cli);
+        let mut holds = new_holds(cli);
+        let between = interval.unwrap_or_default();
+        update_signatures(
+            &sources,
+            &dir,
+            &mut validators,
+            &mut holds,
+            &limits,
+            between,
+        );
         Ok(Some(AutoUpdate {
             fetch: Fetch::Sources {
                 sources,
                 dir,
                 validators,
             },
+            holds,
+            limits,
             interval,
             reload,
         }))
@@ -521,7 +684,9 @@ fn start_prebuilt_db(
 
     // Synchronous initial fetch so the first load sees a file.
     eprintln!("exav: fetching database from {shown} -> {}", dest.display());
-    let validator = match exav_update::fetch_db_if_changed(url, &dest, None) {
+    let limits = fetch_limits(cli);
+    let mut holds = new_holds(cli);
+    let validator = match exav_update::fetch_db_with_limits(url, &dest, None, &limits) {
         Ok(f) => {
             if f.is_updated() {
                 eprintln!("exav: database installed from {shown}");
@@ -530,6 +695,9 @@ fn start_prebuilt_db(
         }
         Err(e) => {
             eprintln!("exav: initial database fetch failed: {e}");
+            if let Some(refused) = exav_update::Refused::of(&e) {
+                holds.refused(url, refused, poll.unwrap_or_default(), Instant::now());
+            }
             None
         }
     };
@@ -543,6 +711,8 @@ fn start_prebuilt_db(
             dest,
             validator,
         },
+        holds,
+        limits,
         interval: poll,
         reload,
     })
@@ -574,6 +744,8 @@ impl AutoUpdate {
         {
             let AutoUpdate {
                 mut fetch,
+                mut holds,
+                limits,
                 interval,
                 reload: _,
             } = self;
@@ -582,7 +754,7 @@ impl AutoUpdate {
             };
             loop {
                 std::thread::sleep(interval);
-                if fetch.check() {
+                if fetch.check(&mut holds, &limits, interval) {
                     updated();
                 }
             }
@@ -627,20 +799,27 @@ impl AutoUpdate {
 #[cfg(feature = "http-update")]
 impl Fetch {
     /// One re-check: whether it installed anything.
-    fn check(&mut self) -> bool {
+    fn check(
+        &mut self,
+        holds: &mut Holds,
+        limits: &exav_update::FetchLimits,
+        interval: Duration,
+    ) -> bool {
         match self {
             Fetch::Sources {
                 sources,
                 dir,
                 validators,
-            } => update_signatures(sources, dir, validators),
+            } => update_signatures(sources, dir, validators, holds, limits, interval),
+            Fetch::Database { url, .. } if holds.holds(url, Instant::now()) => false,
             Fetch::Database {
                 url,
                 shown,
                 dest,
                 validator,
-            } => match exav_update::fetch_db_if_changed(url, dest, validator.as_deref()) {
+            } => match exav_update::fetch_db_with_limits(url, dest, validator.as_deref(), limits) {
                 Ok(f) => {
+                    holds.answered(url);
                     *validator = f.validator().map(String::from);
                     if f.is_updated() {
                         eprintln!("exav: database updated from {shown}, reloading");
@@ -648,7 +827,16 @@ impl Fetch {
                     f.is_updated()
                 }
                 Err(e) => {
-                    eprintln!("exav: database poll failed: {e}");
+                    match exav_update::Refused::of(&e) {
+                        Some(refused) => {
+                            let wait = holds.refused(url, refused, interval, Instant::now());
+                            eprintln!(
+                                "exav: database poll failed: {e}; not asked again for {}s",
+                                wait.as_secs()
+                            );
+                        }
+                        None => eprintln!("exav: database poll failed: {e}"),
+                    }
                     false
                 }
             },
@@ -899,6 +1087,103 @@ mod tests {
             "a zero timeout does not wait"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Answers every request with `reply` and gives the paths asked for, until
+    /// a connection sends nothing.
+    #[cfg(feature = "http-update")]
+    fn server(reply: &'static str) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            while let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = conn.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                asked.push(request.split(' ').nth(1).unwrap().to_string());
+                conn.write_all(reply.as_bytes()).unwrap();
+            }
+            asked
+        });
+        (addr, thread)
+    }
+
+    /// A server that rate limits is asked once, not once a source, and not at
+    /// the next check either; a `403` holds only the source it is about.
+    #[cfg(feature = "http-update")]
+    #[test]
+    fn a_server_that_refuses_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("exav-holds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (reply, first) in [
+            (
+                "HTTP/1.1 429 Slow\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                &["/a.ndb"][..],
+            ),
+            (
+                "HTTP/1.1 403 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                &["/a.ndb", "/b.ndb"],
+            ),
+        ] {
+            let (addr, thread) = server(reply);
+            let urls = ["a", "b"].map(|n| format!("http://{addr}/{n}.ndb"));
+            let mut validators = Default::default();
+            let mut holds = Holds::default();
+            let limits = exav_update::FetchLimits::default();
+            let hour = Duration::from_secs(3600);
+            for _ in 0..2 {
+                update_signatures(&urls, &dir, &mut validators, &mut holds, &limits, hour);
+            }
+            drop(std::net::TcpStream::connect(addr).unwrap());
+            assert_eq!(thread.join().unwrap(), first);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// How long a source is left alone.
+    #[cfg(feature = "http-update")]
+    #[test]
+    fn a_refused_source_waits_longer_each_time_and_a_day_at_most() {
+        let dir = std::env::temp_dir().join(format!("exav-waits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let refusal = |reply: &'static str| {
+            let (addr, thread) = server(reply);
+            let limits = exav_update::FetchLimits::default();
+            let url = format!("http://{addr}/a.ndb");
+            let err = exav_update::fetch_signature_with_limits(&url, &dir, None, &limits);
+            drop(std::net::TcpStream::connect(addr).unwrap());
+            thread.join().unwrap();
+            exav_update::Refused::of(&err.unwrap_err()).unwrap().clone()
+        };
+        let silent = refusal("HTTP/1.1 429 S\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let greedy = refusal(
+            "HTTP/1.1 429 S\r\nRetry-After: 999999999\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (now, hour) = (Instant::now(), Duration::from_secs(3600));
+        let mut holds = Holds::default();
+        let url = "https://u:p@DB.example/a.ndb?x";
+        let waits = [(); 6].map(|()| holds.refused(url, &silent, hour, now).as_secs() / 3600);
+        assert_eq!(waits, [2, 4, 8, 16, 24, 24]);
+        assert!(holds.holds("https://db.example/other.ndb", now));
+        assert!(!holds.holds("https://other.example/a.ndb", now));
+        assert!(!holds.holds(url, now + 24 * hour));
+        assert_eq!(holds.refused(url, &greedy, hour, now), 24 * hour);
+        let bounded = |longest: &str| {
+            let cli = Cli::parse_from(["exav", "--update-max-backoff-secs", longest]);
+            new_holds(&cli).refused(url, &greedy, hour, now).as_secs()
+        };
+        assert_eq!((bounded("10"), bounded("off")), (10, 999_999_999));
+        // An answer clears it.
+        holds.answered(url);
+        assert!(!holds.holds(url, now));
+        assert_eq!(holds.refused(url, &silent, hour, now), 2 * hour);
     }
 
     /// Credentials in `--db-url` must not reach the log the daemon writes to

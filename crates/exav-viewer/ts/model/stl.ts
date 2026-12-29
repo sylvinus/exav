@@ -25,18 +25,21 @@ import { cloudMesh, pointSize } from "./points.js";
 import { createScene } from "./scene.js";
 
 /**
- * A mid grey rather than white: the ground behind is pale, and a white part
+ * A blue grey rather than white: the ground behind is pale, and a white part
  * on it is a silhouette with no faces.
  */
-const SURFACE = 0x8c97a8;
+const SURFACE = 0xbfc9d7;
+
+/** The kinds drawn here: IFC and STEP have parts to list, and a renderer of their own. */
+type MeshKind = Exclude<ModelKind, "ifc" | "step">;
 
 /** STL and 3MF (its specification) are Z up. OBJ and PLY say nothing, and what three.js and Blender write is Y up; glTF is Y up. */
-const Z_UP: Record<Exclude<ModelKind, "ifc">, boolean> = { stl: true, obj: false, ply: false, gltf: false, "3mf": true };
+const Z_UP: Record<MeshKind, boolean> = { stl: true, obj: false, ply: false, gltf: false, "3mf": true };
 
-const KIND_NAMES: Record<Exclude<ModelKind, "ifc">, string> = { stl: "STL", obj: "OBJ", ply: "PLY", gltf: "glTF", "3mf": "3MF" };
+const KIND_NAMES: Record<MeshKind, string> = { stl: "STL", obj: "OBJ", ply: "PLY", gltf: "glTF", "3mf": "3MF" };
 
 /** The renderer of `kind`, its meshes made in the worker `worker` starts (`modelWorker`, or `threemfWorker` for a 3MF). */
-export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worker): Renderer<ModelOptions> => ({
+export const rendererFor = (kind: MeshKind, worker: () => Worker): Renderer<ModelOptions> => ({
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
     const engine = createModelEngine(worker);
@@ -211,7 +214,7 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worke
         Controls: OrbitControls,
         root,
         file: { name: ctx.file.name, kind: KIND_NAMES[kind] },
-        renderer: { alpha: true, shadows: true, toneMapping: three.ACESFilmicToneMapping, exposure: 0.95 },
+        renderer: { alpha: true, shadows: true, toneMapping: three.NeutralToneMapping, exposure: 1 },
         camera: {
           near: span / 100,
           far: span * 100,
@@ -239,10 +242,10 @@ export const rendererFor = (kind: Exclude<ModelKind, "ifc">, worker: () => Worke
         pmrem.dispose();
       });
       scene.environment = environment.texture;
-      scene.environmentIntensity = 0.75;
+      scene.environmentIntensity = 0.5;
 
       // One directional light, for the shadow that says where the part sits.
-      const sun = new three.DirectionalLight(0xffffff, 1.6);
+      const sun = new three.DirectionalLight(0xffffff, 1.2);
       sun.position.set(span * 0.8, span * 1.6, span);
       sun.castShadow = true;
       sun.shadow.mapSize.set(2048, 2048);

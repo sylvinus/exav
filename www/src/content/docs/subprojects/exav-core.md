@@ -63,7 +63,7 @@ a verdict rather than a killed process. Set it deliberately:
 use exav_core::ScanOptions;
 
 let mut opts = ScanOptions::default();
-opts.limits.max_extracted_bytes = 256 * 1024 * 1024; // held at once, in total
+opts.limits.max_extracted_bytes = 256 * 1024 * 1024; // members decoded whole, summed over the scan
 opts.limits.max_buffer_bytes = 64 * 1024 * 1024;     // one object held whole
 opts.limits.max_recursion = 8;
 opts.limits.max_pe_emulation_steps = 200_000_000;
@@ -76,9 +76,10 @@ Each field, with the CLI flag that sets it and its default, is in
 [Limits and tuning](/scanner/reference/limits/#the-in-core-budgets).
 
 An object over `limits.max_buffer_bytes` is scanned through a block cache. Its text
-views, and an archive member too large to hold, need somewhere to be written and
-read back: give the scan a [`Spill`](#somewhere-to-spill), or those are reported
-`LimitsExceeded` rather than scanned.
+views need somewhere to be written and read back: give the scan a
+[`Spill`](#somewhere-to-spill), or they are skipped and a scan that finds nothing
+is `LimitsExceeded`. A compressed archive member too large to hold is written
+there too; without a `Spill` it is decoded again for each read that goes back.
 
 Two failure modes stay outside any in-process budget, and you should decide what
 to do about them before you feed the library hostile input:
@@ -117,7 +118,8 @@ match report.verdict {
 an empty directory loads as the built-in baseline, which detects only the EICAR
 test file. The CLI refuses to run against it; a library caller has to check, as
 above. `loader::load` skips the PUA databases and `loader::load_with_pua` loads
-them; a `.exavdb` keeps the choice it was built with.
+them; a `.exavdb` keeps the choice it was built with. One database file may take
+2 GiB, or what `loader::load_with_limits` is given.
 
 `scan_path` opens a file and hands it to `scan_seekable`, the one scan every
 input goes through, which takes any `Read + Seek` and reads a large input
@@ -193,6 +195,10 @@ so that an incomplete scan is never reported as clean: a file exav could not
 read is a better hiding place than one it read and cleared. If you collapse
 them into a boolean, collapse them toward "suspicious", not away.
 
+A scan can be incomplete for several reasons: `report.also_partial` holds the
+others, one verdict for each category. Look at it before letting one category
+through.
+
 `Verdict` is `#[non_exhaustive]`, so match with a wildcard arm. See
 [Verdicts & exit codes](/scanner/reference/verdicts/) for how the CLI reports
 each one.
@@ -212,7 +218,7 @@ spill flags are not engine fields (see
 | `--detect pua` | PUA databases loaded, `PUA.*` kept | off |
 | `--dlp-credit-cards` / `--dlp-ssns` | `structured_cc_count` / `structured_ssn_count` | off |
 | `--passwords` / `--passwords-from` | `passwords` | none |
-| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` / `--max-qr-frames` / `--max-qr-draw-ops` / `--max-qr-pages` / `--max-qr-grid-cells` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` / `max_qr_frames` / `max_qr_draw_ops` / `max_qr_pages` / `max_qr_grid_cells` (feature `qr`; the last three bound the reading of the pages of a PDF, which a build with `visible-text-pdf` adds) | off / 50000000 / 5000 / 64 / 1000 / 256 / 64 / 2000000 / 32 / 4000000 |
+| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` / `--max-qr-frames` / `--max-qr-draw-ops` / `--max-qr-pages` / `--max-qr-grid-cells` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` / `max_qr_frames` / `max_qr_draw_ops` / `max_qr_pages` / `max_qr_grid_cells` (feature `qr`; the last three bound the reading of the pages of a PDF, which a build with `visible-text-pdf` adds, and of the layouts of a DWG or DXF) | off / 50000000 / 5000 / 64 / 1000 / 256 / 64 / 2000000 / 32 / 4000000 |
 | `--partial-as …=found` | `alert_encrypted` / `alert_exceeds_max` | partial |
 | `--clamav-compat` | `restrict_extractors` + `unofficial_suffix` + `clamav_compat`, plus the limits and decoders listed under [ClamAV compatibility](/scanner/reference/cli/#clamav-compatibility) | off (full reach) |
 | none (always on) | `clamav_heuristics` (imphash + PDF obfuscation) | on |
@@ -229,9 +235,9 @@ names.
 
 | Feature | What it does |
 |---|---|
-| default | `yara`, `all-formats`, `decrypt`, `dlp`, `phishing`, `image-hash`, `visible-text`: the `exav` binary's defaults minus its `icap` |
+| default | `yara`, `all-formats`, `decrypt`, `dlp`, `phishing`, `image-hash`, `visible-text`: the `exav` binary's defaults minus its `icap`, `http-listen` and `qr` |
 | `visible-text` | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of a document is matched as a text view |
-| `visible-text-pdf` | And PDF's, through hayro, an encrypted one included when it opens with the empty password (with `decrypt`); not a default (see [feature flags](/scanner/reference/feature-flags/)) |
+| `visible-text-pdf` | And PDF's, through hayro, an encrypted one included when the empty password or one of the scan's opens it (with `decrypt`); not a default (see [feature flags](/scanner/reference/feature-flags/)) |
 | `visible-text-office` | And the legacy and flat office formats, through exav-render's office converters; not a default |
 | `qr` | The payloads of the [QR codes](/scanner/reference/formats/#qr-codes) in images, read by rqrr when `ScanOptions::qr_codes` asks; not a default |
 | `http` | The HTTP range-request reader (`dep:ureq` and `dep:rustls`, for its `ring` provider) |

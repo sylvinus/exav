@@ -4,13 +4,11 @@
 //! marker. There is no checksum. The header is read here, for the window the
 //! dictionary gets ([`crate::lzma_window`]), and `lzma_rust2` decodes; the sniff
 //! is in [`super::sniff`].
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 
-use lzma_rust2::{Action, LzmaStream, Status};
+use lzma_rust2::{Action, LzmaReader, LzmaStream, Status};
 
-use super::lzma::{
-    ALONE_DICT_OVER_LIMIT as DICT_OVER_LIMIT, ALONE_HEADER as HEADER, SansIo, Windowed,
-};
+use super::lzma::{ALONE_DICT_OVER_LIMIT as DICT_OVER_LIMIT, ALONE_HEADER as HEADER, Windowed};
 use crate::source::{ByteSource, Reader};
 use crate::stream::{Visit, stream_single};
 use crate::{Budget, LimitHit};
@@ -70,9 +68,8 @@ pub(crate) fn walk(
     })
 }
 
-/// The LZMA-alone stream read from `r`, decoded as it is read. A stream cut
-/// short is damage here: the decoder keeps back the symbols of the last bytes
-/// it has, which `xz -dc` writes.
+/// The LZMA-alone stream read from `r`, decoded as it is read, the last bytes
+/// included. A stream cut short ends in `UnexpectedEof`: its rest is absent.
 ///
 /// The dictionary is the window [`crate::lzma_window`] gives for what the
 /// header declares: a stream that declares more than that, and makes more than
@@ -83,18 +80,19 @@ pub(crate) fn content_reader<'a, R: Read + 'a>(mut r: R, max_buffer: u64) -> Box
         return Box::new(Failed(Some(e)));
     }
     let Ok(h) = <[u8; HEADER]>::try_from(head.as_slice()) else {
-        // Cut inside the header: the decoder says so.
-        let stream = LzmaStream::new_mem_limit(u32::MAX, None);
-        return Box::new(SansIo::new(Cursor::new(head), stream).cut_is_damage());
+        let cut = io::Error::from(io::ErrorKind::UnexpectedEof);
+        return Box::new(Failed(Some(cut)));
     };
     let declared = u32::from_le_bytes([h[1], h[2], h[3], h[4]]);
     let size = u64::from_le_bytes([h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12]]);
     let (dict, fits) = crate::lzma_window(declared, size, max_buffer);
-    let stream = match LzmaStream::new_with_props(size, h[0], dict, None) {
+    let raw: Box<dyn Read + 'a> = Box::new(r);
+    let mut stream = match LzmaReader::new_with_props(raw, size, h[0], dict, None) {
         Ok(stream) => stream,
         Err(e) => return Box::new(Failed(Some(e))),
     };
-    let decoded: Box<dyn Read + 'a> = Box::new(SansIo::new(r, stream).cut_is_damage());
+    stream.set_defer_errors(true);
+    let decoded: Box<dyn Read + 'a> = Box::new(stream);
     match fits {
         true => decoded,
         false => Box::new(Windowed::new(decoded, dict, DICT_OVER_LIMIT)),

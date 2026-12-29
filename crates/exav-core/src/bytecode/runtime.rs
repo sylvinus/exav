@@ -129,11 +129,13 @@ impl BytecodeRuntime {
         layout: Option<&pe::PeLayout>,
     ) -> (Option<(String, usize)>, Vec<Vec<u8>>) {
         let fired = triggers.bytecode_triggers(data, ft, layout);
-        self.scan_source(&data, ft, usize::MAX, &fired, exec::WriteLimits::NONE)
+        let (found, extracted) = self.scan_source(&data, ft, usize::MAX, &fired, exec::WriteLimits::NONE);
+        (found.into_iter().next(), extracted)
     }
 
     /// Run the programs whose triggers `fired` on `data`, then the hook
-    /// programs of its type; returns as [`Self::scan`]. A PE's header data is
+    /// programs of its type; returns as [`Self::scan`], with the detection of
+    /// every program: the first may be one to ignore. A PE's header data is
     /// read from its headers, whatever its size, unless they are over
     /// `materialize` bytes: its programs then run without it, and the scan is
     /// marked incomplete. `limits.total` is shared by every program run here.
@@ -144,8 +146,8 @@ impl BytecodeRuntime {
         materialize: usize,
         fired: &[Fired],
         limits: exec::WriteLimits,
-    ) -> (Option<(String, usize)>, Vec<Vec<u8>>) {
-        let mut detection = None;
+    ) -> (Vec<(String, usize)>, Vec<Vec<u8>>) {
+        let mut detection = Vec::new();
         let mut extracted = Vec::new();
         if self.is_empty() {
             return (detection, extracted);
@@ -176,7 +178,7 @@ impl BytecodeRuntime {
         };
         let mut left = limits.total;
         let mut run_one = |idx: usize,
-                           det: &mut Option<(String, usize)>,
+                           det: &mut Vec<(String, usize)>,
                            ex: &mut Vec<Vec<u8>>,
                            match_offs: &[u32]| {
             let Some(bc) = self.programs.get(idx) else {
@@ -259,7 +261,7 @@ fn forced_pe(data: &[u8]) -> (Option<pe::BcPe>, bool) {
 fn take_outcome(
     o: exec::Outcome,
     idx: usize,
-    det: &mut Option<(String, usize)>,
+    det: &mut Vec<(String, usize)>,
     ex: &mut Vec<Vec<u8>>,
 ) {
     if o.incomplete {
@@ -272,10 +274,7 @@ fn take_outcome(
     if o.hit_unsupported {
         return;
     }
-    if det.is_none()
-        && let Some(d) = o.detection {
-            *det = Some((d, idx));
-        }
+    det.extend(o.detection.map(|d| (d, idx)));
 }
 
 /// Run one program's entry function (0) under a bounded, panic-isolated VM.
@@ -346,7 +345,7 @@ mod tests {
     /// A failed run loses its detection, not what it wrote.
     #[test]
     fn a_failed_run_keeps_its_output() {
-        let (mut det, mut ex) = (None, Vec::new());
+        let (mut det, mut ex) = (Vec::new(), Vec::new());
         let failed = exec::Outcome {
             detection: Some("Dropped".into()),
             hit_unsupported: true,
@@ -354,14 +353,28 @@ mod tests {
             ..Default::default()
         };
         take_outcome(failed, 0, &mut det, &mut ex);
-        assert_eq!(det, None);
+        assert_eq!(det, []);
         assert_eq!(ex, vec![b"written".to_vec()]);
+    }
+
+    /// The scan is given what every program found, not the first alone.
+    #[test]
+    fn every_program_that_detects_is_kept() {
+        let (mut det, mut ex) = (Vec::new(), Vec::new());
+        for (idx, name) in ["First", "Second"].into_iter().enumerate() {
+            let found = exec::Outcome {
+                detection: Some(name.into()),
+                ..Default::default()
+            };
+            take_outcome(found, idx, &mut det, &mut ex);
+        }
+        assert_eq!(det, [("First".to_string(), 0), ("Second".to_string(), 1)]);
     }
 
     /// A run cut short gives the scan the reason of its cut.
     #[test]
     fn a_run_cut_short_gives_the_scan_its_reason() {
-        let (mut det, mut ex) = (None, Vec::new());
+        let (mut det, mut ex) = (Vec::new(), Vec::new());
         crate::engine::reset_scan_truncated();
         let cut = exec::Outcome {
             incomplete: true,
@@ -485,7 +498,7 @@ mod tests {
         for (limit, found) in [(4096, true), (100, false)] {
             crate::engine::reset_scan_truncated();
             let (det, _) = rt.scan_source(&cache, FileType::Pe, limit, &fired, exec::WriteLimits::NONE);
-            assert_eq!(det.is_some(), found, "limit {limit}");
+            assert_eq!(!det.is_empty(), found, "limit {limit}");
             assert_eq!(crate::engine::scan_was_truncated(), !found, "limit {limit}");
         }
     }
@@ -507,7 +520,7 @@ mod tests {
         for (limit, cut) in [(usize::MAX, false), (100 * entry, false), (100 * entry - 1, true)] {
             crate::engine::reset_scan_truncated();
             let (det, _) = rt.scan_source(&file, FileType::Pdf, limit, &fired, exec::WriteLimits::NONE);
-            assert!(det.is_some(), "the program ran, limit {limit}");
+            assert!(!det.is_empty(), "the program ran, limit {limit}");
             assert_eq!(crate::engine::scan_was_truncated(), cut, "limit {limit}");
             assert_eq!(
                 crate::engine::scan_over_size().is_some_and(|r| r.contains("--max-object-bytes")),

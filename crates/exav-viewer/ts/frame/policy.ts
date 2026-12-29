@@ -10,14 +10,6 @@
  */
 
 /**
- * The one `<style>` element an engine adds: the spreadsheet engine's own
- * stylesheet (`data-xlsx-viewer-styles`). Allowed by its hash rather than
- * with 'unsafe-inline'; `build-frame.mjs` checks it against the installed
- * engine.
- */
-export const OFFICE_STYLE_HASH = "sha256-cNjvEN1YtFd5aB7iXA1oXslKUFoYbgxutdTl7pOEOTA=";
-
-/**
  * Origins the frame may reach besides its own, fixed when it is deployed.
  * `media`: shown or played by URL (`<img>`, `<video>`, `<audio>`), never
  * read. `connect`: fetched, and read where the server allows CORS.
@@ -38,9 +30,9 @@ export function isOrigin(v: unknown): v is string {
  * - Workers only from `blob:` URLs, which the frame makes itself.
  * - Images, fonts and media from its origin or from what it decoded, and
  *   images and media from `media`.
- * - Styles from its origin, and the one stylesheet above.
- * - Trusted Types: `exav-worker` for the workers' blobs, `default` for the
- *   inert SVG some engines write as HTML (see `app/workers.ts`).
+ * - Styles from its origin.
+ * - Trusted Types: `exav-worker` for the workers' blobs, and no other policy
+ *   (see `app/workers.ts`).
  * - No plugins, no nested frames, no forms, no `<base>`.
  */
 export function frameCsp(origin?: string, origins: FrameOrigins = {}): string {
@@ -59,13 +51,13 @@ export function frameCsp(origin?: string, origins: FrameOrigins = {}): string {
     `img-src ${sources(self, "blob:", "data:", media)}`,
     `font-src ${sources(self, "blob:", "data:")}`,
     `media-src ${sources("blob:", media)}`,
-    `style-src ${sources(self, `'${OFFICE_STYLE_HASH}'`)}`,
+    `style-src ${sources(self)}`,
     "base-uri 'none'",
     "form-action 'none'",
     "object-src 'none'",
     "frame-src 'none'",
     "require-trusted-types-for 'script'",
-    "trusted-types exav-worker default",
+    "trusted-types exav-worker",
   ].join("; ");
 }
 

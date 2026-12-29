@@ -3,10 +3,11 @@
     not(feature = "decrypt"),
     allow(dead_code, unused_mut, unreachable_code)
 )]
+use super::office_package::{ODF_ENCRYPTED, ODF_MANIFEST, odf_encrypted};
 #[cfg(feature = "decrypt")]
 use super::zip_crypto;
 use crate::zip_dir::{self, Shift, directory_shift_within};
-use crate::zip_end::{EndRecord, end_records};
+use crate::zip_end::{EndRecord, Zip64End, Zip64Locator, end_records};
 use crate::*;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 
@@ -345,16 +346,18 @@ pub fn decrypt_zip_member(
                 // Try the next candidate instead, exactly as the CRC mismatch
                 // below already does; the pool is only exhausted when every
                 // candidate has failed.
-                let Ok((buf, truncated)) = bounded_read(
-                    flate2::read::DeflateDecoder::new(Cursor::new(&decrypted[..])),
-                    cap,
-                ) else {
+                let inflate = crate::inflate::Inflate::new(&decrypted[..]);
+                let Ok(s) = bounded_read_salvage(inflate, cap, true) else {
                     continue;
                 };
-                if truncated {
-                    return over(budget, buf.len());
+                if s.over_cap {
+                    return over(budget, s.data.len());
                 }
-                buf
+                if s.undecoded || s.cut_short {
+                    budget.charge_scan(s.data.len() as u64)?;
+                    continue;
+                }
+                s.data
             }
             // A method not decoded here: the decrypted bytes are still
             // compressed, so name and size signatures and any embedded
@@ -377,11 +380,13 @@ pub fn decrypt_zip_member(
         // CRC-32; on mismatch the password is wrong, or the member's CRC field
         // is, so keep trying the other passwords. AES is already authenticated
         // by its verifier + HMAC, so this guards ZipCrypto only.
-        if enc.aes_strength.is_none() && zip_crypto::crc32_ieee(&out) != crc {
+        if enc.aes_strength.is_none() && crc32_ieee(&out) != crc {
             // Not for the built-in list: nobody said those are this member's.
             if i < pooled {
                 budget.commit(out.len() as u64);
                 unconfirmed.push(out);
+            } else {
+                budget.charge_scan(out.len() as u64)?;
             }
             continue;
         }
@@ -416,108 +421,127 @@ pub fn appended_start(src: &dyn crate::source::ByteSource) -> Option<u64> {
 /// Forward, where the reader looks from the end of the file: what follows the
 /// archive may hold end records of its own.
 pub(crate) fn archive_len(src: &dyn crate::source::ByteSource) -> Option<u64> {
-    EndFinder::new(src, &[0]).end_of(0)
+    if !src.window(0, 4).starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let mut zips = EndFinder::default();
+    zips.add(0);
+    zips.end_of(src, 0)
 }
 
-/// Where each of several ZIPs in one object ends, from one pass over it
-/// forward. A record belongs to the archive its directory runs back to (the
+/// Where each of several ZIPs in one object ends, and which of them hold
+/// nothing, from one pass over it forward that a read made for other searches
+/// can drive. A record belongs to the archive its directory runs back to (the
 /// start its offset and size give it), so each archive takes the first record
 /// that does, and a record is looked at once however many archives there are.
-/// The pass runs as far as the answers asked for need, and no further.
-pub(crate) struct EndFinder<'a> {
-    src: &'a dyn crate::source::ByteSource,
-    /// The starts that begin with a local header, ascending.
+#[derive(Default)]
+pub(crate) struct EndFinder {
+    /// The starts registered, ascending.
     starts: Vec<u64>,
     /// The length of the archive at the start of the same index, once its
     /// record is found.
     lens: Vec<Option<u64>>,
-    finder: memchr::memmem::Finder<'static>,
-    locals: memchr::memmem::Finder<'static>,
-    /// The last local header met that the salvage of an archive whose
-    /// directory does not open takes ([`plausible_local_header`]).
-    last_local: Option<u64>,
-    /// The last end record met that parses, a directory in it or not.
-    last_record: Option<u64>,
-    /// Where the next window is read from; `None` once the pass is over.
-    at: Option<usize>,
-    /// Whether the pass read to the end of the object.
-    ended: bool,
+    /// Starts not yet closed by a record.
     open: usize,
+    /// The last local header that the salvage of an archive whose directory
+    /// does not open takes ([`plausible_local_header`]).
+    last_local: Option<u64>,
+    /// The last end record that parses, a directory in it or not.
+    last_record: Option<u64>,
+    /// How far the records were looked for.
+    at: usize,
+    /// Whether they were looked for up to the end of the object.
+    ended: bool,
+    /// The lowest start the caller did not keep, and whether a record closes
+    /// one of those.
+    dropped: Option<u64>,
+    dropped_closed: bool,
+    /// What follows the end of the window a header was last read from, with
+    /// that window's end.
+    seam: Option<(usize, Vec<u8>)>,
 }
 
-impl<'a> EndFinder<'a> {
+impl EndFinder {
     const SIG: &'static [u8] = b"PK\x05\x06";
 
-    pub(crate) fn new(src: &'a dyn crate::source::ByteSource, starts: &[u64]) -> Self {
-        let mut starts: Vec<u64> = starts
-            .iter()
-            .copied()
-            .filter(|&s| {
-                usize::try_from(s).is_ok_and(|s| src.window(s, 4).starts_with(b"PK\x03\x04"))
-            })
-            .collect();
-        starts.sort_unstable();
-        starts.dedup();
-        EndFinder {
-            src,
-            lens: vec![None; starts.len()],
-            open: starts.len(),
-            at: starts.first().map(|&s| s as usize),
-            ended: false,
-            starts,
-            finder: memchr::memmem::Finder::new(Self::SIG).into_owned(),
-            locals: memchr::memmem::Finder::new(b"PK\x03\x04").into_owned(),
-            last_local: None,
-            last_record: None,
+    /// Register `start`, which begins with a local header's signature, above
+    /// those registered before. Its end record must not have been passed.
+    pub(crate) fn add(&mut self, start: u64) {
+        if self.starts.last().is_none_or(|&last| last < start) {
+            self.starts.push(start);
+            self.lens.push(None);
+            self.open += 1;
         }
     }
 
-    /// The length of the archive at `start`, as [`archive_len`] gives it.
-    pub(crate) fn end_of(&mut self, start: u64) -> Option<u64> {
-        let i = self.starts.binary_search(&start).ok()?;
-        while self.lens[i].is_none() && self.at.is_some() {
-            self.window();
-        }
-        self.lens[i]
-    }
-
-    /// Whether the ZIP at `start` holds nothing its walk would read: no end
-    /// record closes it, its directory does not open, and none of the local
-    /// headers from `start` to the end of the object is one the salvage
-    /// takes, the object having been read without fault.
-    pub(crate) fn holds_nothing(&mut self, start: u64) -> bool {
-        if self.starts.binary_search(&start).is_err()
-            || self.end_of(start).is_some()
-            || !self.ended
-            || self.last_local.is_some_and(|l| l >= start)
-        {
-            return false;
-        }
-        // With no end record from `start` on, no directory opens: looking for
-        // one would read the rest of the object again, back from its end.
-        let opens = self.last_record.is_some_and(|r| r >= start) && {
-            let rest = crate::source::Sub::new(self.src, start as usize, usize::MAX);
-            zip_dir::open(&mut crate::source::Reader::new(&rest)).is_ok()
+    /// Whether the signature at `p` in the window `w` at `at` is a local header
+    /// that the salvage of an archive starting before it takes, by its fields
+    /// or behind a data descriptor. Ask for every one in the object: it is
+    /// what [`Self::holds_nothing`] knows of the headers after a start.
+    pub(crate) fn header(
+        &mut self,
+        src: &dyn crate::source::ByteSource,
+        at: usize,
+        w: &[u8],
+        p: usize,
+    ) -> bool {
+        let reach = LFH_LEN + MAX_NAME;
+        let left = src.len() - (at + p);
+        let taken = if w.len() - p >= reach.min(left) {
+            plausible_header_at(&w[p..], left)
+        } else {
+            // A header near the end of the window has its name in the next:
+            // what follows the window is read once for all of those.
+            let end = at + w.len();
+            let from = w.len().saturating_sub(reach);
+            if self.seam.as_ref().is_none_or(|(of, _)| *of != end) {
+                self.seam = Some((end, [&w[from..], &src.window(end, reach)].concat()));
+            }
+            self.seam
+                .as_ref()
+                .is_some_and(|(_, seam)| plausible_header_at(&seam[p - from..], left))
         };
-        !opens && self.src.read_error().is_none()
+        // One that only its place makes a header: no position is `u64::MAX`, so
+        // what is left of [`is_local_header`] is the data descriptor.
+        let off = at + p;
+        let mut no_place = u64::MAX;
+        let taken = taken
+            || ([16, 24].into_iter().any(|back| {
+                off.checked_sub(back)
+                    .is_some_and(|d| *src.window(d, 4) == *b"PK\x07\x08")
+            }) && names_a_file(src, off)
+                && is_local_header(src, off, &mut no_place));
+        if taken {
+            self.last_local = self.last_local.max(Some((at + p) as u64));
+        }
+        taken
     }
 
-    /// The records of the next window, and the local headers.
-    fn window(&mut self) {
-        let Some(at) = self.at else {
+    /// The end records that start in the first `owned` bytes of the window `w`
+    /// at `at`. Each window starts where the one before stopped owning.
+    pub(crate) fn records(
+        &mut self,
+        src: &dyn crate::source::ByteSource,
+        at: usize,
+        w: &[u8],
+        owned: usize,
+    ) {
+        self.at = at + owned;
+        self.ended = self.at >= src.len();
+        if self.starts.is_empty() && self.dropped.is_none() {
             return;
-        };
-        let (src, len) = (self.src, self.src.len());
-        let w = src.window(at, crate::source::CHUNK);
-        for p in self.finder.find_iter(&w) {
+        }
+        for p in memchr::memmem::find_iter(w, Self::SIG).take_while(|&p| p < owned) {
             let here = (at + p) as u64;
-            let Some(end) =
-                EndRecord::parse(here, &src.window(at + p, EndRecord::LEN), len as u64 - here)
-            else {
+            let Some(end) = EndRecord::parse(
+                here,
+                &src.window(at + p, EndRecord::LEN),
+                src.len() as u64 - here,
+            ) else {
                 continue;
             };
             self.last_record = Some(here);
-            if !end.has_directory() {
+            if !end.has_directory() || end.offset == 0 {
                 continue;
             }
             // The directory is just before the record, and the archive starts
@@ -525,41 +549,114 @@ impl<'a> EndFinder<'a> {
             let Some(origin) = end.origin() else {
                 continue;
             };
-            let Ok(i) = self.starts.binary_search(&origin) else {
-                continue;
-            };
-            if self.lens[i].is_none()
-                && end.offset > 0
-                && src
-                    .window((origin + u64::from(end.offset)) as usize, 4)
-                    .starts_with(b"PK\x01\x02")
-            {
-                self.lens[i] = Some(here + EndRecord::LEN as u64 + u64::from(end.comment) - origin);
-                self.open -= 1;
+            let header = |at: u64, sig: &[u8]| src.window(at as usize, 4).starts_with(sig);
+            let directory = || header(origin + u64::from(end.offset), b"PK\x01\x02");
+            match self.starts.binary_search(&origin) {
+                Ok(i) => {
+                    if self.lens[i].is_none() && directory() {
+                        self.lens[i] =
+                            Some(here + EndRecord::LEN as u64 + u64::from(end.comment) - origin);
+                        self.open -= 1;
+                    }
+                }
+                Err(_) => {
+                    if self.dropped.is_some_and(|d| origin >= d)
+                        && header(origin, b"PK\x03\x04")
+                        && directory()
+                    {
+                        self.dropped_closed = true;
+                    }
+                }
             }
         }
-        // A header near the end of the window has its name in the next: what
-        // follows the window is read once for all of those.
-        let reach = LFH_LEN + MAX_NAME;
-        let from = w.len().saturating_sub(reach);
-        let mut seam: Option<Vec<u8>> = None;
-        for p in self.locals.find_iter(&w) {
-            let left = len - (at + p);
-            let taken = if w.len() - p >= reach.min(left) {
-                plausible_header_at(&w[p..], left)
+    }
+
+    /// The length of the archive at `start`, as [`archive_len`] gives it,
+    /// reading on from where the pass stopped as far as the answer needs.
+    pub(crate) fn end_of(
+        &mut self,
+        src: &dyn crate::source::ByteSource,
+        start: u64,
+    ) -> Option<u64> {
+        let i = self.starts.binary_search(&start).ok()?;
+        while self.lens[i].is_none() && !self.ended {
+            let at = self.at;
+            let w = src.window(at, crate::source::CHUNK);
+            // Each window runs into the next, so a record across the seam is
+            // seen.
+            let owned = if at + w.len() >= src.len() {
+                w.len()
             } else {
-                let seam = seam
-                    .get_or_insert_with(|| [&w[from..], &src.window(at + w.len(), reach)].concat());
-                plausible_header_at(&seam[p - from..], left)
+                w.len().saturating_sub(Self::SIG.len() - 1)
             };
-            if taken {
-                self.last_local = Some((at + p) as u64);
+            if owned == 0 {
+                break;
             }
+            self.records(src, at, &w, owned);
         }
-        self.ended = at + w.len() >= len;
-        // Each window runs into the next, so a record across the seam is seen.
-        self.at = (self.open > 0 && w.len() >= Self::SIG.len() && at + w.len() < len)
-            .then(|| at + w.len() - (Self::SIG.len() - 1));
+        self.lens[i]
+    }
+
+    /// Whether the salvage of the archive that starts at `start` takes the
+    /// header there, which its place as the first makes one whatever its
+    /// version and flags, and it names a file.
+    pub(crate) fn starts_member(src: &dyn crate::source::ByteSource, start: u64) -> bool {
+        let mut next = start;
+        names_a_file(src, start as usize) && is_local_header(src, start as usize, &mut next)
+    }
+
+    /// Whether the ZIP at `start` holds nothing its walk would read: no end
+    /// record closes it, its directory does not open, and neither its own
+    /// header nor one after it to the end of the object is one the salvage
+    /// takes, the object having been read without fault. A header that only its
+    /// place makes one counts if it [`names_a_file`]. `false` until the pass
+    /// reached the end of the object.
+    pub(crate) fn holds_nothing(
+        &mut self,
+        src: &dyn crate::source::ByteSource,
+        start: u64,
+    ) -> bool {
+        if !self.ended
+            || self.starts.binary_search(&start).is_err()
+            || self.end_of(src, start).is_some()
+            || self.last_local.is_some_and(|l| l >= start)
+            || Self::starts_member(src, start)
+        {
+            return false;
+        }
+        !self.opens(src, start) && src.read_error().is_none()
+    }
+
+    /// Whether a directory opens for the ZIP at `start`. With no end record
+    /// from there on none does: looking for one would read the rest of the
+    /// object again, back from its end.
+    fn opens(&self, src: &dyn crate::source::ByteSource, start: u64) -> bool {
+        self.last_record.is_some_and(|r| r >= start) && {
+            let rest = crate::source::Sub::new(src, start as usize, usize::MAX);
+            zip_dir::open(&mut crate::source::Reader::new(&rest)).is_ok()
+        }
+    }
+
+    /// Note a start the caller keeps no place for: see [`Self::dropped_holds`].
+    pub(crate) fn drop_start(&mut self, start: u64) {
+        self.dropped.get_or_insert(start);
+    }
+
+    /// Forget the starts given to [`Self::drop_start`]: the caller counted
+    /// them.
+    pub(crate) fn forget_dropped(&mut self) {
+        self.dropped = None;
+        self.dropped_closed = false;
+    }
+
+    /// Whether one of the starts given to [`Self::drop_start`] may hold
+    /// something, given that no local header the salvage takes came after the
+    /// first of them: a record closes one, a directory opens, or the object was
+    /// not read to its end.
+    pub(crate) fn dropped_holds(&self, src: &dyn crate::source::ByteSource) -> bool {
+        self.dropped.is_some_and(|d| {
+            !self.ended || self.dropped_closed || self.opens(src, d) || src.read_error().is_some()
+        })
     }
 }
 
@@ -739,19 +836,13 @@ struct Opened<'a> {
 /// members than its record counts, and gives no end.
 fn tail_end(tail: &[u8], start: u64, opened: Opened<'_>) -> Option<u64> {
     const EOCD_LEN: usize = 22;
-    const LOCATOR_LEN: usize = 20;
-    const ZIP64_LEN: usize = 56;
+    const LOCATOR_LEN: usize = Zip64Locator::LEN;
     let Opened {
         dir_start,
         archive_start,
         entries,
         comment,
     } = opened;
-    let u64_at = |b: &[u8], i: usize| {
-        let mut v = [0u8; 8];
-        v.copy_from_slice(&b[i..i + 8]);
-        u64::from_le_bytes(v)
-    };
     // A record puts the directory where the reader found it, ending at `end`.
     let directory = |offset: u64, length: u64, end: u64| {
         archive_start.checked_add(offset) == Some(dir_start)
@@ -762,13 +853,11 @@ fn tail_end(tail: &[u8], start: u64, opened: Opened<'_>) -> Option<u64> {
         let Some(locator) = p
             .checked_sub(LOCATOR_LEN)
             .and_then(|from| tail.get(from..p))
+            .and_then(Zip64Locator::parse)
         else {
             return false;
         };
-        if !locator.starts_with(b"PK\x06\x07") {
-            return false;
-        }
-        let Some(rec_at) = archive_start.checked_add(u64_at(locator, 8)) else {
+        let Some(rec_at) = archive_start.checked_add(locator.offset) else {
             return false;
         };
         let Some(i) = rec_at
@@ -777,15 +866,14 @@ fn tail_end(tail: &[u8], start: u64, opened: Opened<'_>) -> Option<u64> {
         else {
             return false;
         };
-        let Some(rec) = i.checked_add(ZIP64_LEN).and_then(|to| tail.get(i..to)) else {
+        let Some(rec) = tail.get(i..).and_then(Zip64End::parse) else {
             return false;
         };
-        rec.starts_with(b"PK\x06\x06")
-            && u64_at(rec, 32) == entries
-            && directory(u64_at(rec, 48), u64_at(rec, 40), rec_at)
+        rec.entries == entries
+            && directory(rec.offset, rec.size, rec_at)
             && rec_at
                 .checked_add(12)
-                .and_then(|e| e.checked_add(u64_at(rec, 4)))
+                .and_then(|e| e.checked_add(rec.record_size))
                 == Some(start + (p - LOCATOR_LEN) as u64)
     };
     for rec in end_records(tail, start) {
@@ -861,7 +949,7 @@ fn scan_orphan_locals(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::E
     // exceeding it raises `LimitHit` (→ `LIMITS-EXCEEDED`) rather than quietly
     // leaving the rest of the members unscanned. An arbitrary cap here would
     // silently truncate: a damaged JAR with a few hundred members is ordinary.
-    let mut pos = 0usize;
+    let (mut pos, mut searched, mut next) = (0usize, 0u64, 0u64);
     while pos + LFH_LEN <= data.len() {
         let Some(rel) = memfind(&data[pos..], b"PK\x03\x04") else {
             break;
@@ -871,13 +959,22 @@ fn scan_orphan_locals(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::E
         // Only structurally credible headers count as members: `PK\x03\x04` is
         // four bytes and occurs by chance, and treating a chance hit as a member
         // would report ordinary files unscannable.
-        if !plausible_local_header(data, off) {
+        if !is_local_header(&data, off, &mut next) {
             continue;
         }
-        if let Some(entry) = parse_local_member(data, off, true, budget)?
-            && let Some(r) = visit(entry, budget)
-        {
-            return Ok(Some(r));
+        for entry in parse_local_member(data, off, true, &mut searched, budget)? {
+            // The members are gone past by the time the manifest is found, so
+            // its encrypted ones are said once, on their own.
+            let encrypted = entry.name == ODF_MANIFEST && !odf_encrypted(&entry.data).is_empty();
+            if let Some(r) = visit(entry, budget) {
+                return Ok(Some(r));
+            }
+            if encrypted {
+                let marker = Entry::unsupported(ODF_MANIFEST.into(), 0, true, ODF_ENCRYPTED);
+                if let Some(r) = visit(marker, budget) {
+                    return Ok(Some(r));
+                }
+            }
         }
     }
     Ok(None)
@@ -1062,6 +1159,51 @@ fn plausible_local_header(data: &[u8], off: usize) -> bool {
         .is_some_and(|rest| plausible_header_at(rest, rest.len()))
 }
 
+/// Whether the `PK\x03\x04` at `off` of an archive read by its local headers is
+/// one: by its place, or else by its fields ([`plausible_header_at`]). It is by
+/// its place at the start of the archive, where the member before it ended
+/// (`next`, moved to the end of this one) and behind a data descriptor: readers
+/// of a stream take the member there whatever its version, flags and name. Its
+/// method and name still have to agree ([`method_or_name`]).
+fn is_local_header(src: &dyn crate::source::ByteSource, off: usize, next: &mut u64) -> bool {
+    let head = src.window(off, LFH_LEN);
+    let Some(head) = head.first_chunk::<LFH_LEN>() else {
+        return false;
+    };
+    let len_at = |i: usize| usize::from(u16::from_le_bytes([head[i], head[i + 1]]));
+    let extra_at = off + LFH_LEN + len_at(26);
+    let start = extra_at + len_at(28);
+    // With sizes of 4 bytes, or of 8.
+    let behind_descriptor = || {
+        [16, 24].into_iter().any(|back| {
+            off.checked_sub(back)
+                .is_some_and(|at| *src.window(at, 4) == *b"PK\x07\x08")
+        })
+    };
+    let method = u16::from_le_bytes([head[8], head[9]]);
+    let in_place = start <= src.len()
+        && (off as u64 == *next || behind_descriptor())
+        && method_or_name(method, &src.window(off + LFH_LEN, len_at(26)));
+    if !in_place && !plausible_header_at(&src.window(off, LFH_LEN + MAX_NAME), src.len() - off) {
+        return false;
+    }
+    let (comp, ..) = local_sizes(head, &src.window(extra_at, len_at(28)));
+    *next = (start as u64).saturating_add(comp);
+    true
+}
+
+/// Whether the local header at `off` has a name without control characters.
+/// Asked of a signature met in other bytes: a program that reads ZIPs holds it
+/// in its code, and what follows it there passes for a header by its place.
+fn names_a_file(src: &dyn crate::source::ByteSource, off: usize) -> bool {
+    let len = src.window(off + 26, 2);
+    let len = len
+        .first_chunk::<2>()
+        .map_or(0, |b| usize::from(u16::from_le_bytes(*b)));
+    let name = src.window(off + LFH_LEN, len.min(MAX_NAME));
+    (1..=MAX_NAME).contains(&len) && name.len() == len && !name.iter().any(|b| b.is_ascii_control())
+}
+
 /// Longest local-header name taken for a real one.
 const MAX_NAME: usize = 4096;
 
@@ -1095,48 +1237,37 @@ fn plausible_header_at(rest: &[u8], left: usize) -> bool {
     if name.contains(&0) {
         return false;
     }
-    // An unrecognised compression method makes the header *less* credible, but it
-    // is not on its own disqualifying, and treating it as disqualifying is worse
-    // than the false positives it prevents. A packer that stamps a nonsense method
-    // (47506) on a member gets that member dropped by every reader gating on the
-    // method, and a dropped member is a silent clean: the archive scans without
-    // anyone looking inside it. So an unknown method is accepted when the name
-    // corroborates the header instead. A chance `PK\x03\x04` is not followed by a
-    // readable path, which is what makes the name a usable substitute signal.
-    // `parse_local_member` then reports such a member unsupported rather than
-    // pretending to decode it.
-    if !KNOWN_METHODS.contains(&method)
-        && !std::str::from_utf8(name).is_ok_and(|s| !s.chars().any(char::is_control))
-    {
-        return false;
-    }
-    left >= LFH_LEN + name_len + extra_len
+    method_or_name(method, name) && left >= LFH_LEN + name_len + extra_len
+}
+
+/// Whether a local header's method is one APPNOTE has, or its name a readable
+/// path. An unknown method is not disqualifying: the member would be dropped
+/// without a word. A chance `PK\x03\x04` is not followed by a readable path,
+/// and [`parse_local_member`] reports a member of an unknown method.
+fn method_or_name(method: u16, name: &[u8]) -> bool {
+    KNOWN_METHODS.contains(&method)
+        || std::str::from_utf8(name).is_ok_and(|s| !s.chars().any(char::is_control))
 }
 
 /// Find the first occurrence of `needle` in `hay`.
 fn memfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(hay, needle)
 }
 
-/// CRC-32 (IEEE), as ZIP records it. Duplicated here rather than reached for in
-/// `zip_crypto` because that module is gated on the `decrypt` feature, while the
-/// false-encryption-flag check runs in every build, including the ZIP-only one.
+/// CRC-32 (IEEE), as ZIP records it.
 fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
+}
+
+/// Charge the scan budget for the part of `start..end` that was read before,
+/// `read` being how far earlier reads went. Local headers and directory entries
+/// can name the same bytes any number of times.
+fn charge_again(read: &mut u64, start: u64, end: u64, budget: &mut Budget) -> Result<(), LimitHit> {
+    let again = end.min(*read).saturating_sub(start);
+    *read = end.max(*read);
+    budget.charge_scan(again)
 }
 
 /// Whether the stored bytes of a member whose "encrypted" bit is set decode as
@@ -1152,32 +1283,37 @@ fn encryption_flag_is_a_lie(
     method: u16,
     flags: u16,
     crc: u32,
-    max: u64,
-) -> bool {
+    budget: &mut Budget,
+) -> Result<bool, LimitHit> {
     // Bit 3 puts the real CRC in a trailing data descriptor, leaving this field
     // zero: nothing to check against, so the flag stands.
     if flags & 0x08 != 0 || crc == 0 {
-        return false;
+        return Ok(false);
     }
     // The probe decodes before any budget is reserved, so bound it by the
     // buffer limit (`--max-object-bytes`). A member larger than this is
     // reported as encrypted and not scanned.
+    let max = budget.limits().max_buffer_bytes;
     if comp as u64 > max {
-        return false;
+        return Ok(false);
     }
     let Some(raw) = crate::bytes::at(data, data_start, comp) else {
-        return false;
+        return Ok(false);
     };
-    let plain = match method {
-        0 => raw.to_vec(),
+    let (read, lie) = match method {
+        0 => (raw.len(), crc32_ieee(raw) == crc),
         8 => match bounded_read_salvage(crate::inflate::Inflate::new(raw), max, true) {
-            Ok(s) if !s.over_cap => s.data,
-            _ => return false,
+            Ok(s) => (s.data.len(), !s.over_cap && crc32_ieee(&s.data) == crc),
+            Err(_) => return Ok(false),
         },
         // Anything else we would not decode even in the clear.
-        _ => return false,
+        _ => return Ok(false),
     };
-    crc32_ieee(&plain) == crc
+    // Bytes taken for the member's are charged when they are scanned.
+    if !lie {
+        budget.charge_scan(read as u64)?;
+    }
+    Ok(lie)
 }
 
 /// The stored bytes of a member flagged encrypted, decoded as cleartext, when
@@ -1201,36 +1337,196 @@ pub(crate) fn cleartext_despite_flag(
         0 => enc.raw.clone(),
         8 => {
             let cap = budget.reserve()?;
-            let inflate = flate2::read::DeflateDecoder::new(Cursor::new(&enc.raw[..]));
-            let Ok((out, over)) = bounded_read(inflate, cap) else {
+            let inflate = crate::inflate::Inflate::new(&enc.raw[..]);
+            let Ok(s) = bounded_read_salvage(inflate, cap, true) else {
                 return Ok(None);
             };
-            if over {
-                budget.over_cap(cap, out.len() as u64, format_args!("encrypted zip member"))?;
+            if s.over_cap {
+                let spent = s.data.len() as u64;
+                budget.over_cap(cap, spent, format_args!("encrypted zip member"))?;
                 return Ok(None);
             }
-            out
+            if s.undecoded || s.cut_short {
+                budget.charge_scan(s.data.len() as u64)?;
+                return Ok(None);
+            }
+            s.data
         }
         _ => return Ok(None),
     };
-    Ok((crc32_ieee(&plain) == crc).then_some(plain))
+    if crc32_ieee(&plain) != crc {
+        budget.charge_scan(plain.len() as u64)?;
+        return Ok(None);
+    }
+    Ok(Some(plain))
 }
 
 /// Parse one Local File Header at `off` (already vetted by
-/// [`plausible_local_header`]) and extract its member.
+/// [`plausible_local_header`] or [`is_local_header`]) and extract its member.
 ///
 /// A member this function cannot decode is reported as an
 /// [`Entry::unsupported`], never dropped: the header is credible, so the bytes
 /// *are* a member the target will extract, and omitting it would let the file be
-/// reported clean on a scan that never looked inside it. `Ok(None)` is returned
-/// only for a directory entry, which carries no content by definition.
+/// reported clean on a scan that never looked inside it. None is returned only
+/// for a directory entry, which carries no content by definition, and more than
+/// one where a password gives several readings of an encrypted one.
 ///
 /// `at_input_end` says the end of `data` is the end of the input, not of a
-/// span with more of the file after it.
+/// span with more of the file after it. `searched` is how far the members of
+/// `data` before this one had it read ([`charge_again`]), 0 for the first.
 fn parse_local_member(
     data: &[u8],
     off: usize,
     at_input_end: bool,
+    searched: &mut u64,
+    budget: &mut Budget,
+) -> Result<Vec<Entry>, LimitHit> {
+    #[cfg(feature = "decrypt")]
+    if let Some(found) = open_local_member(data, off, searched, budget)? {
+        return Ok(found);
+    }
+    Ok(
+        read_local_member(data, off, at_input_end, searched, budget)?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// [`data_descriptor`] for the member of `data` whose bytes start at `start`,
+/// what earlier searches went over charged again.
+fn find_descriptor(
+    data: &[u8],
+    start: usize,
+    zip64: bool,
+    searched: &mut u64,
+    budget: &mut Budget,
+) -> Result<Option<(u64, u64)>, LimitHit> {
+    let found = data_descriptor(data.get(start..).unwrap_or(&[]), zip64);
+    let end = found.map_or(data.len() as u64, |(comp, _)| {
+        (start as u64).saturating_add(comp)
+    });
+    charge_again(searched, start as u64, end, budget)?;
+    Ok(found)
+}
+
+/// The readings of the encrypted member whose local header is at `off` that a
+/// password gives, as [`walk_encrypted`] takes the listed ones. `None` for a
+/// member that is not encrypted, whose bytes are cleartext whatever it says,
+/// or that no password opens.
+#[cfg(feature = "decrypt")]
+fn open_local_member(
+    data: &[u8],
+    off: usize,
+    searched: &mut u64,
+    budget: &mut Budget,
+) -> Result<Option<Vec<Entry>>, LimitHit> {
+    let Some(h) = crate::bytes::at(data, off, LFH_LEN) else {
+        return Ok(None);
+    };
+    let le16 = |at: usize| u16::from_le_bytes([h[at], h[at + 1]]);
+    let flags = le16(6);
+    if flags & 0x01 == 0 {
+        return Ok(None);
+    }
+    let method = le16(8);
+    let (name_len, extra_len) = (usize::from(le16(26)), usize::from(le16(28)));
+    let data_start = off + LFH_LEN + name_len + extra_len;
+    let extra = data
+        .get(off + LFH_LEN + name_len..data_start)
+        .unwrap_or(&[]);
+    let (mut comp, _, zip64) = local_sizes(h, extra);
+    let mut crc = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
+    let tail = data.get(data_start..).unwrap_or(&[]);
+    if flags & 0x08 != 0
+        && comp == 0
+        && let Some((c, _)) = find_descriptor(data, data_start, zip64, searched, budget)?
+    {
+        comp = c;
+    }
+    let Some(raw) = usize::try_from(comp).ok().and_then(|c| tail.get(..c)) else {
+        return Ok(None);
+    };
+    let max = budget.limits().max_buffer_bytes;
+    let probe = usize::try_from(comp).unwrap_or(usize::MAX);
+    if comp == 0
+        || comp > max
+        || encryption_flag_is_a_lie(data, data_start, probe, method, flags, crc, budget)?
+    {
+        return Ok(None);
+    }
+    let data_end = (data_start as u64).saturating_add(comp);
+    charge_again(searched, data_start as u64, data_end, budget)?;
+    // The CRC-32 a data descriptor holds, behind its optional signature.
+    if flags & 0x08 != 0 && crc == 0 {
+        let after = &tail[raw.len()..];
+        let after = after.strip_prefix(b"PK\x07\x08").unwrap_or(after);
+        if let Some(c) = after.first_chunk::<4>() {
+            crc = u32::from_le_bytes(*c);
+        }
+    }
+    let aes = (method == 99)
+        .then(|| extra_field(extra, 0x9901))
+        .flatten()
+        .filter(|b| b.len() >= 7)
+        .map(|b| (b[4], u16::from_le_bytes([b[5], b[6]])));
+    let enc = EncryptedMember {
+        raw: raw.to_vec(),
+        aes_strength: aes.map(|a| a.0),
+        method: match aes {
+            Some((_, m)) => m,
+            None if matches!(method, 0 | 8) => method,
+            None => 0xffff,
+        },
+        dos_time_hi: h[11],
+    };
+    let name =
+        String::from_utf8_lossy(crate::bytes::at(data, off + LFH_LEN, name_len).unwrap_or(&[]))
+            .into_owned();
+    let entry = |plain: Vec<u8>, unsupported: Option<&'static str>| Entry {
+        name: name.clone(),
+        comp_size: comp,
+        data: plain,
+        encrypted: true,
+        unsupported,
+        ..Entry::default()
+    };
+    Ok(match decrypt_zip_member(&enc, crc, budget)? {
+        Decrypted::Plain(plain) => {
+            budget.count_entry()?;
+            budget.commit(plain.len() as u64);
+            Some(vec![entry(plain, None)])
+        }
+        Decrypted::Unconfirmed(plains) => {
+            let mut out: Vec<Entry> = Vec::new();
+            for plain in plains {
+                budget.count_entry()?;
+                let mut reading = match enc.aes_strength {
+                    Some(_) => entry(plain, Some(AES_UNREAD_METHOD))
+                        .of_kind(crate::tree::ReasonKind::NotExtracted),
+                    None => entry(plain, Some(ENCRYPTED_ORPHAN)),
+                };
+                reading.same_member = !out.is_empty();
+                out.push(reading);
+            }
+            Some(out)
+        }
+        Decrypted::Stopped => {
+            budget.count_entry()?;
+            Some(vec![
+                entry(Vec::new(), Some(ZIP_KDF_STOPPED))
+                    .of_kind(crate::tree::ReasonKind::KDF_BOUND),
+            ])
+        }
+        Decrypted::Locked | Decrypted::Over => None,
+    })
+}
+
+/// [`parse_local_member`] without its passwords.
+fn read_local_member(
+    data: &[u8],
+    off: usize,
+    at_input_end: bool,
+    searched: &mut u64,
     budget: &mut Budget,
 ) -> Result<Option<Entry>, LimitHit> {
     let h = match crate::bytes::at(data, off, LFH_LEN) {
@@ -1250,9 +1546,13 @@ fn parse_local_member(
         .unwrap_or(&[]);
     let (comp, usz, zip64) = local_sizes(h, extra);
 
-    // A trailing '/' with no content is a directory entry: nothing at all to
-    // scan, so skipping it hides nothing.
-    if comp == 0 && name.ends_with('/') {
+    if is_local_directory(
+        name.as_bytes(),
+        comp,
+        flags,
+        method,
+        data.get(data_start..).unwrap_or(&[]),
+    ) {
         return Ok(None);
     }
 
@@ -1273,8 +1573,7 @@ fn parse_local_member(
     if encrypted {
         let crc = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
         let probe = usize::try_from(comp).unwrap_or(usize::MAX);
-        let max = budget.limits().max_buffer_bytes;
-        if !encryption_flag_is_a_lie(data, data_start, probe, method, flags, crc, max) {
+        if !encryption_flag_is_a_lie(data, data_start, probe, method, flags, crc, budget)? {
             return report(ENCRYPTED_ORPHAN, true, budget);
         }
     }
@@ -1287,7 +1586,7 @@ fn parse_local_member(
     // member that looks complete.
     let (comp, usz) = if flags & 0x08 != 0 && (comp == 0 || usz == 0) {
         let tail = data.get(data_start..).unwrap_or(&[]);
-        match data_descriptor(tail, zip64) {
+        match find_descriptor(data, data_start, zip64, searched, budget)? {
             // Nor is a zero in the descriptor trusted: an 8-byte descriptor
             // behind a header without the ZIP64 field, which APPNOTE requires
             // but a writer can omit, has the compressed size's high half where
@@ -1319,6 +1618,8 @@ fn parse_local_member(
         .filter(|&end| end <= data.len());
     let past_end = end.is_none();
     let raw = &data[data_start..end.unwrap_or(data.len())];
+    let read_to = (data_start + raw.len()) as u64;
+    charge_again(searched, data_start as u64, read_to, budget)?;
     // The member's data runs to the end of the input: whatever of it a
     // decoder still wanted is absent, and no byte after it went unread.
     let rest_absent = at_input_end && end.is_none_or(|e| e == data.len());
@@ -1387,7 +1688,11 @@ fn parse_local_member(
             if present.len() as u64 > cap {
                 return over_budget(budget, name, 0);
             }
-            let why = (end > data.len() && !at_input_end).then_some(PAST_END);
+            let crc = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
+            let other = usz.is_some_and(|u| u != comp) && crc32_ieee(present) != crc;
+            let why = (end > data.len() && !at_input_end)
+                .then_some(PAST_END)
+                .or(other.then_some(UNDEFINED_METHOD));
             (present.to_vec(), why)
         }
         // Exav's own decoders, salvaging as the deflate arm does.
@@ -1525,23 +1830,21 @@ fn data_descriptor(tail: &[u8], zip64: bool) -> Option<(u64, u64)> {
         }
         Some((comp, size_at(crc + 4 + width)?))
     };
-    let mut signed = memchr::memmem::find_iter(tail, b"PK\x07\x08");
-    if let Some(sizes) = signed.find_map(|sig| sizes_if_data_ends_at(sig + 4, sig)) {
-        return Some(sizes);
-    }
-    // Records that can follow a member: a local header, the central directory,
-    // its digital signature, the end record, the ZIP64 end record.
-    let next_record = |p: &usize| {
-        matches!(
-            tail.get(p + 2..p + 4),
-            Some([3, 4] | [1, 2] | [5, 5] | [5, 6] | [6, 6])
-        )
+    let unsigned = |next: usize| {
+        let crc = next.checked_sub(4 + 2 * width)?;
+        sizes_if_data_ends_at(crc, crc)
     };
+    // One pass, so that no more of `tail` is read than up to the descriptor.
     memchr::memmem::find_iter(tail, b"PK")
-        .filter(next_record)
-        .chain([tail.len()])
-        .filter_map(|next| next.checked_sub(4 + 2 * width))
-        .find_map(|crc| sizes_if_data_ends_at(crc, crc))
+        .find_map(|p| match tail.get(p + 2..p + 4)? {
+            [7, 8] => sizes_if_data_ends_at(p + 4, p),
+            // Records that can follow a member: a local header, the central
+            // directory, its digital signature, the end record, the ZIP64 end
+            // record.
+            [3, 4] | [1, 2] | [5, 5] | [5, 6] | [6, 6] => unsigned(p),
+            _ => None,
+        })
+        .or_else(|| unsigned(tail.len()))
 }
 
 /// Where the data of a member with no size and no descriptor ends, for a codec
@@ -1660,8 +1963,18 @@ fn local_header_agrees(
         return false;
     }
     let name_len = usize::from(u16::from_le_bytes([h[26], h[27]]));
+    let extra_len = u64::from(u16::from_le_bytes([h[28], h[29]]));
     let name = read(start + LFH_LEN as u64, name_len);
-    name.len() < name_len || name == name_raw
+    if name.len() < name_len {
+        return true;
+    }
+    if comp == 0 {
+        let data = start + LFH_LEN as u64 + name_len as u64 + extra_len;
+        if unsized_data_follows(flags, method, &read(data, 2)) {
+            return false;
+        }
+    }
+    name == name_raw
 }
 
 /// Whether the local header at `off` names a member with something to scan:
@@ -1679,7 +1992,29 @@ fn local_header_has_content(data: &[u8], off: usize) -> bool {
     };
     let extra = crate::bytes::at(data, name_end, extra_len).unwrap_or(&[]);
     let (comp, _, _) = local_sizes(h, extra);
-    !(comp == 0 && name.ends_with(b"/"))
+    let flags = u16::from_le_bytes([h[6], h[7]]);
+    let method = u16::from_le_bytes([h[8], h[9]]);
+    let content = data.get(name_end + extra_len..).unwrap_or(&[]);
+    !is_local_directory(name, comp, flags, method, content)
+}
+
+/// Whether a local header is a directory's: a name ending in '/' and no data,
+/// so that leaving it out hides nothing.
+fn is_local_directory(name: &[u8], comp: u64, flags: u16, method: u16, content: &[u8]) -> bool {
+    name.ends_with(b"/") && comp == 0 && !unsized_data_follows(flags, method, content)
+}
+
+/// Whether a local header whose sizes follow its data (bit 3) is followed by
+/// data, whatever size it or the directory gives: `content`, what follows the
+/// header, is not the empty deflate stream nor the next record. A stored
+/// member has no end of its own, so nothing is said of one.
+fn unsized_data_follows(flags: u16, method: u16, content: &[u8]) -> bool {
+    flags & 0x08 != 0
+        && method != 0
+        && defined_method(method)
+        && !content.is_empty()
+        && !content.starts_with(&[3, 0])
+        && !content.starts_with(b"PK")
 }
 
 /// Where in the unclaimed runs each hidden member's header sits.
@@ -1769,7 +2104,7 @@ pub(crate) fn walk(
     budget: &mut Budget,
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
-    use crate::stream::{MemberMeta, emit_entry, emit_range, emit_stream, whole};
+    use crate::stream::{Member, MemberMeta, emit_entry, emit_range, emit_stream, whole};
     // A forged or corrupt central directory (a bad CDFH offset in the EOCD,
     // say) makes the seekable walk impossible, but the members' local file
     // headers are still in the file. Fall back to reading the archive whole
@@ -1778,8 +2113,28 @@ pub(crate) fn walk(
     let mut reader = crate::source::Reader::new(src);
     let dir = match zip_dir::open(&mut reader) {
         Ok(d) => d,
-        Err(_) => return whole(Format::Zip, src, budget, visit),
+        Err(_) => {
+            let mut given = false;
+            let mut counted =
+                |meta: &MemberMeta, content: Option<Member<'_>>, budget: &mut Budget| {
+                    given = true;
+                    visit(meta, content, budget)
+                };
+            // An archive too large to hold is gone through once instead.
+            let large =
+                src.as_slice().is_none() && src.len() as u64 > budget.limits.max_buffer_bytes;
+            let out = match large {
+                true => walk_locals(src, budget, &mut counted)?,
+                false => whole(Format::Zip, src, budget, &mut counted)?,
+            };
+            if out.is_none() && !given {
+                holds_nothing_readable(src)?;
+            }
+            return Ok(out);
+        }
     };
+    let odf_encrypted = odf_encrypted_members(src, &mut reader, &dir, budget)?;
+    let mut taken = crate::stream::Taken::of(src.len() as u64);
     // A member left unread for a limit is reported after the rest are scanned
     // (`Budget::skip`).
     for (i, entry) in dir.entries.iter().enumerate() {
@@ -1838,11 +2193,17 @@ pub(crate) fn walk(
             zip_method: Some(method),
             ..MemberMeta::default()
         };
+        taken.take(data_start, comp, budget)?;
         if entry.encrypted() {
             if let Some(t) = walk_encrypted(src, entry, data_start, meta, budget, visit)? {
                 return Ok(Some(t));
             }
             continue;
+        }
+        // The stored bytes are the ciphertext; they are scanned all the same.
+        if odf_encrypted.contains(&meta.name) {
+            meta.encrypted = true;
+            meta.unsupported = Some(ODF_ENCRYPTED);
         }
         // Stored and Deflated are read here. Every other method goes to
         // `walk_raw_decode`, which decodes the raw bytes with exav's own codecs.
@@ -1865,12 +2226,272 @@ pub(crate) fn walk(
     }
     // Members left out of the central directory while their local headers and
     // data stay in the file, which is what the target extracts.
-    for entry in hidden_members(&dir, src, budget)? {
+    let hidden = hidden_members(&dir, src, budget)?;
+    if dir.entries.is_empty() && hidden.is_empty() {
+        holds_nothing_readable(src)?;
+    }
+    for entry in hidden {
         if let Some(t) = emit_entry(entry, budget, visit)? {
             return Ok(Some(t));
         }
     }
     Ok(None)
+}
+
+/// For an archive that gave no member: one that starts with a local header's
+/// signature and no header there was not examined. A header that reads and
+/// gives no member is a directory's.
+fn holds_nothing_readable(src: &dyn crate::source::ByteSource) -> Result<(), LimitHit> {
+    if *src.window(0, 4) == *b"PK\x03\x04" && !is_local_header(src, 0, &mut 0) {
+        return Err(LimitHit::corrupt(
+            "zip: starts as a ZIP and holds nothing readable".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`scan_orphan_locals`] for an archive too large to hold: each member the
+/// local headers give is decoded from the source as the visitor reads it. A
+/// deflated member whose size is not known is decoded to its own end; the end
+/// of any other is looked for, and one not found is said.
+#[inline(never)]
+fn walk_locals(
+    src: &dyn crate::source::ByteSource,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    let (mut at, mut next) = (0, 0);
+    // How far the searches for the ends of members went.
+    let mut searched = 0;
+    while let Some(off) = src.find(b"PK\x03\x04", at, src.len()) {
+        at = off + 4;
+        if !is_local_header(src, off, &mut next) {
+            continue;
+        }
+        if let Some(t) = walk_local(src, off, &mut searched, budget, visit)? {
+            return Ok(Some(t));
+        }
+    }
+    match src.read_error() {
+        Some(e) => Err(LimitHit::corrupt(format!("zip: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// One member of [`walk_locals`], whose header is at `off`
+/// ([`is_local_header`]).
+fn walk_local(
+    src: &dyn crate::source::ByteSource,
+    off: usize,
+    searched: &mut u64,
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+) -> Result<Option<()>, LimitHit> {
+    use crate::stream::{MemberMeta, emit_range, emit_stream};
+    let head = src.window(off, LFH_LEN);
+    let Some(head) = head.first_chunk::<LFH_LEN>() else {
+        return Ok(None);
+    };
+    let len_at = |i: usize| usize::from(u16::from_le_bytes([head[i], head[i + 1]]));
+    let name = src.window(off + LFH_LEN, len_at(26));
+    let extra = src.window(off + LFH_LEN + name.len(), len_at(28));
+    let start = off + LFH_LEN + name.len() + extra.len();
+    let left = src.len().saturating_sub(start) as u64;
+    let (comp, size, zip64) = local_sizes(head, &extra);
+    let aes = extra_field(&extra, 0x9901)
+        .filter(|b| b.len() >= 7)
+        .map(|b| (b[4], u16::from_le_bytes([b[5], b[6]])));
+    let mut entry = zip_dir::Entry::of_local(head, &name, aes, (comp, size), off as u64);
+    if is_local_directory(
+        &name,
+        comp,
+        entry.flags,
+        entry.method,
+        &src.window(start, 2),
+    ) {
+        return Ok(None);
+    }
+    budget.count_entry()?;
+    let mut meta = MemberMeta {
+        name: entry.name_text().into_owned(),
+        comp_size: comp,
+        encrypted: entry.encrypted(),
+        zip_local_flags: Some(entry.flags),
+        mtime: entry.mtime(),
+        zip_method: Some(entry.method),
+        ..MemberMeta::default()
+    };
+
+    // Bit 3: the sizes and the checksum follow the data.
+    let mut known = true;
+    let mut crc = Some(entry.crc).filter(|&crc| crc != 0 || entry.flags & 0x08 == 0);
+    if entry.flags & 0x08 != 0 && (comp == 0 || size == 0) {
+        let own_end = entry.method == 8 && !entry.encrypted();
+        let found = match own_end {
+            true => None,
+            false => signed_descriptor(src, start, zip64, searched, budget)?,
+        };
+        crc = found.map(|(crc, ..)| crc);
+        if let Some((crc, comp, size)) = found {
+            (entry.crc, entry.compressed, entry.size) = (crc, comp, size);
+        } else if own_end {
+            known = comp != 0;
+            entry.compressed = if known { comp } else { left };
+        } else {
+            meta.unsupported = Some("streaming zip member with unrecoverable size");
+            return Ok(visit(&meta, None, budget));
+        }
+        meta.comp_size = entry.compressed;
+    }
+    if crc.is_some() {
+        meta.size = Some(entry.size);
+    }
+    let data_start = start as u64;
+    if entry.encrypted() {
+        let end = data_start.saturating_add(entry.compressed);
+        charge_again(searched, data_start, end, budget)?;
+        return walk_encrypted(src, &entry, data_start, meta, budget, visit);
+    }
+    if !matches!(entry.method, 0 | 8) {
+        let end = data_start.saturating_add(entry.compressed.min(left));
+        charge_again(searched, data_start, end, budget)?;
+        return walk_raw_decode(src, &entry, data_start, meta, budget, visit);
+    }
+
+    let stored = entry.method == 0;
+    let present = entry.compressed.min(left);
+    // How much of the stored bytes was read: a stream ends where it says.
+    let read = std::cell::Cell::new(0u64);
+    let reader = || -> Box<dyn Read + '_> {
+        let raw = crate::stream::Counted(member_bytes(src, data_start, present), &read);
+        let empty = entry.compressed == 0 && entry.size == 0;
+        let plain: Box<dyn Read + '_> = if stored || empty {
+            Box::new(raw)
+        } else {
+            let inflated = crate::inflate::Inflate::new(BufReader::new(raw));
+            match entry.compressed < left {
+                true => Box::new(MoreFollows(inflated)),
+                false => Box::new(inflated),
+            }
+        };
+        match crc {
+            Some(crc) if known && entry.compressed <= left => {
+                Box::new(crate::inflate::CrcCheck::new(plain, crc))
+            }
+            _ => plain,
+        }
+    };
+    let out = match stored {
+        true => emit_range(
+            &mut meta,
+            (data_start, present),
+            &mut reader(),
+            budget,
+            visit,
+        )?,
+        false => emit_stream(&meta, &mut reader(), budget, visit)?,
+    };
+    if out.is_some() {
+        return Ok(out);
+    }
+    let read_to = data_start.saturating_add(read.get());
+    charge_again(searched, data_start, read_to, budget)?;
+    if meta.name != ODF_MANIFEST {
+        return Ok(out);
+    }
+    // The members are gone past by the time the manifest is found, so its
+    // encrypted ones are said once, on their own.
+    let mut manifest = Vec::new();
+    let cap = budget.limits.max_buffer_bytes.min(budget.remaining_scan());
+    let _ = reader().take(cap).read_to_end(&mut manifest);
+    budget.charge_scan(manifest.len() as u64)?;
+    if odf_encrypted(&manifest).is_empty() {
+        return Ok(None);
+    }
+    let marker = MemberMeta {
+        name: ODF_MANIFEST.into(),
+        encrypted: true,
+        unsupported: Some(ODF_ENCRYPTED),
+        ..MemberMeta::default()
+    };
+    Ok(visit(&marker, None, budget))
+}
+
+/// A deflated stream with more of the file after its declared end: one that
+/// runs out of input there is damaged or longer, and not cut with the file.
+struct MoreFollows<R>(R);
+
+impl<R: Read> Read for MoreFollows<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        self.0.read(buf).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => std::io::Error::new(ErrorKind::InvalidInput, e.to_string()),
+            _ => e,
+        })
+    }
+}
+
+/// The checksum and sizes `(crc, compressed, uncompressed)` in the signed data
+/// descriptor of the member whose data starts at `start`, as
+/// [`data_descriptor`] takes one. `searched` is how far earlier searches went:
+/// what is gone over again is charged to the scan budget.
+fn signed_descriptor(
+    src: &dyn crate::source::ByteSource,
+    start: usize,
+    zip64: bool,
+    searched: &mut u64,
+    budget: &mut Budget,
+) -> Result<Option<(u32, u64, u64)>, LimitHit> {
+    let width = if zip64 { 8 } else { 4 };
+    let number = |b: &[u8]| b.iter().rev().fold(0u64, |n, &b| n << 8 | u64::from(b));
+    let (mut at, mut found) = (start, None);
+    while found.is_none()
+        && let Some(sig) = src.find(b"PK\x07\x08", at, src.len())
+    {
+        at = sig + 4;
+        let d = src.window(at, 4 + 2 * width);
+        if d.len() == 4 + 2 * width && number(&d[4..4 + width]) == (sig - start) as u64 {
+            let crc = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+            found = Some((crc, (sig - start) as u64, number(&d[4 + width..])));
+        }
+    }
+    let end = if found.is_some() { at } else { src.len() };
+    charge_again(searched, start as u64, end as u64, budget)?;
+    Ok(found)
+}
+
+/// The members an OpenDocument manifest of the archive says are encrypted.
+/// The manifest is often the last member, so it is read before the walk, and
+/// its bytes are charged here as well as when the walk reaches it.
+#[inline(never)]
+fn odf_encrypted_members(
+    src: &dyn crate::source::ByteSource,
+    reader: &mut crate::source::Reader<'_>,
+    dir: &zip_dir::Directory,
+    budget: &mut Budget,
+) -> Result<std::collections::HashSet<String>, LimitHit> {
+    let mut found = std::collections::HashSet::new();
+    let manifest = dir
+        .entries
+        .iter()
+        .rev()
+        .find(|e| !e.encrypted() && matches!(e.method, 0 | 8) && e.name_text() == ODF_MANIFEST);
+    let Some(entry) = manifest else {
+        return Ok(found);
+    };
+    let Ok(Some(start)) = zip_dir::local_header(reader, entry.header) else {
+        return Ok(found);
+    };
+    let cap = budget.limits.max_buffer_bytes.min(budget.remaining_scan());
+    let raw = Box::new(member_bytes(src, start, entry.compressed));
+    let mut data = Vec::new();
+    // What was decoded before an error is read all the same.
+    let _ = plain_reader(raw, entry.method == 0, entry.crc, entry.size == 0)
+        .take(cap)
+        .read_to_end(&mut data);
+    budget.charge_scan(data.len() as u64)?;
+    found = odf_encrypted(&data);
+    Ok(found)
 }
 
 /// The entry `i` whose local header will not parse, visited as a marker. This
@@ -1958,6 +2579,12 @@ fn walk_raw_decode(
             }
             budget.commit(len as u64);
             let bytes = src.window(start, len).into_owned();
+            // Sizes that differ can be those of compressed data, and what
+            // Android reads of it then is not the member: the checksum says.
+            if meta.comp_size != usz && crc32_ieee(&bytes) != entry.crc {
+                meta.unsupported = Some(UNDEFINED_METHOD);
+                meta.reason_kind = Some(crate::tree::ReasonKind::Unsupported);
+            }
             crate::stream::emit_bytes(&meta, Some(bytes), budget, visit)
         }
         Err(RawRefusal::Unsupported(reason)) => {
@@ -1983,6 +2610,16 @@ fn walk_raw_decode(
         }
     }
 }
+
+/// A member of a method no specification defines, whose sizes differ and
+/// whose bytes read as stored do not have its checksum.
+const UNDEFINED_METHOD: &str = "ZIP member of an undefined compression method, read as stored, \
+                                that does not match its sizes and checksum";
+
+/// An AES member its password opens, in a method that is not read.
+#[cfg(feature = "decrypt")]
+const AES_UNREAD_METHOD: &str = "encrypted ZIP member opened with a password, in a \
+                                 compression method that is not read";
 
 /// An encrypted member whose passwords were not all tried: the scan reached
 /// its bound on key derivations.
@@ -2053,6 +2690,16 @@ fn walk_encrypted(
                 }
             }
             Decrypted::Unconfirmed(plains) => {
+                // AES authenticates the password, so what is left unconfirmed
+                // of an AES member is its method, not its password.
+                let unsupported_meta = match enc.aes_strength {
+                    Some(_) => MemberMeta {
+                        unsupported: Some(AES_UNREAD_METHOD),
+                        reason_kind: Some(crate::tree::ReasonKind::NotExtracted),
+                        ..unsupported_meta
+                    },
+                    None => unsupported_meta,
+                };
                 let mut each = unsupported_meta;
                 for plain in plains.into_iter().chain(cleartext) {
                     if let Some(t) = emit_bytes(&each, Some(plain), budget, visit)? {
@@ -2102,12 +2749,13 @@ pub(crate) fn hidden_members(
     let mut reader = crate::source::Reader::new(src);
     let (unclaimed, truncated) = read_spans(&mut reader, &gaps, budget.limits().max_buffer_bytes)?;
     let mut out = Vec::new();
+    // The members of each span, in order, and how far they had it read.
+    let mut searched = vec![0u64; unclaimed.len()];
     for (span, off) in find_orphans(&unclaimed, &known) {
         // A span ends where a listed member, the directory or the end record
         // starts, or at the end of the file.
-        if let Some(entry) = parse_local_member(&unclaimed[span].1, off, false, budget)? {
-            out.push(entry);
-        }
+        let (data, read) = (&unclaimed[span].1, &mut searched[span]);
+        out.extend(parse_local_member(data, off, false, read, budget)?);
     }
     let mut walk = dir.inside();
     while let Some(batch) = zip_dir::next_inside(&mut reader, &mut walk)
@@ -2126,10 +2774,10 @@ pub(crate) fn hidden_members(
                 Some((a, batch.bytes.get(from..to)?.to_vec()))
             })
             .collect();
+        let mut searched = vec![0u64; runs.len()];
         for (span, off) in find_orphans(&runs, &known) {
-            if let Some(entry) = parse_local_member(&runs[span].1, off, false, budget)? {
-                out.push(entry);
-            }
+            let (data, read) = (&runs[span].1, &mut searched[span]);
+            out.extend(parse_local_member(data, off, false, read, budget)?);
         }
     }
     if truncated {
@@ -2367,6 +3015,263 @@ mod tail_end_tests {
     fn repeated_names_give_no_end() {
         let z = zip(&[("a.xml", b"1"), ("a.xml", b"22")], b"", 0, false);
         assert_eq!(read(&z), (vec!["a.xml".to_string()], None));
+    }
+}
+
+/// A ZIP whose directory does not open and that is too large to hold.
+#[cfg(test)]
+mod walk_locals_tests {
+    use super::*;
+
+    /// The members of `zip` as `(name, data, unsupported, encrypted)`, held in
+    /// memory, or past the limit and read through a block cache.
+    type Seen = Vec<(String, Vec<u8>, bool, bool)>;
+    fn members(zip: &[u8], held: bool) -> Seen {
+        // Each member is within the limit, the archive is not.
+        let zip = &[vec![b'x'; 8192], zip.to_vec()].concat()[..];
+        let limits = Limits {
+            max_buffer_bytes: if held { 1 << 20 } else { zip.len() as u64 - 1 },
+            ..Limits::default()
+        };
+        let cache = crate::source::BlockCache::with_sizes(Cursor::new(zip.to_vec()), 512, 4096);
+        let cache = cache.unwrap();
+        let src: &dyn crate::source::ByteSource = if held { &zip } else { &cache };
+        let mut budget = Budget::new(limits);
+        crate::extract(Format::Zip, src, &mut budget)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.data, e.unsupported.is_some(), e.encrypted))
+            .collect()
+    }
+
+    fn text(n: u32) -> Vec<u8> {
+        (0..n).flat_map(|i| i.to_string().into_bytes()).collect()
+    }
+
+    fn raw_deflate(data: &[u8]) -> Vec<u8> {
+        let level = flate2::Compression::default();
+        let mut w = flate2::write::DeflateEncoder::new(Vec::new(), level);
+        w.write_all(data).unwrap();
+        w.finish().unwrap()
+    }
+
+    /// A member whose sizes and checksum follow it when `streamed`.
+    fn member(name: &str, method: u16, data: &[u8], streamed: bool) -> Vec<u8> {
+        let raw = match method {
+            8 => raw_deflate(data),
+            _ => data.to_vec(),
+        };
+        let mut tail = crc32_ieee(data).to_le_bytes().to_vec();
+        tail.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        tail.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let mut z = b"PK\x03\x04\x14\0".to_vec();
+        z.extend_from_slice(&(if streamed { 8u16 } else { 0 }).to_le_bytes());
+        z.extend_from_slice(&method.to_le_bytes());
+        z.extend_from_slice(&[0; 4]);
+        z.extend_from_slice(if streamed { &[0; 12] } else { &tail });
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&[0; 2]);
+        z.extend_from_slice(name.as_bytes());
+        z.extend_from_slice(&raw);
+        if streamed {
+            z.extend_from_slice(b"PK\x07\x08");
+            z.extend_from_slice(&tail);
+        }
+        z
+    }
+
+    #[test]
+    fn a_cut_archive_past_the_limit_has_its_members_read() {
+        for last in [0, 8] {
+            for streamed in [false, true] {
+                let mut zip = member("dir/", 0, b"", false);
+                zip.extend(member("a", 8, &text(500), streamed));
+                zip.extend(member("b", 0, &text(300), streamed));
+                zip.extend(member("c", last, &text(2000), false));
+                zip.truncate(zip.len() - 700);
+                let seen = members(&zip, false);
+                let names: Vec<_> = seen.iter().map(|m| m.0.as_str()).collect();
+                assert_eq!(names, ["a", "b", "c"], "{last} {streamed}");
+                assert_eq!(seen[0].1, text(500));
+                assert_eq!(seen[1].1, text(300));
+                assert_eq!(seen, members(&zip, true), "{last} {streamed}");
+                let got = seen[2].1.len();
+                assert!(got > 1000, "{got} bytes of the cut member");
+                assert!(text(2000).starts_with(&seen[2].1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_of_unknown_size_cut_by_the_end_is_read_to_there() {
+        let mut zip = member("a", 8, &text(500), true);
+        zip.extend(member("b", 8, &text(2000), true));
+        zip.truncate(zip.len() - 700);
+        let seen = members(&zip, false);
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].1.len() > 1000 && text(2000).starts_with(&seen[1].1));
+        assert_eq!(seen, members(&zip, true));
+    }
+
+    /// The end of a stored member is only in its descriptor.
+    #[test]
+    fn a_stored_member_whose_end_is_not_found_is_said() {
+        let mut zip = member("a", 8, &text(500), false);
+        zip.extend(member("b", 0, &text(2000), true));
+        zip.truncate(zip.len() - 700);
+        let seen = members(&zip, false);
+        assert_eq!(seen[0].1, text(500));
+        assert_eq!((seen[1].0.as_str(), seen[1].2), ("b", true));
+        assert_eq!(seen, members(&zip, true));
+    }
+
+    /// A name ending in '/' makes a directory of a member that has no data, and
+    /// a header whose sizes follow the data does not say whether it has any.
+    #[test]
+    fn a_streamed_member_named_as_a_directory_is_read() {
+        let mut zip = member("dir/", 8, b"", true);
+        zip.extend(member("a.class/", 8, &text(500), true));
+        let want = [("a.class/".to_string(), text(500), false, false)];
+        for held in [false, true] {
+            assert_eq!(members(&zip, held), want, "{held}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_member_is_said_and_the_next_one_read() {
+        let mut zip = member("a", 8, &text(2000), false);
+        let at = zip.len() - 100;
+        zip[at..].fill(0xff);
+        zip.extend(member("b", 8, &text(500), false));
+        let seen = members(&zip, false);
+        assert!(seen[0].2, "damaged");
+        assert_eq!((seen[1].1.clone(), seen[1].2), (text(500), false));
+        assert_eq!(seen, members(&zip, true));
+    }
+
+    /// What headers that name the same bytes have read again, and what a
+    /// member's bytes decode to for nothing, is charged to the scan budget.
+    #[test]
+    fn bytes_read_again_for_other_members_are_charged() {
+        const N: usize = 40;
+        let filler = vec![b'A'; 64 * 1024];
+        // `(flags, method, crc, compressed)`
+        let local = |flags: u16, method: u16, crc: u32, comp: usize| {
+            let mut z = member("a", method, b"", false);
+            z.truncate(31);
+            z[6..8].copy_from_slice(&flags.to_le_bytes());
+            z[14..18].copy_from_slice(&crc.to_le_bytes());
+            z[18..22].copy_from_slice(&(comp as u32).to_le_bytes());
+            z
+        };
+        let stacked = |flags: u16, method: u16, crc: u32, sized: bool| {
+            let mut z = Vec::new();
+            for i in 1..=N {
+                let comp = (N - i) * 31 + filler.len();
+                z.extend(local(flags, method, crc, if sized { comp } else { 0 }));
+            }
+            z.extend_from_slice(&filler);
+            z
+        };
+        // One local header that every entry of the directory names.
+        let listed = |flags: u16, method: u16, data: &[u8]| {
+            let mut z = local(flags, method, 1, data.len());
+            z.extend_from_slice(data);
+            let start = z.len() as u32;
+            for i in 0..N {
+                z.extend_from_slice(b"PK\x01\x02\x14\0");
+                let from = z.len();
+                z.extend_from_slice(&local(flags, method, 1, data.len())[4..30]);
+                z[from + 22..from + 24].copy_from_slice(&2u16.to_le_bytes());
+                z.extend_from_slice(&[0; 14]);
+                z.extend_from_slice(format!("{i:02}").as_bytes());
+            }
+            let size = z.len() as u32 - start;
+            z.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+            z.extend_from_slice(&[N as u8, 0, N as u8, 0]);
+            z.extend_from_slice(&size.to_le_bytes());
+            z.extend_from_slice(&start.to_le_bytes());
+            z.extend_from_slice(&[0; 2]);
+            z
+        };
+        // Deflate blocks that hold nothing.
+        let nothing = [0, 0, 0, 0xff, 0xff].repeat(13_000);
+        for (what, zip) in [
+            ("encrypted", stacked(1, 0, 1, true)),
+            // Only trying passwords reads its bytes.
+            #[cfg(feature = "decrypt")]
+            ("encrypted, another method", stacked(1, 99, 1, true)),
+            ("streamed", stacked(8, 0, 0, false)),
+            ("listed", listed(1, 99, &filler)),
+            ("listed, inflated", listed(1, 8, &raw_deflate(&filler))),
+            ("listed, of nothing", listed(0, 8, &nothing)),
+        ] {
+            let run = |max_scanned_bytes: u64| {
+                let limits = Limits {
+                    max_scanned_bytes,
+                    ..Limits::default()
+                };
+                crate::extract(Format::Zip, &zip, &mut Budget::new(limits))
+            };
+            assert!(run(1 << 30).unwrap().len() >= N, "{what}");
+            let hit = run(1 << 20).expect_err(what);
+            assert!(!hit.is_corrupt(), "{what}: {hit:?}");
+        }
+    }
+
+    /// Where the first member starts, where one ended and behind a descriptor,
+    /// a header is one whatever its version, flags and name; elsewhere it is
+    /// not taken for one.
+    #[test]
+    fn a_header_in_its_place_is_read_whatever_its_fields() {
+        let version = |z: &mut Vec<u8>| z[4] = 99;
+        let flags = |z: &mut Vec<u8>| z[7] = 0x80;
+        let name = |z: &mut Vec<u8>| z[31] = 0;
+        let edits: [fn(&mut Vec<u8>); 3] = [version, flags, name];
+        for held in [true, false] {
+            let read = |zip: &[u8]| -> Vec<Vec<u8>> {
+                // Each member is within the limit, the archive is not.
+                let zip = &[zip, &[b'x'; 8192]].concat()[..];
+                let limits = Limits {
+                    max_buffer_bytes: if held { 1 << 20 } else { zip.len() as u64 - 1 },
+                    ..Limits::default()
+                };
+                let cache =
+                    crate::source::BlockCache::with_sizes(Cursor::new(zip.to_vec()), 512, 4096)
+                        .unwrap();
+                let src: &dyn crate::source::ByteSource = if held { &zip } else { &cache };
+                let got = crate::extract(Format::Zip, src, &mut Budget::new(limits)).unwrap();
+                assert!(got.iter().all(|e| e.unsupported.is_none()));
+                got.into_iter().map(|e| e.data).collect()
+            };
+            for (i, edit) in edits.into_iter().enumerate() {
+                for streamed in [false, true] {
+                    let mut odd = member("odd", 8, &text(500), false);
+                    edit(&mut odd);
+                    let first = member("first", 8, &text(400), streamed);
+                    let what = format!("{i} {streamed} {held}");
+                    let zip = [&odd[..], &first].concat();
+                    assert_eq!(read(&zip), [text(500), text(400)], "{what}");
+                    let zip = [&first[..], &odd].concat();
+                    assert_eq!(read(&zip), [text(400), text(500)], "{what}");
+                    let zip = [&first[..], b"in between them", &odd].concat();
+                    assert_eq!(read(&zip), [text(400)], "{what}");
+                }
+            }
+            let long = member(&"n".repeat(5000), 8, &text(500), false);
+            assert_eq!(read(&long), [text(500)]);
+        }
+    }
+
+    #[test]
+    fn a_manifest_says_the_members_are_encrypted() {
+        let manifest = br#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="content.xml"><manifest:encryption-data/></manifest:file-entry></manifest:manifest>"#;
+        let mut zip = member("content.xml", 0, &text(300), false);
+        zip.extend(member(ODF_MANIFEST, 8, manifest, true));
+        let seen = members(&zip, false);
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].2 && seen[2].3);
+        assert_eq!(seen, members(&zip, true));
     }
 }
 

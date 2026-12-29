@@ -223,7 +223,8 @@ function docx() {
 }
 // Two slides (ECMA-376 Part 1, 19), on the least a PresentationML package
 // needs: a master, a layout and a theme.
-function pptx() {
+/** `notes`: speaker notes on the first slide. */
+function pptx({ notes = false } = {}) {
   const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   const NS = `xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${R}" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"`;
   const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
@@ -284,7 +285,16 @@ function pptx() {
           box(4, 2, 12, 28, 4, [[["See the actions", 20, "rId3", true]], [["Photos: https://example.com/photos", 20, "rId2"]]]),
       ),
     ],
-    ["ppt/slides/_rels/slide1.xml.rels", relsOf([["rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"], ["rId2", "hyperlink", "https://example.com/photos", true], ["rId3", "slide", "slide2.xml"]])],
+    ["ppt/slides/_rels/slide1.xml.rels", relsOf([["rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"], ["rId2", "hyperlink", "https://example.com/photos", true], ["rId3", "slide", "slide2.xml"], ...(notes ? [["rId4", "notesSlide", "../notesSlides/notesSlide1.xml"]] : [])])],
+    ...(notes
+      ? [
+          [
+            "ppt/notesSlides/notesSlide1.xml",
+            `${XML}<p:notes ${NS}>${tree(`<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Thank the roofer.</a:t></a:r></a:p><a:p><a:r><a:t>Then the photos.</a:t></a:r></a:p></p:txBody></p:sp>`)}</p:notes>`,
+          ],
+          ["ppt/notesSlides/_rels/notesSlide1.xml.rels", relsOf([["rId1", "slide", "../slides/slide1.xml"]])],
+        ]
+      : []),
     ["ppt/slides/slide2.xml", slide(box(2, 2, 1.5, 28, 2.5, [[["Actions", 36]]]) + box(3, 2, 5, 28, 6, [[["Book the roofer for spring.", 24]]]))],
     ["ppt/slides/_rels/slide2.xml.rels", relsOf([["rId1", "slideLayout", "../slideLayouts/slideLayout1.xml"]])],
   ]);
@@ -853,6 +863,7 @@ write("page.html", '<!doctype html><html><body onload="document.title=\'pwned\'"
 write("fix.patch", "--- a/walls.txt\n+++ b/walls.txt\n@@ -1,2 +1,2 @@\n north\n-cracked\n+repointed\n");
 write("huge.log", Array.from({ length: 120_000 }, (_, i) => `line ${i + 1}: inspection entry for the north facade`).join("\n") + "\n");
 write("visit.pptx", pptx());
+write("talk.pptx", pptx({ notes: true }));
 write("quote.xlsx", xlsx());
 write("book.xlsx", xlsx({ notes: true }));
 // An SVG with only a viewBox, a script and an image from elsewhere: drawn, neither run nor fetched.
@@ -880,6 +891,13 @@ write("object.obj", Buffer.from([0x4c, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
 write("chime.wav", wav());
 write("house.ifc", ifc());
 write("stray.ifc", ifc({ stray: true }));
+// The demo's STEP assembly (demo/examples/generate/make-step.py).
+write("bracket.step", fs.readFileSync(path.join(here, "..", "..", "demo", "examples", "files", "step", "bracket.step")));
+// The demo's CT phantom (demo/examples/generate/make-dicom.py).
+write("phantom-ct.dcm", fs.readFileSync(path.join(here, "..", "..", "demo", "examples", "files", "dicom", "phantom-ct.dcm")));
+
+// The demo's UBL invoice (demo/examples/generate/make-invoice.py).
+write("studio-supplies.xml", fs.readFileSync(path.join(here, "..", "..", "demo", "examples", "files", "invoice", "studio-supplies.xml")));
 write("props.ifc", ifc({ props: true }));
 write("pair.3mf", threemf());
 write("slicer.3mf", threemfSlicer());

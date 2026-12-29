@@ -5,6 +5,7 @@ use crate::*;
 use mail_parser::{
     Encoding, Header, HeaderName, Message, MessageParser, MessagePart, MimeHeaders, PartType,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::ops::{Deref, Range};
@@ -186,6 +187,57 @@ fn decode_again(part: &MessagePart<'_>, raw: &[u8]) -> Vec<(&'static str, Vec<u8
             (suffix, out)
         })
         .collect()
+}
+
+/// The bytes of `part`, its transfer encoding undone, where the parser gives
+/// others. It makes text of every part whose type is text, whatever the part
+/// holds: bytes that are not of its charset are replaced. It drops the last
+/// bytes of base64 without its padding. `raw` is the bytes its offsets are in.
+fn own_bytes<'a>(part: &MessagePart<'_>, raw: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    let body = raw.get(body_range(part))?;
+    let decoded = || {
+        let mut out = Vec::new();
+        match part.encoding {
+            Encoding::None => return Cow::Borrowed(body),
+            Encoding::Base64 => {
+                super::email_stream::LenientBase64::default().feed(body, &mut out);
+            }
+            Encoding::QuotedPrintable => super::email_stream::qp_decode_body(body, &mut out),
+        }
+        Cow::Owned(out)
+    };
+    match &part.body {
+        PartType::Text(t) | PartType::Html(t) => {
+            // The parser ends lines its own way, and gives a later end to a
+            // message of no part than to its text.
+            let own = decoded();
+            let printed = |b: &&u8| !b.is_ascii_whitespace();
+            let same = own.starts_with(t.as_bytes())
+                || own
+                    .iter()
+                    .filter(printed)
+                    .eq(t.as_bytes().iter().filter(printed));
+            (!same).then_some(own)
+        }
+        PartType::Binary(b) | PartType::InlineBinary(b)
+            if part.encoding == Encoding::Base64 && body.trim_ascii_end().last() != Some(&b'=') =>
+        {
+            let own = decoded();
+            (own.len() > b.len()).then_some(own)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the text the parser makes of `part` is from a charset of its own.
+fn has_charset(part: &MessagePart<'_>) -> bool {
+    matches!(part.body, PartType::Text(_) | PartType::Html(_))
+        && part
+            .content_type()
+            .and_then(|ct| ct.attribute("charset"))
+            .is_some_and(|c| {
+                !c.eq_ignore_ascii_case("utf-8") && !c.eq_ignore_ascii_case("us-ascii")
+            })
 }
 
 /// Whether a leaf calls itself a multipart: the parser found no delimiter of
@@ -400,9 +452,8 @@ fn missing_closings(msg: &Message<'_>, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `data` with the line breaks removed that fold a `Content-Type` or
-/// `Content-Disposition` header next to the `=` of a parameter (`boundary=`,
-/// a break, then `"x"`), and where they were.
+/// What [`unfold_parameters`] makes of a message, and where the line breaks it
+/// removed were.
 struct Unfolded {
     bytes: Vec<u8>,
     /// For each break removed: where in `bytes` it was, and how many bytes
@@ -422,12 +473,48 @@ impl Unfolded {
     }
 }
 
-/// `data` with the line breaks removed that fold a `Content-Type` or
-/// `Content-Disposition` header next to the `=` of a parameter (`boundary=`,
-/// a break, then `"x"`). The parser reads no value after such a fold, and a
-/// multipart with no boundary is not taken apart. `None` when there is no such
-/// fold. A line of a body that looks like such a header is changed the same
-/// way.
+/// The white space before a `boundary=` in `line`, part of a `Content-Type`
+/// header, that no `;` sets apart from what comes before it. `before` is the
+/// last byte of the header's lines above that is not white space, `quoted`
+/// whether they end inside quotes; both are brought to the end of `line`.
+fn unseparated_boundary(line: &[u8], before: &mut Option<u8>, quoted: &mut bool) -> Option<usize> {
+    const NAME: &[u8] = b"boundary";
+    let mut found = None;
+    for (i, &c) in line.iter().enumerate() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let is_name = || {
+            line.get(i..i + NAME.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(NAME))
+                && line[i + NAME.len()..].trim_ascii_start().first() == Some(&b'=')
+        };
+        if found.is_none()
+            && !*quoted
+            && i > 0
+            && matches!(line[i - 1], b' ' | b'\t')
+            && !matches!(before, None | Some(b';' | b'=' | b':'))
+            && is_name()
+        {
+            found = Some(i - 1);
+        }
+        *quoted ^= c == b'"' && *before != Some(b'\\');
+        *before = Some(c);
+    }
+    found
+}
+
+/// `data` with two faults of a header mended that hide the boundary of a
+/// multipart from the parser, which then does not take it apart:
+/// - a line break that folds a `Content-Type` or `Content-Disposition` header
+///   next to the `=` of a parameter (`boundary=`, a break, then `"x"`) is
+///   removed;
+/// - a `;` is put in place of the white space before a `boundary=` of a
+///   `Content-Type` header that has none (`multipart/mixed boundary=x`), and a
+///   break there is removed.
+///
+/// `None` when there is neither. A line of a body that looks like such a header
+/// is changed the same way.
 fn unfold_parameters(data: &[u8]) -> Option<Unfolded> {
     let mut out: Option<Vec<u8>> = None;
     let mut cuts: Vec<(usize, usize)> = Vec::new();
@@ -435,6 +522,10 @@ fn unfold_parameters(data: &[u8]) -> Option<Unfolded> {
     let mut copied = 0;
     // The line being read is, or continues, one of those headers.
     let mut structured = false;
+    // It is a `Content-Type`: its last byte that is not white space, and
+    // whether it is inside quotes.
+    let mut is_type = false;
+    let (mut before, mut quoted) = (None, false);
     // The last line: where it starts, and where its break does.
     let (mut prev_start, mut prev_break) = (0, 0);
     let mut at = 0;
@@ -444,21 +535,37 @@ fn unfold_parameters(data: &[u8]) -> Option<Unfolded> {
             .position(|&c| c == b'\n')
             .map_or(data.len(), |p| at + p + 1);
         let line = &data[at..end];
-        if matches!(line.first(), Some(b' ' | b'\t')) {
+        let continues = matches!(line.first(), Some(b' ' | b'\t'));
+        if !continues {
+            let head = |name: &[u8]| {
+                line.len() >= name.len() && line[..name.len()].eq_ignore_ascii_case(name)
+            };
+            is_type = head(b"content-type:");
+            structured = is_type || head(b"content-disposition:");
+            (before, quoted) = (None, false);
+        }
+        let missing = if is_type {
+            unseparated_boundary(line, &mut before, &mut quoted)
+        } else {
+            None
+        };
+        if continues {
             let prev_ends = data[prev_start..prev_break].trim_ascii_end().last();
             let starts = line.trim_ascii_start().first();
-            if structured && (prev_ends == Some(&b'=') || starts == Some(&b'=')) {
+            let at_start = missing.is_some_and(|p| line[..p].trim_ascii().is_empty());
+            if structured && (prev_ends == Some(&b'=') || starts == Some(&b'=') || at_start) {
                 let out = out.get_or_insert_with(Vec::new);
                 out.extend_from_slice(&data[copied..prev_break]);
                 removed += at - prev_break;
                 cuts.push((out.len(), removed));
                 copied = at;
             }
-        } else {
-            let head = |name: &[u8]| {
-                line.len() >= name.len() && line[..name.len()].eq_ignore_ascii_case(name)
-            };
-            structured = head(b"content-type:") || head(b"content-disposition:");
+        }
+        if let Some(p) = missing {
+            let out = out.get_or_insert_with(Vec::new);
+            out.extend_from_slice(&data[copied..at + p]);
+            out.push(b';');
+            copied = at + p + 1;
         }
         prev_start = at;
         prev_break = if line.ends_with(b"\r\n") {
@@ -484,11 +591,79 @@ pub(super) struct PartHead {
     /// The `boundary` parameter, in any form the parser reads it.
     pub boundary: Option<Vec<u8>>,
     pub encodings: TransferEncodings,
+    /// What `Content-Disposition` names the part: its `filename`, else its
+    /// `name` (a form field's).
+    pub disposition_name: Option<String>,
 }
 
 impl PartHead {
     pub fn is_multipart(&self) -> bool {
         self.mime == "multipart" || self.mime.starts_with("multipart/")
+    }
+}
+
+/// The most memory the parser may take for what a message lists: `max`, the
+/// buffer limit, and no less than a small message needs.
+pub(crate) fn parse_room(max: u64) -> u64 {
+    max.max(64 << 20)
+}
+
+/// What the parser takes at most, about, for the headers and parts of the text
+/// it is fed. It keeps a structure for each header, each part and each item of
+/// a list, which are many times the few bytes they can be written in.
+#[derive(Default)]
+pub(crate) struct ParseCost {
+    bytes: u64,
+    /// The line has had a colon.
+    colon: bool,
+    /// The dashes that end what was fed.
+    dashes: u8,
+}
+
+impl ParseCost {
+    /// For a header or a part, measured: 340 bytes.
+    const HEADER: u64 = 400;
+    /// For an item of an address list, or a parameter.
+    const ITEM: u64 = 200;
+
+    pub(crate) fn of(text: &[u8]) -> u64 {
+        let mut cost = Self::default();
+        cost.feed(text);
+        cost.bytes
+    }
+
+    pub(crate) fn feed(&mut self, text: &[u8]) {
+        for &b in text {
+            match b {
+                b':' if !self.colon => {
+                    self.colon = true;
+                    self.bytes += Self::HEADER;
+                }
+                b',' | b';' | b'<' => self.bytes += Self::ITEM,
+                b'\n' => self.colon = false,
+                // A delimiter: counted once however long the run.
+                b'-' if self.dashes == 1 => self.bytes += Self::HEADER,
+                _ => {}
+            }
+            self.dashes = match b {
+                b'-' => (self.dashes + 1).min(2),
+                _ => 0,
+            };
+        }
+    }
+
+    /// Whether the cost of `[from, to)` of `src` is within `room`.
+    pub(crate) fn within(src: &dyn ByteSource, from: usize, to: usize, room: u64) -> bool {
+        // Even if every byte were a header.
+        if (to.saturating_sub(from) as u64).saturating_mul(Self::HEADER) <= room {
+            return true;
+        }
+        let mut cost = Self::default();
+        src.chunks(from, to, &mut |_, chunk| {
+            cost.feed(chunk);
+            cost.bytes <= room
+        });
+        cost.bytes <= room
     }
 }
 
@@ -510,12 +685,18 @@ fn read_part_head(block: &[u8]) -> Option<PartHead> {
             .filter(|b| !b.is_empty())
             .map(|b| b.as_bytes().to_vec()),
         encodings: transfer_encodings(&part.headers, block),
+        disposition_name: part.content_disposition().and_then(|d| {
+            ["filename", "name"]
+                .into_iter()
+                .find_map(|a| d.attribute(a).filter(|v| !v.is_empty()))
+                .map(str::to_string)
+        }),
     })
 }
 
 /// The headers of a part from its header block: read by the parser
-/// [`extract_email`] uses, with the fold next to the `=` of a parameter
-/// undone for a multipart that has no boundary otherwise, as it does.
+/// [`extract_email`] uses, and mended ([`unfold_parameters`]) for a multipart
+/// that has no boundary otherwise, as it does.
 pub(super) fn part_head(block: &[u8]) -> PartHead {
     let head = read_part_head(block).unwrap_or_default();
     if head.is_multipart()
@@ -578,9 +759,8 @@ pub(super) fn extract_email_with(
     }
     let depth = budget.limits.max_recursion as usize;
     let first = Parsed(Some(parse(file)?));
-    // A fold next to the `=` of a boundary hides it from the parser: read the
-    // message again with the fold removed, if it was a multipart the parser
-    // could not take apart.
+    // A multipart the parser could not take apart may have a boundary it did
+    // not see: read the message again with its headers mended.
     let unfolded = if leaves(&first, depth)?
         .0
         .iter()
@@ -611,20 +791,31 @@ pub(super) fn extract_email_with(
         std::borrow::Cow<'a, [u8]>,
         Option<&'static str>,
         bool,
+        // The bytes of the entry before, read otherwise.
+        bool,
     );
     let mut entries: Vec<Held<'_>> = Vec::new();
     let (found, seen) = leaves(&msg, depth)?;
+    let mut yenc = super::yenc::Collector::default();
     for (name, part, bytes, raw) in found {
         for (suffix, decoded) in decode_again(part, raw) {
-            entries.push((format!("{name}-{suffix}"), decoded.into(), None, false));
+            yenc.add(&decoded, budget);
+            let name = format!("{name}-{suffix}");
+            entries.push((name, decoded.into(), None, false, false));
         }
         let lost = is_lost_multipart(part) && !bytes.trim_ascii().is_empty();
-        entries.push((
-            name,
-            bytes.into(),
-            lost.then_some(MULTIPART_NOT_FOUND),
-            false,
-        ));
+        let lost = lost.then_some(MULTIPART_NOT_FOUND);
+        let Some(own) = own_bytes(part, raw) else {
+            yenc.add(bytes, budget);
+            entries.push((name, bytes.into(), lost, false, false));
+            continue;
+        };
+        yenc.add(&own, budget);
+        let text = has_charset(part).then(|| format!("{name}-text"));
+        entries.push((name, own, lost, false, false));
+        if let Some(name) = text {
+            entries.push((name, bytes.into(), None, false, true));
+        }
     }
     if budget.unheld_lines {
         // The ranges are in the bytes the parser read, less what was added or
@@ -655,11 +846,11 @@ pub(super) fn extract_email_with(
                 }
             };
             if let Some(bytes) = bytes {
-                entries.push((name, bytes.into(), None, true));
+                entries.push((name, bytes.into(), None, true, false));
             }
         }
     }
-    for (name, bytes, unsupported, unheld_lines) in entries {
+    for (name, bytes, unsupported, unheld_lines, same_member) in entries {
         budget.count_entry()?;
         let cap = budget.reserve()?;
         if bytes.len() as u64 > cap {
@@ -671,6 +862,7 @@ pub(super) fn extract_email_with(
         let mut entry = Entry::new(name, bytes.to_vec());
         entry.unsupported = unsupported;
         entry.unheld_lines = unheld_lines;
+        entry.same_member = same_member;
         if let Some(r) = visit(entry, budget) {
             return Ok(Some(r));
         }
@@ -678,8 +870,14 @@ pub(super) fn extract_email_with(
         #[cfg(feature = "uuencode")]
         if !unheld_lines
             && memchr::memmem::find(&bytes, b"begin ").is_some()
-            && let Some(r) = super::uuencode::extract_uuencode(&bytes, budget, &mut *visit)?
+            && let Some(r) =
+                super::uuencode::extract_uuencode(&mut &bytes[..], budget, &mut *visit)?
         {
+            return Ok(Some(r));
+        }
+    }
+    for entry in yenc.finish(budget)? {
+        if let Some(r) = visit(entry, budget) {
             return Ok(Some(r));
         }
     }

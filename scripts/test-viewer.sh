@@ -3,9 +3,8 @@
 #
 # Four passes:
 #   1. vitest: the core (detection, sources, sessions), the copy step, the
-#      CAD renderer's pure parts, the CSV reader, the decoders given to
-#      pdf.js against pdf.js's own, the sandboxed frame's protocol and host
-#      side, and the gates below. No browser. It needs the wasm modules, so
+#      CAD renderer's pure parts, the CSV reader, the sandboxed frame's
+#      protocol and host side, and the gates below. No browser. It needs the wasm modules, so
 #      they are rebuilt from the current Rust source first (and their imports
 #      and memory caps checked).
 #   2. the package: dist/ rebuilt with its frame app, and `check-package.mjs`
@@ -22,9 +21,7 @@
 #      is known, and every file the demo lists opened from its sidebar
 #      (e2e/examples.spec.ts, in both modes, in each browser); and the frame's
 #      guarantees (e2e/frame.spec.ts) and text selection and copy in PDF,
-#      Word, PowerPoint and Excel files (e2e/selection.spec.ts); and the PDF
-#      image decoders under the oldest and the newest pdf.js of the peer
-#      range, each in a project of its own (e2e/pdfjs-versions.spec.ts). Then the
+#      Word, PowerPoint and Excel files (e2e/selection.spec.ts). Then the
 #      demo again with its frame published for some formats only
 #      (e2e/frame-formats.spec.ts).
 #
@@ -78,7 +75,7 @@ if [ ! -d node_modules ]; then
 fi
 
 if [ "${1:-}" = "--unit" ]; then
-  if [ ! -f wasm/pdf_decoders.js ]; then
+  if [ ! -f wasm/exav_viewer_pdf.js ]; then
     echo "error: wasm/ is missing: run npm run build:wasm first" >&2
     exit 1
   fi
@@ -120,7 +117,7 @@ npm run demo:showcase
 rm -rf demo/dist
 npm run demo:build
 node scripts/check-bundle-sinks.mjs dist/frame/app demo/dist
-node scripts/check-wasm-imports.mjs --all dist/frame/app demo/dist
+node scripts/check-wasm-imports.mjs --all demo/dist
 
 echo "== playwright (the demo in ${BROWSERS[*]}) =="
 # Chromium whatever the browser: e2e/delivery-setup.ts records the video

@@ -33,6 +33,7 @@ use super::dwg::mtext_lines;
 use super::ifc::step::is_step;
 use super::markdown;
 pub use super::markdown::Visible;
+use exav_unpack::text::Access;
 
 /// A Markdown file is known by its name, and by being text.
 fn is_markdown(name: &str, head: &[u8]) -> bool {
@@ -73,14 +74,19 @@ fn office_wants(_: &str, _: &[u8]) -> bool {
 }
 
 /// The text of `data`, a file or archive member called `name`, when it is a
-/// kind of document that has some. `limits` bound what a PDF's streams
-/// decompress to.
-pub fn visible_text(
+/// kind of document that has some. `access` is the limits on what a PDF's
+/// streams decompress to, and the passwords to open one with.
+pub fn visible_text<'a>(
     name: &str,
     data: &[u8],
     cap: usize,
-    limits: &exav_unpack::Limits,
+    access: impl Into<Access<'a>>,
 ) -> Option<Visible> {
+    text_of(name, data, cap, access.into())
+}
+
+fn text_of(name: &str, data: &[u8], cap: usize, access: Access<'_>) -> Option<Visible> {
+    let limits = access.limits;
     let head = &data[..data.len().min(1024)];
     if is_markdown(name, head) {
         // Read as exav-unpack reads text, binary bytes included, as its XML
@@ -97,7 +103,7 @@ pub fn visible_text(
     }
     if let Some(kind) = exav_unpack::text::kind(name, &data) {
         return Some(visible_of(exav_unpack::text::extract(
-            kind, data, cap, limits,
+            kind, data, cap, access,
         )));
     }
     if let Some(v) = drawing(data, head, cap, limits) {
@@ -133,33 +139,63 @@ pub(crate) fn is_pdf(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
     !is_markdown(name, &window) && window.windows(5).any(|w| w == b"%PDF-")
 }
 
-/// A PDF's text and the codes in what its pages draw.
+/// Whether [`visible_text`] reads the object `src` called `name` as a DWG or
+/// DXF.
+#[cfg(all(feature = "text-pdf", feature = "qr"))]
+pub(crate) fn is_drawing(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
+    let window = src.window(0, 1024);
+    !is_markdown(name, &window)
+        && (cad::looks_like_dwg(&window) || is_r2007_dwg(&window) || cad::looks_like_dxf(&window))
+}
+
+/// The drawing `data` read, when it is one ([`is_drawing`]).
+#[cfg(all(feature = "text-pdf", feature = "qr"))]
+pub(crate) fn drawing_model(
+    name: &str,
+    data: &[u8],
+    limits: &exav_unpack::Limits,
+) -> Option<Result<cad::Drawing, cad::Error>> {
+    if !is_drawing(name, &data) {
+        return None;
+    }
+    read_model(data, &data[..data.len().min(1024)], limits)
+}
+
+/// A document's text and the codes in what it draws.
 #[cfg(feature = "qr")]
 pub struct Document {
-    /// What [`visible_text`] gives for the PDF.
+    /// What [`visible_text`] gives for it.
     pub visible: Visible,
     pub codes: super::qr::Found,
 }
 
 /// The text of `data`, a file or archive member called `name`, and the codes
-/// in what its pages draw, when it is a PDF and this build reads the pages of
-/// one ([`super::qr::READS_DRAWN_PAGES`]): one interpretation of each page
+/// in what it draws, when it is a PDF, a DWG or a DXF and this build reads
+/// what those draw ([`super::qr::READS_DRAWN_PAGES`]): one reading of the file
 /// gives both. `None` for any other object, which [`visible_text`] and
 /// [`super::qr::search`] read each on their own.
 #[cfg(feature = "qr")]
-pub fn document(
+pub fn document<'a>(
     name: &str,
     data: &[u8],
     cap: usize,
-    limits: &exav_unpack::Limits,
+    access: impl Into<Access<'a>>,
     settings: &super::qr::Settings,
 ) -> Option<Document> {
     #[cfg(feature = "text-pdf")]
     {
+        let access: Access<'_> = access.into();
         if !is_pdf(name, &data) {
-            return None;
+            if exav_unpack::text::kind(name, &data).is_some() {
+                return None;
+            }
+            let model = drawing_model(name, data, access.limits)?;
+            return Some(Document {
+                visible: drawing_text(&model, cap)?,
+                codes: super::qr::read_drawing(model, settings),
+            });
         }
-        let (text, codes) = super::qr::read_pdf(data, cap, settings, limits);
+        let (text, codes) = super::qr::read_pdf(data, cap, settings, access);
         Some(Document {
             visible: visible_of(text),
             codes,
@@ -167,7 +203,7 @@ pub fn document(
     }
     #[cfg(not(feature = "text-pdf"))]
     {
-        let _ = (name, data, cap, limits, settings);
+        let _ = (name, data, cap, access, settings);
         None
     }
 }
@@ -202,14 +238,27 @@ fn office(name: &str, data: &[u8], cap: usize, limits: &exav_unpack::Limits) -> 
 /// A drawing's text; the drawing may take what the caller's `limits` allow
 /// of memory, and the text is `truncated` when it did not fit.
 fn drawing(data: &[u8], head: &[u8], cap: usize, limits: &exav_unpack::Limits) -> Option<Visible> {
+    drawing_text(&read_model(data, head, limits)?, cap)
+}
+
+/// The DWG or DXF `data` read within `limits`; `None` when it is neither.
+fn read_model(
+    data: &[u8],
+    head: &[u8],
+    limits: &exav_unpack::Limits,
+) -> Option<Result<cad::Drawing, cad::Error>> {
     let within = cad::limits_within(limits.max_buffer_bytes);
-    let read = if cad::looks_like_dwg(data) {
-        cad::read_dwg_with(data, &within)
+    if cad::looks_like_dwg(data) {
+        Some(cad::read_dwg_with(data, &within))
     } else if cad::looks_like_dxf(head) {
-        cad::read_dxf_with(data, &within)
+        Some(cad::read_dxf_with(data, &within))
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+/// The text of a drawing as [`read_model`] gave it.
+fn drawing_text(read: &Result<cad::Drawing, cad::Error>, cap: usize) -> Option<Visible> {
     let drawing = match read {
         Ok(d) => d,
         Err(cad::Error::LimitExceeded(why)) => {
@@ -241,8 +290,8 @@ fn drawing(data: &[u8], head: &[u8], cap: usize, limits: &exav_unpack::Limits) -
         truncated: false,
     };
     // The hyperlinks first, so that a text cut at the cap keeps them.
-    let links = hyperlink_lines(&drawing, &mut lines);
-    drawing_lines(&drawing, &mut lines);
+    let links = hyperlink_lines(drawing, &mut lines);
+    drawing_lines(drawing, &mut lines);
     Some(Visible {
         text: lines.text,
         truncated: lines.truncated || cut.is_some(),

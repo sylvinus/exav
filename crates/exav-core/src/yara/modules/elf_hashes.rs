@@ -12,7 +12,7 @@
 
 use md5::{Digest, Md5};
 
-use super::tlsh;
+use crate::tlsh;
 use crate::yara::ir::Value;
 
 const STT_FUNC: i64 = 2;
@@ -91,6 +91,6 @@ pub(crate) fn compute(root: Option<&Value>) -> ElfHashes {
 
     ElfHashes {
         import_md5: crate::hexsig::encode_hex(&Md5::digest(imports.join(",").as_bytes())),
-        telfhash: tlsh::digest(functions.join(",").as_bytes()),
+        telfhash: tlsh::telfhash_digest(functions.join(",").as_bytes()),
     }
 }

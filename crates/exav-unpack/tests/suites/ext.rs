@@ -167,6 +167,29 @@ fn a_corrupt_filesystem_is_reported_not_shrugged_off() {
     assert!(end.unwrap_err().is_corrupt());
 }
 
+/// A root directory has a block at least: one of no size, or whose block was
+/// never written, reads as no file and is said.
+#[test]
+fn a_root_directory_with_no_block_is_reported() {
+    let img = fixture();
+    let le32 = |at: usize| u32::from_le_bytes(img[at..at + 4].try_into().unwrap()) as usize;
+    let block = 1024 << le32(1024 + 24);
+    // The first group's descriptor follows the superblock; inode 2 is the
+    // second of its table.
+    let descriptors = (le32(1024 + 20) + 1) * block;
+    let inode_size = le32(1024 + 88) & 0xFFFF;
+    let root = le32(descriptors + 8) * block + inode_size;
+    // The size, and the first block's number (in an extent tree, the count of
+    // extents).
+    for (at, len) in [(4, 4), (40 + 2, 2)] {
+        let mut img = img.clone();
+        img[root + at..root + at + len].fill(0);
+        let (e, end) = walked(Format::Ext, &img, Limits::default());
+        assert!(e.is_empty(), "{at}: {e:?}");
+        assert!(end.unwrap_err().is_corrupt(), "{at}");
+    }
+}
+
 /// A file over the buffer limit is read as it goes, and comes out as it does
 /// held, in every layout of the filesystem.
 #[test]

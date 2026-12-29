@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use super::{Collector, Offer, Scheme, ambiguous, group, parse};
+use super::{ByteSpan, Collector, Offer, Scheme, ambiguous, group, parse};
 use crate::source::ByteSource;
 
 /// Gives a file, or its first bytes when the size is given, held in memory.
@@ -56,6 +56,8 @@ pub enum SetKind {
     Zip,
     /// Cabinets whose headers name one another.
     Cab,
+    /// `x.7z.001`, ...: one file cut into pieces ([`plan_byte_split`]).
+    Bytes,
 }
 
 /// A set found among a list of names.
@@ -266,6 +268,7 @@ pub fn join(
         }
         #[cfg(not(feature = "cab"))]
         SetKind::Cab => Err("this build reads no CAB".to_string()),
+        SetKind::Bytes => ByteSpan::new(sources).map(|s| Box::new(s) as Box<dyn ByteSource>),
     };
     joined.map_err(|e| format!("part of a multi-volume set that could not be rejoined: {e}"))
 }
@@ -301,6 +304,54 @@ pub struct Resolved {
     /// The names it covers, in volume order.
     pub parts: Vec<String>,
     pub state: State,
+}
+
+/// The byte-split sets among `names`, told by name alone, for [`join`] to read
+/// where their parts lie: the sets [`rejoin_byte_split`] joins and reports.
+pub fn plan_byte_split(names: &[String]) -> Vec<SetPlan> {
+    const DOUBLED: &str = "part of a multi-volume set that could not be reassembled whole";
+    // With no bytes to hold, the collector still groups and orders the names.
+    let mut collector = Collector::new(u64::MAX);
+    let mut doubled = Vec::new();
+    for name in names {
+        if parse(name).is_some_and(|v| v.scheme.is_byte_split())
+            && let Offer::PassThrough { name, .. } = collector.offer(name, Vec::new())
+        {
+            doubled.push(name);
+        }
+    }
+    let held = collector.finish();
+    let mut sets: Vec<SetPlan> = held
+        .joined
+        .into_iter()
+        .map(|j| SetPlan {
+            name: j.name,
+            kind: SetKind::Bytes,
+            parts: j.parts,
+            broken: None,
+        })
+        .collect();
+    let left = held
+        .unjoined
+        .into_iter()
+        .filter_map(|u| Some((u.name, u.incomplete_set?)))
+        .chain(doubled.into_iter().map(|name| (name, DOUBLED)));
+    for (part, why) in left {
+        let name = set_name(&part);
+        match sets
+            .iter_mut()
+            .find(|s| s.broken.is_some() && s.name.eq_ignore_ascii_case(&name))
+        {
+            Some(set) => set.parts.push(part),
+            None => sets.push(SetPlan {
+                name,
+                kind: SetKind::Bytes,
+                parts: vec![part],
+                broken: Some(why),
+            }),
+        }
+    }
+    sets
 }
 
 /// Rejoin the byte-split sets (`x.7z.001`, `.002`, ...) among `names`. `fetch`

@@ -2,7 +2,7 @@
 // a port of quirc. License: (MIT OR Apache-2.0) AND ISC, see LICENSE-*.
 // Copyright 2019 Moritz Wanzenböck; quirc: copyright 2010-2012 Daniel Beer.
 // Changed: GF(16) and GF(256) come from gf.rs instead of the g2p crate;
-// clippy and rustfmt fixes.
+// structured append and FNC1 symbols are read; clippy and rustfmt fixes.
 
 use std::io::Write;
 use std::mem;
@@ -156,13 +156,27 @@ fn decode_payload<W>(meta: &MetaData, mut ds: CorrectedDataStream, mut writer: W
 where
     W: Write,
 {
+    let mut fnc1 = false;
     while ds.bits_remaining() >= 4 {
         let ty = ds.take_bits(4);
         match ty {
             0 => break,
             1 => decode_numeric(meta, &mut ds, &mut writer),
-            2 => decode_alpha(meta, &mut ds, &mut writer),
+            2 => decode_alpha(meta, &mut ds, &mut writer, fnc1),
+            // One symbol of several: its place, their number and a parity
+            // byte, before the segments of this one.
+            3 => ds.take_bits_checked(16).map(drop),
             4 => decode_byte(meta, &mut ds, &mut writer),
+            // FNC1 in first position (GS1), and in second with its
+            // application indicator.
+            5 => {
+                fnc1 = true;
+                Ok(())
+            }
+            9 => {
+                fnc1 = true;
+                ds.take_bits_checked(8).map(drop)
+            }
             8 => decode_kanji(meta, &mut ds, &mut writer),
             7 => decode_eci(meta, &mut ds, &mut writer),
             _ => Err(DeQRError::UnknownDataType)?,
@@ -238,7 +252,13 @@ where
     Ok(())
 }
 
-fn decode_alpha<W>(meta: &MetaData, ds: &mut CorrectedDataStream, mut writer: W) -> DeQRResult<()>
+/// Under `fnc1`, `%` is the separator of two fields (GS, 0x1D) and `%%` a `%`.
+fn decode_alpha<W>(
+    meta: &MetaData,
+    ds: &mut CorrectedDataStream,
+    mut writer: W,
+    fnc1: bool,
+) -> DeQRResult<()>
 where
     W: Write,
 {
@@ -249,21 +269,31 @@ where
     };
     let mut count = ds.take_bits_checked(nbits)?;
     let mut buf = [0; 2];
+    let mut text = Vec::new();
 
     while count >= 2 {
         alpha_tuple(&mut buf, ds, 11, 2)?;
-        writer.write_all(&buf[..]).map_err(|_| DeQRError::IoError)?;
+        text.extend_from_slice(&buf);
         count -= 2;
     }
 
     if count == 1 {
         alpha_tuple(&mut buf, ds, 6, 1)?;
-        writer
-            .write_all(&buf[..1])
-            .map_err(|_| DeQRError::IoError)?;
+        text.push(buf[0]);
     }
 
-    Ok(())
+    if fnc1 {
+        let mut kept = Vec::with_capacity(text.len());
+        let mut bytes = text.iter().copied().peekable();
+        while let Some(b) = bytes.next() {
+            kept.push(match b {
+                b'%' if bytes.next_if_eq(&b'%').is_none() => 0x1d,
+                b => b,
+            });
+        }
+        text = kept;
+    }
+    writer.write_all(&text).map_err(|_| DeQRError::IoError)
 }
 
 fn alpha_tuple(
@@ -1110,6 +1140,41 @@ mod tests {
         let mut out = Vec::new();
         decode_payload(&meta, stream_of(&bits), &mut out).expect("a complete count indicator");
         assert!(out.is_empty());
+    }
+
+    /// A symbol of several, and the two FNC1 modes: the header is passed over
+    /// and the segments after it are read.
+    #[test]
+    fn structured_append_and_fnc1_symbols_are_read() {
+        let meta = MetaData {
+            version: Version(1),
+            ecc_level: 0,
+            mask: 0,
+        };
+        let read = |header: &[(usize, usize)]| {
+            let mut bits = Vec::new();
+            for &(value, nbits) in header {
+                bits.extend(bits_of(value, nbits));
+            }
+            // Alphanumeric, 5 characters: `A%%B%`; `%` is 38.
+            bits.extend(bits_of(2, 4));
+            bits.extend(bits_of(5, 9));
+            bits.extend(bits_of(10 * 45 + 38, 11));
+            bits.extend(bits_of(38 * 45 + 11, 11));
+            bits.extend(bits_of(38, 6));
+            // Bytes, 1 character.
+            bits.extend(bits_of(4, 4));
+            bits.extend(bits_of(1, 8));
+            bits.extend(bits_of(usize::from(b'z'), 8));
+            bits.extend(bits_of(0, 4));
+            let mut out = Vec::new();
+            decode_payload(&meta, stream_of(&bits), &mut out).map(|()| out)
+        };
+        assert_eq!(read(&[]), Ok(b"A%%B%z".to_vec()));
+        assert_eq!(read(&[(3, 4), (0x1234, 16)]), Ok(b"A%%B%z".to_vec()));
+        assert_eq!(read(&[(5, 4)]), Ok(b"A%B\x1dz".to_vec()));
+        assert_eq!(read(&[(9, 4), (37, 8)]), Ok(b"A%B\x1dz".to_vec()));
+        assert_eq!(read(&[(6, 4)]), Err(DeQRError::UnknownDataType));
     }
 
     #[test]

@@ -179,9 +179,11 @@ and can miss malware exav would otherwise catch. Do not run it in production. Se
 
 ## 3. Replacing `clamd`
 
-Run exav's daemon on the socket `clamd` uses, and `clamdscan`, milters
-(`clamav-milter`, Amavis, Rspamd, MailScanner) and clamd client libraries keep
-working unchanged.
+Run exav's daemon on the socket `clamd` uses, and `clamdscan`, mail filters and
+clamd client libraries can stay as they are: exav speaks the same protocol. Two
+have a guide, with the versions tried: [`clamonacc`](/scanner/guides/on-access/)
+and [Rspamd](/scanner/guides/mail/). Try others, such as `clamav-milter`, Amavis
+or MailScanner, on a test server first.
 
 <Aside type="caution" title="A PARTIAL reaches clamd clients as ERROR">
 The clamd protocol has no `PARTIAL`, so a file exav could not fully examine is

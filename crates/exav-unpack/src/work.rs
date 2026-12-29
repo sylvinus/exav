@@ -25,10 +25,12 @@ pub enum Work {
     EmailLines,
     /// Comparisons of `Key`s: what a lookup compares.
     KeyComparisons,
+    /// Bytes the decoders of 7z folders gave, to choose a password or to scan.
+    SevenzDecoded,
 }
 
 /// The number of kinds of work.
-const KINDS: usize = 9;
+const KINDS: usize = 10;
 
 #[cfg(feature = "test-util")]
 thread_local! {

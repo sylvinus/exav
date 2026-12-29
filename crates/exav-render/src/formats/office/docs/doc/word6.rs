@@ -252,7 +252,8 @@ fn modifier(op: u8, b: &[u8], cb: u8, o: &mut Vec<u8>, anlds: &mut Anlds) {
         12 => {
             if b.len() >= ANLD_LEN {
                 let at = anlds.place(&b[..ANLD_LEN]);
-                put2(o, 0x460B, at as u16 + 1);
+                // No list past the last number one can have.
+                put2(o, 0x460B, u16::try_from(at + 1).unwrap_or(0));
                 put1(o, 0x260A, 0);
             }
         }
@@ -683,7 +684,7 @@ impl Reader<'_> {
     fn read_bookmarks6(&mut self) {
         let d = part(&self.wd, at::BKMK);
         let mut p = 2usize;
-        while p < d.len() && self.bookmark_names.len() < 1 << 16 {
+        while p < d.len() && self.b.item(self.bookmark_names.len(), "bookmarks") {
             let n = usize::from(d[p]);
             let s = d.get(p + 1..p + 1 + n).unwrap_or(&[]);
             self.bookmark_names
@@ -783,7 +784,8 @@ fn read_fonts(wd: &[u8]) -> Vec<String> {
     let d = part(wd, at::FFN);
     let mut out = vec![];
     let mut p = 2usize;
-    while p < d.len() && out.len() < 4096 {
+    // Text names a font by 16 bits.
+    while p < d.len() && out.len() < 1 << 16 {
         let cb = usize::from(d[p]);
         let ffn = d.get(p + 1..p + 1 + cb).unwrap_or(&[]);
         let name = ffn.get(5..).unwrap_or(&[]);
@@ -810,7 +812,7 @@ fn read_styles(l: &mut Lists) -> Result<Stsh> {
     out.ftc_other = out.ftc_ascii;
     out.ftc_fe = out.ftc_ascii;
     let mut p = 2 + cb_stshi;
-    for _ in 0..cstd.min(4096) {
+    for _ in 0..cstd {
         let cb = usize::from(u16_at(&d, p));
         if p + 2 > d.len() {
             break;
@@ -1210,6 +1212,12 @@ mod tests {
         g.extend_from_slice(&b);
         let other = translate(&g, &mut anlds);
         assert_eq!(&other[..4], [0x0B, 0x46, 2, 0]);
+        // Past the last number a paragraph can name there is no list.
+        let mut full = Anlds {
+            list: vec![vec![]; 65_535],
+            ..Anlds::default()
+        };
+        assert_eq!(&translate(&g, &mut full)[..4], [0x0B, 0x46, 0, 0]);
         let n = numbering(&anlds.list, &[]);
         assert_eq!(n.nums.len(), 2);
         assert_eq!(n.abstracts[0].levels[0].fmt, "lowerLetter");

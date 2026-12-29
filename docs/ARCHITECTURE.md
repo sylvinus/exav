@@ -10,19 +10,38 @@ generated.
 | Crate | Role | Depends on |
 |---|---|---|
 | `exav-unpack` | Opens containers within bounds: detects a format, walks the members of an archive, a disk image or a document, and holds the readers of the file formats (see below), the PE reader aside. Memory-safe, no C. | `exav-pe-emu`, for the PE reader; with the `pe-emu` feature, for the emulator too |
-| `exav-render` | Turns a file into something to draw: images into pixels, drawings and models into geometry, office documents into XLSX, PPTX and DOCX. Also the text a reader sees, for the scanner. | `exav-unpack` |
-| `exav-imagehash` | Perceptual hashes of the pixels `exav-render` decodes, equal to ClamAV's. | `exav-render` |
-| `exav-core` | The scanner: signature databases, pattern and hash matching, YARA, the bytecode interpreter, the scan of every object that comes out of `exav-unpack`. | `exav-unpack`, `exav-pe-emu` (the PE reader only), `exav-x86`; optionally `exav-render` (text views) |
-| `exav` | The CLI and the clamd and ICAP daemon around `exav-core`. | `exav-core` |
-| `exav-grep` | Search inside archives. | `exav-unpack`; optionally `exav-render` |
+| `exav-render` | Turns a file into something to draw: images, PDF pages and DICOM frames into pixels, Word, Excel and PowerPoint files into pages, drawings and models into geometry, older and open office documents into XLSX, PPTX and DOCX, electronic invoices into a page. Also the text a reader sees, for the scanner, the thumbnails, and the `exav-render` command, which draws pages and thumbnails into PNG files. | optionally `exav-unpack`; `exav-office` (Office pages); `exav-qr` (the `qr` feature) |
+| `exav-office` | Draws PPTX and XLSX files to pictures, and gives `exav-office-word`'s API beside its own: a changed, render-only copy of BetterOffice (`crates/exav-office/UPSTREAM.md`). | `exav-office-base`, `exav-office-word` |
+| `exav-office-word` | The DOCX part of the copy. | `exav-office-base` |
+| `exav-office-base` | What the two share: fonts, the OOXML reader and the stand-in modules (below). | `exav-unpack` |
+| `exav-qr` | The QR code reader of `exav-render`'s `qr` feature. | none |
+| `exav-imagehash` | Perceptual hashes of the pixels `exav-render` decodes, equal to ClamAV's. | `exav-render`, `exav-unpack` |
+| `exav-core` | The scanner: signature databases, pattern and hash matching, YARA, the bytecode interpreter, the scan of every object that comes out of `exav-unpack`. | `exav-unpack`, `exav-pe-emu` (the PE reader only), `exav-x86`; optionally `exav-imagehash` (image hashes) and `exav-render` (text views) |
+| `exav` | The CLI and the clamd and ICAP daemon around `exav-core`. | `exav-core`; optionally `exav-update` |
+| `exav-grep` | Search inside archives; also builds `exav-qr`, the command that reads QR codes. | `exav-unpack`; optionally `exav-render` |
 | `exav-update` | Fetches signature databases. Kept apart so that the scanner links no TLS. | none |
 | `exav-pe-emu` | The PE reader (headers, where an address in memory is in the file, the import, export and resource tables), and, behind its `emu` feature, the emulator that runs the stub of a runtime-packed PE. | `exav-x86`, for the emulator only |
 | `exav-x86` | Decoder of x86-32 instructions, for the emulator and the bytecode `disasm_x86` API. | none |
 | `exav-unpack-wasm` | `exav-unpack` for the browser. | `exav-unpack` |
-| `exav-viewer` | The WebAssembly modules of `@exav/viewer` (images, drawings, models, office conversion), built from `exav-render`, and the TypeScript viewer around them. | `exav-render` |
+| `exav-viewer` | The WebAssembly modules of `@exav/viewer`, one per Cargo feature so that a page downloads only what it opens: images, DWG/DXF drawings (`dwg`), 3D and IFC models (`model`, `threemf`), PDF pages with their text, links and outline (`pdf`), DICOM files (`dicom`), electronic invoices (`invoice`), text, file detection (`sniff`), office conversion and the Office pages (DOCX, XLSX, PPTX, a module each); built from `exav-render`, with the TypeScript viewer around them. | `exav-render`; `exav-unpack` (the text, PDF and detection modules) |
 
 The arrow only points one way: the readers are at the bottom, and what draws
-or scans sits above them.
+or scans sits above them. So the scanner draws through `exav-render` (the codes
+of Office, PDF and drawing pages under `--qr`, and the daemon's thumbnails),
+and never the other way round.
+
+### The stand-in modules of the Office engine
+
+Upstream's code calls outside crates that exav does not take. A module under
+`crates/exav-office-base/src/shim/` offers the same names and signatures over
+what exav already has, so that upstream's files stay close to unchanged and
+later versions can be merged: `yrs` (a plain in-memory document),
+`tiny_skia` (over vello_cpu and kurbo), `rustybuzz` (over harfrust),
+`zip` (over exav-unpack's ZIP reader and its limits), the picture decoders,
+and small ones (`sha2`, `libm`, `ryu-js`, `stacker` as a depth limit).
+The limits that protect drawing are in the stand-ins and at the doors
+(`shim/guard`). `scripts/office-import.py` makes the copied tree from a pristine
+upstream release.
 
 ## The rule: one reader per format
 
@@ -65,10 +84,13 @@ Readers that exist today:
 | `offcrypto` | Excel workbooks with a password: RC4, RC4 CryptoAPI, XOR | the scanner, the XLS converter |
 | `package` | The parts of a ZIP package (OOXML, OpenDocument, iWork) by name, Stored or Deflated, opened and decoded as the scanner's walk does | the ODF, Pages, Numbers, Keynote and Visio converters |
 | `rtf` | The RTF tokenizer | the scanner (embedded objects), the RTF converter |
-| `xml` | XML on quick-xml: the tokenizer configured one way, the text and the references read one way, and a bounded tree of elements | the scanner's text views, the office converters |
+| `xml` | XML on quick-xml: the tokenizer configured one way, the text and the references read one way, and a bounded tree of elements | the scanner's text views, the office converters, the 3MF reader |
 | `dxf`, `dwg` | AutoCAD drawings | the scanner (embedded payloads), the drawing model of `exav-render` |
 | `raw` | The pictures a file stores: JPEG streams and the Exif thumbnail and multi-picture index of a JPEG, TIFF directories (each also as a TIFF file of its own) and the camera RAW families (CR3, CRW, RAF, X3F, MRW and the TIFF-based ones), with the previews each carries. The reader lists them lazily and tells what the search costs (`Cost`) to whoever asks, so the scanner counts members and charges bytes, and the viewer keeps its own bounds | the scanner (`Format::Jpeg`, `Tiff` and `Raw`: every picture is a member), the preview of a RAW file in `exav-render` |
 | `elf` | The ELF file header and its two header tables, on the `elf` crate: where the image ends, the anchors of a signature (`EP`, `Sn`), whether the headers hold together, whether the section table was stripped | `exav-core` (the anchors, `--detect broken`, the YARA `elf` module, which decodes the rest of the records with the same crate through this module), the search for an archive after the image |
+| `hayro` | PDF: the objects, filters and encryption, and with `text-pdf` the interpretation of a page (hayro's crates, edited in place; the `README.md` of each module lists what differs) | the scanner (`pdf`), the text and the drawn pages, `exav-render`'s `pdf`, `@exav/viewer` |
+| `pdf` | What a PDF says about itself: links, outline, page labels, layers, notes, form fields, structure | `exav-render`'s `pdf`, `@exav/viewer` |
+| `dicom` | The data set of a DICOM file, inflated when it is deflated | the scanner, `exav-render`'s `dicom` |
 | `text` | The text of HTML, the XML parts of office files and PDF | the scanner's text views, `exav-render`'s `text` |
 
 A ZIP's directory is found the same way by every reader of it: one scan of the
@@ -105,15 +127,20 @@ opened is reported, never passed as clean.
 **View.** The viewer picks the plugin by the file's name and type, and by its
 first bytes where it holds them: exav's own detection (`exav-unpack`'s
 `detect`, `exav-render`'s image detection and the models' readers, `is_ply`,
-`is_glb` and `is_ifc`) runs in `exav_viewer_sniff`, a WebAssembly module in a
+`is_glb`, `is_ifc` and `is_step_model`) runs in `exav_viewer_sniff`, a WebAssembly module in a
 worker, and the registry test checks its answers against
 `formats/registry.json`. What a file is to each office converter is told there
 too, by the `detect` of `exav-render`'s `sheets`, `slides` and `docs` (`officeFormat`),
 from the container (`officeKinds`) and the file's start; the scanner's text
 view types the flat files by the same rules. It then hands the bytes to the WebAssembly module
 built from `exav-render` for that kind of file: pixels for an image, geometry
-for a drawing, a DOCX, XLSX or PPTX for an office document. The viewer draws
-those. Archives are listed through `exav-unpack-wasm`.
+for a drawing, pages for a DOCX, XLSX or PPTX (other office formats are
+converted to one of the three first). Archives are listed through
+`exav-unpack-wasm`.
+
+**Draw on a server.** `exav-render` and the daemon's thumbnails use the same
+decoders and the same Office engine as the viewer. In the daemon, one worker
+scans a file, sends the verdict to the front, then draws from the same bytes.
 
 ## Budgets
 

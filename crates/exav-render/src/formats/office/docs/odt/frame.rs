@@ -53,6 +53,7 @@ impl Odt<'_> {
     /// converter draws.
     pub(crate) fn drawing(&mut self, n: &Node) -> Result<Option<Drawing>> {
         if self.depth > 12 {
+            self.b.cut_deep("frames", 12);
             return Ok(None);
         }
         let ap = n

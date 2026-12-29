@@ -5,4 +5,4 @@ import type { ModelKind } from "./engine.js";
 import { modelWorker } from "./model-worker.js";
 import { rendererFor as render } from "./stl.js";
 
-export const rendererFor = (kind: Exclude<ModelKind, "ifc" | "3mf">) => render(kind, modelWorker);
+export const rendererFor = (kind: Exclude<ModelKind, "ifc" | "step" | "3mf">) => render(kind, modelWorker);

@@ -20,11 +20,16 @@ container image can carry its whole configuration in the environment:
   something else: paths, `--connect`, `--build-db` or `--files-from`. An empty
   `EXAV_LISTEN=` serves nothing, which is how a container switches off its
   image's listener.
-- A setting for a listener the run does not have (`--workers`,
-  `--allow-shutdown`, `--listen-health`, `--max-jobs-per-worker`) that only its
-  variable sets is ignored, with a warning on stderr: the
+- A setting for a listener the run does not have (`--workers threads`,
+  `--allow-reload`, `--allow-shutdown`, `--listen-health`,
+  `--max-jobs-per-worker`, `--shutdown-wait-secs`, `--thumbnail` and the
+  `--thumbnail-*` limits) that only its
+  variable sets is ignored, with a warning on stderr (none for
+  `EXAV_LISTEN_HEALTH`, which an image sets beside `EXAV_LISTEN`): the
   variable that serves a daemon in an image must not stop a one-shot scan in
-  it. On the command line it is refused.
+  it. On the command line it is refused. `EXAV_SEND_AS` without `--connect` and
+  `EXAV_PARTIAL_AS` with it are ignored the same way. A number in `EXAV_WORKERS`
+  does apply to a one-shot scan: it is how many files are scanned at once.
 
 In a variable, booleans accept `1`/`yes`/`on`/`true` (and `y`/`t`) for on,
 `0`/`no`/`off`/`false` (and `n`/`f`) for off. Anything else stops the run:

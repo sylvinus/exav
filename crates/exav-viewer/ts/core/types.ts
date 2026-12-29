@@ -1,5 +1,6 @@
+import type { Translate } from "./messages.js";
 import type { Store } from "./store.js";
-import type { ARCHIVE_REFUSALS, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "./vocab.js";
+import type { ARCHIVE_REFUSALS, ATTACHMENT_FAILURES, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "./vocab.js";
 
 /** A rectangle in fractions of a page (0..1). */
 export interface Region {
@@ -41,11 +42,14 @@ export type BuiltinFormat =
   | "dwg"
   | "dxf"
   | "ifc"
+  | "step"
   | "stl"
   | "obj"
   | "ply"
   | "gltf"
   | "3mf"
+  | "invoice"
+  | "dicom"
   | "video"
   | "audio"
   | "archive";
@@ -54,7 +58,7 @@ export type BuiltinFormat =
 export type FormatId = BuiltinFormat | (string & {});
 
 /**
- * Where the bytes come from. Engines that stream (pdf.js, `<video>`) take a
+ * Where the bytes come from. Engines that stream (PDF, `<video>`) take a
  * URL as it is; the others read the whole file through the `SourceReader`.
  */
 export type FileSource =
@@ -350,6 +354,8 @@ export type Capability =
   | "selection"
   | "info"
   | "find"
+  | "notes"
+  | "attachments"
   | "image-surface"
   | "nested"
   | "media"
@@ -368,7 +374,7 @@ export interface FormatPlugin<Options = unknown> {
   load(): Promise<Renderer<Options>>;
   /**
    * What `Viewer.prefetch` fetches besides the engine's code, so the format
-   * opens offline later: URLs relative to `assetBase`.
+   * opens offline later: the URLs to fetch.
    */
   prefetch?(assetBase: string): Promise<readonly string[]>;
 }
@@ -458,6 +464,12 @@ export type Status =
   | { phase: "ready"; partial?: boolean }
   /** Parsed, nothing to draw: an IFC of property sets, an STL with no triangles. */
   | { phase: "empty" }
+  /**
+   * The document is encrypted and waits for its password. `reply` gives it;
+   * absent when the viewer asks by itself (in a sandboxed frame). `wrong`: the
+   * one given before did not open it.
+   */
+  | { phase: "password"; wrong?: boolean; reply?: (password: string) => void }
   | { phase: "error"; error: ViewerError };
 
 /** The codes the built-in plugins report; a plugin of the host may use its own. */
@@ -468,8 +480,8 @@ export interface ViewerError {
    * The message key is "error" for pdf, `error_<code>` otherwise, looked up
    * in the host's `translate` like any other: a host's own code, `heic`, is
    * worded by its table's `error_heic` (or by `message`, below).
-   * `drawing_version`: a DWG of a release the engine does not read (R12
-   * and older). `image_no_preview`: a camera RAW file that embeds no
+   * `drawing_version`: a DWG of a release the engine does not read (before
+   * AutoCAD 2.1). `image_no_preview`: a camera RAW file that embeds no
    * preview. `needs_converter`: a format only an external converter reads,
    * and none is set (the cause is a `NeedsConverterError`, `kind`
    * "needs-converter", with the format's name). `damaged` and `wrong_type`:
@@ -501,10 +513,15 @@ export interface Controllers {
   ground?: GroundController;
   selection?: Store<Selection | null>;
   info?: Store<Record<string, number>>;
-  /** DWG and DXF: a search of the drawing's text. */
+  /** DWG and DXF: a search of the drawing's text. PDF drawn by exav's engine: of its pages'. */
   find?: FindController;
+  /** PDF drawn by exav's engine, unless its `notes` option is off. */
+  notes?: NotesController;
+  /** A page drawn with words of the viewer's own: invoices, DICOM, a PDF's link labels. */
+  page?: { localize(t: Translate, locale?: string): void };
   image?: ImageSurface;
   archive?: ArchiveController;
+  attachments?: AttachmentsController;
   media?: MediaController;
   sheets?: SheetsController;
   pictures?: PicturesController;
@@ -539,8 +556,19 @@ export interface PagesController
     /** 1-based. */
     current: number;
     total: number;
+    /** More pages than `total` are on their way. */
+    more?: true;
+    /** The page's own number ("iv", "A-3"), where the file numbers its pages itself. Text of the file. */
+    label?: string;
+    /** The slide's speaker notes, where it has some. Text of the file. */
+    notes?: string;
   } | null> {
   goTo?(page: number): void;
+  /**
+   * Goes to the page labelled `text`, else to the page of that number. False
+   * (or a promise of it) when there is neither: the view stays where it is.
+   */
+  goToLabel?(text: string): void | boolean | Promise<boolean>;
   next?(): Promise<void>;
   prev?(): Promise<void>;
 }
@@ -587,14 +615,20 @@ export interface LayerItem {
   /** What `setVisible` takes: the layer name for CAD, the category for IFC. */
   id: string;
   name: string;
-  /** CSS colour. */
+  /** CSS colour; "" where the layer has none (PDF). */
   color: string;
   visible: boolean;
+  /** PDF: how deep in the document's own list. */
+  level?: number;
+  /** PDF: the document does not let it be switched. */
+  locked?: boolean;
+  /** PDF: a title in the list, with no layer of its own. */
+  heading?: boolean;
 }
 
 export interface LayersController
   extends Store<{
-    /** Decides the labels: layers of a drawing, or categories of a model. */
+    /** Decides the labels: layers of a drawing or a PDF, or categories of a model. */
     kind: "layers" | "categories";
     items: readonly LayerItem[];
   }> {
@@ -627,28 +661,94 @@ export interface LayoutsController
 }
 
 /**
- * DWG and DXF: what the search for `query` found among the text the drawing
- * draws in an outline font. `current` is the hit the view is on, 0-based, or
- * -1 for none. `capped`: there were more hits than were looked for, which the
- * plugin's `maxFindHits` sets.
+ * What the search for `query` found: in a DWG or DXF, among the text of the
+ * layers shown; in a PDF, in the text of its pages. `current` is the hit
+ * the view is on, 0-based, or -1 for none. `capped`: there were more hits than
+ * were looked for, which the plugin's `maxFindHits` sets. `searching`: pages
+ * are still being read, and `count` may grow.
  */
 export interface FindState {
   query: string;
   count: number;
   current: number;
   capped: boolean;
+  searching?: boolean;
 }
 
 /**
- * Case, accents, spaces and punctuation do not count (as in the PDF find). The
- * view goes to the first hit, in reading order, and `next` and `prev` go on
+ * Case and accents do not count; in a drawing, spaces and punctuation do not
+ * either. The view goes to the first hit (a drawing's in reading order, a
+ * PDF's on the page in view or the nearest one), and `next` and `prev` go on
  * round the hits.
  */
 export interface FindController extends Store<FindState> {
-  /** The search of the layout shown; an empty query clears it. */
+  /** The search of the layout or document shown; an empty query clears it and stops it. */
   setQuery(query: string): void;
   next(): void;
   prev(): void;
+  /**
+   * Of a sandboxed frame only: while taken, Ctrl+F (Cmd+F) with the focus in
+   * the frame does not open the browser's find and comes as a `keydown` on the
+   * `<iframe>`. A UI with its own find box takes it, and lets go of it.
+   */
+  takeKey?(take: boolean): void;
+}
+
+/** An answer to a note. Every string is the file's, as plain text. */
+export interface NoteReply {
+  author: string;
+  /** ISO 8601, or "". */
+  date: string;
+  text: string;
+}
+
+/** A note of a PDF: a sticky note, or the text attached to a markup. Every string is the file's, as plain text. */
+export interface DocumentNote {
+  /** For `NotesController.open`; good for this document only. */
+  id: string;
+  /** 1-based. */
+  page: number;
+  /** The annotation's type: "Text", "Highlight", "FileAttachment" and the others. */
+  type: string;
+  author: string;
+  /** When it was last changed, ISO 8601, or "". */
+  date: string;
+  /** May hold line breaks. */
+  text: string;
+  /** The name of the file attached to it; `attachments` opens it. */
+  file?: string;
+  /** Where it is, in fractions of the page as shown; null when the file does not say. */
+  area: RasterRect | null;
+  replies: readonly NoteReply[];
+}
+
+export interface NotesState {
+  /** By page, then in the order of the file. */
+  items: readonly DocumentNote[];
+  /** The note whose box is open. */
+  open: string | null;
+  /** Pages are still being read. */
+  reading: boolean;
+  /** More notes than are listed (`maxNotes`), or more than a page is read for. */
+  capped: boolean;
+  /** The file is read from the web in parts: the list is not read until `NotesController.read`. */
+  ask?: boolean;
+  /** `NotesController.read` was called for this document. */
+  asked?: boolean;
+}
+
+/**
+ * The notes of a PDF drawn by exav's engine. Pages are read only while
+ * someone subscribes: a list not shown reads nothing. Of a file read in
+ * parts, nothing is read for the list before `read`.
+ */
+export interface NotesController extends Store<NotesState> {
+  /** Goes to the note and opens its box beside it; null closes the box. */
+  open(id: string | null): void;
+  /** Reads the list where the state says `ask`. */
+  read(): void;
+  /** The language of the box and of the notes' labels on the pages. */
+  localize?(t: Translate, locale?: string): void;
 }
 
 export interface GroundController extends Store<"light" | "dark"> {
@@ -715,6 +815,8 @@ export interface ArchiveController
   extends Store<{
     /** Directories left out: the tree is in the names. */
     members: readonly ArchiveMember[];
+    /** How many members the archive has, when a sandboxed frame cut `members` to `maxListItems`. */
+    total?: number;
     /** The index being extracted. */
     opening: number | null;
     /**
@@ -724,10 +826,43 @@ export interface ArchiveController
     opened: { member: ArchiveMember; file: ViewerFile; session: Session } | null;
     /** Why the last member did not open, as a message key. */
     refused: { key: (typeof ARCHIVE_REFUSALS)[number] } | null;
+    /**
+     * "invoice": the members are the files packed in an invoice, which lists
+     * them on its own page. "pdf": the files inside a PDF, listed by
+     * `attachments`. Published only while one is open.
+     */
+    of?: "invoice" | "pdf";
   }> {
   open(index: number): Promise<void>;
   /** Back to the list; frees the member. */
   back(): void;
+}
+
+export interface Attachment {
+  /** For `AttachmentsController`; good for this document only. */
+  id: number;
+  /** As the file has it: untrusted. */
+  name: string;
+  /** Bytes, where the file says. */
+  size?: number;
+}
+
+export interface AttachmentsState {
+  items: readonly Attachment[];
+  /** There are more than are listed (`maxAttachments`), or more than are read. */
+  capped: boolean;
+  /** The one being read. */
+  opening: number | null;
+  /** Why one was not opened or saved, as a message key. */
+  failed: { id: number; key: (typeof ATTACHMENT_FAILURES)[number] } | null;
+}
+
+/** The files inside a PDF. */
+export interface AttachmentsController extends Store<AttachmentsState> {
+  /** Shows the file in place of the pages (the `archive` controller), where the viewer can. */
+  open(id: number): Promise<void>;
+  /** Downloads it (from a sandboxed frame, the host does). */
+  save(id: number): Promise<void>;
 }
 
 export interface MediaState {
@@ -763,11 +898,35 @@ export interface MediaController extends Store<MediaState> {
   setRate(rate: number): void;
 }
 
+/** The cells selected in a sheet. */
+export interface SheetSelection {
+  /** As a spreadsheet writes it: `B2`, `B2:D9`, `B:D` for whole columns, `2:9` for whole rows. */
+  range: string;
+  /** What the first cell selected holds, all of it: the sheet may show a number rounded, or a text cut. */
+  text: string;
+  /** Its formula, without the `=`. */
+  formula?: string;
+  /** False when a copy takes nothing: the cells are too many. */
+  copies: boolean;
+}
+
+/** A sheet of a workbook. */
+export interface SheetItem {
+  index: number;
+  name: string;
+  /** The file hides it. */
+  hidden?: true;
+  /** The colour of its tab, `#rrggbb`. */
+  color?: string;
+}
+
 /** XLSX: the workbook's sheets, the shown one by its `index`. */
 export interface SheetsController
   extends Store<{
-    items: readonly { index: number; name: string }[];
+    items: readonly SheetItem[];
     current: number;
+    /** Not there before the first sheet is read. */
+    selected?: SheetSelection;
   }> {
   select(index: number): Promise<void>;
 }
@@ -846,6 +1005,12 @@ export interface RasterOptions {
    */
   lineweight?: "screen" | "scaled";
   /**
+   * PDF with exav's engine: "print" draws what the file means for paper (the
+   * annotations marked to print, the layers' print state). XLSX: a page of
+   * `PicturesState.printed`. Others ignore it.
+   */
+  use?: "screen" | "print";
+  /**
    * A CSS colour (the formats check it: hex or a colour function) or
    * "transparent". Default: white for a document, the viewer's ground for
    * CAD and 3D. A format that cannot draw on transparency says so
@@ -891,7 +1056,19 @@ export interface RasterBlob extends Omit<Raster, "bitmap"> {
  * for each layout / one for the model), a video (one page: the frame being
  * shown). `count` is the number of pages. Text and archives have none.
  */
-export interface PicturesController extends Store<{ count: number; space: RegionSpace }> {
+export interface PicturesState {
+  count: number;
+  space: RegionSpace;
+  /** PDF with exav's engine, Word and PowerPoint: each page's width and height in points. */
+  paper?: readonly (readonly [number, number])[];
+  /**
+   * XLSX, once `forPrint` is done: the size in points of each page the sheet
+   * shown is printed on. A `raster` with `use: "print"` counts these.
+   */
+  printed?: readonly (readonly [number, number])[];
+}
+
+export interface PicturesController extends Store<PicturesState> {
   /**
    * Page `page` (1-based) drawn at the requested size and region. Rejects
    * with a `RasterError`. The caller owns the bitmap and closes it. Drawn
@@ -910,6 +1087,8 @@ export interface PicturesController extends Store<{ count: number; space: Region
    * Null when it cannot be drawn. The caller owns the bitmap and closes it.
    */
   render(page: number, longEdge: number): Promise<ImageBitmap | null>;
+  /** XLSX: splits the sheet shown in the pages the file prints it on (`PicturesState.printed`). */
+  forPrint?(): Promise<void>;
 }
 
 /** What the session shows now, as a region of one page of its pictures. */

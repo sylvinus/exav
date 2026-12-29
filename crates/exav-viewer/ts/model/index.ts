@@ -41,14 +41,14 @@ export interface ModelOptions {
    * Ctrl or ⌘ with the wheel (a trackpad pinch) zooms with every value.
    */
   wheel?: CanvasWheel;
-  /** Mesh colour when the file carries none. Default 0x8c97a8. */
+  /** Mesh colour when the file carries none. Default 0xbfc9d7. */
   surface?: number;
   /**
    * Whether the file's up axis is Z, and three.js is Y-up. Default true for
    * STL, false for OBJ, PLY and glTF.
    */
   zUp?: boolean;
-  /** How long reading may take before the engine is stopped. Default 120_000 (ms). */
+  /** How long reading may take before the engine is stopped. Default 120_000 (ms); 0: no time limit. */
   timeoutMs?: number;
   /**
    * Most triangles read; past them the rest of the file is left out and the

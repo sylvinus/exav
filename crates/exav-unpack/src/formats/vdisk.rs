@@ -60,12 +60,25 @@ const OVER_ALLOWANCE: &str = "exav:virtual-disk-decode-allowance";
 pub(crate) enum Map {
     /// Not stored: reads as zeros.
     Zero,
-    /// Stored as it reads, from this offset in the file, wholly inside it.
+    /// Stored as it reads, from this offset in the file. What the file ends
+    /// before reads as zeros.
     Plain(u64),
     /// Compressed: `stored` bytes at `at`, fewer than the container says when
     /// the file ends first (`cut`).
     Packed { at: u64, stored: u64, cut: bool },
 }
+
+impl Map {
+    /// A unit stored as it reads at `at`, in a file of `len` bytes. One past
+    /// its end is absent, not hidden: the file is short.
+    pub(crate) fn plain(at: u64, len: u64) -> Map {
+        if at < len { Map::Plain(at) } else { Map::Zero }
+    }
+}
+
+/// The least a unit can be: a sector. A smaller one costs a look at the tables
+/// for each few bytes of the disk.
+pub(crate) const MIN_UNIT: u64 = 512;
 
 /// A compressed unit as far as it decoded.
 pub(crate) struct Unpacked {
@@ -86,9 +99,8 @@ pub(crate) trait Layout {
     /// Bytes per unit, never zero.
     fn unit(&self) -> u64;
 
-    /// Where unit `idx` is. A unit whose table entry cannot be read, or whose
-    /// stored bytes are not all in the file, is [`Map::Zero`]: the file is
-    /// short, so those bytes are absent, not hidden.
+    /// Where unit `idx` is. A unit whose table entry cannot be read is
+    /// [`Map::Zero`].
     fn map(&self, idx: u64) -> Map;
 
     /// Decode unit `idx`, `out` bytes long, from its [`Map::Packed`] bytes.
@@ -381,7 +393,15 @@ impl Read for VDisk<'_> {
             Map::Zero => buf.fill(0),
             Map::Plain(at) => {
                 let from = at.saturating_add(into);
-                let w = bytes_at(self.src, from, want).ok_or_else(|| {
+                let there = (self.src.len() as u64).saturating_sub(from);
+                let have = usize::try_from(there).map_or(want, |n| n.min(want));
+                let (head, tail) = buf.split_at_mut(have);
+                tail.fill(0);
+                if have == 0 {
+                    self.pos = self.pos.saturating_add(want as u64);
+                    return Ok(want);
+                }
+                let w = bytes_at(self.src, from, have).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         self.src
@@ -389,7 +409,7 @@ impl Read for VDisk<'_> {
                             .unwrap_or_else(|| "the image ended inside a stored unit".into()),
                     )
                 })?;
-                buf.copy_from_slice(&w);
+                head.copy_from_slice(&w);
             }
             Map::Packed { at, stored, cut } => {
                 let out = usize::try_from(unit_len).unwrap_or(usize::MAX);
@@ -711,19 +731,40 @@ pub(crate) mod tests {
         assert_eq!(decodes.get(), 0, "nothing was decoded past the allowance");
     }
 
-    /// A plain unit the source cannot deliver is an error, not zeros.
+    /// Eight bytes, of which the last four do not read.
+    struct Lost;
+
+    impl ByteSource for Lost {
+        fn len(&self) -> usize {
+            8
+        }
+        fn window(&self, off: usize, len: usize) -> std::borrow::Cow<'_, [u8]> {
+            let at = off.min(4);
+            vec![1; off.saturating_add(len).min(4) - at].into()
+        }
+        fn identity(&self) -> (usize, usize) {
+            (0, 8)
+        }
+    }
+
+    /// A plain unit the source cannot deliver is an error, not zeros. One the
+    /// file ends in is read as far as it goes.
     #[test]
     fn a_stored_unit_the_source_lost_is_an_error() {
         let file: Vec<u8> = (1..=4).collect();
-        let layout = Table {
-            src: &file,
-            unit: 8,
-            size: 8,
-            maps: vec![Map::Plain(0)],
-            decodes: Rc::new(Cell::new(0)),
+        let one = || {
+            Box::new(Table {
+                src: &file,
+                unit: 8,
+                size: 8,
+                maps: vec![Map::Plain(0)],
+                decodes: Rc::new(Cell::new(0)),
+            })
         };
-        let mut d = VDisk::new(&file, Box::new(layout), u64::MAX);
+        let mut d = VDisk::new(&Lost, one(), u64::MAX);
         let e = d.read_exact(&mut [0u8; 8]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        let mut d = VDisk::new(&file, one(), u64::MAX);
+        assert_eq!(read_all(&mut d), [1, 2, 3, 4, 0, 0, 0, 0]);
     }
 }

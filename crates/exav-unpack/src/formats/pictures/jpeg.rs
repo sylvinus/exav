@@ -108,10 +108,11 @@ impl Iterator for Segments<'_> {
 
 /// The stream that starts at `at`: a start marker, then segments up to a
 /// first scan, with a baseline, extended sequential or progressive frame of 8
-/// bits and one, three or four components, which the decoder reads. Lossless,
-/// hierarchical and arithmetic-coded streams are `None`, as is anything else.
-/// Each segment walked is told to `meter` as bytes examined; when it says
-/// stop, so does the walk (`None`, as for anything that is no stream).
+/// bits and one, three or four components, Huffman or arithmetic coded, which the
+/// decoder reads. Lossless and hierarchical streams are `None`, as is anything else.
+/// Each segment walked, and the image data gone through for its end, is told
+/// to `meter` as bytes examined; when it says stop, so does the walk (`None`,
+/// as for anything that is no stream).
 pub fn parse(src: &dyn ByteSource, at: usize, meter: Meter<'_>) -> Option<Info> {
     if src.window(at, 3).as_ref() != [0xFF, 0xD8, 0xFF] {
         return None;
@@ -123,9 +124,9 @@ pub fn parse(src: &dyn ByteSource, at: usize, meter: Meter<'_>) -> Option<Info> 
             return None;
         }
         match seg.marker {
-            // Lossless, differential and arithmetic frames.
-            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
-            0xC0..=0xC2 => {
+            // Lossless and differential frames.
+            0xC3 | 0xC5..=0xC7 | 0xCB | 0xCD..=0xCF => return None,
+            0xC0..=0xC2 | 0xC9 | 0xCA => {
                 let body = src.window(seg.body, seg.len);
                 if width != 0 || body.len() < 6 || body[0] != 8 {
                     return None;
@@ -148,11 +149,16 @@ pub fn parse(src: &dyn ByteSource, at: usize, meter: Meter<'_>) -> Option<Info> 
                 if width == 0 {
                     return None;
                 }
+                // Any number of tables can name the same stream.
+                let end = entropy_end(src, seg.end());
+                if !meter(Cost::Examined(end.saturating_sub(seg.end()) as u64)) {
+                    return None;
+                }
                 return Some(Info {
                     width: width as u32,
                     height: height as u32,
                     components,
-                    len: entropy_end(src, seg.end()) - at,
+                    len: end - at,
                     orientation,
                 });
             }
@@ -352,8 +358,11 @@ fn exif_thumbnail(
     let sub = Sub::new(src, seg.body + 6, seg.len.saturating_sub(6));
     let (_, mut walk) = tiff::Walk::new(&sub, 0, cap)?;
     let first = walk.next()?;
-    let thumbnail = walk.find(|i| i.at == first.next as usize)?;
-    let (at, len) = thumbnail.jpeg?;
+    let thumbnail = walk.find(|i| i.at == first.next as usize);
+    if !meter(Cost::Examined(walk.examined)) {
+        return None;
+    }
+    let (at, len) = thumbnail?.jpeg?;
     stream_at(&sub, at as usize, len as usize, meter).map(|(at, len)| (seg.body + 6 + at, len))
 }
 
@@ -394,7 +403,11 @@ fn multi_pictures(
         return true;
     };
     let rd = walk.reader();
-    let Some((at, size)) = walk.next().and_then(|i| i.mp_entries) else {
+    let first = walk.next();
+    if !meter(Cost::Examined(walk.examined)) {
+        return false;
+    }
+    let Some((at, size)) = first.and_then(|i| i.mp_entries) else {
         return true;
     };
     for k in 0..size / 16 {

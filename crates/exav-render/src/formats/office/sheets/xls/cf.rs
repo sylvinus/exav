@@ -39,7 +39,7 @@ pub(crate) struct Pending {
 fn ranges(c: &mut Cur) -> Vec<Range> {
     let n = c.u16() as usize;
     let mut out = vec![];
-    for _ in 0..n.min(1026) {
+    for _ in 0..n {
         let r1 = c.u16() as u32;
         let r2 = c.u16() as u32;
         let c1 = c.u16() as u32;

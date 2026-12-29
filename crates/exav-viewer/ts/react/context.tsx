@@ -2,7 +2,7 @@ import { createContext, useContext, useMemo, useRef, type ReactNode } from "reac
 
 import { createViewer } from "../core/viewer.js";
 import type { FormatPlugin, Viewer } from "../core/types.js";
-import { builtinTranslate, type Translate } from "./messages.js";
+import { useStrings, type Translate } from "./messages.js";
 import type { ViewerComponents } from "./parts.js";
 
 export interface ViewerContextValue {
@@ -11,6 +11,8 @@ export interface ViewerContextValue {
   /** The provider's `locale`, which numbers are written in; the browser's where none is given. */
   locale?: string;
   components: Partial<ViewerComponents>;
+  /** The words of `locale` are being fetched: the UI is there and loads its file, unseen. */
+  waiting?: boolean;
 }
 
 const Context = createContext<ViewerContextValue | null>(null);
@@ -56,7 +58,7 @@ export interface ViewerProviderProps {
    * used with `viewer`.
    */
   maxCompressionRatio?: number;
-  /** Picks the built-in strings ("en", "fr"). Default "en". */
+  /** Picks the built-in strings ("en", "fr", "pt-BR", "zh-TW": see `LANGUAGES`). Default "en". */
   locale?: string;
   /** Replaces the built-in strings, for a host with its own i18n. */
   translate?: Translate;
@@ -86,7 +88,7 @@ export function ViewerProvider({
   const kept = useRef(plugins);
   if (kept.current.length !== plugins.length || kept.current.some((p, i) => p !== plugins[i])) kept.current = plugins;
   const list = kept.current;
-  const t = useMemo(() => translate ?? builtinTranslate(locale), [translate, locale]);
+  const { t, waiting } = useStrings(translate, locale);
   const own = useMemo(
     () =>
       given
@@ -103,7 +105,7 @@ export function ViewerProvider({
     [given, assetBase, sniffBytes, sniffTimeoutMs, maxExtractedBytes, maxMembers, maxCompressionRatio, list],
   );
   const viewer = given ?? own!;
-  const value = useMemo(() => ({ viewer, t, ...(locale !== undefined && { locale }), components: components ?? {} }), [viewer, t, locale, components]);
+  const value = useMemo(() => ({ viewer, t, ...(locale !== undefined && { locale }), components: components ?? {}, waiting }), [viewer, t, locale, components, waiting]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 

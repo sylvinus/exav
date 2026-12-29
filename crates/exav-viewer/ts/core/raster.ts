@@ -14,7 +14,7 @@ import {
   type Tile,
 } from "./pictures.js";
 import { writable, type Store } from "./store.js";
-import type { EncodeOptions, PicturesController, Raster, RasterBlob, RasterOptions, RasterType, RegionSpace } from "./types.js";
+import type { EncodeOptions, PicturesController, PicturesState, Raster, RasterBlob, RasterOptions, RasterType, RegionSpace } from "./types.js";
 
 type Surface = HTMLCanvasElement | OffscreenCanvas;
 type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -140,6 +140,8 @@ export interface PicturesSource {
   /** The number of pages, kept up to date. */
   count: number;
   space: RegionSpace;
+  /** As `PicturesState.paper`. */
+  paper?: PicturesState["paper"];
   /**
    * Draws page `page` (1-based). Called only with a valid page and well-formed
    * options; throws `RasterError` (or anything: it becomes "failed", and
@@ -156,7 +158,7 @@ export interface PicturesSource {
  * replaced document.
  */
 export function createPictures(source: PicturesSource) {
-  const state = writable({ count: source.count, space: source.space });
+  const state = writable<PicturesState>({ count: source.count, space: source.space, ...(source.paper && { paper: source.paper }) });
   return { controller: picturesOver(state, source.raster), state };
 }
 
@@ -165,9 +167,10 @@ export function createPictures(source: PicturesSource) {
  * a page: the page and the signal are checked here, `toBlob` encodes in this
  * page, `render` is a `raster` that gives null where it would reject.
  */
-export function picturesOver(state: Store<{ count: number; space: RegionSpace }>, draw: (page: number, options: RasterOptions) => Promise<Raster>): PicturesController {
+export function picturesOver(state: Store<PicturesState>, draw: (page: number, options: RasterOptions) => Promise<Raster>): PicturesController {
   const checked = async (page: number, options: RasterOptions = {}): Promise<Raster> => {
-    const count = state.get().count;
+    const s = state.get();
+    const count = (options.use === "print" && s.printed?.length) || s.count;
     if (!isPage(page, count)) throw new RasterError("invalid", `no page ${String(page)} (1 to ${count})`);
     throwIfAborted(options.signal);
     // Whatever the caller wrote: the plugin, or the frame across the port, gets the options that check.

@@ -212,8 +212,7 @@ impl<'r> Scanner<'r> {
         self
     }
 
-    /// Scans `data`. Never fails in Phase A (kept `Result` for API parity with
-    /// yara-x).
+    /// Scans `data`. Never fails: a `Result` as yara-x returns one.
     pub fn scan<'d>(&mut self, data: &'d [u8]) -> Result<ScanResults<'r, 'd>> {
         Ok(self.scan_inner(data))
     }
@@ -388,8 +387,8 @@ impl<'r> Scanner<'r> {
                 self.carved,
                 pe_bytes,
             );
-            complete &= cut.is_none();
             module_cut = cut.and_then(|c| c.reason());
+            complete &= module_cut.is_none();
             modules
         }
         .with_whole(whole_facts);
@@ -400,6 +399,7 @@ impl<'r> Scanner<'r> {
         //    condition work one buffer can cost is bounded no matter how the
         //    ruleset is shaped.
         let steps = std::cell::Cell::new(whole.yara_steps.unwrap_or(u64::MAX));
+        let cut = std::cell::Cell::new(false);
         let mut results: Vec<bool> = Vec::with_capacity(rules.rules.len());
         // The rule whose evaluation took the budget to zero.
         let mut spent_by: Option<usize> = None;
@@ -412,9 +412,10 @@ impl<'r> Scanner<'r> {
                 externals: &self.externals,
                 env: std::cell::RefCell::new(Vec::new()),
                 steps: &steps,
+                cut: &cut,
             };
             let r = rule.cond.eval_bool(&ctx);
-            results.push(r);
+            results.push(r && !cut.get());
             if spent_by.is_none() && steps.get() == 0 {
                 spent_by = Some(i);
             }
@@ -495,7 +496,7 @@ pub(crate) struct SourceResults<'r> {
     pub steps_exhausted: bool,
     /// The first rule after whose evaluation no steps were left.
     pub spent_by: Option<&'r str>,
-    /// As [`ScanResults::complete`], and the modules could parse the object.
+    /// As [`ScanResults::complete`], and `module_cut` is `None`.
     pub complete: bool,
     /// A search did not finish for want of bytes the object did not give, and
     /// no other field says why.
@@ -532,9 +533,9 @@ impl<'r, 'd> ScanResults<'r, 'd> {
 
     /// Whether the scan spent its whole condition-evaluation budget.
     ///
-    /// When this is true the results are a LOWER BOUND: the conditions cut short
-    /// evaluated to *undefined* and so did not match, and a rule that would have
-    /// matched given unlimited time may be missing. A loop with literal bounds
+    /// When this is true the results are a LOWER BOUND: a rule whose condition
+    /// was cut short does not match, and one that would have matched given
+    /// unlimited time may be missing. A loop with literal bounds
     /// needs hundreds of millions of iterations to reach the budget; one bounded
     /// by the file (`#a`, `filesize`) reaches it with a file of a few million
     /// matches or bytes.
@@ -702,6 +703,20 @@ mod budget_tests {
             .collect();
         let exhausted = res.budget_exhausted();
         (ids, exhausted)
+    }
+
+    /// A rule cut short does not match, also where `not` or `none` turns the
+    /// missing answer into a true.
+    #[test]
+    fn a_negated_loop_cut_short_does_not_match() {
+        for cond in [
+            "not (for any i in (0..200000000) : ( i == 199999999 ))",
+            "for none i in (0..200000000) : ( i == 199999999 )",
+            "not defined (for any i in (0..200000000) : ( i == 199999999 ))",
+        ] {
+            let (ids, exhausted) = scan(&format!("rule r {{ condition: {cond} }}"), b"anything");
+            assert!(exhausted && ids.is_empty(), "{cond}: {ids:?}, {exhausted}");
+        }
     }
 
     /// A range loop takes its bounds from the rule, not from the file, so its

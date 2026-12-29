@@ -27,7 +27,9 @@ a browser-side viewer exists to avoid.
 So the reader is exav's own, written from Autodesk's DXF reference and the
 Open Design Specification: `crate::cad` reads a file into a drawing model
 shaped for drawing it, and the tessellator draws from that model and nothing
-else. It reads DXF, and (`cad::read_dwg`) R13 to 2018 DWG: the header,
+else. It reads DXF, and (`cad::read_dwg`) DWG: before R13 the file's tables
+and entity records (the specification does not cover them; the layout is in
+`cad/dwg/pre_r13`), and from R13 to 2018 the header,
 tables, blocks with their entities, and
 the objects (layouts, dictionaries, draw order, image and underlay
 definitions, multiline and multileader styles). A DWG keeps a spline drawn
@@ -164,6 +166,17 @@ it into the view matrix.
 | Leader arrowheads | The style's arrow block, else AutoCAD's built-in shape of that name |
 | Custom objects (proxy graphics) | Drawn from the graphics saved with them, see 5.4; those saved without are counted in the warnings |
 | Plot styles (CTB/STB) | Not planned |
+
+### 5.0 The first view
+
+The view a drawing opens on is fitted to the geometry of the layers that are on
+and thawed. `frame.rs` leaves out parts so far off that no fit could show them
+with the rest, and small ones well away from what the saved view looks at. A
+few nearer strays are narrowed away by percentiles. What is left out is still
+drawn, and can be reached by zooming out; the command and the viewer say how
+many model space entities are outside. A paper layout whose limits are the
+untouched 12 x 9 takes its sheet from the plot settings, or else from its
+contents.
 
 ### 5.1 Hatch boundaries are not geometry
 

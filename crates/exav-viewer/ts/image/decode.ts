@@ -9,6 +9,10 @@ export interface DecodeResult {
   width: number;
   height: number;
   rgba: ArrayBuffer;
+  /** A camera RAW file shown by a preview far smaller than the photo. */
+  smallPreview: boolean;
+  /** A camera RAW file developed without a mandatory lens or sensor correction. */
+  uncorrected: boolean;
 }
 
 /**

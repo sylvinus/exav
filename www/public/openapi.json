@@ -1,0 +1,411 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "exav HTTP API",
+    "version": "1",
+    "description": "The API of an exav `http://` listener: the body of a request is the file, the answer is its verdict in JSON. Every connection carries one request and is closed after its answer. There is no password: keep the address on a private network or a Unix socket, or put it behind a proxy that authenticates. Guide: https://exav.org/scanner/guides/http/",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8080",
+      "description": "exav --listen http://127.0.0.1:8080"
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/v1/scan": {
+      "post": {
+        "operationId": "scan",
+        "summary": "Scan a file",
+        "parameters": [
+          { "$ref": "#/components/parameters/Name" },
+          { "$ref": "#/components/parameters/Keepalive" },
+          {
+            "name": "thumbnail",
+            "in": "query",
+            "description": "`N` or `WxH`: also answer a picture of the file, in `thumbnail`.",
+            "schema": { "type": "string", "pattern": "^[1-9][0-9]*(x[1-9][0-9]*)?$" }
+          },
+          { "$ref": "#/components/parameters/Expect" },
+          { "$ref": "#/components/parameters/ContentEncoding" },
+          { "$ref": "#/components/parameters/PartialBody" }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The file, with a `Content-Length` or in chunks (one of the two, not both). `Content-Length: 0` scans an empty file. A `multipart/form-data` body is a form: each of its files is scanned as a member of it, and a detection names the file in `location`.",
+          "content": {
+            "*/*": {},
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": { "type": "string", "format": "binary" }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/Clean" },
+          "202": {
+            "description": "Only with `keepalive`: sent as soon as the file has arrived. The body is chunked: a space every `keepalive` seconds, then the JSON. The code says nothing of the verdict: read `status`. A failure after the `202` is in the body too, with `status` `ERROR`.",
+            "headers": {
+              "X-Accel-Buffering": { "schema": { "const": "no" } }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    { "$ref": "#/components/schemas/ScanAnswer" },
+                    { "$ref": "#/components/schemas/Refusal" }
+                  ]
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "406": { "$ref": "#/components/responses/Found" },
+          "408": { "$ref": "#/components/responses/TooSlow" },
+          "417": { "$ref": "#/components/responses/ExpectationFailed" },
+          "422":{ "$ref": "#/components/responses/Partial" },
+          "500": { "$ref": "#/components/responses/ScanError" },
+          "501": { "$ref": "#/components/responses/NotImplemented" },
+          "503": { "$ref": "#/components/responses/Unavailable" },
+          "505": { "$ref": "#/components/responses/HttpVersion" }
+        }
+      },
+      "options": {
+        "operationId": "scanPreflight",
+        "summary": "What a browser asks before a request from another origin",
+        "responses": {
+          "204": { "$ref": "#/components/responses/Preflight" }
+        }
+      }
+    },
+    "/v1/version": {
+      "get": {
+        "operationId": "version",
+        "summary": "The versions of exav and of its signature database",
+        "responses": {
+          "200": {
+            "description": "The versions.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Version" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "408": { "$ref": "#/components/responses/TooSlow" },
+          "503": { "$ref": "#/components/responses/Unavailable" },
+          "505": { "$ref": "#/components/responses/HttpVersion" }
+        }
+      },
+      "head": {
+        "operationId": "versionHead",
+        "summary": "As GET, without the body",
+        "responses": {
+          "200": { "description": "The headers of the GET answer." },
+          "400": { "description": "As for GET." },
+          "503": { "description": "As for GET." }
+        }
+      },
+      "options": {
+        "operationId": "versionPreflight",
+        "summary": "What a browser asks before a request from another origin",
+        "responses": {
+          "204": { "$ref": "#/components/responses/Preflight" }
+        }
+      }
+    },
+    "/v1/thumbnail": {
+      "post": {
+        "operationId": "thumbnail",
+        "summary": "Draw a picture of a file",
+        "description": "The answer is the picture itself. No scan verdict is given: nothing here says the file is clean.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Name" },
+          {
+            "name": "size",
+            "in": "query",
+            "required": true,
+            "description": "`N` or `WxH`, in pixels. The picture keeps its proportions and fits inside the box; `N` is `NxN`.",
+            "schema": { "type": "string", "pattern": "^[1-9][0-9]*(x[1-9][0-9]*)?$" },
+            "example": "256"
+          }
+        ],
+        "requestBody": { "required": true, "content": { "*/*": {} } },
+        "responses": {
+          "200": {
+            "description": "The picture.",
+            "content": { "image/png": {} }
+          },
+          "422": {
+            "description": "No picture: `thumbnail.reason` says why.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NoThumbnail" }
+              }
+            }
+          },
+          "default": {
+            "description": "The request got no answer about its picture: `code` and `reason` say why.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Refusal" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "Name": {
+        "name": "name",
+        "in": "query",
+        "description": "A label for the log, percent-encoded UTF-8. An unknown or repeated parameter is refused with `400`.",
+        "schema": { "type": "string" }
+      },
+      "Keepalive": {
+        "name": "keepalive",
+        "in": "query",
+        "description": "Answer `202` at once and send a space every so many seconds until the verdict. Needs HTTP/1.1.",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 3600 }
+      },
+      "Expect": {
+        "name": "Expect",
+        "in": "header",
+        "description": "`100-continue` is answered; any other expectation is `417`.",
+        "schema": { "const": "100-continue" }
+      },
+      "ContentEncoding": {
+        "name": "Content-Encoding",
+        "in": "header",
+        "description": "The coding is undone, and the decoded content is scanned beside the bytes as they came. One that cannot be undone is `PARTIAL`.",
+        "schema": { "type": "string" }
+      },
+      "PartialBody": {
+        "name": "x-envoy-auth-partial-body",
+        "in": "header",
+        "description": "Set by a gateway that sent only the start of the body. With any value but `false`, the answer is never `OK`.",
+        "schema": { "type": "string" }
+      }
+    },
+    "headers": {
+      "Status": {
+        "description": "`status` of the body.",
+        "schema": { "$ref": "#/components/schemas/Status" }
+      },
+      "Signature": {
+        "description": "`signature` of the body. Anything but printable ASCII is `_`, and a long value is cut.",
+        "schema": { "type": "string" }
+      },
+      "Category": {
+        "description": "`category` of the body.",
+        "schema": { "$ref": "#/components/schemas/Category" }
+      },
+      "RetryAfter": {
+        "description": "Seconds.",
+        "schema": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "responses": {
+      "Preflight": {
+        "description": "The methods of the path, any request header. Every answer of the listener, this one included, has `Access-Control-Allow-Origin: *`.",
+        "headers": {
+          "Allow": { "schema": { "type": "string" } },
+          "Access-Control-Allow-Origin": { "schema": { "const": "*" } },
+          "Access-Control-Allow-Methods": { "schema": { "type": "string" } },
+          "Access-Control-Allow-Headers": { "schema": { "const": "*" } },
+          "Access-Control-Max-Age": { "schema": { "const": "600" } }
+        }
+      },
+      "Clean": {
+        "description": "`OK`: fully scanned, nothing matched.",
+        "headers": { "X-Exav-Status": { "$ref": "#/components/headers/Status" } },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ScanAnswer" },
+            "example": { "v": 1, "status": "OK", "id": "9c1f0b6a2d4e8f10-0", "size": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" }
+          }
+        }
+      },
+      "Found": {
+        "description": "`FOUND`: a signature matched.",
+        "headers": {
+          "X-Exav-Status": { "$ref": "#/components/headers/Status" },
+          "X-Exav-Signature": { "$ref": "#/components/headers/Signature" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ScanAnswer" },
+            "example": { "v": 1, "status": "FOUND", "signature": "Eicar-Signature", "id": "9c1f0b6a2d4e8f10-1", "size": 68, "sha256": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f" }
+          }
+        }
+      },
+      "Partial": {
+        "description": "`PARTIAL`: not fully examined; `category` and `reason` say why. `--partial-as` can turn it into another status and code.",
+        "headers": {
+          "X-Exav-Status": { "$ref": "#/components/headers/Status" },
+          "X-Exav-Category": { "$ref": "#/components/headers/Category" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ScanAnswer" }
+          }
+        }
+      },
+      "ScanError": {
+        "description": "`ERROR`: the scan failed, or the body could not be held (`code` `scan-failed`). Under `--partial-as error`, also a file that was not fully examined, with its `category`.",
+        "headers": {
+          "X-Exav-Status": { "$ref": "#/components/headers/Status" },
+          "X-Exav-Category": { "$ref": "#/components/headers/Category" }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                { "$ref": "#/components/schemas/ScanAnswer" },
+                { "$ref": "#/components/schemas/Refusal" }
+              ]
+            }
+          }
+        }
+      },
+      "BadRequest": {
+        "description": "The request is not one the listener takes, or its body ended early. `404` (another path) and `405` (another method, with `Allow`) have the same body.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Refusal" }
+          }
+        }
+      },
+      "TooSlow": {
+        "description": "The request did not arrive within `?idle-secs=` or `?request-secs=` of the listener (`code` `too-slow`).",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Refusal" }
+          }
+        }
+      },
+      "ExpectationFailed": {
+        "description": "An `Expect` other than `100-continue`.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Refusal" }
+          }
+        }
+      },
+      "NotImplemented": {
+        "description": "A transfer coding other than `chunked`.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Refusal" }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "No scan worker was free within `?queue-secs=` or `?max-connections=` are open (`code` `busy`), or the daemon is stopping (`code` `stopping`).",
+        "headers": { "Retry-After": { "$ref": "#/components/headers/RetryAfter" } },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Refusal" }
+          }
+        }
+      },
+      "HttpVersion": {
+        "description": "Not HTTP/1.x.",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Refusal" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Status": {
+        "type": "string",
+        "enum": ["OK", "FOUND", "ERROR", "PARTIAL"]
+      },
+      "Category": {
+        "type": "string",
+        "enum": ["LIMITS-EXCEEDED", "UNSCANNABLE", "PASSWORD-PROTECTED"]
+      },
+      "Verdict": {
+        "description": "The verdict fields, the same as in the answer of the daemon's `EXINSTREAM` and in `--json`: https://exav.org/scanner/reference/verdicts/#in-json",
+        "type": "object",
+        "required": ["v", "status"],
+        "properties": {
+          "v": { "const": 1, "description": "The version of this schema." },
+          "status": { "$ref": "#/components/schemas/Status" },
+          "signature": { "type": "string", "description": "On a `FOUND`." },
+          "location": { "type": "string", "description": "On a `FOUND` in a member: the member names from the file to it, joined with `/`." },
+          "category": { "$ref": "#/components/schemas/Category" },
+          "reason": { "type": "string", "description": "The explanation (`signature` instead, on a `FOUND`)." }
+        }
+      },
+      "ScanAnswer": {
+        "description": "The verdict, with what HTTP adds to it.",
+        "allOf": [{ "$ref": "#/components/schemas/Verdict" }],
+        "type": "object",
+        "required": ["id", "size"],
+        "properties": {
+          "id": { "type": "string", "description": "No other answer of this daemon has it." },
+          "size": { "type": "integer", "minimum": 0, "description": "The bytes of the body as received. A lower bound when a body past `--max-input-bytes` was not read to its end." },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Of the same bytes. Left out when the body was not read to its end." },
+          "code": { "const": "scan-failed", "description": "On an `ERROR`." },
+          "thumbnail": { "$ref": "#/components/schemas/Thumbnail" }
+        }
+      },
+      "Thumbnail": {
+        "description": "The picture asked for, or why there is none.",
+        "type": "object",
+        "properties": {
+          "type": { "const": "image/png" },
+          "width": { "type": "integer" },
+          "height": { "type": "integer" },
+          "data": { "type": "string", "contentEncoding": "base64" },
+          "gaps": { "type": "boolean", "description": "Something is missing or approximated." },
+          "reason": { "type": "string", "enum": ["infected", "password", "unsupported", "timeout", "too-large", "failed", "disabled", "error"] }
+        }
+      },
+      "NoThumbnail": {
+        "type": "object",
+        "required": ["v", "thumbnail"],
+        "properties": {
+          "v": { "const": 1 },
+          "thumbnail": { "$ref": "#/components/schemas/Thumbnail" }
+        }
+      },
+      "Refusal": {
+        "description": "The answer to a request that got no verdict.",
+        "type": "object",
+        "required": ["v", "status", "code", "reason"],
+        "properties": {
+          "v": { "const": 1 },
+          "status": { "const": "ERROR" },
+          "code": { "type": "string", "enum": ["bad-request", "too-slow", "scan-failed", "busy", "stopping"] },
+          "reason": { "type": "string" }
+        }
+      },
+      "Version": {
+        "type": "object",
+        "required": ["v", "exav"],
+        "properties": {
+          "v": { "const": 1 },
+          "exav": { "type": "string" },
+          "database": { "type": "string", "description": "Left out with no database version." },
+          "thumbnail": {
+            "type": "object",
+            "description": "There when the daemon offers pictures (`--thumbnail`).",
+            "properties": { "max_edge": { "type": ["integer", "null"] } }
+          }
+        }
+      }
+    }
+  }
+}

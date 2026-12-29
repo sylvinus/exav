@@ -50,6 +50,177 @@ fn a_jpeg_hashes_as_clamav_decodes_it() {
     assert_eq!(clamav(jpeg).unwrap(), "fed581d5812a853b");
 }
 
+/// A JPEG whose hash is another one with libjpeg's rounding, which pictures
+/// are shown with: `9a1625232d1f2f2f`. This is what `sigtool --fuzzy-img` from
+/// ClamAV 1.4.6 prints.
+#[test]
+fn a_jpeg_keeps_the_rounding_of_the_databases_hashes() {
+    let jpeg = include_bytes!("../tests/fixtures/rounding_sensitive.jpg");
+    assert_eq!(clamav(jpeg).unwrap(), "9a1625332d1e2f2f");
+}
+
+/// A JPEG that ends after the first of its three scans hashes as
+/// `sigtool --fuzzy-img` from ClamAV 1.4.6 prints: the missing components
+/// count as 0, where the picture is shown with them neutral.
+#[test]
+fn a_jpeg_with_missing_scans_hashes_as_clamav_decodes_it() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../exav-render/tests/fixtures/images/sequential-non-interleaved.jpg"
+    );
+    let mut jpeg = std::fs::read(path).unwrap();
+    // The Huffman table of the second scan follows the first.
+    let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let next = jpeg[scan..].windows(2).position(|w| w == [0xff, 0xc4]);
+    jpeg.truncate(scan + next.unwrap());
+    jpeg.extend([0xff, 0xd9]);
+    assert_eq!(clamav(&jpeg).unwrap(), "800e7f593377364c");
+}
+
+/// The second of three scans names Huffman tables that are not in the file.
+#[test]
+fn a_jpeg_whose_scan_has_no_tables_is_not_hashed() {
+    let mut jpeg = render_fixture("images/sequential-non-interleaved.jpg");
+    assert!(clamav(&jpeg).is_ok());
+    // Both of its selectors are 1; only the second scan is of component 2.
+    let header = [0xff, 0xda, 0, 8, 1, 2, 0x11];
+    let second = jpeg.windows(7).position(|w| w == header).unwrap();
+    jpeg[second + 6] = 0x22;
+    assert_eq!(clamav(&jpeg), Err(Error::Undecodable));
+}
+
+/// A picture of exav-render's fixtures (`images/make.py` there).
+fn render_fixture(name: &str) -> Vec<u8> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../exav-render/tests/fixtures");
+    std::fs::read(format!("{dir}/{name}")).unwrap()
+}
+
+/// The hash of a JPEG with the bytes from `at` replaced by `with`, and cut after
+/// them if not `rest`. The values expected below are what `sigtool --fuzzy-img`
+/// from ClamAV 1.4.6 prints. Each file is shown otherwise than it is hashed.
+fn damaged(name: &str, at: usize, with: &[u8], rest: bool) -> String {
+    let mut jpeg = render_fixture(name);
+    let after = jpeg.split_off(at);
+    jpeg.extend(with);
+    if rest {
+        jpeg.extend(&after[with.len()..]);
+    }
+    clamav(&jpeg).unwrap()
+}
+
+const BASELINE: &str = "images/luma-2x2-interleaved.jpg";
+const PROGRESSIVE: &str = "images/luma-2x2-progressive.jpg";
+
+/// The rest of the picture is grey.
+#[test]
+fn a_jpeg_with_a_bad_code_hashes_as_clamav_decodes_it() {
+    assert_eq!(damaged(BASELINE, 668, &[0xfe], true), "8c0c0c8efeff3131");
+}
+
+/// A code of its table gives the refinement a size of 2, where only 0 and 1 are
+/// allowed. That scan and the ones after it are left out.
+#[test]
+fn a_jpeg_with_a_bad_refinement_code_hashes_as_clamav_decodes_it() {
+    assert_eq!(damaged(PROGRESSIVE, 627, &[0x02], true), "821c3b7c2b37546e");
+}
+
+/// The row that runs out of data is decoded from zeros.
+#[test]
+fn a_cut_jpeg_hashes_as_clamav_decodes_it() {
+    assert_eq!(damaged(BASELINE, 1051, &[], false), "80395f3c6b16764e");
+}
+
+/// The blocks after the marker are decoded from zeros.
+#[test]
+fn a_jpeg_with_an_early_end_marker_hashes_as_clamav_decodes_it() {
+    let end = [0xff, 0xd9];
+    assert_eq!(damaged(BASELINE, 1000, &end, false), "800b7f386b76167c");
+}
+
+/// A comment, whose length is of the data, ends the picture.
+#[test]
+fn a_jpeg_with_a_segment_inside_its_scan_hashes_as_clamav_decodes_it() {
+    let comment = [0xff, 0xfe];
+    assert_eq!(damaged(BASELINE, 1000, &comment, true), "800b7fb82b77964c");
+}
+
+/// A marker the decoder does not know is passed over.
+#[test]
+fn a_jpeg_with_an_unknown_marker_in_its_scan_hashes_as_clamav_decodes_it() {
+    let app5 = [0xff, 0xe5];
+    assert_eq!(damaged(BASELINE, 1000, &app5, true), "800b7fb06977966c");
+}
+
+#[test]
+fn a_jpeg_without_one_of_its_restart_markers_hashes_as_clamav_decodes_it() {
+    let mut jpeg = render_fixture("images/luma-2x2-restart.jpg");
+    assert_eq!(jpeg[1019], 0xff);
+    jpeg.drain(1019..1021);
+    assert_eq!(clamav(&jpeg).unwrap(), "a11e731e633f1664");
+}
+
+/// Later scans are decoded from zeros, and what is missing is not smoothed.
+#[test]
+fn a_cut_progressive_jpeg_hashes_as_clamav_decodes_it() {
+    assert_eq!(damaged(PROGRESSIVE, 506, &[], false), "821c3b7cab775446");
+}
+
+/// `sigtool --fuzzy-img` refuses the pictures of the tests below, or its decoder
+/// panics. The hash is that of the picture as it is shown.
+#[test]
+fn an_arithmetic_coded_jpeg_hashes_as_the_same_picture_huffman_coded() {
+    let huffman = clamav(&render_fixture(BASELINE)).unwrap();
+    assert_eq!(huffman, "821c3b7c2977546e");
+    for name in ["arithmetic", "arithmetic-progressive"] {
+        let jpeg = render_fixture(&format!("images/{name}.jpg"));
+        assert_eq!(clamav(&jpeg).unwrap(), huffman, "{name}");
+    }
+}
+
+/// The width of the first component is not that of the picture, which made the
+/// fingerprint decoder garble it.
+#[test]
+fn a_jpeg_with_luma_sampled_below_chroma_is_hashed_as_shown() {
+    for (name, hash) in [
+        (
+            "fuzz/jpeg-sampling-factors-that-do-not-nest.jpg",
+            "c134cfba1fdaa114",
+        ),
+        ("images/luma-below-chroma.jpg", "821c3b7c2b775466"),
+    ] {
+        assert_eq!(clamav(&render_fixture(name)).unwrap(), hash, "{name}");
+    }
+}
+
+#[test]
+fn a_gif_with_an_unknown_extension_is_hashed_as_shown() {
+    let mut gif = include_bytes!("../tests/fixtures/img/rgb.gif").to_vec();
+    let whole = clamav(&gif).unwrap();
+    // Before the image, after the palette.
+    let at = 13 + (6 << (gif[10] & 7));
+    gif.splice(at..at, *b"\x21\x2a\x03abc\x00");
+    assert_eq!(clamav(&gif).unwrap(), whole);
+}
+
+#[test]
+fn a_tiff_with_a_wrong_checksum_is_hashed_as_shown() {
+    let mut tiff = include_bytes!("../tests/fixtures/img/deflate.tif").to_vec();
+    let whole = clamav(&tiff).unwrap();
+    // The last byte of the only strip, which starts at 8.
+    tiff[8 + 17_295 - 1] ^= 1;
+    assert_eq!(clamav(&tiff).unwrap(), whole);
+}
+
+/// Decoding a file cut before its first block gives one colour, which is no
+/// picture to hash.
+#[test]
+fn a_failed_decode_of_one_colour_is_not_hashed() {
+    let mut jpeg = render_fixture("images/arithmetic.jpg");
+    let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    jpeg.truncate(scan + 14);
+    assert_eq!(clamav(&jpeg), Err(Error::Undecodable));
+}
+
 /// `sigtool --fuzzy-img` reads neither JPEG 2000 nor JBIG2, but the hash is
 /// one of pixels: these files hash as the PNGs they were losslessly encoded
 /// from do (exav-render's fixtures, see make.py there). The hashes are what

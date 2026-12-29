@@ -16,23 +16,28 @@ use exav_unpack::officeart::{self as oa, OShape, Prop, Props};
 pub(crate) use oa::Blip;
 
 /// Pictures of the store, in order (a shape's `pib` is 1-based in it).
-pub(crate) fn blips(d: &[u8], max_metafile: u64) -> Vec<Blip> {
+pub(crate) fn blips(d: &[u8], max_metafile: u64, budget: &mut Budget) -> Result<Vec<Blip>> {
     let mut out = Vec::new();
     for dgg in oa::Children::new(d).filter(|r| r.typ == oa::DGG_CONTAINER) {
-        for pic in oa::blip_records(&dgg, &[]) {
-            out.push(
-                pic.and_then(|r| oa::blip(&r, max_metafile))
-                    .unwrap_or(Blip {
-                        ext: "bin",
-                        data: vec![],
-                    }),
-            );
-            if out.len() >= oa::MAX_ENTRIES {
-                return out;
+        let pics = oa::blip_records(&dgg, &[]);
+        if pics.len() >= oa::MAX_ENTRIES {
+            budget.cut(format!("pictures past the first {}", oa::MAX_ENTRIES));
+        }
+        for pic in pics {
+            if !budget.item(out.len(), "pictures") {
+                return Ok(out);
             }
+            let b = pic
+                .and_then(|r| oa::blip(&r, max_metafile))
+                .unwrap_or(Blip {
+                    ext: "bin",
+                    data: vec![],
+                });
+            budget.alloc((size_of::<Blip>() + b.data.len()) as u64)?;
+            out.push(b);
         }
     }
-    out
+    Ok(out)
 }
 
 /// One shape of a sheet's drawing.
@@ -98,33 +103,46 @@ fn eshape(s: &OShape, parent: Option<usize>) -> EShape {
 
 /// `s` and the shapes of its group after it, each with the index of the group
 /// shape it belongs to.
-fn flatten(s: &OShape, parent: Option<usize>, out: &mut Vec<EShape>) {
-    if out.len() >= oa::MAX_ENTRIES {
-        return;
+fn flatten(
+    s: &OShape,
+    parent: Option<usize>,
+    out: &mut Vec<EShape>,
+    budget: &mut Budget,
+) -> Result<()> {
+    if s.children.len() >= oa::MAX_ENTRIES {
+        budget.cut(format!("drawings past the first {}", oa::MAX_ENTRIES));
     }
     let me = out.len();
-    out.push(eshape(s, parent));
-    for k in &s.children {
-        flatten(k, Some(me), out);
+    budget.push(out, eshape(s, parent), DRAWINGS)?;
+    if out.len() > me {
+        for k in &s.children {
+            flatten(k, Some(me), out, budget)?;
+        }
     }
+    Ok(())
 }
 
+/// What [`Budget::push`] says of a list of drawings.
+const DRAWINGS: &str = "drawings of a sheet";
+
 /// The shapes of a sheet's drawing, in order.
-pub(crate) fn shapes(d: &[u8]) -> Vec<EShape> {
+pub(crate) fn shapes(d: &[u8], budget: &mut Budget) -> Result<Vec<EShape>> {
     let mut out = vec![];
     for rec in oa::Children::new(d) {
         match rec.typ {
             oa::DG_CONTAINER => {
                 for k in rec.children().filter(|k| k.typ == oa::SPGR_CONTAINER) {
-                    flatten(&oa::group(&k, 0), None, &mut out);
+                    flatten(&oa::group(&k, 0), None, &mut out, budget)?;
                 }
             }
-            oa::SPGR_CONTAINER => flatten(&oa::group(&rec, 0), None, &mut out),
-            oa::SP_CONTAINER => out.push(eshape(&oa::sp_container(&rec), None)),
+            oa::SPGR_CONTAINER => flatten(&oa::group(&rec, 0), None, &mut out, budget)?,
+            oa::SP_CONTAINER => {
+                budget.push(&mut out, eshape(&oa::sp_container(&rec), None), DRAWINGS)?;
+            }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// An OfficeArtCOLORREF: RGB, or an index into the workbook's palette.
@@ -180,7 +198,6 @@ fn preset(spt: u16, obj: u16) -> Option<&'static str> {
 /// the OBJ records matched to them in order.
 pub(crate) fn place(
     g: &mut Globals,
-    wb: &mut Workbook,
     sheet: &mut Sheet,
     budget: &mut Budget,
     shapes: &[EShape],
@@ -240,7 +257,7 @@ pub(crate) fn place(
             }
             5 => {
                 if let Some((a, b)) = o.chart
-                    && let Some(ch) = chart::read_chart(g, &recs[a..b], Some(anchor), wb)
+                    && let Some(ch) = chart::read_chart(g, &recs[a..b], Some(anchor), budget)?
                 {
                     sheet.charts.push(ch);
                 }
@@ -333,6 +350,7 @@ fn rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::office::sheets::limits::Limits;
 
     fn rec(ver: u16, inst: u16, typ: u16, body: &[u8]) -> Vec<u8> {
         let mut v = ((inst << 4) | ver).to_le_bytes().to_vec();
@@ -340,6 +358,10 @@ mod tests {
         v.extend_from_slice(&(body.len() as u32).to_le_bytes());
         v.extend_from_slice(body);
         v
+    }
+
+    fn shapes(d: &[u8]) -> Vec<EShape> {
+        super::shapes(d, &mut Budget::new(Limits::default())).unwrap()
     }
 
     #[test]
@@ -390,7 +412,34 @@ mod tests {
     fn hostile_drawings_do_not_panic() {
         let mut d = rec(15, 0, 0xF003, &[]);
         d.extend_from_slice(&[0xFF; 40]);
-        let _ = shapes(&d);
-        let _ = blips(&[0x0F, 0, 0, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF], 1 << 20);
+        let _ = super::shapes(&d, &mut Budget::new(Limits::default()));
+        let store = [0x0F, 0, 0, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF];
+        let _ = blips(&store, 1 << 20, &mut Budget::new(Limits::default()));
+    }
+
+    #[test]
+    fn the_pictures_of_the_store_are_counted_as_they_are_inflated() {
+        use std::io::Write;
+        // Forty EMF of 1 MiB of zeros each, a kilobyte in the file.
+        let raw = vec![0u8; 1 << 20];
+        let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::best());
+        z.write_all(&raw).unwrap();
+        let z = z.finish().unwrap();
+        let mut emf = vec![0u8; 16];
+        emf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        emf.extend_from_slice(&[0; 24]);
+        emf.extend_from_slice(&(z.len() as u32).to_le_bytes());
+        emf.extend_from_slice(&[0, 0xFE]);
+        emf.extend_from_slice(&z);
+        let one = rec(0, 0x3D4, 0xF01A, &emf);
+        let store = rec(15, 40, 0xF001, &one.repeat(40));
+        let dgg = rec(15, 0, 0xF000, &store);
+        let read = |memory: u64| {
+            let mut b = Budget::new(Limits::default().with_max_memory(memory));
+            blips(&dgg, 1 << 28, &mut b)
+        };
+        assert_eq!(read(1 << 30).unwrap().len(), 40);
+        assert_eq!(read(1 << 30).unwrap()[39].data.len(), 1 << 20);
+        assert!(read(10 << 20).is_err());
     }
 }

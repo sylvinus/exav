@@ -426,17 +426,17 @@ fn globals_named_by_several_images_are_read_and_charged_once() {
 }
 
 /// An object that does not parse is not the end of the document: the scan goes
-/// on after it, and the bytes parsed again are charged to the extraction budget.
+/// on after it, and the bytes parsed again are bounded by the extraction limit.
 #[test]
 fn objects_that_do_not_parse_are_charged_to_the_budget() {
-    // 100 objects with no body: a few bytes each.
+    // 100 objects with a string left open: each reads to the end of the file.
     let mut pdf = b"%PDF-1.4\n".to_vec();
     for n in 1..=100 {
-        pdf.extend(format!("{n} 0 obj\nendobj\n").into_bytes());
+        pdf.extend(format!("{n} 0 obj\n(open\nendobj\n").into_bytes());
     }
     let (_, end) = walked(&pdf, extracting_at_most(500), false);
     let hit = end.unwrap_err();
-    assert!(hit.reason.contains("extracted bytes"), "{hit}");
+    assert!(hit.reason.contains("--max-extracted-bytes"), "{hit}");
     let (_, end) = walked(&pdf, Limits::default(), false);
     end.unwrap();
 }
@@ -526,21 +526,24 @@ fn the_objects_of_an_object_stream_count_as_entries() {
     end.unwrap();
 }
 
-/// Entries of an object stream that name the same bytes make the reader parse
-/// them for each. The bytes parsed again are charged to the extraction budget.
+/// Entries of an object stream that name the same bytes are one object: an
+/// offset must be past the one before it, so the others are not members, and
+/// the bytes are not parsed for each.
 #[test]
-fn objects_of_an_object_stream_that_share_bytes_are_charged_to_the_budget() {
+fn objects_of_an_object_stream_that_share_bytes_are_read_once() {
     let header: String = (1..=50).map(|n| format!("{n} 0 ")).collect();
     let data = format!("{header}({})", "A".repeat(200_000));
     let dict = format!("/Type /ObjStm /N 50 /First {}", header.len());
     let mut pdf = b"%PDF-1.5\n".to_vec();
     pdf.extend(stream_object(1, &dict, data.as_bytes()));
     pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R >>\n%%EOF\n");
-    // 49 parses of 200 KB again: more than this budget.
+    // The stream and its first entry: far from the 50 that would not fit.
+    let mut limits = Limits::default();
+    limits.max_members = 5;
+    let (_, end) = walked(&pdf, limits, false);
+    end.unwrap();
+    // 49 parses of 200 KB again would be more than this budget.
     let (_, end) = walked(&pdf, extracting_at_most(1_000_000), false);
-    let hit = end.unwrap_err();
-    assert!(hit.reason.contains("extracted bytes"), "{hit}");
-    let (_, end) = walked(&pdf, Limits::default(), false);
     end.unwrap();
 }
 
@@ -665,15 +668,15 @@ fn a_harvest_past_the_budget_reports_a_limit() {
     // Nine scripts and their line ends fit, and are handed over.
     assert_eq!(js.unwrap().len(), 9 * 101);
 
-    // 50 links name an array of 100 KB inside an object stream: each parses it
-    // to find out that it is not a string, and a member may hold 500 KB.
-    let array = format!("[{}]", "0 ".repeat(50_000));
+    // 50 links name a string of 100 KB inside an object stream: each adds it,
+    // and a member may hold 500 KB.
+    let string = format!("({})", "0".repeat(100_000));
     let mut pdf = b"%PDF-1.5\n1 0 obj\n<< /Annots [".to_vec();
     for _ in 0..50 {
         pdf.extend_from_slice(b"<< /S /URI /URI 5 0 R >> ");
     }
     pdf.extend_from_slice(b"] >>\nendobj\n");
-    pdf.extend(object_stream(2, &[(5, &array)]));
+    pdf.extend(object_stream(2, &[(5, &string)]));
     pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R >>\n%%EOF\n");
     let mut limits = Limits::default();
     limits.max_buffer_bytes = 500_000;
@@ -806,7 +809,7 @@ fn members_of(objects: &[Vec<u8>]) -> Vec<exav_unpack::Entry> {
 /// The scan ends unscannable, naming the first object that had one.
 #[test]
 fn a_dictionary_nested_past_the_parser_depth_still_gives_its_stream() {
-    let deep = format!("/X {}{}", "[".repeat(100), "]".repeat(100));
+    let deep = format!("/X {}{}", "[".repeat(600), "]".repeat(600));
     let dict = format!("{deep} /Filter /FlateDecode");
     let pdf = pdf_of(&[
         stream_object(4, &dict, &flate(b"PLAIN-CONTENT")),
@@ -818,27 +821,27 @@ fn a_dictionary_nested_past_the_parser_depth_still_gives_its_stream() {
     assert!(hit.is_corrupt(), "{hit}");
     assert_eq!(
         hit.reason,
-        "PDF object 4: a value nested past 64 levels is not read"
+        "PDF object 4: a value nested past 512 levels is not read"
     );
 }
 
 /// The same for an object inside an object stream.
 #[test]
 fn a_value_nested_past_the_parser_depth_in_an_object_stream_is_reported() {
-    let deep = format!("<< /X {}{} >>", "[".repeat(100), "]".repeat(100));
+    let deep = format!("<< /X {}{} >>", "[".repeat(600), "]".repeat(600));
     let pdf = pdf_of(&[object_stream(1, &[(10, "<< /A 1 >>"), (11, &deep)])]);
     let (_, end) = walked(&pdf, Limits::default(), false);
     let hit = end.unwrap_err();
     assert!(hit.is_corrupt(), "{hit}");
     assert_eq!(
         hit.reason,
-        "PDF object 11: a value nested past 64 levels is not read"
+        "PDF object 11: a value nested past 512 levels is not read"
     );
 }
 
 /// The harvest of scripts and links looks as deep as the parser reads: a
-/// script at the deepest level parsed is found, and one a level deeper is
-/// reported as not read by the parser.
+/// script at the deepest level parsed is found, and a value one level deeper
+/// is reported as not read by the parser.
 #[test]
 fn the_harvest_looks_as_deep_as_the_parser_reads() {
     let nested = |levels: usize| {
@@ -856,20 +859,19 @@ fn the_harvest_looks_as_deep_as_the_parser_reads() {
             "pdf-javascript",
         )
     };
-    let deepest = (1..100)
+    let deepest = (1..700)
         .take_while(|&levels| walk(levels).1.is_ok())
         .last()
         .unwrap();
-    assert!(deepest > 32, "{deepest}");
+    assert!(deepest > 256, "{deepest}");
     let (found, _) = walk(deepest);
     assert_eq!(found.unwrap(), b"app.alert(1)\n");
-    let (none, end) = walk(deepest + 1);
-    assert_eq!(none, None);
+    let (_, end) = walk(deepest + 1);
     let hit = end.unwrap_err();
     assert!(hit.is_corrupt(), "{hit}");
     assert_eq!(
         hit.reason,
-        "PDF object 7: a value nested past 64 levels is not read"
+        "PDF object 7: a value nested past 512 levels is not read"
     );
 }
 
@@ -918,10 +920,11 @@ fn a_length_that_ends_elsewhere_is_not_used() {
     assert_eq!(member(&entries, "pdf-obj-4-0").unwrap().data, b"first part");
 }
 
-/// Up to 256 bytes of PDF white space may stand between the bytes a `/Length`
-/// covers and `endstream`; with more, the stream ends at the first keyword.
+/// PDF white space may stand between the bytes a `/Length` covers and
+/// `endstream`, however long it is (as in pdf.js; the old reader stopped at
+/// 256 bytes).
 #[test]
-fn white_space_between_a_length_and_its_endstream_is_skipped_up_to_a_bound() {
+fn white_space_between_a_length_and_its_endstream_is_skipped() {
     let stream = |white: &[u8]| {
         let mut out =
             format!("4 0 obj\n<< /Length {} >>\nstream\n", WITH_KEYWORD.len()).into_bytes();
@@ -940,7 +943,7 @@ fn white_space_between_a_length_and_its_endstream_is_skipped_up_to_a_bound() {
     let entries = members_of(&[stream(&mixed)]);
     assert_eq!(member(&entries, "pdf-obj-4-0").unwrap().data, WITH_KEYWORD);
     let entries = members_of(&[stream(&[b' '; 257])]);
-    assert_eq!(member(&entries, "pdf-obj-4-0").unwrap().data, b"first part");
+    assert_eq!(member(&entries, "pdf-obj-4-0").unwrap().data, WITH_KEYWORD);
 }
 
 /// The scan goes on after the first `endstream` keyword, so an object defined

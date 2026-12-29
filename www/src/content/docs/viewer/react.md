@@ -1,6 +1,6 @@
 ---
 title: React UI
-description: "@exav/viewer/react: ViewerProvider, ViewerBody and ViewerDialog, replacing any piece of the UI, the CSS custom properties, and the built-in strings in five languages."
+description: "@exav/viewer/react: ViewerProvider, ViewerBody and ViewerDialog, replacing any piece of the UI, the CSS custom properties, and the built-in strings in 33 languages."
 ---
 
 `@exav/viewer/react` is the default UI, on React 19. It can be taken at
@@ -27,7 +27,7 @@ One viewer for the components inside it.
 | `maxExtractedBytes` | The most bytes all the members of a ZIP (an Office file, an archive) may come to once inflated, read off its directory before the file reaches its engine; past it the file is refused as `too_large`. As the option of the same name of `createViewer` (default 536,870,912; `0`: no limit). Not used with `viewer`. |
 | `maxMembers` | The most members a ZIP may have; past it the file is refused as `too_many_entries`. As the option of the same name of `createViewer` (default 20,000; `0`: no limit). Not used with `viewer`. |
 | `maxCompressionRatio` | The most a member of a ZIP may inflate to, as a multiple of its compressed size; past it the file is refused as `too_compressed`. As the option of the same name of `createViewer` (default 1000; `0`: no limit). Not used with `viewer`. |
-| `locale` | Picks the built-in strings by language (`"fr"`, `"de-AT"`...): English, French, German, Spanish or Dutch; English otherwise. |
+| `locale` | Picks the built-in strings by language (`"fr"`, `"de-AT"`, `"pt-BR"`...), among [33](#strings); English otherwise. Also the direction the UI is laid out in. |
 | `translate` | Replaces the built-in strings: `(key, vars) => string`, for a host with its own i18n. |
 | `components` | Replaces pieces of the UI (below). |
 
@@ -105,10 +105,12 @@ import { SandboxedViewer, SandboxedViewerProvider } from "@exav/viewer/react/san
 <SandboxedViewer sandbox={{ url: "https://viewer-frame.example-files.com/exav-frame/index.html" }} file={file} locale="fr" />
 ```
 
-`sandbox` is `{ url, formats?, options?, confirmLink?, linkQuietMs?, startTimeoutMs?, frameTimeoutMs?, sniffTimeoutMs?, sniffBytes?, maxExtractedBytes?, maxMembers?, maxCompressionRatio?, delivery?, origins?, keys?, theme?, maxMessageBytes?, maxMessageItems?, maxMessagesPerSecond?, maxItemsPerSecond?, maxTextChars?, maxPathChars?, maxUrlChars?, maxListItems?, maxHighlights?, maxWarnings? }`
+`sandbox` is `{ url, formats?, options?, confirmLink?, confirmSave?, linkQuietMs?, startTimeoutMs?, frameTimeoutMs?, sniffTimeoutMs?, sniffBytes?, maxExtractedBytes?, maxMembers?, maxCompressionRatio?, delivery?, origins?, keys?, theme?, maxWorkPerSecond?, maxTextChars?, maxPathChars?, maxUrlChars?, maxListItems?, maxHighlights?, maxWarnings? }`
 ([Core API](/viewer/api/#the-viewer-in-a-sandboxed-frame), [Security](/viewer/security/)),
 read once. The question before a document's link opens is the `link_confirm`
-string (`link_confirm_mail` for a `mailto:` one); `confirmLink` replaces it. `SandboxedViewerProvider` takes the
+string (`link_confirm_mail` for a `mailto:` one); `confirmLink` replaces it.
+The question before a file attached to an invoice is saved is `save_confirm`,
+and `confirmSave` replaces it. `SandboxedViewerProvider` takes the
 provider's `locale`, `translate` and `components`.
 
 In the sandboxed mode the rails, pager, archive list and dialog are the
@@ -116,8 +118,9 @@ host page's, as in the page; what the engine draws is in the frame, whose
 inside the host's styles do not reach: the custom properties below are read
 where the file is mounted and sent to it (`theme`). The arrow keys and
 Escape pressed while the focus is in the document reach the dialog and the
-page, unless the document scrolls with them. A frame holds one file: a
-replaced source gets a new frame, and the zoom and position start over.
+page, unless the document scrolls with them. A frame holds one file: another
+`file.id` gets a new frame. Another source under the same id is replaced in
+place where the format can, and keeps the zoom and position.
 
 ## ViewerDialog
 
@@ -135,7 +138,9 @@ const [index, setIndex] = useState<number | null>(null);
   onIndexChange={setIndex}
   width="full"                // or "page": at most 72rem wide
   arrows="canvas"             // or "dialog": see below
+  notice={<p>Internal</p>}    // a line between the header and the file
   actions={(item) => <ShareButton item={item} />}
+  onDownloadError={(error, item) => report(error, item.id)}
 />;
 ```
 
@@ -143,20 +148,31 @@ const [index, setIndex] = useState<number | null>(null);
 focus (a click gives it):
 
 - `"canvas"`, the default: the canvas moves its view with them, and the
-  dialog takes the keys no canvas took.
+  dialog takes the keys no canvas took. A page zoomed wider than the view
+  scrolls with them until its edge.
 - `"dialog"`: the dialog always goes to the previous and next file, and the
   canvas keeps Up, Down, Shift and an arrow, `+`, `-` and `0`. A text box
   keeps its arrow keys, and so does a key with Ctrl, Alt or Meta.
 
+Ctrl+F or Cmd+F with the focus anywhere in the dialog opens the find of a PDF
+or a drawing, and `findKey={false}` leaves it to the browser:
+see [Keyboard](/viewer/api/#keyboard). `ViewerBody` takes `findKey` too.
+
+A PDF's side panel starts folded when the document has no outline; its button
+says it holds the find. The side panel the user opened or folded stays so for
+the files that follow, PDFs, drawings and models alike, until the viewer is
+closed: a `ViewerDialog` closed, or a `ViewerBody` removed. Nothing is stored
+on the computer. A panel opened by Ctrl+F is for that file only.
+
 The canvases have the same choice in their own options, `arrowKeys: "all"`
-(the default) or `"vertical"`, on `dwg()`, `dxf()`, `ifc()`, `stl()`, `obj()`,
+(the default) or `"vertical"`, on `dwg()`, `dxf()`, `ifc()`, `step()`, `stl()`, `obj()`,
 `ply()`, `gltf()` and `threemf()`. A canvas set to `"vertical"` leaves Left
 and Right to the page, where the dialog takes them with either value of
 `arrows`; it is the one to use for a host with a dialog of its own. In a
 sandboxed frame the canvas is not in the page, so `arrows` does not reach it:
-set `sandbox={{ url, options: { cad: { arrowKeys: "vertical" }, ifc: { arrowKeys: "vertical" }, model: { arrowKeys: "vertical" } } }}`.
+set `sandbox={{ url, options: { cad: { arrowKeys: "vertical" }, ifc: { arrowKeys: "vertical" }, model: { arrowKeys: "vertical" } } }}`, and `step` likewise.
 
-Two more options of the same plugins, and of `options.cad`, `options.ifc` and
+Two more options of the same plugins, and of `options.cad`, `options.ifc`, `options.step` and
 `options.model` of a sandbox, leave the canvas to the host. `keyboard: false`
 makes a canvas take no key (and take no focus), so that the host's own `+`,
 `-` and `0` stay its own. `wheel: "page"` leaves a plain wheel to the page,
@@ -189,20 +205,25 @@ const components = {
 | `Shell` | `open`, `onClose`, `title`, `width`, `children` | the dialog itself |
 | `StatusOverlay` | `status`, `format` | over the surface while loading, converting, empty or failed |
 | `Placeholder` | `state`, `label` | instead of the surface when `source` is null |
-| `OutlineRail` | `outline` | a PDF's sections |
-| `DrawingRail` | `layers`, `layouts`, `ground`, `selection` | drawings and models |
+| `OutlineRail` | `outline`, `find`, `notes`, `layers` | a PDF's sections, find box, notes and layers |
+| `PageBox` | `pages` | a PDF that numbers its pages itself: the page's label with its place, and a box that takes either |
+| `DrawingRail` | `layers`, `storeys`, `layouts`, `ground`, `selection`, `find`, `info`, `format` | drawings and models |
 | `SlidePager` | `pages` | a presentation's "Slide 2 / 9" |
+| `SlideNotes` | `pages` | the current slide's speaker notes, folded, below it |
 | `SheetTabs` | `sheets` | a workbook's sheets, as tabs below it, when there are several |
+| `CellBar` | `sheets` | above a sheet: the selected cell's address, and its formula or whole value; says when the selection is too large to copy |
 | `ArchiveList` | `archive` | an archive's members |
 | `ArchiveBack` | `archive`, `name` | the bar back out of a member |
-| `Warnings` | `warnings` | what a drawing or model lacks, or that the file was downloaded whole (with a button to dismiss it) |
+| `Warnings` | `warnings` | what a drawing, a model or a PDF lacks, or that the file was downloaded whole (with a button to dismiss it) |
 | `ZoomControls` | `zoom` | zoom out, zoom in (a quarter each), and back to the fitted view once the zoom is not it, over the surface; shown for a mouse (`any-pointer: fine`) or when the browser reports no pointer (`none`), not on a touch screen, which pinches |
 | `DragToggle` | `drag` | a PDF zoomed past the viewer: a hand to move the page by dragging (the default), a text cursor to select text |
+| `PrintButton` | `pictures`, `pages` | prints what is drawn as pages, as [`printPictures`](/viewer/api/#printing) does, with its progress and a second press to stop it; not for models, media and archives |
+| `PresentToggle` | `pages`, `pictures` | the slides alone, full screen on black: a click, Space, the arrows or a swipe turn them, Esc ends it on the slide shown last |
 | `FullscreenToggle` | none | the viewer's box in full screen and back, where the browser has full screen; it is the host page that asks for it, so the frame needs no permission |
 | `PanelToggle` | `open`, `title`, `hideLabel`, `icon`, `controls`, `toggle` | folds and unfolds the side panel; there when a rail is, on a touch screen too |
 
-The four last ones sit together at the bottom right of the surface. The two
-toggles are buttons in one group, full screen then the panel's. Replace one
+The six last ones sit together at the bottom right of the surface. Print,
+Present, full screen and the panel's toggle are buttons in one group. Replace one
 with `() => null` to drop it, or with your own, which receives the controller.
 
 On a touch screen, which pinches and has no use for buttons for a mouse, the
@@ -277,11 +298,37 @@ The demo sets them for a dark theme under `prefers-color-scheme: dark`.
 
 ## Strings
 
-`MESSAGES` holds the built-in English, French, German, Spanish and Dutch
-strings, by key; `locale` picks one by its language, English otherwise
-(also exported from `@exav/viewer`, for a host without React). Plural
-keys end in `_one` and `_other`; a `translate` function receives the key
-without the suffix and a `count`. Variables are written `{{name}}`:
+The built-in strings are in 33 languages, and `locale` picks one, English
+otherwise. Only English is in the package's code (`MESSAGES.en`, by key). The
+others are a file of about 10 KB each, fetched when it is asked for, while the
+document loads: the UI is not seen before its words are there, and is in English
+when they cannot be fetched or take over three seconds. They are Arabic,
+Brazilian Portuguese, Breton, Bulgarian, Chinese (simplified and traditional),
+Czech, Danish, Dutch, Esperanto, French, German, Greek, Hungarian, Indonesian,
+Italian, Japanese, Korean, Persian, Polish, Portuguese, Romanian, Russian,
+Serbian (Cyrillic and Latin), Slovak, Slovenian, Spanish, Swedish, Turkish, Ukrainian and Uzbek. `LANGUAGES` lists their codes, and
+`builtinLanguage("fr-CA")` gives the one a locale means: `fr-FR`, `pt_BR` and
+`zh-TW` are understood. Arabic and Persian lay the panels and buttons out from
+the right; the document itself keeps its own direction.
+
+An app can hold some of them in its own bundle, where nothing is fetched for
+them; the rest still are when asked for:
+
+```ts
+import { addLanguage } from "@exav/viewer/react";
+import fr from "@exav/viewer/locales/fr";
+import ptBR from "@exav/viewer/locales/pt-BR";
+
+addLanguage("fr", fr);
+addLanguage("pt-BR", ptBR);
+```
+
+A host whose own locale falls back to English (a design system that has fewer
+languages, say) gives the viewer the language the person chose, not that one.
+
+A `translate` function receives a key and a `count` for a plural, without the
+suffix the table has (`_one`, `_few`, `_other`...). Variables are written
+`{{name}}`:
 
 ```ts
 const translate: Translate = (key, vars) => i18n.t(`viewer.${key}`, vars);

@@ -1364,7 +1364,13 @@ impl Parser {
                     (None, None) => return Err("PCRE: malformed conditional"),
                 }
                 out.push(')');
+                let at = out.len();
                 self.emit(yes, false, out)?;
+                // `fancy-regex` reads a conditional with only empty branches,
+                // `(?:)` among them, as a test that the condition holds.
+                if out.len() == at {
+                    out.push_str("(?=)");
+                }
                 if let Some(no) = no {
                     out.push('|');
                     self.emit(no, false, out)?;
@@ -1817,6 +1823,68 @@ mod tests {
         assert!(matches(r"^(?:a*b?a*)+$", "", b"abba"));
     }
 
+    /// Three repeats in a row where the first and the last repeat the same atom
+    /// keep what their groups capture and which way of matching comes first.
+    #[test]
+    fn three_repeats_in_a_row_keep_their_captures_and_order() {
+        let cases: &[(&str, &[u8])] = &[
+            (r"^(a)*b?(a)+;\1", b"aaa;a"),
+            (r"^(a)*b?(a)+;(?(1)a|q)", b"aaa;a"),
+            (r"^(a)+b?(a)+;\1\2", b"aa;aa"),
+            (r"^(?>a*(a)?a+);(?(1)q|a)", b"aa;a"),
+            (r"^(?>a+b??a*)b", b"ab"),
+            (r"^(?>a*(?:aab)?a+)b", b"aaba"),
+            (r"^(?>[ab]{1,3}b?[ab]{1,2});", b"abaaa;"),
+        ];
+        for &(pattern, hay) in cases {
+            assert!(matches(pattern, "", hay), "/{pattern}/ on {hay:?}");
+        }
+    }
+
+    /// A repeat whose atom can match in more than one length gives an
+    /// iteration back when what follows needs it, also before a part that only
+    /// the backtracking engine runs.
+    #[test]
+    fn a_repeat_of_a_variable_atom_backtracks_into_its_iterations() {
+        let cases: &[(&str, &[u8])] = &[
+            (r"((?:a|ab)+c(?!y))\1", b"abcabc"),
+            (r"(?:(?:a|ab)+c(?!y)|q)d", b"abcd"),
+            (r"(x)(?=(?:a|ab)+c\1)", b"xabcx"),
+            (r"((?:\d|\d-)+:(?!y))\1", b"1-:1-:"),
+        ];
+        for &(pattern, hay) in cases {
+            assert!(matches(pattern, "", hay), "/{pattern}/ on {hay:?}");
+        }
+    }
+
+    /// Under `/i` a back reference folds the ASCII letters of its text and
+    /// compares the other bytes as they are.
+    #[test]
+    fn a_caseless_back_reference_folds_letters_beside_other_bytes() {
+        assert!(matches(r"(\xc3a)\1", "i", b"\xc3a\xc3A"));
+        assert!(!matches(r"(\xc3a)\1", "i", b"\xc3a\xe3A"));
+        assert!(!matches(r"(\xc3a)\1", "", b"\xc3a\xc3A"));
+    }
+
+    /// A lookbehind of variable length runs when a part of it is a byte over
+    /// 0x7F or a lookahead, which only the backtracking engine takes.
+    #[test]
+    fn a_variable_lookbehind_with_a_hard_part_is_run() {
+        let cases: &[(&str, &[u8], bool)] = &[
+            (r"(?<=\xe9{1,3})x", b"a\xe9\xe9x", true),
+            (r"(?<=\xe9{1,3})x", b"a\xc3\xa9x", false),
+            (r"(?<=a\xe9{0,2})x", b"a\xe9\xe9x", true),
+            (r"(?<=a\xe9{0,2})x", b"b\xe9\xe9x", false),
+            (r"(?<=a(?=b)b{1,3})c", b"abbc", true),
+            (r"(?<=a(?=b)b{1,3})c", b"acbc", false),
+            (r"(?<!a(?=b)b{1,3})c", b"abbc", false),
+            (r"(?<!a(?=b)b{1,3})c", b"accc", true),
+        ];
+        for &(pattern, hay, want) in cases {
+            assert_eq!(matches(pattern, "", hay), want, "/{pattern}/ on {hay:?}");
+        }
+    }
+
     /// A repeat whose body can match empty keeps where each iteration of the
     /// current run started: a second run of the loop at the same position
     /// must not inherit the first run's value and end below its minimum.
@@ -1863,6 +1931,10 @@ mod tests {
     #[test]
     fn a_back_reference_inside_its_own_group_reads_the_previous_capture() {
         assert!(matches(r"(?:(\1|a)b){2}", "", b"abab"));
+        // An empty branch matches, whether the condition holds or not.
+        assert!(matches(r"^(x)?(?(1))a", "", b"a"));
+        assert!(matches(r"^(x)?(?(1)|b)a", "", b"xa"));
+        assert!(matches(r"^(?(?=b))a", "", b"a"));
         assert!(matches(r"^((?(1)b|a))$", "", b"a"));
         assert!(!matches(r"^((?(1)b|a))$", "", b"b"));
         assert!(matches(r"^(a|\1b)+$", "", b"aab"));

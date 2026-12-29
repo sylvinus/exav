@@ -96,6 +96,7 @@ pub(crate) mod stopped {
             Some(LimitHit {
                 reason: "scanned bytes > 7 (--the-flag sets it)".to_string(),
                 kind: LimitKind::MaxScanSize,
+                also: None,
             })
         }
 

@@ -212,14 +212,12 @@ fn read_lzma_alone(blob: &[u8]) -> (Vec<u8>, Option<bool>) {
     out
 }
 
-/// `xz -dc` writes more of an LZMA-alone stream that is cut than the decoder
-/// here gives (it keeps back the symbols of the last bytes it was given:
-/// hundreds of bytes of text), so a cut stream is not one whose every byte was
-/// decoded: the error it ends in says content is left, and the scan reports the
-/// file as not fully examined. What it gives is a prefix of the whole.
+/// An LZMA-alone file that is cut gives its last bytes, as `xz -dc` does, and
+/// what it gives is a prefix of the whole. The error it ends in says that the
+/// rest is absent, as for gzip, bzip2 and xz: nothing in the file is unread.
 #[cfg(feature = "lzma")]
 #[test]
-fn an_lzma_alone_stream_cut_short_is_reported_as_such() {
+fn an_lzma_alone_stream_cut_short_hides_nothing() {
     let data = words_then_payload();
     let blob = lzma_alone(&data);
     assert_eq!(read_lzma_alone(&blob), (data.clone(), None), "whole");
@@ -228,8 +226,17 @@ fn an_lzma_alone_stream_cut_short_is_reported_as_such() {
         assert!(data.starts_with(&got), "cut {cut}");
         assert_eq!(
             end,
-            Some(true),
+            Some(false),
             "cut {cut}: {} bytes, error {end:?}",
+            got.len()
+        );
+    }
+    // Cut inside the end marker: every byte of the content is still there.
+    for cut in 1..=3 {
+        let (got, _) = read_lzma_alone(&blob[..blob.len() - cut]);
+        assert!(
+            finds_the_payload(&got),
+            "cut {cut}: {} bytes out",
             got.len()
         );
     }

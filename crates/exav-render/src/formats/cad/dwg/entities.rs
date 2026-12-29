@@ -936,10 +936,45 @@ fn spline(ctx: &mut Ctx<'_, '_>, o: &mut Object<'_>) -> BitResult<Spline> {
 /// MTEXT (spec 20.4.46).
 fn mtext(ctx: &mut Ctx<'_, '_>, o: &mut Object<'_>) -> BitResult<MText> {
     let mut m = mtext_body(ctx, o)?;
+    // Saved for older readers, the text keeps its newer paragraph codes in
+    // a record beside it. It is taken only when nothing else differs, so
+    // that a text edited since keeps what it says now.
+    if o.xdictionary != 0
+        && let Some(full) = super::objects::mtext_round_trip(ctx, o.xdictionary)
+        && without_paragraph_codes(&full) == without_paragraph_codes(&m.text)
+    {
+        m.text = full;
+    }
     if m.columns.is_none() {
         m.columns = eed_columns(ctx, o);
     }
     Ok(m)
+}
+
+/// An MTEXT's string without its `\p...;` codes.
+fn without_paragraph_codes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let mut chars = rest[at + 1..].chars();
+        match chars.next() {
+            Some('p') => {
+                rest = chars
+                    .as_str()
+                    .split_once(';')
+                    .map_or("", |(_, after)| after)
+            }
+            // The backslash and what it escapes stay together.
+            other => {
+                out.push('\\');
+                out.extend(other);
+                rest = chars.as_str();
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Before 2018 an MTEXT's columns are in its `ACAD` extended data, between
@@ -2054,5 +2089,16 @@ mod tests {
         assert_eq!(text_style_name(0, None), "STANDARD");
         assert_eq!(text_style_name(0x11, Some("ROMANS".into())), "ROMANS");
         assert_eq!(text_style_name(0x99, None), "");
+    }
+
+    /// Two strings that differ only in paragraph codes are the same text; an
+    /// escaped backslash before a `p` starts no code.
+    #[test]
+    fn paragraph_codes_are_taken_out_and_nothing_else() {
+        let plain = without_paragraph_codes;
+        assert_eq!(plain(r"\pi-1,l1;a\P\pse0.6;\Pb"), r"a\P\Pb");
+        assert_eq!(plain(r"\pxi-3,l3,se0.8;a\P\Pb"), r"a\P\Pb");
+        assert_eq!(plain(r"\\pa;b {\C1;c}"), r"\\pa;b {\C1;c}");
+        assert_ne!(plain(r"\pxse0.8;new"), plain(r"old"));
     }
 }

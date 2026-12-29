@@ -124,7 +124,9 @@ pub(crate) fn walk(
     visit: crate::stream::Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let mut source = crate::source::Reader::new(src);
-    let members = stream_offsets(&mut source)?;
+    let mut members = stream_offsets(&mut source)?;
+    // A slice from offset 0 starts with the same table: the container itself.
+    members.retain(|&(_, offset, _)| offset != 0);
     crate::stream::stream_stored_ranges(src, budget, visit, crate::stream::Region::list(members))
 }
 
@@ -200,6 +202,16 @@ mod tests {
                 .iter()
                 .any(|e| e.data.windows(11).any(|w| w == b"MALWARETEST"))
         );
+    }
+
+    #[test]
+    fn a_slice_from_offset_0_is_the_container_and_no_member() {
+        let mut blob = fat32(&[b"first-arch-image", b"the second one"]);
+        blob[16..20].copy_from_slice(&0u32.to_be_bytes());
+        let mut budget = Budget::new(Limits::default());
+        let entries = extract(Format::Machofat, &blob, &mut budget).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["macho-arch-1"]);
     }
 
     #[test]

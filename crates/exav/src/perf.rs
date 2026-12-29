@@ -3,6 +3,7 @@
 //! `main.rs` so the CLI entry point stays orchestration-only.
 
 use exav_core::profile::Profile;
+use exav_core::unpack::tree::shown_text;
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::path::Path;
@@ -59,10 +60,10 @@ pub fn row(
 ) -> String {
     let mut row = format!(
         "{},{},{},{},{}",
-        text(&path.display().to_string()),
+        text(&shown_text(&path.display().to_string())),
         size,
         verdict,
-        text(signature),
+        text(&shown_text(signature)),
         wall.as_micros(),
     );
     for m in MATCHERS {

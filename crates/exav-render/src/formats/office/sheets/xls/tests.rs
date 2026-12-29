@@ -112,6 +112,22 @@ fn another_password_is_refused() {
     assert_eq!(read(&data).unwrap_err(), Error::Encrypted);
 }
 
+/// The cells stay encrypted with the default password: only the opening is
+/// looked at.
+#[test]
+fn a_password_given_is_tried() {
+    use exav_unpack::offcrypto::xor_verifier;
+    let mut data = encrypted("xor");
+    let fp = 4 + u16::from_le_bytes([data[2], data[3]]) as usize;
+    data[fp + 8..fp + 10].copy_from_slice(&xor_verifier(b"secret").to_le_bytes());
+    let with = |password: &str| {
+        let budget = Budget::new(Limits::default());
+        super::read(&data, &mut budget.with_passwords(&[password.to_string()])).err()
+    };
+    assert_eq!(with("wrong"), Some(Error::Encrypted));
+    assert_ne!(with("secret"), Some(Error::Encrypted));
+}
+
 /// A BIFF5 workbook: globals with two BOUNDSHEETs (8-bit names), then the
 /// sheets' substreams.
 fn biff5() -> Vec<u8> {
@@ -277,6 +293,80 @@ fn a_string_whose_header_ends_its_record_takes_the_width_of_the_next() {
     assert_eq!(r.rich().0, "abc");
 }
 
+/// The boundaries of a shared string table are searched, not walked from the
+/// first for every string.
+#[test]
+fn strings_find_their_record_without_a_scan() {
+    use super::{PROBES, SplitReader};
+    const N: usize = 20_000;
+    // Strings of one character, each in a record of its own.
+    let d = [1, 0, 0, b'a'].repeat(N);
+    let breaks: Vec<usize> = (1..N).map(|i| 4 * i).collect();
+    let mut r = SplitReader {
+        d: &d,
+        breaks: &breaks,
+        p: 0,
+    };
+    PROBES.with(|n| n.set(0));
+    for _ in 0..N {
+        assert_eq!(r.rich().0, "a");
+    }
+    let probes = PROBES.with(|n| n.get());
+    assert!((N..=N * 17).contains(&probes), "{probes}");
+}
+
+/// A chart sheet's workbook: a bar chart whose Bar record is `bar`, of
+/// `series` series with a cached value at the point `at` of each.
+fn chart_book(bar: &[u8], series: u16, at: u16) -> Vec<u8> {
+    let (begin, end) = (rec(0x1033, &[]), rec(0x1034, &[]));
+    let mut body = [rec(0x1002, &[0; 16]), begin.clone()].concat();
+    for _ in 0..series {
+        body.extend(rec(0x1003, &[1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        body.extend([begin.clone(), end.clone()].concat());
+    }
+    body.extend([rec(0x1014, &[0; 20]), begin, rec(0x1017, bar), end.clone()].concat());
+    // SIINDEX: values follow.
+    body.extend(rec(0x1065, &[1, 0]));
+    for s in 0..series {
+        let mut n = [at.to_le_bytes(), s.to_le_bytes(), [0; 2]].concat();
+        n.extend(7f64.to_le_bytes());
+        body.extend(rec(0x0203, &n));
+    }
+    body.extend(end);
+    let mut b = biff8(&body);
+    // The sheet is a chart sheet: in its BOUNDSHEET and its BOF.
+    let sheet = 20 + 4;
+    b[sheet + 5] = 2;
+    b
+}
+
+#[test]
+fn stacked_bars_are_drawn_one_on_the_other() {
+    // As Excel stores them: -100, a gap of 50, stacked.
+    let mut bar = (-100i16).to_le_bytes().to_vec();
+    bar.extend([50, 0, 2, 0]);
+    let wb = read(&chart_book(&bar, 1, 0)).unwrap();
+    let c = &wb.sheets[0].charts[0];
+    assert_eq!(
+        (c.grouping, c.overlap, c.gap_width),
+        ("stacked", Some(100), Some(50))
+    );
+    assert_eq!(c.series[0].vals, vec![Some(7.0)]);
+}
+
+#[test]
+fn the_points_of_a_chart_are_counted_in_the_memory() {
+    // One value in each of 40 series, at the last point a series can have.
+    let d = chart_book(&[0; 6], 40, 65_535);
+    assert!(d.len() < 5_000);
+    let read = |memory: u64| {
+        let limits = Limits::default().with_max_memory(memory);
+        super::read(&d, &mut Budget::new(limits))
+    };
+    assert_eq!(read(1 << 30).unwrap().sheets[0].charts[0].series.len(), 40);
+    assert!(matches!(read(20 << 20), Err(Error::TooLarge(_))));
+}
+
 /// A BIFF8 workbook of one sheet holding `body`.
 fn biff8(body: &[u8]) -> Vec<u8> {
     let bof = |dt: u16| {
@@ -303,15 +393,14 @@ fn biff8(body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn notes_find_their_objects_in_one_pass() {
-    // Many objects, and many notes naming an object none of them is: one
-    // more than are kept, as in BIFF5.
+    // Many objects, and many notes naming an object none of them is.
     let mut body = vec![];
     for _ in 0..1 << 16 {
         let mut o = vec![0x15, 0, 0x12, 0, 0x19, 0, 0, 0];
         o.extend([0; 14]);
         body.extend(rec(0x005D, &o));
     }
-    for i in 0..=1u32 << 16 {
+    for i in 0..1u32 << 16 {
         let mut n = (i as u16).to_le_bytes().to_vec();
         n.extend([1, 0, 0, 0, 1, 0, 1, 0, 0, b'a']);
         body.extend(rec(0x001C, &n));
@@ -322,7 +411,7 @@ fn notes_find_their_objects_in_one_pass() {
     // The objects are found by a hash map: one comparison for each object that
     // repeats an id (they all do), and now and then one for a note that meets
     // another id's tag; never one for each object made before it.
-    let (objects, notes) = (1u64 << 16, (1u64 << 16) + 1);
+    let (objects, notes) = (1u64 << 16, 1u64 << 16);
     let compared = COMPARED.with(|c| c.get());
     assert!(
         compared >= objects - 1,

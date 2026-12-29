@@ -2,7 +2,7 @@
   "name": "@exav/viewer",
   "version": "0.0.4",
   "type": "module",
-  "description": "An embeddable file viewer for the browser: PDF, images (TIFF, BMP and more through memory-safe WebAssembly), DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STL, OBJ, PLY, glTF and 3MF models, video, audio, and what is inside an archive. Each format's engine loads only when a file of that format is opened.",
+  "description": "An embeddable file viewer for the browser: PDF, images (TIFF, BMP and more through memory-safe WebAssembly), DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STEP, STL, OBJ, PLY, glTF and 3MF models, DICOM, electronic invoices (UBL, CII, FatturaPA), video, audio, and what is inside an archive. Each format's engine loads only when a file of that format is opened.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,6 +21,9 @@
     "dxf",
     "cad",
     "ifc",
+    "step",
+    "invoice",
+    "dicom",
     "docx",
     "xlsx",
     "tiff",
@@ -45,6 +48,10 @@
       "default": "./dist/react/sandbox.js"
     },
     "./styles.css": "./dist/react/styles.css",
+    "./locales/*": {
+      "types": "./dist/core/locales/*.d.ts",
+      "default": "./dist/core/locales/*.js"
+    },
     "./pdf": {
       "types": "./dist/pdf/index.d.ts",
       "default": "./dist/pdf/index.js"
@@ -68,6 +75,18 @@
     "./ifc": {
       "types": "./dist/ifc/index.d.ts",
       "default": "./dist/ifc/index.js"
+    },
+    "./step": {
+      "types": "./dist/step/index.d.ts",
+      "default": "./dist/step/index.js"
+    },
+    "./invoice": {
+      "types": "./dist/invoice/index.d.ts",
+      "default": "./dist/invoice/index.js"
+    },
+    "./dicom": {
+      "types": "./dist/dicom/index.d.ts",
+      "default": "./dist/dicom/index.js"
     },
     "./model": {
       "types": "./dist/model/index.d.ts",
@@ -108,6 +127,10 @@
     "wasm/*.js",
     "wasm/*.d.ts",
     "wasm/*.wasm",
+    "wasm/cmaps.brotli",
+    "wasm/cmaps.LICENSE.txt",
+    "wasm/*.pfb",
+    "wasm/foxit.LICENSE.txt",
     "assets",
     "LICENSE",
     "LICENSES",
@@ -129,20 +152,12 @@
   },
   "peerDependencies": {
     "@exav/unpack-wasm": ">=0.0.3",
-    "@silurus/ooxml": ">=0.87.0 <1",
-    "pdfjs-dist": ">=6.4.299 <7",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "three": ">=0.170.0 <1"
   },
   "peerDependenciesMeta": {
     "@exav/unpack-wasm": {
-      "optional": true
-    },
-    "@silurus/ooxml": {
-      "optional": true
-    },
-    "pdfjs-dist": {
       "optional": true
     },
     "react": {
@@ -158,16 +173,14 @@
   "devDependencies": {
     "@exav/unpack-wasm": "file:../exav-unpack-wasm",
     "@playwright/test": "^1.61.1",
-    "@silurus/ooxml": "^0.89.3",
     "@types/node": "^26.6.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/three": "^0.186.0",
+    "axe-core": "4.14.1",
     "esbuild": "0.28.2",
     "fast-check": "4.10.2",
     "jsdom": "^30.1.3",
-    "pdfjs-dist": "6.4.299",
-    "pdfjs-dist-6.5": "npm:pdfjs-dist@6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "three": "^0.186.1",

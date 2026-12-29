@@ -1,10 +1,10 @@
 //! ICO and CUR files as the eye picks an image of them, and some that `image`
 //! refuses as a whole: a PNG that is not 32-bit, or one image that does not
 //! decode among several. Each image is tried alone, the largest first and of
-//! those the one with most colour. Used by `decode_any` only, so that the
-//! image the hash is of stays the one ClamAV's decoder picks.
+//! those the one with most colour. The hash is of the image ClamAV's decoder
+//! picks, and of this one only where that decoder refuses the file.
 
-use super::{Error, Format, Pixels, decode};
+use super::{Error, Format, Pixels, decode_as_hashed as decode};
 
 /// Whether `data` starts with the directory of an icon file (`kind` 1) or of a
 /// cursor file (`kind` 2): the type, at least one image, a first entry with no

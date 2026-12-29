@@ -10,9 +10,7 @@ use super::profiles::Profile;
 use super::step::Value;
 use super::triangulate::{triangulate, triangulate_3d};
 use super::{Mesh, Reader, is};
-
-/// Most triangles one swept or sampled item may have before it is made.
-const MAX_ITEM_TRIANGLES: usize = 4_000_000;
+use crate::formats::brep::between;
 
 /// Rotates `p` about the line through `a` along the unit `d` (right-handed).
 fn rotate(p: V3, a: V3, d: V3, t: f64) -> V3 {
@@ -155,10 +153,6 @@ pub fn prism(areas: &[(Vec<V2>, Vec<Vec<V2>>)], z0: f64, z1: f64) -> Option<Mesh
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn budget(&self, n: usize) -> Option<()> {
-        (n <= MAX_ITEM_TRIANGLES && n <= self.work).then_some(())
-    }
-
     /// `IfcExtrudedAreaSolid` (and `Tapered`); whether it is closed.
     pub fn extruded(&mut self, p: &[Value], tapered: bool, depth: u32) -> Option<(Mesh, bool)> {
         let profile = self.profile(p.first()?.id()?, depth + 1)?;
@@ -182,7 +176,7 @@ impl<'a> Reader<'a> {
             .map(Vec::len)
             .sum::<usize>()
             + profile.open.iter().map(Vec::len).sum::<usize>();
-        self.budget(points.saturating_mul(4))?;
+        self.budget.item(points.saturating_mul(4))?;
         let mut m = extrude(&profile, scale(dir, d), end.as_ref());
         m.transform(&pos);
         let closed = profile.open.is_empty();
@@ -222,7 +216,8 @@ impl<'a> Reader<'a> {
             .map(Vec::len)
             .sum::<usize>()
             + profile.open.iter().map(Vec::len).sum::<usize>();
-        self.budget(points.saturating_mul(2).saturating_mul(n.saturating_add(1)))?;
+        self.budget
+            .item(points.saturating_mul(2).saturating_mul(n.saturating_add(1)))?;
         let mut m = Mesh::default();
         let ring_at = |shape: &[V2], far: &[V2], k: usize| -> Vec<V3> {
             let f = k as f64 / n as f64;
@@ -341,7 +336,8 @@ impl<'a> Reader<'a> {
             .map(Vec::len)
             .sum::<usize>()
             + profile.open.iter().map(Vec::len).sum::<usize>();
-        self.budget(ring_len.saturating_mul(2).saturating_mul(pts.len()))?;
+        self.budget
+            .item(ring_len.saturating_mul(2).saturating_mul(pts.len()))?;
         let dirs: Vec<V3> = pts
             .array_windows()
             .map(|&[a, b]| unit(sub(b, a)))
@@ -413,25 +409,23 @@ impl<'a> Reader<'a> {
     pub fn triangulated_face_set(&mut self, p: &[Value]) -> Option<Mesh> {
         let coords = self.point_list(p.first()?.id()?)?;
         let pn = self.pn_index(p.get(4))?;
-        let mut m = Mesh {
-            p: coords,
-            t: Vec::new(),
-        };
+        let n = coords.len();
+        let mut faces = Vec::new();
         let tris = p.get(3)?.list()?;
-        self.budget(tris.len())?;
+        self.budget.item(tris.len())?;
         for t in tris {
             let l = t.list()?;
             if l.len() != 3 {
                 continue;
             }
             let i = [
-                index(&l[0], &pn, m.p.len())?,
-                index(&l[1], &pn, m.p.len())?,
-                index(&l[2], &pn, m.p.len())?,
+                index(&l[0], &pn, n)?,
+                index(&l[1], &pn, n)?,
+                index(&l[2], &pn, n)?,
             ];
-            m.t.push(i);
+            faces.push(i);
         }
-        Some(m)
+        Some(Mesh::of(&coords, faces))
     }
 
     /// `PnIndex`. Files written to the IFC4 drafts have a list of index
@@ -452,10 +446,7 @@ impl<'a> Reader<'a> {
         let coords = self.point_list(p.first()?.id()?)?;
         let pn = self.pn_index(p.get(3))?;
         let n = coords.len();
-        let mut m = Mesh {
-            p: coords,
-            t: Vec::new(),
-        };
+        let mut t = Vec::new();
         let faces = p.get(2)?.list()?;
         for f in faces.iter().filter_map(Value::id) {
             let (fty, fp) = self.get(f)?;
@@ -476,11 +467,11 @@ impl<'a> Reader<'a> {
                     );
                 }
             }
-            let tris = triangulate_3d(&m.p, &lps);
+            let tris = triangulate_3d(&coords, &lps);
             self.spend(tris.len())?;
-            m.t.extend(tris);
+            t.extend(tris);
         }
-        Some(m)
+        Some(Mesh::of(&coords, t))
     }
 
     /// The faces of an `IfcClosedShell`, `IfcOpenShell` or
@@ -788,50 +779,6 @@ fn index(v: &Value, pn: &Option<Vec<usize>>, n: usize) -> Option<u32> {
     (i < n).then_some(i as u32)
 }
 
-/// The part of a sampled curve from the sample nearest `a` to the one
-/// nearest `b`, forwards (or backwards when `!same`), round the end for a
-/// closed curve; its ends replaced by `a` and `b`.
-fn between(c: &[V3], a: V3, b: V3, same: bool) -> Vec<V3> {
-    let near = |q: V3| {
-        (0..c.len())
-            .min_by(|&i, &j| {
-                len(sub(c[i], q))
-                    .partial_cmp(&len(sub(c[j], q)))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap_or(0)
-    };
-    let closed = c.len() > 2 && len(sub(c[0], c[c.len() - 1])) <= 1e-9 * (1.0 + len(c[0]));
-    let n = if closed { c.len() - 1 } else { c.len() };
-    if n == 0 {
-        return vec![a, b];
-    }
-    let (ia, ib) = (near(a) % n, near(b) % n);
-    let mut out = vec![a];
-    let step = |i: usize| if same { (i + 1) % n } else { (i + n - 1) % n };
-    let mut i = ia;
-    let mut guard = 0;
-    while i != ib && guard <= n {
-        i = step(i);
-        if !closed && ((same && i == 0) || (!same && i == n - 1)) {
-            break;
-        }
-        if i != ib {
-            out.push(c[i]);
-        }
-        guard += 1;
-    }
-    out.push(b);
-    // A closed edge (one vertex at both ends) goes all the way round.
-    if ia == ib && closed && len(sub(a, b)) <= 1e-9 * (1.0 + len(a)) {
-        out = std::iter::once(a)
-            .chain((1..n).map(|k| c[if same { (ia + k) % n } else { (ia + n - k) % n }]))
-            .chain(std::iter::once(b))
-            .collect();
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,21 +808,5 @@ mod tests {
             std::f64::consts::FRAC_PI_2,
         );
         assert!(len(sub(q, [0.0, 1.0, 0.0])) < 1e-12);
-    }
-
-    #[test]
-    fn a_sampled_circle_cut_between_two_points() {
-        let n = 8;
-        let c: Vec<V3> = (0..=n)
-            .map(|k| {
-                let t = TAU * (k % n) as f64 / n as f64;
-                [t.cos(), t.sin(), 0.0]
-            })
-            .collect();
-        let half = between(&c, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], true);
-        assert!(half.iter().all(|p| p[1] >= -1e-12));
-        assert_eq!(half.len(), 5);
-        let other = between(&c, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], false);
-        assert!(other.iter().all(|p| p[1] <= 1e-12));
     }
 }

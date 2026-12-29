@@ -204,6 +204,160 @@ fn a_module_whose_stream_is_absent_still_yields_a_project() {
 /// so the file dropped into the document starts partway in. Nothing looked past
 /// that header and the sniffer only inspects offset 0, which made every embedded
 /// executable or compound file invisible.
+/// A compound file of the streams `(path, bytes)`, all but the first component
+/// being in a `VBA` storage.
+fn compound(streams: &[(&str, &[u8])]) -> Vec<u8> {
+    let cursor = std::io::Cursor::new(Vec::<u8>::new());
+    let mut cf = cfb::CompoundFile::create(cursor).expect("create cfb");
+    cf.create_storage("/VBA").expect("create /VBA");
+    for (path, bytes) in streams {
+        let mut s = cf.create_stream(path).expect("create stream");
+        s.write_all(bytes).expect("write stream");
+        s.flush().expect("flush stream");
+    }
+    cf.flush().expect("flush cfb");
+    cf.into_inner().into_inner()
+}
+
+/// The `dir` records of `modules` modules, all in the stream `stream` at the
+/// offsets `offset` gives.
+fn dir_of(stream: &str, modules: usize, offset: impl Fn(usize) -> u32) -> Vec<u8> {
+    let mut dir = record(0x000F, &(modules as u16).to_le_bytes());
+    for i in 0..modules {
+        dir.extend_from_slice(&record(0x0019, b"M"));
+        dir.extend_from_slice(&module_stream_name(stream));
+        dir.extend_from_slice(&record(0x0031, &offset(i).to_le_bytes()));
+        dir.extend_from_slice(&record(0x002B, &[]));
+    }
+    // As many uncompressed chunks as it takes.
+    let mut container = vec![0x01u8];
+    for chunk in dir.chunks(4096) {
+        container.extend_from_slice(&ovba_container(chunk)[1..]);
+    }
+    container
+}
+
+/// A project to read: what is wrong with it, and its streams.
+type Case<'a> = (&'a str, Vec<(&'a str, &'a [u8])>);
+
+/// A project whose `dir` stream is missing or damaged, or does not lead to the
+/// source, is said, and the source is still found by what it begins with.
+#[test]
+fn a_module_that_cannot_be_decompressed_is_said_and_found() {
+    const SOURCE: &[u8] =
+        b"Attribute VB_Name = \"M\"\r\nSub AutoOpen()\r\n  Shell \"calc.exe\"\r\nEnd Sub\r\n";
+    let module = [&[0xCCu8; 8][..], &ovba_container(SOURCE)].concat();
+    let dir = dir_of("Module1", 1, |_| 8);
+    let off = dir_of("Module1", 1, |_| 7);
+    let name = dir_of("Nope", 1, |_| 8);
+    // A container that decompresses, but is not where the source is.
+    let cache = [&ovba_container(b"cache")[..], &ovba_container(SOURCE)].concat();
+    let decoy = dir_of("Module1", 1, |_| 0);
+    let cases: [Case; 6] = [
+        ("no dir", vec![("/VBA/Module1", &module)]),
+        (
+            "a dir that is not one",
+            vec![("/VBA/dir", b"garbage"), ("/VBA/Module1", &module)],
+        ),
+        (
+            "a dir that lists nothing",
+            vec![("/VBA/dir", &[1u8]), ("/VBA/Module1", &module)],
+        ),
+        (
+            "a wrong offset",
+            vec![("/VBA/dir", &off), ("/VBA/Module1", &module)],
+        ),
+        (
+            "a stream that is not there",
+            vec![("/VBA/dir", &name), ("/VBA/Module1", &module)],
+        ),
+        (
+            "an offset into another container",
+            vec![("/VBA/dir", &decoy), ("/VBA/Module1", &cache)],
+        ),
+    ];
+    for (label, streams) in cases {
+        let blob = compound(&streams);
+        let entries = extract(Format::Ole, &blob, &mut Budget::new(Limits::default())).unwrap();
+        let raw = String::from_utf8_lossy(&artifact(&entries, "vba_project_raw").data).into_owned();
+        assert!(raw.contains("calc.exe"), "{label}: {raw}");
+        assert!(
+            artifact(&entries, "vba_module").unsupported.is_some(),
+            "{label}"
+        );
+    }
+    // A sound project says nothing.
+    let blob = compound(&[("/VBA/dir", &dir), ("/VBA/Module1", &module)]);
+    let entries = extract(Format::Ole, &blob, &mut Budget::new(Limits::default())).unwrap();
+    assert!(
+        entries.iter().all(|e| e.unsupported.is_none()),
+        "{:?}",
+        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
+}
+
+/// A module whose stream has a name past ASCII is found by the UTF-16 copy of
+/// it, the code page one not being read as the compound file spells it.
+#[test]
+fn a_module_stream_with_a_name_past_ascii_is_found() {
+    const SOURCE: &[u8] = b"Attribute VB_Name = \"M\"\r\nShell \"calc.exe\"\r\n";
+    let mut dir = record(0x0019, b"M");
+    // MODULESTREAMNAME with a code page name of one byte, 0x99.
+    dir.extend_from_slice(&record(0x001A, &[0x99]));
+    dir.extend_from_slice(&0x0032u16.to_le_bytes());
+    let utf16: Vec<u8> = "\u{2122}"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    dir.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+    dir.extend_from_slice(&utf16);
+    dir.extend_from_slice(&record(0x0031, &0u32.to_le_bytes()));
+    dir.extend_from_slice(&record(0x002B, &[]));
+    let blob = compound(&[
+        ("/VBA/dir", &ovba_container(&dir)),
+        ("/VBA/\u{2122}", &ovba_container(SOURCE)),
+    ]);
+    let entries = extract(Format::Ole, &blob, &mut Budget::new(Limits::default())).unwrap();
+    assert!(
+        entries.iter().all(|e| e.unsupported.is_none()),
+        "{:?}",
+        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
+    let raw = String::from_utf8_lossy(&artifact(&entries, "vba_project_raw").data).into_owned();
+    assert!(raw.contains("calc.exe"), "{raw}");
+}
+
+/// Each stream and offset is decompressed once, however many modules name it,
+/// and what is decompressed is charged to the scan.
+#[test]
+fn the_work_of_a_vba_project_is_bounded_and_charged() {
+    // Chunks that decode to nothing, after a source that does.
+    let mut module = ovba_container(b"Attribute VB_Name = \"M\"");
+    for _ in 0..20_000 {
+        module.extend_from_slice(&[0x00, 0xB0, 0x00]);
+    }
+    let same = dir_of("Module1", 4_000, |_| 0);
+    let blob = compound(&[("/VBA/dir", &same), ("/VBA/Module1", &module)]);
+    let mut limits = Limits::default();
+    // Room for the streams and their listing, not for 4,000 readings of one.
+    limits.max_scanned_bytes = 4 << 20;
+    let entries = extract(Format::Ole, &blob, &mut Budget::new(limits.clone())).unwrap();
+    let raw = artifact(&entries, "vba_project_raw");
+    assert_eq!(raw.data, b"Attribute VB_Name = \"M\"\n");
+    assert!(entries.iter().all(|e| e.unsupported.is_none()));
+    // One reading of it is charged too: the stream is, and then its container.
+    let one = dir_of("Module1", 1, |_| 0);
+    let blob = compound(&[("/VBA/dir", &one), ("/VBA/Module1", &module)]);
+    limits.max_scanned_bytes = module.len() as u64 * 3 / 2;
+    let end = extract(Format::Ole, &blob, &mut Budget::new(limits));
+    assert!(
+        end.as_ref()
+            .is_err_and(|e| e.reason.contains("scanned bytes")),
+        "{:?}",
+        end.map(|e| e.len())
+    );
+}
+
 #[test]
 fn an_ole10native_payload_is_carved_past_its_header() {
     const PAYLOAD: &[u8] = b"MALWARETEST-embedded-package-payload";

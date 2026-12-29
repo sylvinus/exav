@@ -30,8 +30,10 @@ cargo add exav-update
   `sig_dest` / `url_basename` say where a URL will land.
 
 Credentials in the URL (`https://user:pass@host/…`, percent-encoded as needed)
-are sent as HTTP Basic auth. A redirect from HTTPS to HTTP is refused, and a
-body over 4 GiB is rejected.
+are sent as HTTP Basic auth. A redirect from HTTPS to HTTP is refused. A body
+over 4 GiB is rejected and a request is given up on after 300 seconds;
+`fetch_db_with_limits` and `fetch_signature_with_limits` take other bounds
+(`FetchLimits`).
 
 ```rust
 use exav_update::fetch_signature_if_changed;

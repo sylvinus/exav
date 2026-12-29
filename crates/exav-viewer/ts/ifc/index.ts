@@ -50,7 +50,7 @@ export interface IfcOptions {
   highlight?: string;
   /**
    * How long reading the model may take before the engine is stopped and
-   * the file reported unreadable. Default 120_000 (ms).
+   * the file reported unreadable. Default 120_000 (ms); 0: no time limit.
    */
   timeoutMs?: number;
   /**

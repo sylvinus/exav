@@ -535,7 +535,8 @@ fn open(v: &mut Vol) -> Option<(Fat, Dir)> {
     } else {
         u64::from(le16(&b, 22))
     };
-    if reserved == 0 || fats == 0 || per_fat == 0 {
+    // FAT12/16 keeps its root directory in entries the boot sector counts.
+    if reserved == 0 || fats == 0 || per_fat == 0 || (!wide && root_entries == 0) {
         return None;
     }
     // The root directory of FAT12/16 is a run of sectors, 32 bytes an entry.
@@ -643,11 +644,7 @@ pub(crate) fn walk_volume(
         let mut below = Vec::new();
         for item in items {
             budget.count_entry()?;
-            let path = if prefix.is_empty() {
-                item.name.clone()
-            } else {
-                format!("{prefix}/{}", item.name)
-            };
+            let path = super::vol::join(&prefix, &item.name);
             if item.dir {
                 if item.first < 2 || depth >= MAX_DEPTH {
                     damaged = true;

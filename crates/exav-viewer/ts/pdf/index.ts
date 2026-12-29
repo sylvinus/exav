@@ -1,16 +1,25 @@
 /**
- * `@exav/viewer/pdf`: PDF on pdf.js (a peer dependency, `pdfjs-dist` 6.4.299 or later 6).
+ * `@exav/viewer/pdf`: PDF on the package's own WebAssembly module.
  *
- * Also exports the engine and the off-main-thread rasteriser for hosts that
- * draw pages themselves (thumbnails, sheets kept for offline use, a
- * `DetailSource` for an image of a page).
+ * Also exports the off-main-thread rasteriser for hosts that draw pages
+ * themselves (thumbnails, sheets kept for offline use, a `DetailSource` for
+ * an image of a page).
  */
 import { MATCHERS } from "../core/formats.js";
 import type { FormatPlugin } from "../core/types.js";
-import { PDFJS_ASSET_DIRS, pdfjsAssetDir } from "./assets.js";
+import type { PdfFonts } from "./exav/fonts.js";
+import { loadEngine } from "./load.js";
+
+export type { PdfFonts };
 
 export interface PdfOptions {
-  /** Zoom range, as multiples of the page fitted to the width. Default 1..6. */
+  /**
+   * The fonts drawn with when a PDF names one it does not hold. The Latin ones
+   * come with this package; `url` adds the `@exav/fonts` package as you serve
+   * it. A character none of them has is drawn with the device's own font.
+   */
+  fonts?: PdfFonts;
+  /** Zoom range, as multiples of the page fitted to the width. Defaults 0.25 and 6. */
   minZoom?: number;
   maxZoom?: number;
   /**
@@ -29,33 +38,64 @@ export interface PdfOptions {
   /** Outline read at most this deep and this long. Defaults 3 and 200. */
   outlineMaxDepth?: number;
   outlineMaxEntries?: number;
+  /**
+   * Most matches the find (`controllers.find`) looks for; past them it stops
+   * reading and says there are more. Default 10,000; 0 looks for all.
+   */
+  maxFindHits?: number;
+  /**
+   * The file's notes (sticky notes and the text of highlights and other
+   * markups) are opened on the pages and listed (`controllers.notes`). Default
+   * true; false shows none of it.
+   */
+  notes?: boolean;
+  /**
+   * Most notes and replies listed (past them the list says so), and most note
+   * controls on a page. Default 10,000; 0 lists all.
+   */
+  maxNotes?: number;
+  /**
+   * The files inside the document are listed in the side panel
+   * (`controllers.attachments`), to be shown or saved. Nothing is opened by
+   * itself. Default true; false shows none of it.
+   */
+  attachments?: boolean;
+  /** Most files listed (past them the list says so). Default 1,000; 0 lists all. */
+  maxAttachments?: number;
+  /** Most bytes of one file that is shown or saved. Default 512 MiB; 0: any. */
+  maxAttachmentBytes?: number;
+  /**
+   * Most memory, per document, for decoded pictures kept so that a zoom does
+   * not decode them again; those of pages that leave the screen are dropped.
+   * Default 512 MiB; 0 keeps none.
+   */
+  maxKeptPictureBytes?: number;
 }
 
 export function pdf(options: PdfOptions = {}): FormatPlugin<PdfOptions> {
   return {
     id: "pdf",
     match: MATCHERS.pdf,
-    capabilities: ["pages", "zoom", "drag", "outline", "pictures", "viewport", "highlights"],
+    capabilities: [
+      "pages",
+      "zoom",
+      "drag",
+      "outline",
+      "pictures",
+      "viewport",
+      "highlights",
+      "find",
+      "layers",
+      ...(options.notes !== false ? (["notes"] as const) : []),
+      ...(options.attachments !== false ? (["attachments"] as const) : []),
+    ],
     options,
     load: () => import("./renderer.js").then((m) => m.renderer),
-    async prefetch(assetBase) {
-      // The library and its worker come with the load; the fonts, CMaps,
-      // profiles and decoders are listed in the copy step's manifest.
-      const [{ loadPdfjs }, { baseUrl, loadManifest }] = await Promise.all([import("./engine.js"), import("../core/assets.js")]);
-      const [pdfjs, manifest] = await Promise.all([loadPdfjs(), loadManifest(assetBase)]);
-      const dir = pdfjsAssetDir("", pdfjs.version).replace(/^\//, "");
-      const ours = PDFJS_ASSET_DIRS.map((d) => `${dir}${d}/`);
-      return manifest.all.filter((f) => ours.some((p) => f.startsWith(p))).map((f) => `${baseUrl(assetBase)}${f}`);
-    },
+    prefetch: async (assetBase) => (await loadEngine()).prefetch(assetBase, options.fonts),
   };
 }
 
-// What the viewer opens a document with, and where it looks for its assets,
-// for a host that opens PDFs with pdf.js itself and wants the same options.
-export { pdfjsAssetDir, pdfjsWasmDir } from "./assets.js";
 export {
-  createPdfEngine,
-  documentOptions,
   renderDpr,
   type LoadedPdf,
   type PdfEngine,
@@ -65,5 +105,7 @@ export {
   type PdfLink,
   type PdfDestination,
   type PdfSource,
+  type PdfPriority,
 } from "./engine.js";
-export { createPdfRasterizer, type PdfRasterizer } from "./rasterizer.js";
+export { createExavRasterizer as createPdfRasterizer } from "./exav/rasterizer.js";
+export type { PdfRasterizer } from "./rasterizer.js";

@@ -7,76 +7,97 @@
 // inside a Worker, so this file routes a `File` to a Worker and presents the
 // async API a page actually wants.
 //
-// Bytes already in memory take no Worker at all, so that path runs in-process
-// and the caller cannot tell the difference except in how fast it returns.
+// Bytes already in memory take no Worker, so that path runs in-process, until
+// the module in the page traps: from then on they go to a Worker too.
 
 import init, {
   Archive as WasmArchive,
   unpack as wasmUnpack,
-  detectFormat,
-  joinVolumes,
-  isVolumePart,
-  volumeSet,
-  joinSet,
 } from "../pkg/exav_unpack_wasm.js";
 // By namespace: a build without the `zip` feature has no `zipTail`, and a
 // named import of it would fail the whole module at load.
 import * as pkg from "../pkg/exav_unpack_wasm.js";
 
-export { detectFormat, joinVolumes, isVolumePart, volumeSet, joinSet };
+export function detectFormat(data) {
+  return helper("detectFormat", () => pkg.detectFormat(data));
+}
+
+export function joinVolumes(files) {
+  return helper("joinVolumes", () => pkg.joinVolumes(files));
+}
+
+export function isVolumePart(name) {
+  return helper("isVolumePart", () => pkg.isVolumePart(name));
+}
+
+export function volumeSet(name, names) {
+  return helper("volumeSet", () => pkg.volumeSet(name, names));
+}
+
+export function joinSet(scheme, parts) {
+  return helper("joinSet", () => pkg.joinSet(scheme, parts));
+}
 
 export function zipTail(tail, size) {
   if (!("zipTail" in pkg)) throw new Error("zipTail needs a build with the zip feature");
-  return pkg.zipTail(tail, size);
+  return helper("zipTail", () => pkg.zipTail(tail, size));
 }
 
 /**
- * Instantiate the module, once.
- *
- * Memoised because `init` builds a fresh instance every call, and every method
- * below awaits it: without this, a page that extracts ten archives compiles the
- * module ten times and each `Archive` ends up pointing into a different wasm
- * memory from the one that made it.
+ * Instantiate the module, once: every method below awaits it. A load that
+ * failed (the network) is tried again by the next call.
  */
 let initialized = null;
 function ready(...args) {
-  initialized = initialized ?? init(...args);
+  if (!initialized) {
+    const loading = init(...args);
+    initialized = loading;
+    loading.catch(() => (initialized = null));
+  }
   return initialized;
 }
 export default ready;
 
 /**
- * Run something against the in-process module, surviving a trap.
+ * Set by the first trap of the module in this page, which is then not called
+ * again. Its memory stays taken until the page is closed: the generated glue
+ * holds the one instance it made and has no way to drop it.
+ */
+let crashed = false;
+
+/**
+ * Run something against the in-process module, and say so when it traps.
  *
  * `wasm32-unknown-unknown` is a `panic = "abort"` target: the `catch_unwind`
  * that turns a decoder panic into a returned limit everywhere else in exav
- * catches nothing here. A panic traps the module, its memory is gone, and every
- * later call into that instance fails. Left alone that makes ONE hostile
- * archive break the page for good.
- *
- * So the instance is treated as spent: dropped, rebuilt on the next call, and
- * the failure reported as this archive's failure rather than as silence.
+ * catches nothing here.
  */
 function inProcess(fn) {
   try {
     return fn();
   } catch (e) {
-    // Only a TRAP poisons the instance. An ordinary `Err` from the Rust side
-    // arrives here as a thrown value too ("index out of bounds", "no password"),
-    // and those leave the module perfectly healthy. Treating them alike would
-    // throw away a working instance on every routine error, and would report a
-    // caller's own mistake as a decoder crash.
+    // An ordinary `Err` from the Rust side arrives here as a thrown value too
+    // ("index out of bounds", "no password"): a caller's own mistake is not a
+    // decoder crash.
     //
     // A trap does not arrive under one name. A panic or a failed allocation
-    // aborts and surfaces as `WebAssembly.RuntimeError`, but an exhausted stack
-    // surfaces as a plain `RangeError`, and it leaves the module just as
-    // unusable, mid-frame with Rust's invariants broken. Matching only the
-    // obvious name left that one running on a poisoned instance.
-    const poisoned = e instanceof WebAssembly.RuntimeError || e instanceof RangeError;
-    if (!poisoned) throw e;
-    initialized = null;
+    // aborts and surfaces as `WebAssembly.RuntimeError`, an exhausted stack as
+    // a plain `RangeError`.
+    const trapped = e instanceof WebAssembly.RuntimeError || e instanceof RangeError;
+    if (!trapped) throw e;
+    crashed = true;
     throw new Error(`the decoder trapped on this archive: ${(e && e.message) || e}`);
   }
+}
+
+/** A synchronous function: it runs in the page or not at all. */
+function helper(name, fn) {
+  if (crashed) {
+    throw new Error(
+      `the decoder trapped earlier in this page, and ${name} only runs in the page: reload it`,
+    );
+  }
+  return inProcess(fn);
 }
 
 // ---------------------------------------------------------------------------
@@ -86,12 +107,34 @@ function inProcess(fn) {
 let sharedWorker = null;
 let nextRequestId = 1;
 const pending = new Map();
+/** Workers terminated here: a message posted to one is never answered. */
+const stopped = new WeakSet();
 
-function spawnWorker(override) {
+/** The shared Worker, made from `override` or this package's script if there is none. */
+function archiveWorker(override) {
+  if (sharedWorker) return sharedWorker;
+  const earlier = crashed ? "the decoder trapped earlier in this page, so this needs a Worker; " : "";
+  if (override && stopped.has(override)) {
+    throw new Error(`${earlier}options.worker was stopped after a failure: pass a new Worker`);
+  }
+  try {
+    sharedWorker = spawnWorker(override, earlier);
+  } catch (e) {
+    throw new Error(`${earlier}no archive worker can be made here: ${(e && e.message) || e}`);
+  }
+  return sharedWorker;
+}
+
+function spawnWorker(override, earlier) {
   const worker =
     override ?? new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+  // A Worker that errs before its first answer never ran: its script did not
+  // load, or the page's policy forbids it.
+  let answered = false;
   worker.onmessage = (event) => {
-    const { id, ok, value, error } = event.data;
+    answered = true;
+    const { id, ok, value, error, trapped } = event.data;
+    if (trapped) return retire(error);
     const waiting = pending.get(id);
     if (!waiting) return;
     pending.delete(id);
@@ -108,15 +151,19 @@ function spawnWorker(override) {
   // takes an instance the caller does not own, every request that instance held
   // is answered with an error rather than left unanswered, and the next archive
   // opens on a fresh one.
-  worker.onerror = (event) => {
+  const retire = (message, started = true) => {
     const why = new Error(
-      `the decoder trapped in the archive worker: ${event.message || "unknown error"}`,
+      started
+        ? `the decoder trapped in the archive worker: ${message || "unknown error"}`
+        : `${earlier}the archive worker failed to start: ${message || "no reason given (its script did not load, or the page's Content-Security-Policy forbids it)"}`,
     );
     for (const [, waiting] of pending) waiting.reject(why);
     pending.clear();
     if (sharedWorker === worker) sharedWorker = null;
+    stopped.add(worker);
     worker.terminate();
   };
+  worker.onerror = (event) => retire(event.message, answered);
   return worker;
 }
 
@@ -126,6 +173,19 @@ function call(worker, op, args, transfer = []) {
     pending.set(id, { resolve, reject });
     worker.postMessage({ id, op, args }, transfer);
   });
+}
+
+/**
+ * Bytes to transfer to a Worker: a copy, so that the caller's buffer is neither
+ * detached nor, for a view of a larger one, cloned whole.
+ */
+function copyForWorker(source) {
+  if (source instanceof ArrayBuffer) return new Uint8Array(source.slice(0));
+  if (source instanceof Uint8Array) return new Uint8Array(source);
+  throw new Error(
+    "the decoder trapped earlier in this page, so archives are now read in a Worker, " +
+      "which takes a Blob, a Uint8Array or an ArrayBuffer: reload the page to use a reader",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +230,8 @@ export class Archive {
   #local = null;
   #format = "";
   #closed = false;
+  /** Opened in the page's module, which has trapped since. */
+  #lost = false;
 
   constructor(guard) {
     if (guard !== Archive) {
@@ -181,7 +243,8 @@ export class Archive {
    * Open an archive.
    *
    * `source` is a `File`/`Blob`, which is read a piece at a time in a Worker,
-   * or a `Uint8Array`/`ArrayBuffer`, which is read in-process.
+   * or a `Uint8Array`/`ArrayBuffer`, which is read in-process (in a Worker,
+   * from a copy, once the page's module has trapped).
    *
    * `options.worker` supplies a Worker instead of letting this module create
    * one, for bundlers that cannot resolve `new URL("./worker.js",
@@ -190,29 +253,54 @@ export class Archive {
   static async open(source, limits, options = {}) {
     const archive = new Archive(Archive);
 
-    if (source instanceof Blob) {
-      // Respawned transparently when a previous archive trapped: the caller
-      // that opens the NEXT archive did nothing wrong and should not inherit
-      // the last one's failure.
-      sharedWorker = sharedWorker ?? spawnWorker(options.worker);
-      archive.#worker = sharedWorker;
-      const { handle, format } = await call(archive.#worker, "open", { source, limits });
-      archive.#handle = handle;
-      archive.#format = format;
-      return archive;
-    }
+    if (source instanceof Blob) return archive.#openInWorker(source, limits, options);
 
     // Everything else runs in-process: bytes are already in memory, and a
     // caller-supplied `read` is synchronous, so neither needs a Worker. What
     // counts as a valid source is decided in one place, in the wasm module:
     // duplicating that test here is how the two come to disagree.
-    await ready();
-    archive.#local = WasmArchive.open(
-      source instanceof ArrayBuffer ? new Uint8Array(source) : source,
-      limits,
-    );
-    archive.#format = archive.#local.format();
+    if (!crashed) await ready();
+    // Looked at after the wait: another archive may have trapped during it.
+    if (crashed) {
+      const copy = copyForWorker(source);
+      return archive.#openInWorker(copy, limits, options, [copy.buffer]);
+    }
+    inProcess(() => {
+      archive.#local = WasmArchive.open(
+        source instanceof ArrayBuffer ? new Uint8Array(source) : source,
+        limits,
+      );
+      archive.#format = archive.#local.format();
+    });
     return archive;
+  }
+
+  // Each call here replaces a Worker that trapped: the caller that opens the
+  // next archive does not inherit the last one's failure.
+  async #openInWorker(source, limits, options, transfer) {
+    this.#worker = archiveWorker(options.worker);
+    const { handle, format } = await call(this.#worker, "open", { source, limits }, transfer);
+    this.#handle = handle;
+    this.#format = format;
+    return this;
+  }
+
+  /** Run `fn` on the archive in the page, and let go of it if the module traps. */
+  #inPage(fn) {
+    try {
+      return inProcess(() => fn(this.#local));
+    } catch (e) {
+      if (crashed) this.#drop();
+      throw e;
+    }
+  }
+
+  // Unregisters the wrapper's finalizer too, which would call into the trapped
+  // module. `__destroy_into_raw` is wasm-bindgen's.
+  #drop() {
+    this.#local?.__destroy_into_raw?.();
+    this.#local = null;
+    this.#lost = true;
   }
 
   /** The detected format's name. Known since `open`, so no round trip. */
@@ -232,6 +320,12 @@ export class Archive {
         "the archive worker was replaced after a decoder trap; reopen this archive",
       );
     }
+    if (this.#local && crashed) this.#drop();
+    if (this.#lost) {
+      throw new Error(
+        "the decoder trapped in the page, where this archive was open; reopen this archive",
+      );
+    }
   }
 
   /**
@@ -240,12 +334,12 @@ export class Archive {
    * Where the archive carries an index (a ZIP's central directory, a tar's
    * headers) this decompresses nothing, and `uncompressedSize` is what the
    * archive declares, or -1 where it declares none (a gzip or xz stream). A
-   * format read whole (7z, RAR) is decoded to be listed.
+   * format read whole (ARJ) is decoded to be listed.
    */
   async list(passwords) {
     this.#check();
     return this.#local
-      ? inProcess(() => this.#local.list(passwords))
+      ? this.#inPage((local) => local.list(passwords))
       : call(this.#worker, "list", { handle: this.#handle, passwords });
   }
 
@@ -253,7 +347,7 @@ export class Archive {
   async extract(index, passwords) {
     this.#check();
     const raw = this.#local
-      ? inProcess(() => this.#local.extract(index, passwords))
+      ? this.#inPage((local) => local.extract(index, passwords))
       : await call(this.#worker, "extract", { handle: this.#handle, index, passwords });
     return presentEntry(raw);
   }
@@ -269,7 +363,7 @@ export class Archive {
   async extractAll(passwords) {
     this.#check();
     const raw = this.#local
-      ? inProcess(() => this.#local.extractAll(passwords))
+      ? this.#inPage((local) => local.extractAll(passwords))
       : await call(this.#worker, "extractAll", { handle: this.#handle, passwords });
     return raw.map(presentEntry);
   }
@@ -283,11 +377,20 @@ export class Archive {
   async close() {
     if (this.#closed) return;
     this.#closed = true;
-    if (this.#local) {
-      this.#local.free();
+    if (this.#local && crashed) {
+      this.#drop();
+    } else if (this.#local) {
+      const local = this.#local;
       this.#local = null;
-    } else if (this.#worker) {
-      await call(this.#worker, "close", { handle: this.#handle });
+      try {
+        local.free();
+      } catch {
+        // Refused while a call on it runs: `close` from the caller's `read`.
+      }
+    } else if (this.#worker && this.#worker === sharedWorker) {
+      // A replaced Worker took the archive with it, and answers nothing; one
+      // that traps before it answers does too: closed all the same.
+      await call(this.#worker, "close", { handle: this.#handle }).catch(() => {});
     }
   }
 }
@@ -296,10 +399,16 @@ export class Archive {
  * Extract every member from bytes already in memory.
  *
  * The one-line form of `Archive.open` + `extractAll` for callers that have the
- * bytes and want the contents. Takes no Worker: there is nothing to stream.
+ * bytes and want the contents. Takes no Worker until the page's module has
+ * trapped.
  */
 export async function unpack(data, passwords, limits) {
-  await ready();
+  if (!crashed) await ready();
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-  return wasmUnpack(bytes, passwords, limits).map(presentEntry);
+  if (crashed) {
+    const copy = copyForWorker(bytes);
+    const args = { data: copy, passwords, limits };
+    return (await call(archiveWorker(), "unpack", args, [copy.buffer])).map(presentEntry);
+  }
+  return inProcess(() => wasmUnpack(bytes, passwords, limits)).map(presentEntry);
 }

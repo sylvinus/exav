@@ -9,7 +9,7 @@ use exav_unpack::binhex;
 use exav_unpack::cfb::{self, Kind};
 use exav_unpack::old_ppt;
 
-use exav_unpack::{CONTENT_TYPES, TailDirectory, directory_in_tail, has_parts, package_kinds};
+use exav_unpack::{TailDirectory, directory_in_tail};
 
 /// The formats `bytes` may be, by the id of the converter that reads each
 /// (`doc`, `xls`, `ppt`, `docx`, `ods`, `key`, `vsdx`, and `3mf`). A file can be several:
@@ -93,62 +93,15 @@ fn binhex_powerpoint(text: &[u8]) -> bool {
     })
 }
 
-/// The ODF format named by the stored `mimetype` member that opens the ZIP:
-/// its content, right after the local header's name.
-fn odf_mimetype(head: &[u8]) -> Option<&'static str> {
-    let text = head.get(38..head.len().min(120))?;
-    let has = |word: &str| text.windows(word.len()).any(|w| w == word.as_bytes());
-    [
-        ("opendocument.text", "odt"),
-        ("spreadsheet", "ods"),
-        ("presentation", "odp"),
-        // "drawing" in OpenOffice 1.x files.
-        ("graphics", "odg"),
-        ("opendocument.drawing", "odg"),
-    ]
-    .into_iter()
-    .find_map(|(word, id)| has(word).then_some(id))
-}
-
+/// exav-render's rule for a ZIP, plus the 3MF model part, by its usual name,
+/// which part names write in any case.
 fn zip_kinds(head: &[u8], names: &[String]) -> Vec<&'static str> {
-    // OpenDocument: a stored "mimetype" member first. A deflated one is told
-    // by the members below.
-    let stored = matches!(head.get(8..10), Some([0, 0]));
-    if stored && head.get(30..38) == Some(&b"mimetype"[..]) {
-        return odf_mimetype(head).into_iter().collect();
-    }
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let has = |part: &str| names.iter().any(|name| name.contains(part));
-    // Open XML, then, without a usable mimetype, any ODF format.
-    let mut kinds = package_kinds(&names);
-    // Visio 2013 and later: an Open Packaging package with a visio/ directory.
-    if has_parts(&names, &[CONTENT_TYPES, &["visio/document.xml"]]) {
-        kinds.push("vsdx");
-    }
-    // 3MF: the 3D model part by its usual name, which part names write in
-    // any case.
+    let mut kinds = exav_render::formats::office::detect::zip_kinds(head, names);
     if names
         .iter()
         .any(|name| name.eq_ignore_ascii_case("3D/3dmodel.model"))
     {
         kinds.push("3mf");
-    }
-    // iWork: IWA archives or an Index.zip, which the member names tell
-    // apart by Slide and Tables (an Index.zip not at all), and the XML
-    // packages of Numbers '08 and '09, Pages '09 and Keynote 1 to 5. An
-    // `index.xml` is Numbers' or Pages' alike, so both kinds are given.
-    let iwa = has(".iwa") || has("Index.zip");
-    if (has("Index/Document.iwa") || has("Index.zip") || has("index.xml"))
-        && !(has("Index/Tables/") || has("Slide"))
-    {
-        kinds.push("pages");
-    }
-    if iwa || has("index.xml") {
-        kinds.push("numbers");
-    }
-    if (iwa && (has("Slide") || has("Index.zip"))) || has("index.apxl") || has("presentation.apxl")
-    {
-        kinds.push("key");
     }
     kinds
 }

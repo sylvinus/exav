@@ -2,48 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import { compoundFile } from "../test/compound.js";
 import { zipOf } from "../test/zip-members.js";
-import { openTailReader, type TailReader, type ZipTailRead } from "./zip-engine.js";
-import { officeFormat, readZip, trimZipTail, zipDirectory } from "./zip.js";
+import { openTailReader, type TailReader } from "./zip-engine.js";
+import { officeFormat, zipDirectory } from "./zip.js";
 
 // The ZIP reader in this process: the page has it in a worker.
 vi.mock("./zip-engine.js", async () => ({ openTailReader: vi.fn((await import("../test/sniff.js")).openTailReader) }));
-
-/** A ZIP of one stored member, with `comment` after its end record. */
-function zip(comment = ""): Uint8Array {
-  const name = new TextEncoder().encode("a.txt");
-  const data = new TextEncoder().encode("hello");
-  const local = new Uint8Array(30 + name.length + data.length);
-  const lv = new DataView(local.buffer);
-  lv.setUint32(0, 0x04034b50, true);
-  lv.setUint32(14, 0x3610a686, true);
-  lv.setUint32(18, data.length, true);
-  lv.setUint32(22, data.length, true);
-  lv.setUint16(26, name.length, true);
-  local.set(name, 30);
-  local.set(data, 30 + name.length);
-  const central = new Uint8Array(46 + name.length);
-  const cv = new DataView(central.buffer);
-  cv.setUint32(0, 0x02014b50, true);
-  cv.setUint32(16, 0x3610a686, true);
-  cv.setUint32(20, data.length, true);
-  cv.setUint32(24, data.length, true);
-  cv.setUint16(28, name.length, true);
-  central.set(name, 46);
-  const text = new TextEncoder().encode(comment);
-  const end = new Uint8Array(22 + text.length);
-  const ev = new DataView(end.buffer);
-  ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(8, 1, true);
-  ev.setUint16(10, 1, true);
-  ev.setUint32(12, central.length, true);
-  ev.setUint32(16, local.length, true);
-  ev.setUint16(20, text.length, true);
-  end.set(text, 22);
-  return Uint8Array.from([...local, ...central, ...end]);
-}
-
-const with_ = (a: Uint8Array, ...tail: number[]) => Uint8Array.from([...a, ...tail]);
-const trim = async (b: Uint8Array) => trimZipTail(b, await zipDirectory(b));
 
 describe("zipDirectory", () => {
   it("lists the members and their uncompressed sizes", async () => {
@@ -66,26 +29,6 @@ describe("zipDirectory", () => {
     const d = await zipDirectory(z);
     expect(d?.members.size).toBe(30000);
     expect(d?.members.get("ppt/slides/slide30000.xml")).toBe(29999);
-  });
-});
-
-describe("readZip", () => {
-  it("finds a directory, or no ZIP at all: a file cut short has no end record", async () => {
-    expect((await readZip(zipOf([["a", 1]]))).absent).toBe(false);
-    const whole = zip();
-    expect((await readZip(whole)).directory?.end).toBe(whole.length);
-    // The start of a ZIP, then what a download that stopped leaves.
-    const cut = Uint8Array.from([0x50, 0x4b, 3, 4, ...new Array<number>(500).fill(1)]);
-    expect(await readZip(cut)).toEqual({ directory: null, absent: true });
-    expect(await readZip(whole.subarray(0, whole.length - 3))).toEqual({ directory: null, absent: true });
-  });
-
-  it("does not say absent where the reader gave up: a directory further back than it is asked for", async () => {
-    const asks = vi.fn(async () => ({ found: false, needs: 0, end: -1, names: [], sizes: [] }) as ZipTailRead);
-    vi.mocked(openTailReader).mockImplementationOnce(() => ({ read: asks, format: async () => "", close() {} }));
-    // It asks for bytes it was given already.
-    expect(await readZip(zipOf([["a", 1]]))).toEqual({ directory: null, absent: false });
-    expect(asks).toHaveBeenCalled();
   });
 });
 
@@ -197,40 +140,3 @@ describe("officeFormat", () => {
   });
 });
 
-describe("trimZipTail", () => {
-  it("drops bytes after the end record, which the engines refuse", async () => {
-    const z = zip();
-    expect(await trim(with_(z, 0x0a))).toEqual(z);
-    expect(await trim(with_(z, 0, 0, 0, 0))).toEqual(z);
-  });
-
-  it("keeps a comment, and drops what follows it", async () => {
-    const z = zip("made by a tool");
-    expect(await trim(z)).toEqual(z);
-    expect(await trim(with_(z, 0x0a))).toEqual(z);
-  });
-
-  it("returns the same bytes when there is no tail", async () => {
-    const z = zip();
-    expect(await trim(z)).toBe(z);
-  });
-
-  it("is not fooled by an end record's signature inside the comment", async () => {
-    const z = zip("PK\x05\x06" + "x".repeat(18));
-    expect(await trim(with_(z, 0x0a))).toEqual(z);
-  });
-
-  it("keeps a prefix the reader opens past, and drops the tail", async () => {
-    const z = zip();
-    const prefixed = Uint8Array.from([...new Uint8Array(10), ...z]);
-    expect(await trim(with_(prefixed, 0x0a))).toEqual(prefixed);
-  });
-
-  it("leaves what the reader does not open as it came", async () => {
-    expect(await trim(new Uint8Array([1, 2, 3]))).toEqual(new Uint8Array([1, 2, 3]));
-    const broken = with_(zip(), 0x0a);
-    // The central header's signature, damaged.
-    broken[40] = 0;
-    expect(await trim(broken)).toBe(broken);
-  });
-});

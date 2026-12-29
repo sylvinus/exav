@@ -188,6 +188,9 @@ async function show(engine: TextEngine, host: HTMLElement, ctx: RenderContext<Te
   const root = document.createElement("div");
   root.className = `exav-viewer-text exav-viewer-text-${kind}`;
   root.tabIndex = 0;
+  // Named after the file for a screen reader, which ignores the label of a div without a role.
+  root.setAttribute("role", "region");
+  root.setAttribute("aria-label", ctx.file.name);
   host.append(root);
   let destroyed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;

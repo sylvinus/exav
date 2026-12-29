@@ -292,29 +292,22 @@ test.describe("a known camera", () => {
     const withUp = await exportPng(page, { width: 300, height: 200, region: { ...region, up: [0, 0, 1] } });
     expect(difference(withDefault.px, withUp.px)).toBe(0);
     expect(withDefault.info.region.up).toEqual([0, 0, 1]);
-    // The house is close to the ground's colour, so what is looked at is where the pixels step by more than the ground's gradient does.
-    const edges = (p: Pixels) => {
-      const step = (i: number, j: number) => Math.max(Math.abs(p.data[i]! - p.data[j]!), Math.abs(p.data[i + 1]! - p.data[j + 1]!), Math.abs(p.data[i + 2]! - p.data[j + 2]!));
-      let n = 0;
-      let rows = 0;
-      for (let y = 0; y < p.height - 1; y++)
-        for (let x = 0; x < p.width - 1; x++) {
-          const i = (y * p.width + x) * 4;
-          if (step(i, i + 4) > 8 || step(i, i + p.width * 4) > 8) {
-            n++;
-            rows += y;
-          }
-        }
-      return { n, meanY: rows / n };
+    // The outline on red, which the lights do not change.
+    const outline = async (up: number[]) => {
+      const { px } = await exportPng(page, { width: 300, height: 200, region: { ...region, up }, background: "#ff0000" });
+      return Array.from({ length: 300 * 200 }, (_, i) => !isRed(at(px, i % 300, Math.floor(i / 300))));
     };
-    // Upright: the roof ridge (z 40) is above the eaves (z 25) in the picture, and the ground below the house: the lines are mostly in the lower half.
-    const upright = edges(withDefault.px);
-    expect(upright.n).toBeGreaterThan(300);
-    expect(upright.meanY).toBeGreaterThan(110);
-    // With the opposite up the picture is upside down: the same lines, turned about the picture's centre.
-    const flipped = await exportPng(page, { width: 300, height: 200, region: { ...region, up: [0, 0, -1] } });
-    // (The lighting and the ground's gradient do not turn with it, hence the margin; the picture not turned is 40 rows away.)
-    expect(Math.abs(edges(flipped.px).meanY - (199 - upright.meanY))).toBeLessThanOrEqual(10);
+    const upright = await outline([0, 0, 1]);
+    const covered = upright.filter(Boolean).length;
+    expect(covered).toBeGreaterThan(3000);
+    expect(covered).toBeLessThan(50_000);
+    // Upright: the roof narrows to its ridge (z 40), so less is covered above the centre (z 20) than below.
+    expect(upright.slice(0, 100 * 300).filter(Boolean).length).toBeLessThan(0.9 * upright.slice(100 * 300).filter(Boolean).length);
+    // With the opposite up the picture is turned about its centre.
+    const flipped = await outline([0, 0, -1]);
+    const unlike = (a: boolean[], b: boolean[]) => a.filter((v, i) => v !== b[i]).length;
+    expect(unlike(flipped, [...upright].reverse())).toBeLessThan(0.02 * covered);
+    expect(unlike(flipped, upright)).toBeGreaterThan(0.1 * covered);
   });
 
   test("the same view in the OBJ's own Y-up coordinates is the STL's picture", async ({ page }) => {

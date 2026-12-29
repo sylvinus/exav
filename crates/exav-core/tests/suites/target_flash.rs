@@ -75,7 +75,7 @@ fn a_garbage_header_after_the_magic_does_not_lose_the_type() {
 }
 
 #[test]
-#[cfg(feature = "swf")]
+#[cfg(any(feature = "swf", feature = "all-formats"))]
 fn a_compressed_movie_is_reached_through_its_inflated_body() {
     use std::io::Write;
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());

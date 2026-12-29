@@ -117,6 +117,40 @@ fn a_word_page_is_read() {
     assert!(!d.contains("<w:t xml:space=\"preserve\"></w:t>"), "{d}");
 }
 
+/// Every cell of a row takes what the row says, and what follows a table of
+/// many cells comes after it.
+#[test]
+fn a_cell_ends_and_its_row_stays_open() {
+    let d = body(&run(
+        "<body><p>before</p><table><tr style=\"color:#ff0000\"><td>a</td><td>b</td><td>c</td><td>d</td><td>e</td></tr></table><p>after</p>",
+    ));
+    assert_eq!(d.matches("w:val=\"FF0000\"").count(), 5, "{d}");
+    let at = |s: &str| d.find(s).unwrap_or_else(|| panic!("{s}: {d}"));
+    assert!(at(">before<") < at("<w:tbl>"), "{d}");
+    assert!(at("</w:tbl>") < at(">after<"), "{d}");
+}
+
+#[test]
+fn the_caption_of_a_table_in_a_cell_is_kept() {
+    let d = body(&run(
+        "<table><tr><td>out<table><caption>title</caption><tr><td>in</td></tr></table></td></tr></table>",
+    ));
+    let at = |s: &str| d.find(s).unwrap_or_else(|| panic!("{s}: {d}"));
+    assert!(
+        at(">out<") < at(">title<") && at(">title<") < at(">in<"),
+        "{d}"
+    );
+}
+
+#[test]
+fn a_list_is_numbered_as_it_says() {
+    let page = "<body><ol start=0><li>a<li>b<li value=7>c<li>d</ol><ol start=-1><li>e</ol>";
+    let t = text(page.as_bytes(), Format::Html, &Limits::default(), 1 << 20)
+        .unwrap()
+        .text;
+    assert_eq!(t.trim(), "0. a\n1. b\n7. c\n8. d\n-1. e");
+}
+
 /// A link goes to a web, mail, phone or FTP address or to a place in the page,
 /// and nowhere else: a script, a file on the author's computer or a data
 /// address is text.

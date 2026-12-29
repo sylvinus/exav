@@ -25,6 +25,8 @@
 //! dropping a whole third-party feed, we compile **per rule** (see
 //! [`Compiler::add_source_lenient`]) and record every rejection in
 //! [`YaraDb::rejected`], so the coverage gap is always visible, never silent.
+//! The same holds for a rule with a syntax error, where the file can be cut
+//! into rules around it (`cut.rs`).
 //!
 //! # Where the native engine lives
 //!
@@ -37,8 +39,8 @@
 //! Why the AV signature `engine`/`logic.rs`/`.cbc` bytecode VM are deliberately
 //! NOT reused for YARA matching is documented at the bottom of this module.
 
-// The native engine, gated on the `yara` feature (its parser/regex/base64/bstr/
-// crc32 dependencies are optional). `YaraDb` below is compiled unconditionally.
+// The native engine, gated on the `yara` feature (its lexer, regex and base64
+// dependencies are optional). `YaraDb` below is compiled unconditionally.
 #[cfg(feature = "yara")]
 #[allow(dead_code)]
 mod atoms;
@@ -48,6 +50,8 @@ mod base64;
 #[cfg(feature = "yara")]
 #[allow(dead_code)]
 mod compiler;
+#[cfg(feature = "yara")]
+mod cut;
 #[cfg(feature = "yara")]
 #[allow(dead_code)]
 mod error;
@@ -65,6 +69,13 @@ mod matcher;
 mod modules;
 #[cfg(all(test, feature = "yara"))]
 pub(crate) use modules::scan_cut;
+#[cfg(feature = "yara")]
+#[rustfmt::skip]
+// Upstream's names are kept, so that its releases still apply.
+#[allow(dead_code, clippy::upper_case_acronyms, clippy::enum_variant_names)]
+mod parser;
+#[cfg(all(test, feature = "yara"))]
+mod parser_difftest;
 #[cfg(feature = "yara")]
 #[allow(dead_code)]
 mod scanner;
@@ -125,6 +136,11 @@ const YARA_BLOB_VERSION: u32 = 2;
 pub struct YaraDb {
     /// Accumulated rule sources (one per loaded `.yar`/`.yara` file).
     sources: Vec<String>,
+    /// The file each of `sources` came from, empty where it has no name. Kept
+    /// while the database is built.
+    #[serde(skip)]
+    #[cfg_attr(not(feature = "yara"), allow(dead_code))]
+    names: Vec<String>,
     /// Whether any loaded rule file came from an unofficial database. ClamAV
     /// suffixes such detections with `.UNOFFICIAL`. YARA rules are essentially
     /// always unofficial (official `.cvd`s ship none).
@@ -175,6 +191,13 @@ impl YaraDb {
     /// non-`.cvd` database (the usual case), so compat scans name matches
     /// `.UNOFFICIAL`.
     pub fn extend_from_text(&mut self, text: &str, unofficial: bool) {
+        self.extend_from_file("", text, unofficial);
+    }
+
+    /// As [`Self::extend_from_text`], with the name of the file, which is told
+    /// with what is left out of it.
+    pub(crate) fn extend_from_file(&mut self, name: &str, text: &str, unofficial: bool) {
+        self.names.push(name.to_string());
         self.sources.push(text.to_string());
         self.unofficial |= unofficial;
     }
@@ -211,20 +234,28 @@ impl YaraDb {
             if self.sources.is_empty() {
                 return;
             }
-            let (rules, rejected) = compile_lenient(&self.sources);
+            let (rules, rejected) = compile_lenient(&self.sources, &self.names);
             self.rejected = rejected;
             // Persist the compiled form so loading skips recompilation.
             self.compiled_blob = Some(rules.serialize());
             self.blob_version = YARA_BLOB_VERSION;
-            if !self.rejected.is_empty() {
-                eprintln!(
-                    "[exav yara] WARN: {} YARA rule(s) could not be compiled and were dropped \
-                     (unsupported construct/module); detections from them are unavailable. \
-                     First few: {}",
-                    self.rejected.len(),
-                    preview(&self.rejected),
-                );
-            }
+            self.announce_left_out();
+        }
+    }
+
+    /// Names on standard error what of the rule files is not loaded, one line
+    /// each.
+    pub(crate) fn announce_left_out(&self) {
+        if self.rejected.is_empty() {
+            return;
+        }
+        eprintln!(
+            "[exav yara] WARN: {} YARA rule(s) or whole rule file(s) could not be \
+             compiled and were dropped; detections from them are unavailable:",
+            self.rejected.len(),
+        );
+        for why in &self.rejected {
+            eprintln!("[exav yara] WARN:   {why}");
         }
     }
 
@@ -257,7 +288,7 @@ impl YaraDb {
                 // Fallback: no blob (database built without the `yara` feature, or
                 // predating it), or an unusable blob: recompile from source. The
                 // coverage is identical; only the load-time shortcut is skipped.
-                let (rules, _rejected) = compile_lenient(&self.sources);
+                let (rules, _rejected) = compile_lenient(&self.sources, &self.names);
                 Some(rules)
             })
             .as_ref()
@@ -429,37 +460,24 @@ fn file_extension(basename: &str) -> Option<String> {
 /// feed. Returns the compiled rule set plus the human-readable rejection list
 /// (`"<name>: <reason>"`), which the caller records/logs.
 #[cfg(feature = "yara")]
-fn compile_lenient(sources: &[String]) -> (Rules, Vec<String>) {
+fn compile_lenient(sources: &[String], names: &[String]) -> (Rules, Vec<String>) {
     let mut c = Compiler::new();
     let mut rejected = Vec::new();
-    for src in sources {
+    for (i, src) in sources.iter().enumerate() {
+        let file = names.get(i).filter(|n| !n.is_empty());
         for (name, err) in c.add_source_lenient(src) {
             let label = if name.is_empty() {
-                "<source>".to_string()
+                "every rule of one file".to_string()
             } else {
                 name
             };
-            rejected.push(format!("{label}: {err}"));
+            rejected.push(match file {
+                Some(file) => format!("{file}: {label}: {err}"),
+                None => format!("{label}: {err}"),
+            });
         }
     }
     (c.build(), rejected)
-}
-
-/// A short, bounded preview of the rejection list for a one-line log message.
-#[cfg(feature = "yara")]
-fn preview(rejected: &[String]) -> String {
-    const MAX: usize = 3;
-    let shown = rejected
-        .iter()
-        .take(MAX)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if rejected.len() > MAX {
-        format!("{shown}; … (+{} more)", rejected.len() - MAX)
-    } else {
-        shown
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -724,6 +742,86 @@ mod tests {
             first(&db, b"....keepme....", None).as_deref(),
             Some("YARA.good_rule")
         );
+    }
+
+    /// A rule with a syntax error is left out with the rules that lean on it,
+    /// each named with its line, and the others of the file match.
+    #[test]
+    fn a_rule_with_a_syntax_error_is_left_out_with_what_leans_on_it() {
+        let mut db = YaraDb::new();
+        db.extend_from_file(
+            "mine.yar",
+            "rule before { condition: true }\n\
+             rule broken { condition: true and and }\n\
+             rule leans { condition: broken }\n\
+             private rule leans_too { condition: true and leans }\n\
+             rule number { condition: 99999999999999999999 > 0 }\n\
+             rule after { condition: before }\n",
+            true,
+        );
+        db.finalize();
+        let why = db.rejected();
+        let starts = [
+            "mine.yar: broken: line 2: ",
+            "mine.yar: leans: line 3: uses rule broken, which was left out",
+            "mine.yar: leans_too: line 4: uses rule leans, which was left out",
+            "mine.yar: number: line 5: ",
+        ];
+        assert_eq!(why.len(), starts.len(), "{why:?}");
+        for (why, start) in why.iter().zip(starts) {
+            assert!(why.starts_with(start), "{why}");
+        }
+        assert_eq!(db.scan(b"x", None), ["YARA.before", "YARA.after"]);
+    }
+
+    /// A `global` rule gates the others, and an error that the file cannot be
+    /// cut around may hide or change any rule: either leaves out the file.
+    #[test]
+    fn some_errors_leave_out_the_whole_file() {
+        for bad in [
+            // A `global` rule that does not parse, and one that does not
+            // compile.
+            "rule a { condition: true } global rule g { condition: and }",
+            "rule a { condition: true } global rule g { condition: nothing }",
+            // Text outside a rule, such as a misspelt modifier.
+            "rule a { condition: true } globl rule b { condition: false }",
+            "rule a { condition: and }\nglobl\nrule b { condition: false }",
+            "stray rule a { condition: true }",
+            "rule a { condition: true } }\nrule b { condition: true }",
+            // A comment that is not closed.
+            "rule a { condition: true }\n/* rule off { condition: true }\n",
+            "rule a { condition: and /*\n}\nrule off { condition: true }",
+            // A rule that was read past.
+            "rule a { condition: true }\nrul b { condition: true }",
+        ] {
+            let mut db = YaraDb::new();
+            db.extend_from_text(bad, true);
+            db.extend_from_text("rule c { condition: true }", true);
+            db.finalize();
+            let why = db.rejected();
+            assert!(
+                why.len() == 1 && why[0].starts_with("every rule of one file: "),
+                "{bad:?}: {why:?}"
+            );
+            assert_eq!(db.scan(b"x", None), ["YARA.c"], "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_left_out_is_told_as_a_file() {
+        let mut db = YaraDb::new();
+        let bad = "rule a { condition: true } junk";
+        db.extend_from_text(bad, true);
+        db.extend_from_text("rule c { condition: true }", true);
+        db.finalize();
+        let [why] = db.rejected() else {
+            panic!("{:?}", db.rejected());
+        };
+        assert!(
+            why.starts_with("every rule of one file: parse error"),
+            "{why}"
+        );
+        assert_eq!(first(&db, b"x", None).as_deref(), Some("YARA.c"));
     }
 
     /// An object past the limit that starts as a PE does, read by the `pe`

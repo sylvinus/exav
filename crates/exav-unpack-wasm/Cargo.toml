@@ -7,13 +7,15 @@ license = "MIT"
 repository = "https://github.com/sylvinus/exav"
 rust-version = "1.95"
 description = "WebAssembly bindings for exav-unpack: in-browser, memory-safe universal archive extraction. Build with `wasm-pack build`."
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# Forward exav-unpack's per-format features so a WASM build can include only the
-# formats it needs (e.g. `wasm-pack build -- --no-default-features --features zip`
-# for a ZIP-only extractor).
+# The most used of exav-unpack's per-format features, so a WASM build can include
+# only the formats it needs (e.g. `wasm-pack build -- --no-default-features
+# --features zip` for a ZIP-only extractor). The others come with `all-formats`
+# and `all-formats-no-emu`.
 [features]
 # ---------------------------------------------------------------------------
 # Build presets. Pick one; each is a complete choice rather than a starting
@@ -24,8 +26,8 @@ crate-type = ["cdylib", "rlib"]
 #
 #   `pe-emu` runs a packed executable's own stub under an x86 interpreter, which
 #   makes it the one component that follows control flow the scanned file
-#   supplies rather than parsing data it supplies. Its bounds are a fixed
-#   120M-instruction budget that no caller can lower, so a page that hits it
+#   supplies rather than parsing data it supplies. Its budget here
+#   is exav-unpack's default, which no caller can lower, so a page that hits it
 #   hangs the tab. That is the wrong default for a browser, and the wrong thing
 #   to discover from a hung tab.
 #

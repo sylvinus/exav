@@ -13,6 +13,7 @@ use crate::engine;
 use crate::filetype::FileType;
 use crate::normalize::Normaliser;
 use crate::spill::SpillOut;
+use crate::unpack::HtmlSearch;
 use crate::{
     Facts, ScanOptions, Scanner, Shared, View, ViewKind, hashes, mail_inside, pe, profile,
 };
@@ -182,6 +183,9 @@ struct Taps<'a> {
     yara: Option<crate::yara::YaraFeed<'a>>,
     /// The normalised views of the object, written as it goes by.
     views: Vec<(ViewKind, Normaliser<SpillOut>)>,
+    /// The search for an HTML signature in a text, which decides whether it
+    /// gets a page's views besides its own.
+    html: Option<HtmlSearch>,
     /// The search for base64 runs that decode to an executable or an
     /// archive, with the limits it is made under.
     #[cfg(feature = "base64scan")]
@@ -241,6 +245,9 @@ impl Tap for Taps<'_> {
         for (_, view) in &mut self.views {
             view.feed(w);
         }
+        if let Some(h) = &mut self.html {
+            h.feed(w);
+        }
         #[cfg(feature = "base64scan")]
         {
             if let Some((_, s)) = self.runs.as_mut().filter(|(_, s)| !s.done()) {
@@ -272,6 +279,7 @@ impl Tap for Taps<'_> {
             || yara
             || carried
             || !self.views.is_empty()
+            || self.html.as_ref().is_some_and(|h| !h.found())
     }
 }
 
@@ -420,6 +428,7 @@ impl<'a> Facts<'a> {
             #[cfg(feature = "yara")]
             yara,
             views,
+            html: matches!(ft, Some(FileType::Text | FileType::Script)).then(HtmlSearch::default),
             #[cfg(feature = "base64scan")]
             runs,
             #[cfg(feature = "base64scan")]
@@ -452,6 +461,10 @@ impl<'a> Facts<'a> {
             *self.embedded.borrow_mut() = Some(c.found);
         }
         *self.mail.borrow_mut() = taps.mail.filter(|m| complete || m.done());
+        if let Some(h) = taps.html.filter(|h| complete || h.found()) {
+            // Only this read sets it: `start_views` does not ask.
+            let _ = self.html.set(h.found());
+        }
         #[cfg(feature = "yara")]
         {
             *self.yara_pass.borrow_mut() = taps
@@ -529,7 +542,7 @@ impl<'a> Facts<'a> {
         });
         let head = self.data.window(0, crate::normalize::SAMPLE);
         let markup = match found {
-            Some(ft) => crate::markup_cltype(ft, &head[..head.len().min(4096)]).is_some(),
+            Some(ft) => crate::markup_cltype(ft, &head).is_some(),
             None => crate::normalize::is_textual(&head),
         };
         let assets = markup.then(|| {
@@ -544,7 +557,14 @@ impl<'a> Facts<'a> {
     /// cannot get its spill file is not made, and the core says why.
     fn start_views(&self, m: Matching<'a>, ft: FileType) -> Vec<(ViewKind, Normaliser<SpillOut>)> {
         let mut writing = Vec::new();
-        for (kind, _) in crate::views_of(m.db, ft, self.data, m.opts) {
+        // The view of a UTF-16 text is written from its characters, after the
+        // read.
+        if crate::unpack::utf16_order(&self.data.window(0, 512)).is_some() {
+            return writing;
+        }
+        // The views a signature further in adds are made after the read, which
+        // is what finds it.
+        for (kind, _) in crate::views_of(m.db, ft, self.data, m.opts, || false) {
             let kind = match kind {
                 ViewKind::PageScripts => ViewKind::HtmlScripts,
                 kind => kind,

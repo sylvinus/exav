@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode, type Ref } from "react";
 
+import { scrolls } from "../core/scrolls.js";
 import { canOpenInTab } from "../core/source.js";
 import type { ViewerFile } from "../core/types.js";
 import { useViewerContext } from "./context.js";
+import { PanelChoiceContext } from "./hooks.js";
 import { ChevronLeft, ChevronRight, Close, Download, External, Spinner } from "./icons.js";
+import { languageDirection } from "./messages.js";
 import { Piece } from "./parts.js";
 import { ViewerBody, type ViewerBodyHandle } from "./ViewerBody.js";
 
@@ -44,6 +47,8 @@ export interface ViewerDialogProps<Meta = unknown> {
    * canvases' own `arrowKeys` option has the same effect in the page.
    */
   arrows?: "canvas" | "dialog";
+  /** `ViewerBody`'s. */
+  findKey?: boolean;
 }
 
 /** The URL a source has, when it is a plain one. */
@@ -71,13 +76,19 @@ async function download(resolve: () => Promise<string>, fileName?: string) {
  * "open in a new tab" for a URL that outlives the page, download, Escape to
  * close. Every control is at least 44px.
  */
-export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, width = "full", notice, onDownloadError, actions, ref, arrows = "canvas" }: ViewerDialogProps<Meta>) {
-  const { t } = useViewerContext();
+export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, width = "full", notice, onDownloadError, actions, ref, arrows = "canvas", findKey }: ViewerDialogProps<Meta>) {
+  const { t, locale, waiting } = useViewerContext();
   const open = index !== null;
   const item = index === null ? null : (items[index] ?? null);
   const [saving, setSaving] = useState(false);
   const [pages, setPages] = useState<{ current: number; total: number } | null>(null);
   useEffect(() => setPages(null), [item?.id]);
+  // Over the bodies, one a file, and forgotten when the dialog closes.
+  const sidePanel = useState<boolean | null>(null);
+  const forget = sidePanel[1];
+  useEffect(() => {
+    if (!open) forget(null);
+  }, [open, forget]);
   const onPages = useCallback((p: { unit: "page" | "slide"; current: number; total: number } | null) => setPages(p && p.unit === "page" ? p : null), []);
 
   const n = items.length;
@@ -92,19 +103,24 @@ export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, widt
     if (!open) return;
     // A text box (the drawing's find) takes the arrows to move its caret.
     const typing = (e: KeyboardEvent) => e.target instanceof Element && e.target.closest("input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]");
+    // With a modifier an arrow is the browser's: it extends a selection, or goes back a page.
+    // The way the buttons are laid out: the next file is on the left in Arabic.
+    const right = languageDirection(locale) === "rtl" ? -1 : 1;
+    const step = (e: KeyboardEvent) => (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey ? 0 : e.key === "ArrowLeft" ? -right : e.key === "ArrowRight" ? right : 0);
     // Left and Right taken before the canvas sees them (`arrows: "dialog"`); the event goes no further, the listener below included.
     const early = (e: KeyboardEvent) => {
-      if (arrows !== "dialog" || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || typing(e)) return;
-      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const delta = step(e);
+      if (arrows !== "dialog" || !delta || typing(e)) return;
       e.stopPropagation();
-      go(e.key === "ArrowLeft" ? -1 : 1);
+      go(delta);
     };
     const onKey = (e: KeyboardEvent) => {
       // A canvas that took the arrow to move its view (a 3D model, a drawing).
       if (e.defaultPrevented) return;
       if (typing(e)) return;
-      if (e.key === "ArrowLeft") go(-1);
-      else if (e.key === "ArrowRight") go(1);
+      const delta = step(e);
+      // A page wider than the view scrolls with the arrow instead.
+      if (delta && !(e.target instanceof Element && scrolls(e.target, e.key))) go(delta);
       // Escape handed back by a sandboxed frame: the dialog closes only on one the browser saw.
       else if (e.key === "Escape" && !e.isTrusted && e.target instanceof HTMLIFrameElement) onIndexChange(null);
     };
@@ -114,7 +130,7 @@ export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, widt
       window.removeEventListener("keydown", early, true);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open, go, onIndexChange, arrows]);
+  }, [open, go, onIndexChange, arrows, locale]);
 
   const url = item ? urlOf(item) : null;
   const save = () => {
@@ -142,7 +158,7 @@ export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, widt
         title: item?.title ?? "",
         width,
         children: item && (
-          <div className="exav-viewer-dialog-inner">
+          <div className="exav-viewer-dialog-inner" data-waiting={waiting || undefined} dir={locale === undefined ? undefined : languageDirection(locale)}>
             <header className="exav-viewer-dialog-head">
               <h2 className="exav-viewer-dialog-title">{title}</h2>
               <button type="button" className="exav-viewer-icon-button" onClick={() => onIndexChange(null)} aria-label={t("close")}>
@@ -151,7 +167,9 @@ export function ViewerDialog<Meta = unknown>({ items, index, onIndexChange, widt
             </header>
             {notice}
             <div className="exav-viewer-frame">
-              <ViewerBody key={item.id} file={item} onPages={onPages} ref={ref} />
+              <PanelChoiceContext.Provider value={sidePanel}>
+                <ViewerBody key={item.id} file={item} onPages={onPages} ref={ref} findKey={findKey} />
+              </PanelChoiceContext.Provider>
             </div>
             <footer className="exav-viewer-dialog-foot">
               <div className="exav-viewer-foot-left">

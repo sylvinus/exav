@@ -136,13 +136,13 @@ from, and runs the corpus test in `exav-unpack`; the names are the corpus's):
 | | Packers |
 |---|---|
 | **Unpacked**: every sample yields an image at least as large as the packed file | ASPack, Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MEW, MPRESS, Molebox, NSPack, Neolite, PECompact, PEtite, Packman, RLPack, UPX, WinUpack, Yoda-Crypter |
-| **Of those, the program's start reached on every sample** | ASPack, Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MPRESS, Molebox, NSPack, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
-| **Code equal to the original program's on every sample that has one** | Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MPRESS, Molebox, NSPack, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
+| **Of those, the program's start reached on every sample** | ASPack, Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MEW, MPRESS, Molebox, NSPack, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
+| **Code equal to the original program's on every sample that has one** | Alienyze, BeRoEXEPacker, EXpressor, Exe32pack, FSG, MEW, MPRESS, Molebox, NSPack, PECompact, PEtite, Packman, UPX, Yoda-Crypter |
 | **Unpacked, but not on every sample** | JDPack (11/12), Eronana Packer (6/12), TELock (1/12) |
 | **Payload recovered, image incomplete** | Amber (a .NET packer: the native stub hands the assembly to the runtime, and that assembly comes back, on 11 of 12 samples) |
 | **Nothing recovered**: the stub defended itself | Yoda-Protector |
 
-200 of the 276 samples reach the program's start, 234 come back as a whole
+212 of the 276 samples reach the program's start, 234 come back as a whole
 image. Eight of the fully unpacked packers have a hand-written unpacker in
 ClamAV (ASPack, FSG, MEW, NSPack, PEtite, UPX, WinUpack, Yoda-Crypter); on
 these samples ClamAV 1.4.3 unpacks five of them (ASPack, MEW, UPX, WinUpack,

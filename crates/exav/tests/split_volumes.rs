@@ -130,6 +130,32 @@ fn a_part_named_alone_is_scanned_with_its_siblings() {
     }
 }
 
+/// The volumes are found by the names they have on disk, whatever their bytes,
+/// in a directory and beside the one named.
+// Linux only: macOS refuses a file name that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_split_zip_whose_name_is_not_utf8_is_rejoined() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new().unwrap();
+    zip_set(dir.path());
+    let raw = |end: &str| {
+        let name = [b"caf\xe9", end.as_bytes()].concat();
+        dir.path().join(std::ffi::OsStr::from_bytes(&name))
+    };
+    for end in [".z01", ".zip"] {
+        std::fs::rename(dir.path().join(format!("e{end}")), raw(end)).unwrap();
+    }
+    let db = TempDir::new().unwrap();
+    for target in [dir.path(), &raw(".z01"), &raw(".zip")] {
+        let objs = scan(db.path(), &[target]);
+        assert!(
+            found(&objs, "caf\u{fffd}.zip").is_some(),
+            "{target:?}: {objs:#?}"
+        );
+    }
+}
+
 #[test]
 fn parts_that_are_not_next_to_each_other_are_not_joined() {
     let db = TempDir::new().unwrap();

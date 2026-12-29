@@ -33,17 +33,22 @@
 //! form. Recorded here so the next reader can tell this apart from a member
 //! being dropped, which would be a defect.
 use crate::*;
+use std::io::Read;
 
 /// A safetensors file starts with a little-endian `u64` header length; we only
 /// scan this many bytes of the header for the mandatory `"` when sniffing.
 const SAFETENSORS_SNIFF: usize = 4096;
 
-/// Detect a pickle (protocol 2..5) or a safetensors file. Conservative: weak
-/// proto-0/1 pickles are intentionally *not* sniffed here (their leading byte
-/// carries no reliable magic), though `extract_aimodel` will still disassemble
-/// them if routing sends them our way.
+/// Detect a pickle (protocol 2..5), an `.npy` or a zlib stream that holds one,
+/// or a safetensors file. Conservative: weak proto-0/1 pickles are
+/// intentionally *not* sniffed here (their leading byte carries no reliable
+/// magic), though `extract_aimodel` will still disassemble them if routing
+/// sends them our way.
 pub(crate) fn is_aimodel(p: &crate::Probe) -> bool {
-    is_pickle(p.head) || is_safetensors_in(p.head, p.len)
+    is_pickle(p.head)
+        || is_npy_pickle(p.head)
+        || is_zlib_pickle(p.head)
+        || is_safetensors_in(p.head, p.len)
 }
 
 /// Pickle protocol 2..5: `0x80` PROTO opcode followed by the protocol number.
@@ -89,7 +94,77 @@ fn is_safetensors_in(data: &[u8], len: usize) -> bool {
     header.contains(&b'"')
 }
 
+/// The header and the body of a NumPy `.npy` file.
+fn npy(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = data.strip_prefix(b"\x93NUMPY")?;
+    // Version, then the header's length: 2 bytes in version 1, 4 after it.
+    let width = match rest.first()? {
+        1 => 2,
+        2 | 3 => 4,
+        _ => return None,
+    };
+    let len = rest.get(2..2 + width)?;
+    let len = len.iter().rev().fold(0usize, |n, &b| (n << 8) | b as usize);
+    let rest = &rest[2 + width..];
+    Some(rest.split_at(len.min(rest.len())))
+}
+
+/// An `.npy` whose data NumPy unpickles: an array of objects. The header can
+/// spell that type `O` or `object`.
+fn is_npy_pickle(data: &[u8]) -> bool {
+    npy(data).is_some_and(|(header, body)| {
+        is_pickle(body) || header.contains(&b'O') || header.windows(6).any(|w| w == b"object")
+    })
+}
+
+/// A zlib stream that holds a pickle, as joblib writes a compressed model.
+/// joblib takes a file for zlib by its first byte, 0x78.
+fn is_zlib_pickle(data: &[u8]) -> bool {
+    let mut start = [0u8; 2];
+    data.first() == Some(&0x78)
+        && crate::inflate::zlib_body(data)
+            .is_some_and(|mut z| z.read_exact(&mut start).is_ok() && is_pickle(&start))
+}
+
+/// Emit what a zlib stream holds, to be read as the pickle it is.
+fn extract_zlib_pickle(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
+    let Some(body) = crate::inflate::zlib_body(data) else {
+        return Ok(None);
+    };
+    let cap = budget.reserve()?;
+    let mut out = Vec::new();
+    let read = body.take(cap.saturating_add(1)).read_to_end(&mut out);
+    budget.count_entry()?;
+    if out.len() as u64 > cap {
+        let over = Entry::over_limit(
+            "pickle".into(),
+            data.len() as u64,
+            "compressed pickle exceeds the per-member size budget; the part that fits was scanned",
+        );
+        if let Some(r) = visit(over, budget) {
+            return Ok(Some(r));
+        }
+        out.truncate(cap as usize);
+    }
+    budget.commit(out.len() as u64);
+    let mut entry = Entry::new("pickle".into(), out);
+    entry.comp_size = data.len() as u64;
+    if let Some(r) = visit(entry, budget) {
+        return Ok(Some(r));
+    }
+    match read {
+        Ok(_) => Ok(None),
+        Err(e) => Err(LimitHit::corrupt(format!("compressed pickle: {e}"))),
+    }
+}
+
 pub(crate) fn extract_aimodel(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
+    if let Some((_, body)) = npy(data) {
+        return extract_pickle(body, budget, visit);
+    }
+    if is_zlib_pickle(data) {
+        return extract_zlib_pickle(data, budget, visit);
+    }
     if is_pickle(data) || looks_like_pickle_opcodes(data) {
         return extract_pickle(data, budget, visit);
     }
@@ -500,6 +575,47 @@ mod tests {
         let mut v = vec![0x8c, bytes.len() as u8];
         v.extend_from_slice(bytes);
         v
+    }
+
+    fn os_system_pickle() -> Vec<u8> {
+        let mut pkl = b"\x80\x04cposix\nsystem\n".to_vec();
+        pkl.extend_from_slice(&short_binunicode("echo pwned"));
+        pkl.extend_from_slice(b"R.");
+        pkl
+    }
+
+    fn npy_file(descr: &str, body: &[u8]) -> Vec<u8> {
+        let header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': (1,), }}\n");
+        let mut file = b"\x93NUMPY\x01\x00".to_vec();
+        file.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(body);
+        file
+    }
+
+    #[test]
+    fn the_pickle_of_an_npy_of_objects_is_disassembled() {
+        let file = npy_file("|O", &os_system_pickle());
+        assert!(is_aimodel(&file));
+        let mut budget = Budget::new(Limits::default());
+        let entries = extract(Format::AiModel, &file, &mut budget).unwrap();
+        assert_eq!(entries[0].name, "pickle-imports");
+        assert!(entries[0].data.starts_with(b"posix\nsystem\n"));
+        // An array of numbers is data and nothing else.
+        assert!(!is_aimodel(&npy_file("<f8", &[0; 8])));
+    }
+
+    #[test]
+    fn a_pickle_compressed_as_joblib_does_is_inflated() {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        z.write_all(&os_system_pickle()).unwrap();
+        let file = z.finish().unwrap();
+        assert!(is_aimodel(&file));
+        let mut budget = Budget::new(Limits::default());
+        let entries = extract(Format::AiModel, &file, &mut budget).unwrap();
+        assert_eq!(entries[0].name, "pickle");
+        assert_eq!(entries[0].data, os_system_pickle());
     }
 
     #[test]

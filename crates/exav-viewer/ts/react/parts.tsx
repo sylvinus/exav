@@ -3,19 +3,23 @@
  * `ViewerProvider`'s `components`; a replacement receives the default it
  * replaces as `Default`, to wrap it rather than rewrite it.
  */
-import { useId, useRef, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
 
 import type { Store } from "../core/store.js";
 import type {
   ArchiveController,
+  AttachmentsController,
+  DocumentNote,
   DragController,
   FindController,
   FormatId,
   GroundController,
   LayersController,
   LayoutsController,
+  NotesController,
   OutlineController,
   PagesController,
+  PicturesController,
   Selection,
   SheetsController,
   Status,
@@ -25,10 +29,13 @@ import type {
 } from "../core/types.js";
 import { folderOf } from "../archive/names.js";
 import { errorKey } from "../core/messages.js";
-import { shownName } from "../core/names.js";
+import { clipText, shownName, shownPassage } from "../core/names.js";
+import { printPictures } from "../core/print.js";
+import { passwordForm, type PasswordForm } from "../core/password-form.js";
 import { useViewerContext } from "./context.js";
 import { useFullscreen, usePanel, useStore, type PanelInfo } from "./hooks.js";
-import { ArrowLeft, ChevronLeft, ChevronRight, Close, FileIcon, FolderIcon, FullscreenExitIcon, FullscreenIcon, Hand, LayersIcon, ListIcon, Minus, PanelClose, Plus, ResetIcon, Spinner, TextCursor } from "./icons.js";
+import { ArrowLeft, ChevronLeft, ChevronRight, Close, Download, FileIcon, PaperclipIcon, FolderIcon, FullscreenExitIcon, FullscreenIcon, Hand, LayersIcon, ListIcon, Minus, PanelClose, Plus, Printer, ResetIcon, SearchIcon, Spinner, TextCursor } from "./icons.js";
+import { PresentToggle, type PresentToggleProps } from "./present.js";
 import type { MessageKey } from "./messages.js";
 import { ElementDetailsView } from "./element-details.js";
 import { FindBox } from "./find-box.js";
@@ -52,8 +59,19 @@ export interface PlaceholderProps {
   state: "pending" | "unavailable";
   label?: string;
 }
+export interface PageBoxProps {
+  pages: PagesController;
+}
 export interface OutlineRailProps {
-  outline: OutlineController;
+  /** Absent for slides and sheets, whose panel has the search alone. */
+  outline?: OutlineController;
+  notes?: NotesController;
+  /** The search of the document's text, above the sections. */
+  find?: FindController;
+  /** PDF: the document's layers, above the sections. */
+  layers?: LayersController;
+  /** PDF: the files inside the document, above the sections. */
+  attachments?: AttachmentsController;
 }
 export interface DrawingRailProps {
   layers?: LayersController;
@@ -72,6 +90,16 @@ export interface SlidePagerProps {
   pages: PagesController;
 }
 export interface SheetTabsProps {
+  sheets: SheetsController;
+}
+export interface SlideNotesProps {
+  pages: PagesController;
+}
+export interface PrintButtonProps {
+  pictures: PicturesController;
+  pages: PagesController | undefined;
+}
+export interface CellBarProps {
   sheets: SheetsController;
 }
 export interface ArchiveListProps {
@@ -104,18 +132,28 @@ export interface ViewerComponents {
   Placeholder: Overridable<PlaceholderProps>;
   /** PDF sections. */
   OutlineRail: Overridable<OutlineRailProps>;
+  /** A PDF that numbers its pages itself: its labels, and the box to go to one. */
+  PageBox: Overridable<PageBoxProps>;
   /** CAD and IFC: layouts (when more than one), selection, ground, layers. */
   DrawingRail: Overridable<DrawingRailProps>;
   /** PPTX: "Slide 2 / 9" with prev and next. */
   SlidePager: Overridable<SlidePagerProps>;
   /** XLSX: a tab per sheet, below it, when there are several. */
   SheetTabs: Overridable<SheetTabsProps>;
+  /** XLSX: the selected cell, above the sheet: where it is, its formula or all it holds. */
+  CellBar: Overridable<CellBarProps>;
   ArchiveList: Overridable<ArchiveListProps>;
   ArchiveBack: Overridable<ArchiveBackProps>;
   /** What is missing from the picture (a drawing's external references). */
   Warnings: Overridable<WarningsProps>;
   /** Zoom out, zoom in, and back to the opening view once zoomed, for a mouse (shown for a fine pointer only: a touch screen pinches). */
   ZoomControls: Overridable<ZoomControlsProps>;
+  /** PPTX: the speaker notes of the slide shown, folded, below it. */
+  SlideNotes: Overridable<SlideNotesProps>;
+  /** Draws the pages (of a workbook, the sheet shown) and opens the browser's print dialog. Not for 3D. */
+  PrintButton: Overridable<PrintButtonProps>;
+  /** PPTX: the slides alone, full screen. Not shown where the browser has no full screen. */
+  PresentToggle: Overridable<PresentToggleProps>;
   /** The viewer's box, full screen and back. Not shown where the browser has no full screen. */
   FullscreenToggle: Overridable<FullscreenToggleProps>;
   /** Folds and unfolds the side panel (sections, layers), beside the zoom buttons. Shown on a touch screen too. */
@@ -136,11 +174,18 @@ export function Piece<K extends keyof ViewerComponents>({ name, props }: { name:
 
 function Shell({ open, onClose, title, width, children }: ShellProps) {
   const id = useId();
-  const ref = (el: HTMLDialogElement | null) => {
-    if (!el) return;
-    if (open && !el.open) el.showModal();
-    if (!open && el.open) el.close();
-  };
+  const dialog = useRef<HTMLDialogElement>(null);
+  const ref = useCallback((el: HTMLDialogElement) => {
+    dialog.current = el;
+    return () => {
+      dialog.current = null;
+      // Before it leaves the page: `close` gives the focus back to what had it, a removal does not.
+      el.close();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+  });
   if (!open) return null;
   return (
     <dialog
@@ -163,9 +208,11 @@ function Shell({ open, onClose, title, width, children }: ShellProps) {
 // ── Status ───────────────────────────────────────────────────────────────────
 
 function statusMessage(status: Status, format: FormatId | null, t: (k: MessageKey, v?: Record<string, string | number>) => string): { text: string; tone: "busy" | "error" | "plain" } | null {
-  const model = format === "ifc" || format === "stl" || format === "obj" || format === "ply" || format === "gltf" || format === "3mf";
+  const model = format === "ifc" || format === "step" || format === "stl" || format === "obj" || format === "ply" || format === "gltf" || format === "3mf";
   switch (status.phase) {
     case "ready":
+    // A form, not a message (`PasswordAsk`).
+    case "password":
       return null;
     case "loading":
       // A player shows its own controls at once.
@@ -190,8 +237,29 @@ function statusMessage(status: Status, format: FormatId | null, t: (k: MessageKe
   }
 }
 
+/** The question for a document's password (`core/password-form.ts`), over the surface. */
+function PasswordAsk({ wrong, reply }: { wrong: boolean; reply: (password: string) => void }) {
+  const { t } = useViewerContext();
+  const host = useRef<HTMLDivElement>(null);
+  const form = useRef<PasswordForm>(null);
+  // Not made again for a new `t`: a host's inline `translate` is one on each render, and would empty the input.
+  const words = useRef(t);
+  words.current = t;
+  useEffect(() => {
+    const made = passwordForm(words.current, wrong, reply);
+    form.current = made;
+    host.current!.append(made.element);
+    made.focus();
+    return () => made.element.remove();
+  }, [wrong, reply]);
+  useEffect(() => form.current?.localize(t), [t]);
+  return <div ref={host} className="exav-viewer-status exav-viewer-status-plain" />;
+}
+
 function StatusOverlay({ status, format }: StatusOverlayProps) {
   const { t } = useViewerContext();
+  // Without a `reply`, the surface asks by itself (a sandboxed frame): nothing covers it.
+  if (status.phase === "password" && status.reply) return <PasswordAsk wrong={!!status.wrong} reply={status.reply} />;
   const m = statusMessage(status, format, t);
   if (!m) return null;
   // A step that counts shows a bar; the stock "preparing the model" says its percentage.
@@ -238,27 +306,203 @@ function Rail({ title, hideLabel, icon, children }: { title: string; hideLabel: 
   );
 }
 
-function OutlineRail({ outline }: OutlineRailProps) {
+/** A PDF's find box: folding the panel closes it, which stops the search. */
+function DocumentFind({ find }: { find: FindController }) {
+  const { t } = useViewerContext();
+  useEffect(() => () => find.setQuery(""), [find]);
+  return <FindBox find={find} label={t("find_label_document")} />;
+}
+
+/**
+ * A PDF's notes, by page: each leads to its place and opens its box. Following
+ * them is what reads them, so a folded panel reads nothing.
+ */
+function NoteList({ notes }: { notes: NotesController }) {
+  const { t } = useViewerContext();
+  const state = useStore(notes);
+  if (!state) return null;
+  if (state.items.length === 0) {
+    // Only a list that was, or is to be, asked for says that it has nothing yet.
+    if (!state.ask && !state.asked) return null;
+    return (
+      <div className="exav-viewer-rail-section exav-viewer-notes">
+        {state.ask ? (
+          <button type="button" className="exav-viewer-note-entry" onClick={() => notes.read()}>
+            {t("notes_show")}
+          </button>
+        ) : (
+          <p className="exav-viewer-muted">{t(state.reading ? "notes_reading" : "notes_none")}</p>
+        )}
+      </div>
+    );
+  }
+  const pages = new Map<number, DocumentNote[]>();
+  for (const note of state.items) {
+    const list = pages.get(note.page);
+    if (list) list.push(note);
+    else pages.set(note.page, [note]);
+  }
+  return (
+    <div className="exav-viewer-rail-section exav-viewer-rail-scroll exav-viewer-notes">
+      <p className="exav-viewer-notes-title">{t("notes")}</p>
+      {[...pages].map(([page, list]) => (
+        <div key={page} role="group" aria-label={t("notes_page", { page })}>
+          <p className="exav-viewer-muted">{t("notes_page", { page })}</p>
+          {list.map((n) => {
+            const words = clipText(n.text.replace(/\s+/g, " "), 80);
+            return (
+              <button key={n.id} type="button" className="exav-viewer-note-entry" aria-current={state.open === n.id ? "true" : undefined} onClick={() => notes.open(n.id)}>
+                <span className="exav-viewer-note-author" dir="auto">
+                  {n.author || t("note")}
+                </span>
+                {words && <span dir="auto"> {words}</span>}
+                {n.file !== undefined && <span className="exav-viewer-note-file"> {t("note_file", { name: n.file })}</span>}
+              </button>
+            );
+          })}
+        </div>
+      ))}
+      {state.capped && <p className="exav-viewer-muted">{t("notes_more")}</p>}
+    </div>
+  );
+}
+
+/** The files inside a PDF: a press on a name shows it, the other button saves it. */
+function AttachmentList({ attachments }: { attachments: AttachmentsController }) {
+  const { t } = useViewerContext();
+  const s = useStore(attachments);
+  if (!s?.items.length) return null;
+  return (
+    <div className="exav-viewer-rail-section exav-viewer-rail-scroll exav-viewer-attachments">
+      <p className="exav-viewer-notes-title">{t("attachments")}</p>
+      <ul>
+        {s.items.map((file) => {
+          const name = shownName(file.name);
+          return (
+            <li key={file.id}>
+              <div className="exav-viewer-attachment">
+                <button type="button" className="exav-viewer-note-entry" disabled={s.opening !== null && s.opening !== file.id} onClick={() => void attachments.open(file.id)}>
+                  <span className="exav-viewer-truncate" title={name}>
+                    {name}
+                  </span>
+                  {file.size !== undefined && <span className="exav-viewer-muted">{formatBytes(file.size)}</span>}
+                </button>
+                <button type="button" className="exav-viewer-icon-button" aria-label={t("attachment_save", { name })} title={t("attachment_save", { name })} disabled={s.opening !== null && s.opening !== file.id} onClick={() => void attachments.save(file.id)}>
+                  {s.opening === file.id ? <Spinner /> : <Download />}
+                </button>
+              </div>
+              {s.failed?.id === file.id && (
+                <p className="exav-viewer-muted" role="alert">
+                  {t(s.failed.key)}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {s.capped && <p className="exav-viewer-muted">{t("attachments_more")}</p>}
+    </div>
+  );
+}
+
+function OutlineRail({ outline, find, notes, layers, attachments }: OutlineRailProps) {
   const { t } = useViewerContext();
   const entries = useStore(outline) ?? [];
   // A rail of one entry only jumps to where the reader already is.
-  if (entries.length < 2) return null;
+  const sections = entries.length >= 2;
+  const files = !!useStore(attachments)?.items.length;
+  if (!sections && !find && !notes && !layers && !files) return null;
+  // A document with files and no sections has the paperclip on its panel.
+  const [title, icon] = sections ? (["sections", <ListIcon key="i" />] as const) : files ? (["attachments", <PaperclipIcon key="i" />] as const) : (["find_label_document", <SearchIcon key="i" />] as const);
   return (
-    <Rail title={t("sections")} hideLabel={t("sections_hide")} icon={<ListIcon />}>
-      <div className="exav-viewer-rail-scroll exav-viewer-outline">
-        {entries.map((e, i) => (
-          <button
-            key={`${e.page}:${e.title}:${i}`}
-            type="button"
-            className={`exav-viewer-outline-entry${e.depth === 0 ? " exav-viewer-outline-top" : ""}`}
-            style={{ paddingLeft: `${e.depth * 12 + 8}px` }}
-            onClick={() => outline.goTo(e)}
-          >
-            {shownName(e.title)}
-          </button>
-        ))}
-      </div>
+    <Rail title={t(title)} hideLabel={t(sections ? "sections_hide" : "panel_hide")} icon={icon}>
+      {attachments && <AttachmentList attachments={attachments} />}
+      {find && <DocumentFind find={find} />}
+      {notes && <NoteList notes={notes} />}
+      {layers && <LayerList layers={layers} />}
+      {sections && (
+        <div className="exav-viewer-rail-scroll exav-viewer-outline">
+          {entries.map((e, i) => (
+            <button
+              key={`${e.page}:${e.title}:${i}`}
+              type="button"
+              className={`exav-viewer-outline-entry${e.depth === 0 ? " exav-viewer-outline-top" : ""}`}
+              style={{ paddingLeft: `${e.depth * 12 + 8}px` }}
+              onClick={() => outline?.goTo(e)}
+            >
+              {shownName(e.title)}
+            </button>
+          ))}
+        </div>
+      )}
     </Rail>
+  );
+}
+
+/**
+ * The page in view out of how many ("4 of 210"), with the file's own number
+ * where it has one ("iv, 4 of 210"), and a box that takes either. Where the
+ * pages controller cannot go to one, or there is a single unlabelled page,
+ * nothing.
+ */
+function PageBox({ pages }: PageBoxProps) {
+  const { t } = useViewerContext();
+  const p = useStore(pages);
+  const [typed, setTyped] = useState<string | null>(null);
+  /** What was typed last and named no page, said to a screen reader. */
+  const [missed, setMissed] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  // The label, selected as soon as it is in the box, so that typing replaces it.
+  const editing = typed !== null;
+  useLayoutEffect(() => {
+    if (editing) input.current?.select();
+  }, [editing]);
+  /** The press that focused the box: its release would undo the selection. */
+  const focusing = useRef(false);
+  if (!p || p.unit !== "page" || !pages.goToLabel || (p.label === undefined && p.total < 2)) return null;
+  const label = p.label === undefined ? String(p.current) : shownName(p.label) || String(p.current);
+  const values = { label, current: p.current, total: p.more ? `${p.total}+` : p.total };
+  return (
+    <div className="exav-viewer-tool-group" role="group">
+      <input
+        type="text"
+        className="exav-viewer-find-input exav-viewer-page-box"
+        aria-label={t("page_box")}
+        autoComplete="off"
+        spellCheck={false}
+        ref={input}
+        value={typed ?? t(p.label === undefined ? "page_plain" : "page_labelled", values)}
+        onFocus={() => {
+          setTyped(label);
+          setMissed("");
+        }}
+        onMouseDown={(e) => void (focusing.current = document.activeElement !== e.currentTarget)}
+        onMouseUp={(e) => {
+          if (focusing.current) e.preventDefault();
+          focusing.current = false;
+        }}
+        onChange={(e) => setTyped(e.target.value)}
+        onBlur={() => setTyped(null)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const text = e.currentTarget.value;
+            void Promise.resolve(pages.goToLabel!(text)).then((found) => {
+              if (found === false) setMissed(t("page_none", { page: clipText(shownName(text), 40) }));
+            });
+            e.currentTarget.blur();
+          } else if (e.key === "Escape") {
+            // The dialog closes on Escape: this one only leaves the box.
+            e.preventDefault();
+            e.stopPropagation();
+            e.currentTarget.blur();
+          }
+        }}
+      />
+      <span className="exav-viewer-sr" role="status">
+        {missed}
+      </span>
+    </div>
   );
 }
 
@@ -364,33 +608,52 @@ function DrawingRail({ layers, storeys, layouts, ground, selection, find, info, 
           </div>
         </>
       )}
-      {layers && layerState && (
-        <>
-          <div className="exav-viewer-rail-section exav-viewer-rail-inline">
-            <p className="exav-viewer-rail-label">{t(categories ? "categories" : "layers")}</p>
-            <span className="exav-viewer-layer-all">
-              <button type="button" onClick={() => layers.setAll(true)}>
-                {t("layers_all")}
-              </button>
-              <button type="button" onClick={() => layers.setAll(false)}>
-                {t("layers_none")}
-              </button>
-            </span>
-          </div>
-          <div className="exav-viewer-rail-scroll">
-            {layerState.items.map((l) => (
-              <label key={l.id} className="exav-viewer-layer">
-                <input type="checkbox" checked={l.visible} onChange={(e) => layers.setVisible(l.id, e.target.checked)} />
-                <span className="exav-viewer-swatch" style={{ background: l.color }} aria-hidden="true" />
-                <span className={`exav-viewer-truncate${l.visible ? "" : " exav-viewer-faint"}`} title={shownName(l.name)}>
-                  {shownName(l.name)}
-                </span>
-              </label>
-            ))}
-          </div>
-        </>
-      )}
+      {layers && <LayerList layers={layers} heading={format === "step" ? "parts" : undefined} />}
     </Rail>
+  );
+}
+
+/** How far one level of a PDF's layer list is indented, past which it is not. */
+const LAYER_INDENT = 0.75;
+const LAYER_LEVELS = 8;
+
+/** The layers with their checkboxes, and a PDF's headings, nesting and locked ones. Nothing for none. */
+function LayerList({ layers, heading }: { layers: LayersController; heading?: MessageKey }) {
+  const { t } = useViewerContext();
+  const state = useStore(layers);
+  if (!state || state.items.length === 0) return null;
+  const indent = (level = 0) => (level ? { marginInlineStart: `${Math.min(level, LAYER_LEVELS) * LAYER_INDENT}rem` } : undefined);
+  return (
+    <>
+      <div className="exav-viewer-rail-section exav-viewer-rail-inline">
+        <p className="exav-viewer-rail-label">{t(heading ?? (state.kind === "categories" ? "categories" : "layers"))}</p>
+        <span className="exav-viewer-layer-all">
+          <button type="button" onClick={() => layers.setAll(true)}>
+            {t("layers_all")}
+          </button>
+          <button type="button" onClick={() => layers.setAll(false)}>
+            {t("layers_none")}
+          </button>
+        </span>
+      </div>
+      <div className="exav-viewer-rail-scroll exav-viewer-layers">
+        {state.items.map((l) =>
+          l.heading ? (
+            <p key={l.id} className="exav-viewer-rail-label exav-viewer-truncate" style={indent(l.level)}>
+              {shownName(l.name)}
+            </p>
+          ) : (
+            <label key={l.id} className="exav-viewer-layer" style={indent(l.level)}>
+              <input type="checkbox" checked={l.visible} disabled={l.locked} onChange={(e) => layers.setVisible(l.id, e.target.checked)} />
+              {l.color && <span className="exav-viewer-swatch" style={{ background: l.color }} aria-hidden="true" />}
+              <span className={`exav-viewer-truncate${l.visible ? "" : " exav-viewer-faint"}`} title={shownName(l.name)}>
+                {shownName(l.name)}
+              </span>
+            </label>
+          ),
+        )}
+      </div>
+    </>
   );
 }
 
@@ -426,12 +689,105 @@ function SheetTabs({ sheets }: SheetTabsProps) {
           role="tab"
           aria-selected={sheet.index === s.current}
           className="exav-viewer-sheet-tab"
-          title={shownName(sheet.name)}
+          data-hidden={sheet.hidden}
+          style={sheet.color ? { boxShadow: `inset 0 3px ${sheet.color}` } : undefined}
+          title={sheet.hidden ? t("sheet_hidden", { name: shownName(sheet.name) }) : shownName(sheet.name)}
           onClick={() => void sheets.select(sheet.index)}
         >
-          {shownName(sheet.name)}
+          {sheet.hidden ? t("sheet_hidden", { name: shownName(sheet.name) }) : shownName(sheet.name)}
         </button>
       ))}
+    </div>
+  );
+}
+
+function SlideNotes({ pages }: SlideNotesProps) {
+  const { t } = useViewerContext();
+  const notes = useStore(pages)?.notes;
+  const box = useRef<HTMLDetailsElement>(null);
+  // Kept from slide to slide, also over one without notes.
+  const [open, setOpen] = useState(false);
+  const there = !!notes;
+  // The pager and the tools float above it.
+  useLayoutEffect(() => {
+    const el = box.current;
+    const stage = el?.parentElement;
+    if (!el || !stage || typeof ResizeObserver !== "function") return undefined;
+    const observer = new ResizeObserver(() => stage.style.setProperty("--exav-viewer-notes-height", `${el.offsetHeight}px`));
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      stage.style.removeProperty("--exav-viewer-notes-height");
+    };
+  }, [there]);
+  if (!notes) return null;
+  return (
+    <details ref={box} className="exav-viewer-slide-notes" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>{t("slide_notes")}</summary>
+      <div tabIndex={0}>{shownPassage(notes)}</div>
+    </details>
+  );
+}
+
+function PrintButton({ pictures, pages }: PrintButtonProps) {
+  const { t } = useViewerContext();
+  const s = useStore(pictures);
+  const p = useStore(pages);
+  const [job, setJob] = useState<{ stop: AbortController; done: number; total: number } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const running = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setFailed(false);
+    return () => running.current?.abort();
+  }, [pictures]);
+  // A 3D view has no page, and neither has a video.
+  if (!s?.count || s.space === "camera" || s.space === "frame") return null;
+  const print = async () => {
+    if (running.current) return running.current.abort();
+    const stop = new AbortController();
+    running.current = stop;
+    setFailed(false);
+    setJob({ stop, done: 0, total: 0 });
+    const done = await printPictures(pictures, { signal: stop.signal, onProgress: (done, total) => setJob({ stop, done, total }) }).catch((error: unknown) => {
+      console.warn("viewer: could not print", error);
+      return false;
+    });
+    running.current = null;
+    setJob(null);
+    setFailed(!done && !stop.signal.aborted);
+  };
+  const label = job ? t("print_cancel") : t("print");
+  return (
+    <>
+      {(job || failed) && (
+        <span className="exav-viewer-print-state" role="status">
+          {failed ? t("print_failed") : job!.total ? `${job!.done} / ${job!.total}` : "…"}
+        </span>
+      )}
+      {/* The first pages of a document still being laid out are not all of it. */}
+      <button type="button" className="exav-viewer-icon-button exav-viewer-icon-button-small" disabled={p?.more === true} aria-pressed={job ? true : undefined} onClick={() => void print()} aria-label={label} title={label}>
+        {job ? <Close /> : <Printer />}
+      </button>
+    </>
+  );
+}
+
+function CellBar({ sheets }: CellBarProps) {
+  const { t } = useViewerContext();
+  // Empty at first: a bar that came later would move the sheet down.
+  const s = useStore(sheets)?.selected ?? { range: "", text: "", formula: undefined, copies: true };
+  return (
+    <div className="exav-viewer-cell-bar" role="group" aria-label={t("sheet_cell")}>
+      <span className="exav-viewer-cell-range">{s.range}</span>
+      {/* Focusable, to scroll and select a long one by the keyboard. */}
+      <div className="exav-viewer-cell-content" tabIndex={0}>
+        {s.formula === undefined ? shownPassage(s.text) : `=${shownPassage(s.formula)}`}
+      </div>
+      {!s.copies && (
+        <span className="exav-viewer-cell-limit" role="status">
+          {t("sheet_copy_limit")}
+        </span>
+      )}
     </div>
   );
 }
@@ -505,8 +861,13 @@ function FullscreenToggle(_: FullscreenToggleProps) {
   const { supported, active, toggle } = useFullscreen(() => button.current?.closest<HTMLElement>(".exav-viewer-body") ?? null);
   if (!supported) return null;
   const label = t(active ? "fullscreen_exit" : "fullscreen");
+  const press = () => {
+    toggle();
+    // The arrow keys then turn the document's pages, not a dialog's files.
+    if (!active) button.current?.closest(".exav-viewer-body")?.querySelector<HTMLElement>(".exav-viewer-surface :is([tabindex='0'], iframe)")?.focus({ preventScroll: true });
+  };
   return (
-    <button ref={button} type="button" className="exav-viewer-icon-button exav-viewer-icon-button-small" data-pointer-only onClick={toggle} aria-label={label} title={label}>
+    <button ref={button} type="button" className="exav-viewer-icon-button exav-viewer-icon-button-small" data-pointer-only onClick={press} aria-label={label} title={label}>
       {active ? <FullscreenExitIcon /> : <FullscreenIcon />}
     </button>
   );
@@ -558,13 +919,29 @@ export function formatBytes(n: number): string {
   return `${i === 0 || v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
+/**
+ * The member whose button, or whose "back", was pressed: the piece that takes
+ * the place of the one pressed takes the focus. Not when the host opens one.
+ */
+const pressed = new WeakMap<ArchiveController, number>();
+
 function ArchiveList({ archive }: ArchiveListProps) {
   const { t } = useViewerContext();
   const s = useStore(archive);
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const at = pressed.get(archive);
+    pressed.delete(archive);
+    if (at !== undefined) list.current?.querySelector<HTMLElement>(`[data-member="${at}"]`)?.focus();
+  }, [archive]);
   if (!s || s.opened) return null;
+  const press = (index: number) => {
+    pressed.set(archive, index);
+    void archive.open(index);
+  };
   return (
-    <div className="exav-viewer-archive">
-      <p className="exav-viewer-archive-head">{t("archive_members", { count: s.members.length })}</p>
+    <div ref={list} className="exav-viewer-archive">
+      <p className="exav-viewer-archive-head">{s.total === undefined ? t("archive_members", { count: s.members.length }) : t("archive_partial", { shown: s.members.length, total: s.total })}</p>
       {s.refused && <p className="exav-viewer-archive-refused">{t(s.refused.key)}</p>}
       <ul className="exav-viewer-archive-list">
         {s.members.map((m) => {
@@ -572,7 +949,8 @@ function ArchiveList({ archive }: ArchiveListProps) {
           const folder = folderOf(name);
           return (
             <li key={m.index}>
-              <button type="button" className={`exav-viewer-member${m.encrypted ? " exav-viewer-member-locked" : ""}`} disabled={s.opening !== null || m.encrypted} onClick={() => void archive.open(m.index)}>
+              {/* The one being opened stays enabled: disabled, it would lose the focus. */}
+              <button type="button" data-member={m.index} className={`exav-viewer-member${m.encrypted ? " exav-viewer-member-locked" : ""}`} disabled={(s.opening !== null && s.opening !== m.index) || m.encrypted} onClick={() => press(m.index)}>
                 {s.opening === m.index ? <Spinner /> : <FileIcon />}
                 <span className="exav-viewer-member-name">
                   <span className="exav-viewer-truncate">{name.split("/").pop()}</span>
@@ -595,11 +973,22 @@ function ArchiveList({ archive }: ArchiveListProps) {
 
 function ArchiveBack({ archive, name }: ArchiveBackProps) {
   const { t } = useViewerContext();
+  const s = useStore(archive);
+  const of = s?.of;
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // A file of an invoice or a PDF is opened by its button in the document or the panel.
+    if (pressed.delete(archive) || archive.get().of !== undefined) button.current?.focus();
+  }, [archive]);
+  const back = () => {
+    if (s?.opened) pressed.set(archive, s.opened.member.index);
+    archive.back();
+  };
   return (
     <div className="exav-viewer-archive-back">
-      <button type="button" onClick={() => archive.back()}>
+      <button ref={button} type="button" onClick={back}>
         <ArrowLeft />
-        {t("archive_back")}
+        {t(of === "invoice" ? "invoice_back" : of === "pdf" ? "pdf_back" : "archive_back")}
       </button>
       <span className="exav-viewer-truncate" title={shownName(name)}>
         {shownName(name)}
@@ -613,9 +1002,14 @@ const DEFAULTS: { [K in keyof ViewerComponents]: ComponentType<any> } = {
   StatusOverlay,
   Placeholder,
   OutlineRail,
+  PageBox,
   DrawingRail,
   SlidePager,
   SheetTabs,
+  CellBar,
+  SlideNotes,
+  PrintButton,
+  PresentToggle,
   ArchiveList,
   ArchiveBack,
   Warnings,

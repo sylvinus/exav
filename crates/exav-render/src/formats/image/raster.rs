@@ -7,6 +7,7 @@
 //! `jbig2`) into 1-bit samples, which are read the same way.
 
 use std::borrow::Cow;
+use std::time::Instant;
 
 use exav_unpack::{Raster, RasterCodec, RasterSpace};
 
@@ -21,8 +22,27 @@ use super::{Channels, Error, Pixels, Samples, cmyk_pixel, within};
 /// [`Error::Undecodable`] for samples that do not reach the image's size and a
 /// codec stream that does not decode. For a CCITT or JBIG2 image `data` is the
 /// codec's stream.
-pub fn from_raster(raster: &Raster, data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
-    std::panic::catch_unwind(|| grey(raster, data, max_alloc)).unwrap_or(Err(Error::Undecodable))
+///
+/// [`Error::OutOfTime`] for a JBIG2 image still decoding at the deadline.
+pub fn from_raster(
+    raster: &Raster,
+    data: &[u8],
+    max_alloc: u64,
+    deadline: Option<Instant>,
+) -> Result<Pixels, Error> {
+    read_raster(raster, data, max_alloc, deadline).map(|(pixels, _)| pixels)
+}
+
+/// [`from_raster`], and whether damage in a CCITT stream kept its last rows
+/// from being read: they are black.
+pub(crate) fn read_raster(
+    raster: &Raster,
+    data: &[u8],
+    max_alloc: u64,
+    deadline: Option<Instant>,
+) -> Result<(Pixels, bool), Error> {
+    std::panic::catch_unwind(|| grey(raster, data, max_alloc, deadline))
+        .unwrap_or(Err(Error::Undecodable))
 }
 
 /// How a sample becomes a level, a 256-entry table for each of the 1 (gray,
@@ -32,7 +52,12 @@ struct Mapping {
     lut: [[u8; 256]; 4],
 }
 
-fn grey(raster: &Raster, data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
+fn grey(
+    raster: &Raster,
+    data: &[u8],
+    max_alloc: u64,
+    deadline: Option<Instant>,
+) -> Result<(Pixels, bool), Error> {
     if let Some(codec) = &raster.codec {
         // The codec gives 1-bit rows: the samples of a Gray, Indexed or mask
         // image, which are read as any other.
@@ -44,12 +69,13 @@ fn grey(raster: &Raster, data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
                 .saturating_add(w.div_ceil(8).saturating_mul(h)),
             max_alloc,
         )?;
-        let bitmap = decode_codec(raster, codec, data, max_alloc)?;
+        let (bitmap, damaged) = decode_codec(raster, codec, data, max_alloc, deadline)?;
         let samples = Raster {
             codec: None,
             ..raster.clone()
         };
-        return grey(&samples, &bitmap, max_alloc);
+        let (pixels, _) = grey(&samples, &bitmap, max_alloc, deadline)?;
+        return Ok((pixels, damaged));
     }
     let mapping = mapping(raster)?;
     let (w, h) = (u64::from(raster.width), u64::from(raster.height));
@@ -113,30 +139,42 @@ fn grey(raster: &Raster, data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
             luma(r, g, b)
         }),
     }
-    Ok(Pixels {
+    let pixels = Pixels {
         width: raster.width,
         height: raster.height,
         channels: Channels::Luma,
         samples: Samples::U8(out),
-    })
+    };
+    Ok((pixels, false))
 }
 
 /// Neither codec is built in.
 #[cfg(not(any(feature = "ccitt", feature = "jbig2")))]
-fn decode_codec(_: &Raster, _: &RasterCodec, _: &[u8], _: u64) -> Result<Vec<u8>, Error> {
+fn decode_codec(
+    _: &Raster,
+    _: &RasterCodec,
+    _: &[u8],
+    _: u64,
+    _: Option<Instant>,
+) -> Result<(Vec<u8>, bool), Error> {
     Err(Error::Unsupported)
 }
 
 /// The 1-bit rows of the stream `data` of a CCITT or JBIG2 image, which the
-/// decoder of `pdf_image` limits to `max_alloc` bytes.
+/// decoder of `pdf_image` limits to `max_alloc` bytes, and whether damage kept
+/// the last ones of a CCITT image from being read (a damaged JBIG2 stream is an
+/// error).
 #[cfg(any(feature = "ccitt", feature = "jbig2"))]
 fn decode_codec(
     raster: &Raster,
     codec: &RasterCodec,
     data: &[u8],
     max_alloc: u64,
-) -> Result<Vec<u8>, Error> {
-    let decoded: Option<Result<Vec<u8>, crate::pdf_image::Error>> = match codec {
+    deadline: Option<Instant>,
+) -> Result<(Vec<u8>, bool), Error> {
+    #[cfg(not(feature = "jbig2"))]
+    let _ = deadline;
+    let decoded: Option<Result<(Vec<u8>, bool), crate::pdf_image::Error>> = match codec {
         #[cfg(feature = "ccitt")]
         RasterCodec::Ccitt {
             k,
@@ -145,7 +183,7 @@ fn decode_codec(
             black_is_1,
             columns,
             rows,
-        } => Some(crate::pdf_image::decode_ccitt(
+        } => Some(crate::pdf_image::decode_ccitt_rows(
             data,
             crate::pdf_image::CcittParams {
                 width: raster.width,
@@ -165,19 +203,25 @@ fn decode_codec(
             ..
         } => return Err(Error::Unsupported),
         #[cfg(feature = "jbig2")]
-        RasterCodec::Jbig2 { globals, .. } => Some(crate::pdf_image::decode_jbig2_strict(
-            data,
-            raster.width,
-            raster.height,
-            globals.as_deref(),
-            max_alloc,
-        )),
+        RasterCodec::Jbig2 { globals, .. } => Some(
+            crate::pdf_image::decode_jbig2_strict(
+                data,
+                raster.width,
+                raster.height,
+                globals.as_deref(),
+                max_alloc,
+                deadline,
+            )
+            .map(|rows| (rows, false)),
+        ),
         _ => None,
     };
     let decoded = decoded.ok_or(Error::Unsupported)?;
     decoded.map_err(|e| {
         if e.is_too_large() {
             Error::TooLarge
+        } else if e == crate::pdf_image::Error::OUT_OF_TIME {
+            Error::OutOfTime
         } else {
             Error::Undecodable
         }
@@ -294,7 +338,7 @@ mod tests {
     }
 
     fn grey_of(r: &Raster, data: &[u8]) -> Vec<u8> {
-        match from_raster(r, data, 1 << 20).unwrap().samples {
+        match from_raster(r, data, 1 << 20, None).unwrap().samples {
             Samples::U8(v) => v,
             other => panic!("{other:?}"),
         }
@@ -409,12 +453,15 @@ mod tests {
     fn what_is_not_read_or_too_large_is_refused() {
         let gray = raster(4, 4, 8, RasterSpace::Gray);
         assert_eq!(
-            from_raster(&gray, &[0; 15], 1 << 20),
+            from_raster(&gray, &[0; 15], 1 << 20, None),
             Err(Error::Undecodable)
         );
-        assert_eq!(from_raster(&gray, &[0; 16], 15), Err(Error::TooLarge));
+        assert_eq!(from_raster(&gray, &[0; 16], 15, None), Err(Error::TooLarge));
         let lab = raster(1, 1, 8, RasterSpace::Other("Lab".into()));
-        assert_eq!(from_raster(&lab, &[0; 3], 1 << 20), Err(Error::Unsupported));
+        assert_eq!(
+            from_raster(&lab, &[0; 3], 1 << 20, None),
+            Err(Error::Unsupported)
+        );
         let predicted = |kind| Raster {
             predictor: Some(Predictor {
                 kind,
@@ -425,12 +472,12 @@ mod tests {
             ..gray.clone()
         };
         assert_eq!(
-            from_raster(&predicted(5), &[0; 16], 1 << 20),
+            from_raster(&predicted(5), &[0; 16], 1 << 20, None),
             Err(Error::Unsupported)
         );
         // A PNG predictor's rows are a byte longer each.
         assert_eq!(
-            from_raster(&predicted(12), &[0; 16], 1 << 20),
+            from_raster(&predicted(12), &[0; 16], 1 << 20, None),
             Err(Error::Undecodable)
         );
     }

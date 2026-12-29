@@ -28,7 +28,7 @@ dependency policy behind these choices is in the repository's
   the parsers a hostile client reaches first are exav's own.
 - **`unsafe` in dependencies.** Many dependencies use `unsafe` internally: SIMD
   byte search and hashing, OS syscalls (the daemon), and buffer handling in some
-  decoders that read scanned bytes (`ruzstd`, `delharc`).
+  decoders that read scanned bytes (`ruzstd`).
   exav's own crates contain none outside the daemon's
   `libc` calls. The tables give a count per crate, and reducing it is on the
   [roadmap](/project/roadmap/).
@@ -51,11 +51,11 @@ The `unsafe` column is counted the same way as in
 | [`walkdir`](https://crates.io/crates/walkdir) | Recursive directory traversal | Unlicense OR MIT | **none** |
 | [`regex`](https://crates.io/crates/regex) | `--exclude` / `--include` path filters | MIT OR Apache-2.0 | 2 |
 | [`libc`](https://crates.io/crates/libc) | Syscall bindings for the prefork daemon (signals, resource limits) | MIT OR Apache-2.0 | 788 (FFI declarations) |
+| [`seccompiler`](https://crates.io/crates/seccompiler) | On Linux, the system call filter of the scanner's sandbox | Apache-2.0 OR BSD-3-Clause | 2 |
 
 Spilling an oversized object to a temp file is not a dependency: it is
-`crates/exav/src/tmpfile.rs`, a page of `std::fs` with the properties that matter
-(`O_CREAT|O_EXCL`, so a planted symlink cannot be followed; mode `0600`; delete
-on drop). The ready-made crates reach the filesystem through `rustix` and
+`exav_unpack::tmpfile`, a page of `std::fs`: on Linux a file with no name
+(`O_TMPFILE`), elsewhere `create_new` under a random name; mode `0600`. The ready-made crates reach the filesystem through `rustix` and
 `linux-raw-sys`, which would add more `unsafe` than the rest of the tree.
 
 ## Core engine (`exav-core`)
@@ -75,19 +75,18 @@ code, not a dependency.
 | [`md-5`](https://crates.io/crates/md-5) / [`sha1`](https://crates.io/crates/sha1) / [`sha2`](https://crates.io/crates/sha2) | Hash signatures (whole-file / section digests), key derivation in `decrypt`, and, for `md-5` and `sha1`, the opening of an XLS encrypted with a password (Excel's default one for exav-render's `office-sheets`), in exav-unpack's `offcrypto` | MIT OR Apache-2.0 | 1 / 7 / 39 (CPU-feature detection, SIMD) |
 | [`crc32fast`](https://crates.io/crates/crc32fast) | CRC-32 (the `.exavdb` trailer, YARA's `hash` module, archive CRCs) | MIT OR Apache-2.0 | 21 (SIMD) |
 | [`base64`](https://crates.io/crates/base64) | Base64 decode (YARA `base64` modifiers; uuencode, email, XDP and embedded payloads in `exav-unpack`) | MIT OR Apache-2.0 | **none** (`forbid`; the 20 uses are its `simd-unsafe` feature, off) |
-| [`yara-x-parser`](https://crates.io/crates/yara-x-parser) | YARA grammar/AST parser (the native engine's front end) | BSD-3-Clause | 5 |
+| [`logos`](https://crates.io/crates/logos) / [`bitflags`](https://crates.io/crates/bitflags) / [`num-traits`](https://crates.io/crates/num-traits) | For the YARA parser vendored in exav-core (below): its tokenizer, flag sets, integer parsing | MIT OR Apache-2.0 | 11 / 2 / 1 |
 | [`image`](https://crates.io/crates/image) | Image decoding for `fuzzy_img` hashing, in [exav-imagehash](/subprojects/exav-imagehash/): PNG, GIF, BMP, WebP, ICO, PNM, QOI, DDS, farbfeld and HDR itself, JPEG and TIFF through its decoders vendored there (below) | MIT OR Apache-2.0 | 6, plus its codecs below |
-| [`zune-jpeg`](https://crates.io/crates/zune-jpeg) / [`zune-core`](https://crates.io/crates/zune-core) | JPEG decoding for fuzzy image hashing (0.5.15, and 0.4.21 for JPEG-compressed TIFF), built without its SIMD features, which hold all of its `unsafe` | MIT OR Apache-2.0 OR Zlib | **none** (`forbid`; the 71 and 40 uses are its SIMD features, off) / **none** (two versions of each resolve) |
+| [`zune-jpeg`](https://crates.io/crates/zune-jpeg) / [`zune-core`](https://crates.io/crates/zune-core) | JPEG inside TIFF for fuzzy image hashing (0.4.21), built without its SIMD features, which hold all of its `unsafe`; other JPEGs go through a copy of zune-jpeg 0.5.19 in exav-unpack (below), over `zune-core` 0.5.6 | MIT OR Apache-2.0 OR Zlib | **none** (`forbid`; the 40 uses are its SIMD features, off) / **none** (two versions resolve) |
 | [`png`](https://crates.io/crates/png) / [`gif`](https://crates.io/crates/gif) | `image`'s PNG and GIF decoders, required at the versions libclamav links (as are the JPEG and TIFF ones), which `cargo install` would not otherwise hold | MIT OR Apache-2.0 | **none** (`forbid`) / **none** (`forbid`) |
 | [`hayro-jpeg2000`](https://crates.io/crates/hayro-jpeg2000) / [`hayro-jbig2`](https://crates.io/crates/hayro-jbig2) | JPEG 2000 and JBIG2 decoding for fuzzy image hashing, in [exav-render](/subprojects/exav-render/), built without their `simd` feature (fearless_simd); `hayro-ccitt`, below, is hayro-jbig2's | Apache-2.0 OR MIT | **none** (`forbid`) / **none** (`forbid`) |
 | [`zenjxl-decoder`](https://crates.io/crates/zenjxl-decoder) with `zenjxl-decoder-simd` and `zenjxl-decoder-macros` | JPEG XL decoding in `@exav/viewer`'s image module (exav-render's `jxl` feature, not a default): a fork of the libjxl team's jxl-rs with limits on pixels and memory, built without its SIMD and without `threads`; the viewer only | BSD-3-Clause | **none** (`forbid`; the 7 uses are its `allow-unsafe` feature, off) / **none** (`forbid`) / **none** (`forbid`) |
-| [`fax`](https://crates.io/crates/fax) / [`weezl`](https://crates.io/crates/weezl) / [`quick-error`](https://crates.io/crates/quick-error) / [`bytemuck`](https://crates.io/crates/bytemuck) | The vendored TIFF decoder's: CCITT fax, LZW, error types, byte casts | MIT / MIT OR Apache-2.0 / MIT OR Apache-2.0 / Zlib OR Apache-2.0 OR MIT | **none** / **none** (`forbid`) / **none** / 332 |
+| [`fax`](https://crates.io/crates/fax) / [`weezl`](https://crates.io/crates/weezl) / [`bytemuck`](https://crates.io/crates/bytemuck) | The vendored TIFF decoder's: CCITT fax, LZW, byte casts | MIT / MIT OR Apache-2.0 / Zlib OR Apache-2.0 OR MIT | **none** / **none** (`forbid`) / 332 |
 | [`bcdec_rs`](https://crates.io/crates/bcdec_rs) | BC1 to BC7 blocks of a DDS texture, in exav-render's viewer reader (`decode_any`), never in what is hashed; no dependencies | MIT | **none** |
 | [`pulldown-cmark`](https://crates.io/crates/pulldown-cmark) | Markdown (CommonMark, tables, strikethrough) read as events, into a tree of data in `@exav/viewer`'s text module and into the text a reader sees for the scanner's `visible-text` feature (on by default) and `exav-grep --text` (exav-render's `markdown` feature); without its `html` and `simd` features, so no markup is made and the crate is `forbid(unsafe_code)`. It was measured linear on 35 hostile 1 MB inputs (worst 8 ms) and without advisories | MIT | **none** (`forbid`; the 4 uses are its SIMD feature, off) |
 | [`html5gum`](https://crates.io/crates/html5gum) | HTML visible text (`visible-text`, on by default; `exav-grep --text`) and the HTML pages the office converters read (`exav_unpack::html`): a spec-compliant tokenizer alone (it passes the html5lib tokenizer tests), pulled token by token, keeping the words and where each link leads. No tree is built. Without its default `jetscii` feature it has no dependency | MIT | **none** (`forbid`) |
-| [`hayro-interpret`](https://crates.io/crates/hayro-interpret) / [`hayro-syntax`](https://crates.io/crates/hayro-syntax) | PDF visible text (`visible-text-pdf` / `text-pdf`, **not a default**): hayro interprets each page and hands over its glyphs with their Unicode (`ToUnicode`, else glyph names). It is by the author of the JPEG 2000 and JBIG2 decoders exav-render already uses, and shares them. hayro puts no bound on what a stream decompresses to (a 1 MB PDF took 2.1 GB), so exav reads a PDF with it only after its own reader has taken every stream within the budget; a panic in it is contained. Built without the predefined CJK CMaps (`embed-cmaps`, which brings `brotli`). **Why it is off by default:** `hayro-interpret` turns on `hayro-syntax`'s `unsafe` feature itself, which switches every `flate2` in the build to `zlib-rs` (damaged streams then give back other bytes: two of exav-unpack's tests fail with it) and adds SIMD to the image decoders | Apache-2.0 OR MIT | **none** (`forbid`) / 1 (a lifetime `transmute`; with its `unsafe` feature, which is on, `flate2` and SIMD) |
+| `hayro-syntax` / `hayro-font` / `hayro-interpret` (copies in exav-unpack, see below) | The PDF reader: `hayro-syntax` (the parser, the filters, the encryption) is the one PDF parser of the scanner (`pdf`, a default); with `visible-text-pdf` / `text-pdf` (**not a default**) `hayro-font` and `hayro-interpret` interpret each page and hand over its glyphs with their Unicode (`ToUnicode`, else glyph names). The decoded size of every stream is bounded by `--max-object-bytes`; a panic in the reader is contained. Built without the predefined CJK CMaps (`pdf-cmaps`). **Why `text-pdf` is off by default:** it adds the crates for fonts, curves, colours and the image decoders | Apache-2.0 OR MIT | **none** (`forbid`) |
 | [`exav-qr`](/subprojects/exav-qr/) (rqrr 0.11.0, vendored) | QR codes in images (`qr` / `--qr`: the feature is a default of `exav` and `exav-grep`, the flag is off unless given), read from the pixels exav-render decodes; rqrr, a port of quirc, vendored as a crate of its own, its `lru` cache and `g2p` fields written in the crate, so neither is a dependency. rqrr was chosen over `bardecoder` (it pulls the `image` crate with every decoder, some 140 crates) and `quircs` (`unsafe` pixel reads) | (MIT OR Apache-2.0) AND ISC | **none** (`forbid`) |
-| [`tlsh2`](https://crates.io/crates/tlsh2) | TLSH fuzzy hashing | Apache-2.0 OR BSD-3-Clause | **none** |
 | [`rmp-serde`](https://crates.io/crates/rmp-serde) / [`rmp`](https://crates.io/crates/rmp) / [`serde`](https://crates.io/crates/serde) | MessagePack encoding of the prebuilt `.exavdb` | MIT / MIT / MIT OR Apache-2.0 | **none** (`forbid`) / 1 / 2 |
 | [`rustc-hash`](https://crates.io/crates/rustc-hash) | Fast hashing for internal maps (also in `exav-pe-emu`) | Apache-2.0 OR MIT | **none** |
 | [`thiserror`](https://crates.io/crates/thiserror) | Error-type derive | MIT OR Apache-2.0 | **none** |
@@ -95,16 +94,24 @@ code, not a dependency.
 Some of exav is vendored source instead of dependencies, under its crates'
 `forbid(unsafe_code)`, with what changed from upstream in a README beside it:
 
-- exav-core's `src/fancy_regex/`: fancy-regex 0.19.2 (MIT) with two fixes
-  merged upstream after it, the backtracking engine for the PCRE
-  subsignatures with lookaround, backreferences or atomic groups, under a step
-  bound. Without the fixes it matches a byte above `0x7F` as its UTF-8
-  encoding.
+- exav-core's `src/fancy_regex/`: fancy-regex 0.22.0 (MIT) with three fixes
+  of exav's own, the backtracking engine for the PCRE subsignatures with
+  lookaround, backreferences or atomic groups, under a step bound.
+- exav-core's `src/yara/parser/`: the tokenizer, parser and AST of
+  yara-x-parser 1.25.0 (BSD-3-Clause), without the syntax tree and the crates
+  it needs, and without `unsafe`.
 - [exav-render](/subprojects/exav-render/)'s `src/image_codecs/`, which
   exav-imagehash decodes through: `image` 0.25.9's JPEG and TIFF decoders and
   the decoder of `tiff` 0.10.3 (MIT), so that zune-jpeg is built without its
   SIMD code, which `image` and `tiff` cannot turn off. It holds 16-bit float
   samples as their bits, which keeps `half` and `zerocopy` out.
+- exav-unpack's `src/hayro/`: hayro-syntax 0.10.0, hayro-cmap 0.1.2,
+  hayro-font 0.6.0 and hayro-interpret 0.10.0 (Apache-2.0 OR MIT), the PDF reader, edited as exav's
+  own code; each directory has a README that lists what differs from upstream.
+- exav-unpack's `src/zune_jpeg/`: zune-jpeg 0.5.19 (MIT OR Apache-2.0 OR Zlib),
+  the JPEG decoder of PDFs, pictures, DICOM and picture hashes, without its SIMD
+  code, and with two roundings: libjpeg's for what is shown, and for a hash the
+  one that the hashes of ClamAV's databases have.
 - exav-imagehash's `src/pillow.rs`: Pillow 12.3.0's resampler and grey
   conversions (MIT-CMU), ported for its imagehash preset.
 - exav-imagehash's `src/dct.rs`: rustdct 0.7.1's DCT-II for power-of-two
@@ -138,6 +145,17 @@ itself included. The scanner
 links every one of them already, through exav-unpack, so its
 `visible-text-office` feature adds code and no crate.
 
+### The Office engine (`exav-office`)
+
+`exav-office`, `exav-office-word` and `exav-office-base` draw DOCX, XLSX and
+PPTX files. They are exav's own crates: a changed, render-only copy of
+BetterOffice (Apache-2.0), `#![forbid(unsafe_code)]`, with no C, no build script
+and no assembly. The crates upstream called that exav does not take are
+replaced by modules over what exav already has, so the engine draws with the
+rasterizer, the shaper, the font reader and the ZIP reader exav uses elsewhere.
+It is built where Office pages are drawn: `exav-render`, the viewer and a
+daemon that makes thumbnails or reads QR codes in Office files.
+
 ## Extraction & decompression (`exav-unpack`)
 
 Also `#![forbid(unsafe_code)]`. The decoders are pure-Rust; there is no C
@@ -162,7 +180,7 @@ DMG runs is `formats/lzfse.rs`, ported from Apple's reference implementation
 | [`lzma-rust2`](https://crates.io/crates/lzma-rust2) | LZMA / LZMA2 (7z, lzip, `.lzma`, ZIP method 14, SWF, NSIS, UPX, EGG; also the strips of an LZMA TIFF in exav-render's viewer reader (`decode_any`), never in what is hashed) | Apache-2.0 | 14 |
 | [`ruzstd`](https://crates.io/crates/ruzstd) | Zstandard (pure Rust), without its `hash` feature: exav does not check the content checksum; also the strips of a Zstandard TIFF in exav-render's viewer reader (`decode_any`), never in what is hashed | MIT | 39 |
 | [`lzxd`](https://crates.io/crates/lzxd) | LZX (CAB) | MIT OR Apache-2.0 | **none** |
-| [`delharc`](https://crates.io/crates/delharc) | LHA / LZH | MIT OR Apache-2.0 | 10 |
+| [`brotli-decompressor`](https://crates.io/crates/brotli-decompressor) | Brotli: HTTP bodies sent as `br`, WOFF2 fonts, the PDF reader's predefined CMaps | BSD-3-Clause / MIT | **none** (`forbid`; the 78 uses are its `unsafe` and `ffi-api` features, off) |
 | [`bitstream-io`](https://crates.io/crates/bitstream-io) | Bit-level readers for decoders | MIT OR Apache-2.0 | **none** (`forbid`) |
 | [`encoding_rs`](https://crates.io/crates/encoding_rs) | the code pages of DXF and DWG drawings before 2007, Asian double-byte ones included (features `dxf`, `dwg`), and of the text of the legacy office formats (exav-render's `office-*` features), built without `simd-accel` | (Apache-2.0 OR MIT) AND BSD-3-Clause | 166 |
 | [`quick-xml`](https://crates.io/crates/quick-xml) | OOXML / XML parsing; also the OpenDocument, Visio and Word 2003 XML the office converters read and the XML they write | MIT | **none** (`forbid`) |
@@ -239,24 +257,21 @@ the totals of each build.
 | Crate | License | `unsafe` uses | Pulled in by |
 |---|---|---|---|
 | [`adler2`](https://crates.io/crates/adler2) | 0BSD OR MIT OR Apache-2.0 | **none** (`forbid`) | `flate2`, `image`, `png` |
-| [`aho-corasick`](https://crates.io/crates/aho-corasick) | Unlicense OR MIT | 130 | `regex`, `regex-automata`, `yara-x-parser` |
+| [`aho-corasick`](https://crates.io/crates/aho-corasick) | Unlicense OR MIT | 130 | `regex`, `regex-automata` |
+| [`alloc-no-stdlib`](https://crates.io/crates/alloc-no-stdlib) / [`alloc-stdlib`](https://crates.io/crates/alloc-stdlib) | BSD-3-Clause | 8 / 2 | `brotli-decompressor` |
 | [`anstream`](https://crates.io/crates/anstream) | MIT OR Apache-2.0 | 3 | `clap` |
 | [`anstyle`](https://crates.io/crates/anstyle) | MIT OR Apache-2.0 | 1 | `clap` |
 | [`anstyle-parse`](https://crates.io/crates/anstyle-parse) | MIT OR Apache-2.0 | 3 | `clap` |
 | [`anstyle-query`](https://crates.io/crates/anstyle-query) | MIT OR Apache-2.0 | 1 | `clap` |
 | [`aligned-vec`](https://crates.io/crates/aligned-vec) | MIT | 56 (the aligned allocation of the decoder's buffers) | `zenjxl-decoder` |
 | [`array-init`](https://crates.io/crates/array-init) | MIT OR Apache-2.0 | 4 | `zenjxl-decoder` |
-| [`ascii_tree`](https://crates.io/crates/ascii_tree) | MIT | **none** | `yara-x-parser` |
 | [`atomic_refcell`](https://crates.io/crates/atomic_refcell) | Apache-2.0 OR MIT | 14 | `zenjxl-decoder` |
 | [`bit-vec`](https://crates.io/crates/bit-vec) | Apache-2.0 OR MIT | 4 | `bit-set` |
 | [`autocfg`](https://crates.io/crates/autocfg) | Apache-2.0 OR MIT | **none** | build-time: `num-traits` and its users |
-| [`bitflags`](https://crates.io/crates/bitflags) | MIT OR Apache-2.0 | 2 | `delharc`, `image`, `png`, `pulldown-cmark`, `yara-x-parser` |
 | [`block-buffer`](https://crates.io/crates/block-buffer) | MIT OR Apache-2.0 | 21 | `digest`, `md-5`, `sha1`, `sha2` |
 | [`block-padding`](https://crates.io/crates/block-padding) | MIT OR Apache-2.0 | **none** | `aes`, `cbc`, `des` |
-| [`bstr`](https://crates.io/crates/bstr) | MIT OR Apache-2.0 | 39 | `yara-x-parser` |
 | [`byteorder-lite`](https://crates.io/crates/byteorder-lite) | Unlicense OR MIT | **none** (`forbid`) | `image` |
 | [`cfg-if`](https://crates.io/crates/cfg-if) | MIT OR Apache-2.0 | **none** | `crc32fast`, `flate2`, `image`, `md-5`, `png`, `sha1`, `sha2` |
-| [`chrono`](https://crates.io/crates/chrono) | MIT OR Apache-2.0 | 7 | `delharc` |
 | [`cipher`](https://crates.io/crates/cipher) | MIT OR Apache-2.0 | **none** (`forbid`) | `aes`, `cbc`, `des` |
 | [`clap_builder`](https://crates.io/crates/clap_builder) | MIT OR Apache-2.0 | **none** (`forbid`) | `clap` |
 | [`clap_derive`](https://crates.io/crates/clap_derive) | MIT OR Apache-2.0 | **none** (`forbid`) | `clap` |
@@ -265,45 +280,35 @@ the totals of each build.
 | [`colorchoice`](https://crates.io/crates/colorchoice) | MIT OR Apache-2.0 | **none** | `clap` |
 | [`const-oid`](https://crates.io/crates/const-oid) | Apache-2.0 OR MIT | 1 | `digest`, `md-5`, `sha1`, `sha2` |
 | [`core_detect`](https://crates.io/crates/core_detect) | MIT/Apache-2.0 | 7 | `encoding_rs`, on x86 and x86-64 |
-| [`countme`](https://crates.io/crates/countme) | MIT OR Apache-2.0 | 1 | `yara-x-parser` |
 | [`cpubits`](https://crates.io/crates/cpubits) | MIT OR Apache-2.0 | **none** | `aes` |
-| [`cpufeatures`](https://crates.io/crates/cpufeatures) | MIT OR Apache-2.0 | 11 | `aes`, `sha1`, `sha2` |
+| [`cpufeatures`](https://crates.io/crates/cpufeatures) | MIT OR Apache-2.0 | 6 | `aes`, `sha1`, `sha2` |
 | [`crypto-common`](https://crates.io/crates/crypto-common) | MIT OR Apache-2.0 | **none** (`forbid`) | `aes`, `cbc`, `des`, `digest`, `md-5`, `sha1`, `sha2` |
-| [`either`](https://crates.io/crates/either) | MIT OR Apache-2.0 | 2 | `yara-x-parser` |
 | [`enough`](https://crates.io/crates/enough) | MIT OR Apache-2.0 | **none** (`forbid`) | `zenjxl-decoder` |
-| [`equivalent`](https://crates.io/crates/equivalent) | Apache-2.0 OR MIT | **none** | `mail-parser`, `yara-x-parser` |
+| [`equivalent`](https://crates.io/crates/equivalent) | Apache-2.0 OR MIT | **none** | `mail-parser` |
 | [`fax_derive`](https://crates.io/crates/fax_derive) | MIT | **none** | `fax` |
 | [`fdeflate`](https://crates.io/crates/fdeflate) | MIT OR Apache-2.0 | **none** (`forbid`) | `image`, `png` |
-| [`fnv`](https://crates.io/crates/fnv) | Apache-2.0 / MIT | **none** | `yara-x-parser` |
-| [`hashbrown`](https://crates.io/crates/hashbrown) | MIT OR Apache-2.0 | 718 (two versions resolve: 434 + 284) | `mail-parser`, `yara-x-parser` |
+| [`fnv`](https://crates.io/crates/fnv) | Apache-2.0 / MIT | **none** | `logos` (build time) |
+| [`hashbrown`](https://crates.io/crates/hashbrown) | MIT OR Apache-2.0 | 434 | `mail-parser` |
 | [`hashify`](https://crates.io/crates/hashify) | Apache-2.0 OR MIT | **none** | `mail-parser` |
 | [`hayro-ccitt`](https://crates.io/crates/hayro-ccitt) | Apache-2.0 OR MIT | **none** (`forbid`) | `hayro-jbig2`, and exav-render for fax TIFF and PDF images |
 | [`heck`](https://crates.io/crates/heck) | MIT OR Apache-2.0 | **none** (`forbid`) | `clap` |
 | [`hybrid-array`](https://crates.io/crates/hybrid-array) | MIT OR Apache-2.0 | 37 | `aes`, `cbc`, `des`, `digest`, `md-5`, `sha1`, `sha2` |
-| [`iana-time-zone`](https://crates.io/crates/iana-time-zone) | MIT OR Apache-2.0 | 212 | `delharc` |
 | [`image-webp`](https://crates.io/crates/image-webp) | MIT OR Apache-2.0 | **none** (`forbid`) | `image` |
-| [`indexmap`](https://crates.io/crates/indexmap) | Apache-2.0 OR MIT | 12 | `mail-parser`, `yara-x-parser` |
+| [`indexmap`](https://crates.io/crates/indexmap) | Apache-2.0 OR MIT | 12 | `mail-parser` |
 | [`inout`](https://crates.io/crates/inout) | MIT OR Apache-2.0 | 30 | `aes`, `cbc`, `des` |
 | [`is_terminal_polyfill`](https://crates.io/crates/is_terminal_polyfill) | MIT OR Apache-2.0 | **none** | `clap` |
-| [`itertools`](https://crates.io/crates/itertools) | MIT OR Apache-2.0 | 10 | `yara-x-parser` |
 | [`itoa`](https://crates.io/crates/itoa) | MIT OR Apache-2.0 | 16 | `serde_json` |
-| [`lazy_static`](https://crates.io/crates/lazy_static) | MIT OR Apache-2.0 | 2 | `yara-x-parser` |
-| [`logos`](https://crates.io/crates/logos) | MIT OR Apache-2.0 | 11 | `yara-x-parser` |
-| [`logos-codegen`](https://crates.io/crates/logos-codegen) | MIT OR Apache-2.0 | **none** | `yara-x-parser` |
-| [`logos-derive`](https://crates.io/crates/logos-derive) | MIT OR Apache-2.0 | **none** | `yara-x-parser` |
-| [`memoffset`](https://crates.io/crates/memoffset) | MIT | 6 | `rowan` |
+| [`logos-codegen`](https://crates.io/crates/logos-codegen) / [`logos-derive`](https://crates.io/crates/logos-derive) | MIT OR Apache-2.0 | **none** / **none** | build-time: `logos` |
 | [`miniz_oxide`](https://crates.io/crates/miniz_oxide) | MIT OR Zlib OR Apache-2.0 | **none** (`forbid`; two versions resolve) | `flate2`, `image`, `png` |
 | [`moxcms`](https://crates.io/crates/moxcms) | BSD-3-Clause OR Apache-2.0 | 344 | `image` |
 | [`multiversion_no_op`](https://crates.io/crates/multiversion_no_op) | Apache-2.0 OR MIT | **none** | `encoding_rs` |
 | [`no_std_io2`](https://crates.io/crates/no_std_io2) | Apache-2.0 OR MIT | 11 | `bitstream-io` |
 | [`num-derive`](https://crates.io/crates/num-derive) / [`paste`](https://crates.io/crates/paste) | MIT OR Apache-2.0 | **none** / **none** | `zenjxl-decoder` |
-| [`num-traits`](https://crates.io/crates/num-traits) | MIT OR Apache-2.0 | 1 | `delharc`, `image`, `rmp`, `rmp-serde`, `yara-x-parser` |
-| [`proc-macro2`](https://crates.io/crates/proc-macro2) | MIT OR Apache-2.0 | 6 | `clap`, `fax`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror`, `yara-x-parser` |
+| [`proc-macro2`](https://crates.io/crates/proc-macro2) | MIT OR Apache-2.0 | 6 | `clap`, `fax`, `logos`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror` |
 | [`pxfm`](https://crates.io/crates/pxfm) | BSD-3-Clause OR Apache-2.0 | 224 | `image` |
 | [`qoi`](https://crates.io/crates/qoi) | MIT/Apache-2.0 | **none** (`forbid`) | `image` |
-| [`quote`](https://crates.io/crates/quote) | MIT OR Apache-2.0 | **none** | `clap`, `fax`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror`, `yara-x-parser` |
-| [`rowan`](https://crates.io/crates/rowan) | MIT OR Apache-2.0 | 37 | `yara-x-parser` |
-| [`rustc-hash`](https://crates.io/crates/rustc-hash) | Apache-2.0 OR MIT | **none** | a second version (1.x) for `yara-x-parser` |
+| [`quick-error`](https://crates.io/crates/quick-error) | MIT/Apache-2.0 | **none** | `image` |
+| [`quote`](https://crates.io/crates/quote) | MIT OR Apache-2.0 | **none** | `clap`, `fax`, `logos`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror` |
 | [`rustversion`](https://crates.io/crates/rustversion) | MIT OR Apache-2.0 | **none** | build-time: `encoding_rs` |
 | [`same-file`](https://crates.io/crates/same-file) | Unlicense/MIT | 3 | `walkdir` |
 | [`scopeguard`](https://crates.io/crates/scopeguard) | MIT OR Apache-2.0 | 3 | `encoding_rs` |
@@ -312,26 +317,27 @@ the totals of each build.
 | [`simd-adler32`](https://crates.io/crates/simd-adler32) | MIT | 36 | `flate2`, `image`, `png` |
 | [`simdutf8`](https://crates.io/crates/simdutf8) | MIT OR Apache-2.0 | 135 (SIMD UTF-8 validation, on x86, x86-64, aarch64 and wasm32 with `simd128`) | `encoding_rs` |
 | [`strsim`](https://crates.io/crates/strsim) | MIT | **none** (`forbid`) | `clap` |
-| [`syn`](https://crates.io/crates/syn) | MIT OR Apache-2.0 | 144 (two versions resolve: 67 + 77) | `clap`, `fax`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror`, `yara-x-parser` |
-| [`text-size`](https://crates.io/crates/text-size) | MIT OR Apache-2.0 | **none** (`forbid`) | `yara-x-parser` |
+| [`syn`](https://crates.io/crates/syn) | MIT OR Apache-2.0 | 144 (two versions resolve: 67 + 77) | `clap`, `fax`, `logos`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror` |
 | [`thiserror-impl`](https://crates.io/crates/thiserror-impl) | MIT OR Apache-2.0 | **none** | `lznt1`, `thiserror` |
 | [`typenum`](https://crates.io/crates/typenum) | MIT OR Apache-2.0 | **none** (`forbid`) | `aes`, `cbc`, `des`, `digest`, `md-5`, `sha1`, `sha2` |
 | [`unicase`](https://crates.io/crates/unicase) | MIT OR Apache-2.0 | **none** | `pulldown-cmark` |
 | [`unicode-bidi`](https://crates.io/crates/unicode-bidi) | MIT OR Apache-2.0 | 1 | `stringprep` |
-| [`unicode-ident`](https://crates.io/crates/unicode-ident) | (MIT OR Apache-2.0) AND Unicode-3.0 | 2 | `clap`, `fax`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror`, `yara-x-parser` |
+| [`unicode-ident`](https://crates.io/crates/unicode-ident) | (MIT OR Apache-2.0) AND Unicode-3.0 | 2 | `clap`, `fax`, `logos`, `lznt1`, `mail-parser`, `rmp-serde`, `serde`, `thiserror` |
 | [`unicode-normalization`](https://crates.io/crates/unicode-normalization) | MIT OR Apache-2.0 | 5 | `stringprep` |
 | [`unicode-properties`](https://crates.io/crates/unicode-properties) | MIT/Apache-2.0 | **none** | `stringprep` |
 | [`utf8parse`](https://crates.io/crates/utf8parse) | Apache-2.0 OR MIT | 1 | `clap` |
 | [`zmij`](https://crates.io/crates/zmij) | MIT | 70 | `serde_json` |
-| [`phf`](https://crates.io/crates/phf) / `phf_shared` (two versions of each resolve) | MIT | **none** / **none** | `hayro-interpret` |
-| [`smallvec`](https://crates.io/crates/smallvec) | MIT OR Apache-2.0 | 79 | `hayro-syntax`, `hayro-interpret`, `kurbo` |
-| [`hayro-cmap`](https://crates.io/crates/hayro-cmap) / [`hayro-postscript`](https://crates.io/crates/hayro-postscript) / [`hayro-font`](https://crates.io/crates/hayro-font) | Apache-2.0 OR MIT | **none** (`forbid`) / **none** (`forbid`) / **none** (`forbid`) | `hayro-interpret` |
+| [`phf`](https://crates.io/crates/phf) / `phf_shared` (two versions of each resolve) | MIT | **none** / **none** | `exav-unpack` (the `hayro-font` and `hayro-interpret` copies) |
+| [`smallvec`](https://crates.io/crates/smallvec) | MIT OR Apache-2.0 | 79 | `kurbo` |
+| [`hayro-postscript`](https://crates.io/crates/hayro-postscript) | Apache-2.0 OR MIT | **none** (`forbid`) | `exav-unpack` (the `hayro-font` and `hayro-interpret` copies) |
 | [`foldhash`](https://crates.io/crates/foldhash) | Zlib | 10 | `read-fonts` |
-| [`kurbo`](https://crates.io/crates/kurbo) / `polycool` / [`arrayvec`](https://crates.io/crates/arrayvec) | Apache-2.0 OR MIT / MIT OR Apache-2.0 / MIT OR Apache-2.0 | **none** / **none** / 52 | `hayro-interpret` |
-| [`skrifa`](https://crates.io/crates/skrifa) / `read-fonts` | MIT OR Apache-2.0 | **none** (`forbid`) / **none** (`forbid`) | `hayro-interpret` (reads the PDF's embedded fonts) |
+| [`kurbo`](https://crates.io/crates/kurbo) / `polycool` / [`arrayvec`](https://crates.io/crates/arrayvec) | Apache-2.0 OR MIT / MIT OR Apache-2.0 / MIT OR Apache-2.0 | **none** / **none** / 55 | `exav-unpack` (the `hayro-interpret` copy) |
+| [`skrifa`](https://crates.io/crates/skrifa) / `read-fonts` | MIT OR Apache-2.0 | **none** (`forbid`) / **none** (`forbid`) | `exav-unpack` (the `hayro-font` and `hayro-interpret` copies read the PDF's embedded fonts), `exav-render` (`cad-draw`: the letters of a drawing) |
 | [`font-types`](https://crates.io/crates/font-types) / `bytemuck_derive` | MIT OR Apache-2.0 / Zlib OR Apache-2.0 OR MIT | 4 / 7 | `read-fonts` |
 | [`yoke`](https://crates.io/crates/yoke) / `yoke-derive` / `zerofrom` / `zerofrom-derive` / `stable_deref_trait` | Unicode-3.0 (and MIT OR Apache-2.0) | 90 / 11 / **none** / **none** / 25 | `read-fonts`, `skrifa` |
 | [`fastrand`](https://crates.io/crates/fastrand) | Apache-2.0 OR MIT | **none** (`forbid`) | `phf_generator` (build time) |
+| [`siphasher`](https://crates.io/crates/siphasher) | MIT OR Apache-2.0 | 12 | `phf_shared`, `exav-unpack` (the `hayro-font` and `hayro-interpret` copies) |
+| [`vello_cpu`](https://crates.io/crates/vello_cpu) / `vello_common` / [`fearless_simd`](https://crates.io/crates/fearless_simd) / [`peniko`](https://crates.io/crates/peniko) / `color` | Apache-2.0 OR MIT | **none** (`forbid`) / **none** (`forbid`) / 99 / 28 / 22 | `exav-render` (`draw`: pages and drawings as pixels, in the viewer, exav-render's command line, and a scanner built with `visible-text-pdf` and `qr`) |
 
 ## Verifying this yourself
 

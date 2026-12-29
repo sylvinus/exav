@@ -359,8 +359,8 @@ export const REGISTERED: Readonly<Record<string, Registered>> = {
   },
   "image-web": {
     plugin: "image",
-    extensions: [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"],
-    types: ["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"],
+    extensions: [".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"],
+    types: ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"],
   },
   "image-tiff": {
     plugin: "image",
@@ -415,6 +415,11 @@ export const REGISTERED: Readonly<Record<string, Registered>> = {
       "image/x-epson-erf", "image/x-mamiya-mef", "image/x-leaf-mos", "image/x-hasselblad-3fr", "image/x-phaseone-iiq",
     ],
   },
+  "dicom": {
+    plugin: "dicom",
+    extensions: [".dcm", ".dicom"],
+    types: ["application/dicom"],
+  },
   "dwg": {
     plugin: "dwg",
     extensions: [".dwg"],
@@ -431,7 +436,12 @@ export const REGISTERED: Readonly<Record<string, Registered>> = {
   "ifc": {
     plugin: "ifc",
     extensions: [".ifc"],
-    types: ["model/ifc", "application/x-step", "application/ifc", "model/step"],
+    types: ["model/ifc", "application/ifc"],
+  },
+  "step": {
+    plugin: "step",
+    extensions: [".stp", ".step", ".stpz"],
+    types: ["model/step"],
   },
   "stl": {
     plugin: "stl",
@@ -491,6 +501,11 @@ export const REGISTERED: Readonly<Record<string, Registered>> = {
       "application/xml", "text/xml", "application/atom+xml", "application/rss+xml", "application/xslt+xml",
       "application/gpx+xml", "application/vnd.google-earth.kml+xml",
     ],
+  },
+  "invoice": {
+    plugin: "invoice",
+    extensions: [],
+    types: ["application/x-invoice+xml"],
   },
   "html": {
     plugin: "text",

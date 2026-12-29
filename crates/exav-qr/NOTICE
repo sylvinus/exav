@@ -1,0 +1,9 @@
+exav-qr: third-party notices
+
+exav-qr is part of exav, MIT. It holds rqrr 0.11.0
+(https://github.com/WanzenBug/rqrr), MIT or Apache-2.0, copyright 2019 Moritz
+Wanzenböck, used under MIT (LICENSE-MIT; LICENSE-APACHE is kept). The header of
+each file says what was changed.
+
+rqrr is a port of quirc (https://github.com/dlbeer/quirc), copyright (C)
+2010-2012 Daniel Beer, ISC license (LICENSE-ISC).

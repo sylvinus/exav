@@ -204,6 +204,10 @@ fn run(data: Text, split: bool, out: Emitter, mode: Mode) -> Normalizer {
                 }
             }
             None => {
+                if src.over {
+                    n.settle();
+                    n.out.cut = true;
+                }
                 sources.pop();
             }
         }
@@ -284,8 +288,11 @@ struct Lexer<'a> {
     /// [`SPLIT`] ends a script: the text is the scripts of a page.
     split: bool,
     mode: Mode,
-    /// The longest string literal read; past it the rest is code.
+    /// The longest token read: past it the rest of a string literal is code,
+    /// and a name or a number ends the text.
     max_output: usize,
+    /// A name or a number reached `max_output`, with text left after it.
+    over: bool,
     /// A `\` was dropped and the token after it is not read yet.
     pending: bool,
     /// The token to give after the space a `\` made.
@@ -335,6 +342,7 @@ impl<'a> Lexer<'a> {
             split,
             mode,
             max_output,
+            over: false,
             pending: false,
             queued: None,
         }
@@ -354,6 +362,9 @@ impl<'a> Lexer<'a> {
     }
 
     fn token(&mut self) -> Option<Tok> {
+        if self.over {
+            return None;
+        }
         let data = &mut self.data;
         let split = self.split;
         let mode = self.mode;
@@ -408,25 +419,29 @@ impl<'a> Lexer<'a> {
                     self.pending = true;
                 }
                 b'0'..=b'9' => {
-                    let (text, end) = read_number(data, i);
+                    let stop = i.saturating_add(max_output).min(n);
+                    let (text, end) = read_number(data, i, stop);
                     let lit = if mode == Mode::Decoding {
-                        literal(data, i, end)
+                        literal(data, i, end, stop)
                     } else {
                         None
                     };
+                    self.over = end == stop && stop < n;
                     self.i = end;
                     return Some(Tok::Num(text, lit));
                 }
                 _ if ident_part(data, i, true) > 0 => {
                     let start = i;
+                    let stop = i.saturating_add(max_output).min(n);
                     i += ident_part(data, i, true);
-                    while i < n {
+                    while i < stop {
                         let k = ident_part(data, i, false);
                         if k == 0 {
                             break;
                         }
                         i += k;
                     }
+                    self.over = i >= stop && i < n;
                     self.i = i;
                     return Some(Tok::Ident(data.range(start, i).into_owned()));
                 }
@@ -447,10 +462,9 @@ impl<'a> Lexer<'a> {
 /// group that held a sign or a digit). The letters after the number are the
 /// next token: `50em` is `50` and `em`, `0x1f` is `0` and `x1f`, `1e5` is `1`
 /// and `e5`. A number with a `.` is a double, written as `%g` writes it;
-/// another is a decimal integer, wrapped to 32 bits. Returns the text written
-/// and the index past the number.
-fn read_number<B: Bytes>(data: &mut B, start: usize) -> (Vec<u8>, usize) {
-    let n = data.len();
+/// another is a decimal integer, wrapped to 32 bits. No byte from `n` on is
+/// read. Returns the text written and the index past the number.
+fn read_number<B: Bytes>(data: &mut B, start: usize, n: usize) -> (Vec<u8>, usize) {
     let mut i = start;
     while i < n && data.at(i).is_ascii_digit() {
         i += 1;
@@ -572,14 +586,19 @@ fn format_g(v: f64) -> Vec<u8> {
 
 /// What the literal that starts at `start` comes to in JavaScript, for the
 /// integers that end where an identifier does not go on (`0x41`, `1_000`,
-/// `65`). `head` is where the number clamscan reads ends.
-fn literal<B: Bytes>(data: &mut B, start: usize, head: usize) -> Option<Lit> {
-    let n = data.len();
+/// `65`). `head` is where the number clamscan reads ends. No byte from `n` on
+/// is read.
+fn literal<B: Bytes>(data: &mut B, start: usize, head: usize, n: usize) -> Option<Lit> {
     let mut i = start + 1;
     while i < n {
         let c = data.at(i);
         let sign = (c == b'+' || c == b'-') && matches!(data.at(i - 1), b'e' | b'E');
-        if !(c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || sign) {
+        // Not an integer. Reading on would read a run such as `1.1.1.1` to
+        // its end for each number in it.
+        if c == b'.' || sign {
+            return None;
+        }
+        if !(c.is_ascii_alphanumeric() || c == b'_') {
             break;
         }
         i += 1;
@@ -867,14 +886,20 @@ impl Normalizer {
     }
 
     /// Hold `h`, joining a string to the string before it when a `+` is
-    /// between them.
+    /// between them. A string as long as the output cap takes no more: it is
+    /// written, and the output is cut after it.
     fn append(&mut self, h: Held) {
         if let Tok::Str(s) = &h.tok {
             let n = self.held.len();
             if n >= 2
                 && self.held[n - 1].tok == Tok::Punct(b'+')
-                && matches!(self.held[n - 2].tok, Tok::Str(_))
+                && let Tok::Str(d) = &self.held[n - 2].tok
             {
+                if d.len() >= self.out.max_output {
+                    self.give_up_all();
+                    self.write_front(self.held.len());
+                    return;
+                }
                 self.held.truncate(n - 1);
                 if let Tok::Str(d) = &mut self.held[n - 2].tok {
                     d.extend_from_slice(s);
@@ -2332,6 +2357,64 @@ mod tests {
         assert_eq!((out.len(), cut), (2000, false));
     }
 
+    /// A name, a number or a joined string longer than the cap is not held
+    /// past it, and the output says it is cut even when the name is written
+    /// short or the string is decoded.
+    #[test]
+    fn a_token_longer_than_the_cap_is_not_held() {
+        use std::cell::Cell;
+        struct Spy(Vec<u8>, Cell<usize>);
+        impl ByteSource for Spy {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn window(&self, off: usize, len: usize) -> Cow<'_, [u8]> {
+                let bytes = self.0.window(off, len);
+                self.1.set(self.1.get().max(off + bytes.len()));
+                bytes
+            }
+            fn identity(&self) -> (usize, usize) {
+                self.0.identity()
+            }
+        }
+        let long = 64 * crate::byte_source::CHUNK;
+        for (head, unit, tail) in [
+            ("var ", "a", ";x"),
+            ("x=", "1", ";x"),
+            ("x=1.", "1", ";x"),
+            ("x=unescape('%41'", "+'%41'", ");x"),
+        ] {
+            let text = [head, &unit.repeat(long / unit.len()), tail].concat();
+            for mode in [Mode::Clamscan, Mode::Decoding] {
+                let spy = Spy(text.clone().into_bytes(), Cell::new(0));
+                let (out, cut) = normalize_source(&spy, mode, 1000);
+                assert!(cut && out.len() <= 1000, "{head} {mode:?}: {} {cut}", out.len());
+                assert!(spy.1.get() < long / 2, "{head} {mode:?}: read to {}", spy.1.get());
+            }
+        }
+    }
+
+    /// Reading a number does not read the rest of a run of numbers: this took
+    /// minutes when it did.
+    #[test]
+    fn a_run_of_numbers_is_read_once() {
+        for unit in ["1.1.", "1e+"] {
+            let text = unit.repeat(500_000);
+            let mut lexer = Lexer::new(
+                Text::Mem(Cow::Borrowed(text.as_bytes())),
+                0,
+                false,
+                Mode::Decoding,
+                MAX_OUTPUT,
+            );
+            let mut tokens = 0;
+            while lexer.next().is_some() {
+                tokens += 1;
+            }
+            assert!(tokens >= 1_000_000, "{unit}: {tokens}");
+        }
+    }
+
     #[test]
     fn there_is_no_regular_expression_literal() {
         // A `/` is the operator and a `\` is dropped, so `//` in what is
@@ -2529,6 +2612,7 @@ mod tests {
         // i.e. the eval layer is consumed, not left as a literal.
         let out = norm(br#"eval(unescape("%41"))"#);
         assert!(!out.contains("eval("), "eval not unrolled: {out}");
+        assert!(out.contains('a') && !out.contains('"'), "not the code: {out}");
     }
 
     /// Code wrapped in `layers` of `eval(unescape("..."))`, each layer escaping

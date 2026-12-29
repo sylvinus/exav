@@ -24,10 +24,10 @@ ignore = [
     # goes with the decoder's own fix.
     "RUSTSEC-2026-0173", # proc-macro-error2, via zenjxl-decoder-macros
     # chrono's maintainer is winding it down; the advisory is informational,
-    # not a vulnerability, and names no fixed release. `delharc` (LHA, ARJ
-    # and ZOO) needs it to read a header's timestamp, and exav-unpack's CLI
-    # for local times (`cli` feature). It goes when both move to another crate.
-    "RUSTSEC-2026-0543", # chrono, via delharc and exav-unpack's CLI
+    # not a vulnerability, and names no fixed release. exav-unpack's CLI needs
+    # it for local times (`cli` feature); its tests reach it through `delharc`
+    # too.
+    "RUSTSEC-2026-0543", # chrono, via exav-unpack's CLI
     # NOTE: RUSTSEC-2023-0071 (`rsa` "Marvin") is intentionally NOT listed. `rsa`
     # is not in the tree: the native YARA engine reads `pe` with exav's own
     # reader and needs no Authenticode RSA, so the advisory has nothing to apply to.
@@ -43,6 +43,23 @@ wildcards = "allow"
 deny = [
     { crate = "aws-lc-rs" },
     { crate = "aws-lc-sys" },
+    # exav reads hostile files and runs no other program (scripts/exec-check.py
+    # reads the binaries for that). No crate that starts one,
+    { crate = "duct" },
+    { crate = "subprocess" },
+    { crate = "process-wrap" },
+    { crate = "command-group" },
+    { crate = "shared_child" },
+    # loads a library at run time,
+    { crate = "libloading" },
+    { crate = "dlopen" },
+    { crate = "dlopen2" },
+    { crate = "sharedlib" },
+    # or makes machine code and runs it.
+    { crate = "cranelift-jit" },
+    { crate = "dynasmrt" },
+    { crate = "wasmtime" },
+    { crate = "wasmer" },
 ]
 
 [sources]

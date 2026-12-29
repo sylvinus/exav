@@ -2,8 +2,8 @@
 //! and DXT5 of sizes that are multiples of 4, and nothing else): BC1 to BC7,
 //! uncompressed layouts by their masks, 8-bit palettes, half and
 //! single-precision floats. Also DXT1 with transparent texels, which `image`
-//! draws opaque. Used by `decode_any` only, so that `decode`, and what is
-//! hashed, stay what ClamAV's would be.
+//! draws opaque. The hash is of these pixels only where `image` refuses the
+//! file.
 //!
 //! The first surface of the file is the picture: the largest mip level of the
 //! first face of a cube map, slice of a volume or element of an array.

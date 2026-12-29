@@ -33,6 +33,7 @@
 //! shorter than `MIN_ANCHOR` or sits behind a non-leading variable gap.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::byte_source::{self, ByteSource, Lower};
@@ -86,7 +87,7 @@ const IMAGE_HASH_REASON: &str = "the image hash needs the object within --max-ob
 /// more than 512 MiB of pixels has no hash, as in ClamAV.
 #[cfg(feature = "image-hash")]
 fn image_hash(buf: &dyn ByteSource, limits: WholeLimits) -> Option<[u8; 8]> {
-    use exav_imagehash::{Error, Format, Formats, Hasher, Params};
+    use exav_imagehash::{Format, Formats, Hasher, Params};
     let formats = if limits.all_image_formats {
         Formats::ALL
     } else {
@@ -102,11 +103,30 @@ fn image_hash(buf: &dyn ByteSource, limits: WholeLimits) -> Option<[u8; 8]> {
         ..Params::CLAMAV
     })
     .ok()?;
-    match buf.materialize(limits.materialize).map(|bytes| hasher.hash(&bytes)) {
+    decided(buf.materialize(limits.materialize).map(|bytes| hasher.hash(&bytes)))
+}
+
+/// What the scan makes of `hashed`, `None` for an object not held to be
+/// hashed: a hash, or none, saying so where the signatures are undecided.
+#[cfg(feature = "image-hash")]
+fn decided(
+    hashed: Option<Result<exav_imagehash::ImageHash, exav_imagehash::Error>>,
+) -> Option<[u8; 8]> {
+    use exav_imagehash::Error;
+    match hashed {
         Some(Ok(h)) => h.to_bytes().try_into().ok(),
         None | Some(Err(Error::TooLarge)) => {
             mark_search_cut(|| {
                 IMAGE_HASH_REASON.into()
+            });
+            None
+        }
+        // A damaged picture has no hash, as in ClamAV. A decoder that failed
+        // says nothing of the picture: its signatures are undecided.
+        Some(Err(Error::Panicked)) => {
+            mark_unreadable(|| {
+                "the picture was not read, its decoder failed: fuzzy_img# signatures are undecided"
+                    .into()
             });
             None
         }
@@ -134,7 +154,7 @@ use logic::*;
 use parse::*;
 // Re-exported so crate-root matchers (e.g. `.cdb`) can gate signatures on the
 // same engine feature-level window the pattern engine uses.
-pub(crate) use parse::flevel_ok;
+pub(crate) use parse::flevel_fields_ok;
 
 /// The container types referenced by `Container:` and `Intermediates:` TDB
 /// constraints that exav can determine provenance for. A signature with a
@@ -420,7 +440,7 @@ impl Drop for Scratch {
 
 thread_local! {
     /// Set true when a wildcard `verify` is skipped because the per-buffer
-    /// per-buffer step pool ([`matcher_bounds`]) was exhausted, or when another check marks
+    /// step pool ([`matcher_bounds`]) was exhausted, or when another check marks
     /// itself short through [`mark_scan_truncated`]: the search did NOT fully
     /// complete. Per exav's cardinal rule (never a silent `Clean` on an
     /// incomplete scan), the top-level scan converts a would-be `Clean` into
@@ -443,6 +463,10 @@ thread_local! {
     /// Why a signature search kept only part of its matches, the first such
     /// reason this scan. Setting it also sets [`SCAN_TRUNCATED`].
     static SCAN_SEARCH_CUT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+
+    /// Set by [`mark_search_cut`] and [`mark_scan_truncated`] alone: a search
+    /// stopped short, whatever else set [`SCAN_TRUNCATED`].
+    static SCAN_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Clear the per-scan verify-truncation flag. Call at the start of a top-level scan.
@@ -452,6 +476,7 @@ pub fn reset_scan_truncated() {
     SCAN_CAPPED.with(|r| r.borrow_mut().take());
     SCAN_UNREADABLE.with(|r| r.borrow_mut().take());
     SCAN_SEARCH_CUT.with(|r| r.borrow_mut().take());
+    SCAN_SHORT.with(|c| c.set(false));
     CLEAN_SEEN.with(|m| m.borrow_mut().clear());
 }
 
@@ -549,7 +574,7 @@ pub(crate) fn scan_unreadable() -> Option<String> {
 
 /// Record that a signature search kept only part of its matches, and why.
 pub(crate) fn mark_search_cut(reason: impl FnOnce() -> String) {
-    SCAN_TRUNCATED.with(|c| c.set(true));
+    mark_scan_truncated();
     SCAN_SEARCH_CUT.with(|r| {
         let mut r = r.borrow_mut();
         if r.is_none() {
@@ -572,6 +597,13 @@ pub(crate) fn scan_search_cut() -> Option<String> {
 /// so the scan is reported as incomplete.
 pub(crate) fn mark_scan_truncated() {
     SCAN_TRUNCATED.with(|c| c.set(true));
+    SCAN_SHORT.with(|c| c.set(true));
+}
+
+/// Did a search itself stop short this scan? Unlike [`scan_was_truncated`],
+/// not set by a check that could not run.
+pub(crate) fn search_stopped_short() -> bool {
+    SCAN_SHORT.with(|c| c.get())
 }
 
 /// Did any check stop short this scan (see [`SCAN_TRUNCATED`])? If so the scan
@@ -914,6 +946,7 @@ pub(crate) fn same_view(a: FileType, b: FileType) -> bool {
 /// [`deferred_flags`].
 pub(crate) struct DeferredMarks {
     truncated: bool,
+    short: bool,
     search_cut: Option<String>,
 }
 
@@ -922,7 +955,8 @@ impl DeferredMarks {
     pub(crate) fn apply(&self) {
         match &self.search_cut {
             Some(reason) => mark_search_cut(|| reason.clone()),
-            None if self.truncated => mark_scan_truncated(),
+            None if self.short => mark_scan_truncated(),
+            None if self.truncated => SCAN_TRUNCATED.with(|c| c.set(true)),
             None => {}
         }
     }
@@ -935,10 +969,12 @@ impl DeferredMarks {
 pub(crate) fn deferred_flags<R>(f: impl FnOnce() -> R) -> (R, DeferredMarks) {
     let before = SCAN_TRUNCATED.with(|c| c.replace(false));
     let before_cut = SCAN_SEARCH_CUT.with(|r| r.borrow_mut().take());
+    let before_short = SCAN_SHORT.with(|c| c.replace(false));
     let r = f();
     let truncated = SCAN_TRUNCATED.with(|c| c.replace(before));
+    let short = SCAN_SHORT.with(|c| c.replace(before_short));
     let search_cut = SCAN_SEARCH_CUT.with(|r| r.replace(before_cut));
-    (r, DeferredMarks { truncated, search_cut })
+    (r, DeferredMarks { truncated, short, search_cut })
 }
 
 /// Run `f`, leaving every flag and reason a scan reads at its end as they
@@ -950,7 +986,9 @@ pub(crate) fn unmarked<R>(f: impl FnOnce() -> R) -> R {
     let capped = SCAN_CAPPED.with(|r| r.borrow().clone());
     let unreadable = SCAN_UNREADABLE.with(|r| r.borrow().clone());
     let search_cut = SCAN_SEARCH_CUT.with(|r| r.borrow().clone());
+    let short = SCAN_SHORT.with(|c| c.get());
     let r = f();
+    SCAN_SHORT.with(|c| c.set(short));
     SCAN_TRUNCATED.with(|c| c.set(truncated));
     SCAN_OVER_SIZE.with(|r| *r.borrow_mut() = over_size);
     SCAN_CAPPED.with(|r| *r.borrow_mut() = capped);
@@ -987,9 +1025,13 @@ enum Elem {
 fn masked_eq(branch: &[(u8, u8)], hay: &[u8], nocase: bool) -> bool {
     branch.len() == hay.len()
         && branch.iter().zip(hay).all(|(&(v, m), &b)| {
-            let b = if nocase { b.to_ascii_lowercase() } else { b };
-            let v = if nocase { v.to_ascii_lowercase() } else { v };
-            b & m == v & m
+            // Only a whole byte has a case: a nibble is compared with the raw
+            // byte, as [`Elem::HiNibble`] is.
+            if nocase && m == 0xff {
+                b.eq_ignore_ascii_case(&v)
+            } else {
+                b & m == v & m
+            }
         })
 }
 
@@ -1117,49 +1159,76 @@ struct Body {
     /// ASCII-case-insensitive match (the `i` subsig modifier).
     nocase: bool,
     /// `Some(len)` for the `f` (fullword) subsig modifier: the match must be
-    /// bounded by non-alphanumeric bytes, and `len` is how far the pattern
-    /// reaches from its start so the trailing boundary can be found.
-    ///
-    /// Carrying the LENGTH rather than a flag is what makes the check possible
-    /// at all: the verifier reports where a match began, never where it ended.
-    /// Only patterns of fixed width can supply it, which is why a fullword body
-    /// that is not fixed-width is refused at load time (and counted) rather than
-    /// matched with the modifier quietly dropped.
+    /// bounded by non-alphanumeric characters, and `len` is how far the pattern
+    /// reaches from its start so the trailing boundary can be found: the
+    /// verifier reports where a match began, never where it ended. The wide form
+    /// of a pattern has [`WIDE_WORD`] set. Read through [`Body::word`].
     fullword_len: Option<usize>,
     owner: Owner,
 }
 
-/// The exact byte width of a pattern, or `None` when it varies.
-///
-/// Every element is fixed-width except a `Gap`, and an alternation only when its
-/// branches differ in length.
+/// Set in [`Body::fullword_len`] when the pattern is of two-byte characters.
+/// Beside the length and not in a field of its own, which would change the
+/// format of the prebuilt database.
+const WIDE_WORD: usize = 1 << 31;
+
+impl Body {
+    /// The length of a fullword pattern, and whether its characters are wide.
+    fn word(&self) -> Option<(usize, bool)> {
+        self.fullword_len.map(|n| (n & !WIDE_WORD, n & WIDE_WORD != 0))
+    }
+}
+
+/// The `f` modifier of a compiled variant.
+#[derive(Clone, Copy, PartialEq)]
+enum Fullword {
+    No,
+    Ascii,
+    Wide,
+}
+
+/// The exact byte width of a pattern, or `None` when it varies or is too large
+/// for [`Body::fullword_len`].
 fn fixed_width(elems: &[Elem]) -> Option<usize> {
     let mut total = 0usize;
     for e in elems {
-        total += match e {
-            Elem::Bytes(b) => b.len(),
-            Elem::AnyByte | Elem::HiNibble(_) | Elem::LoNibble(_) => 1,
-            Elem::Gap { .. } => return None,
-            Elem::Alt { opts, neg } => {
-                if *neg {
-                    return None;
-                }
-                let n = opts.first()?.len();
-                if opts.iter().any(|o| o.len() != n) {
-                    return None;
-                }
-                n
-            }
-            Elem::AltMasked { opts } => {
-                let n = opts.first()?.len();
-                if opts.iter().any(|o| o.len() != n) {
-                    return None;
-                }
-                n
+        total = total.checked_add(e.width()?)?;
+    }
+    (total < WIDE_WORD).then_some(total)
+}
+
+/// Widths a fullword pattern is compiled at, one body each.
+const MAX_FULLWORD_WIDTHS: usize = 16;
+
+/// The fixed-width patterns that together match what `elems` does, one for each
+/// length its bounded gaps can take. `None` when there are more than
+/// [`MAX_FULLWORD_WIDTHS`], or a part other than a gap varies in width.
+fn fixed_forms(elems: &[Elem]) -> Option<Vec<Vec<Elem>>> {
+    let mut forms: Vec<Vec<Elem>> = vec![Vec::new()];
+    for e in elems {
+        let sizes = match e {
+            Elem::Gap { min, max } => *min..=max.filter(|m| m >= min)?,
+            _ => {
+                e.width()?;
+                forms.iter_mut().for_each(|f| f.push(e.clone()));
+                continue;
             }
         };
+        if sizes.end() - sizes.start() >= MAX_FULLWORD_WIDTHS / forms.len() {
+            return None;
+        }
+        let gap = |n| Elem::Gap { min: n, max: Some(n) };
+        forms = sizes
+            .flat_map(|n| {
+                forms.iter().map(move |f| {
+                    let mut f = f.clone();
+                    f.push(gap(n));
+                    f
+                })
+            })
+            .collect();
     }
-    Some(total)
+    forms.iter().all(|f| fixed_width(f).is_some()).then_some(forms)
 }
 
 /// True if a pure literal whose anchor equals the whole pattern (an anchor hit
@@ -1612,7 +1681,7 @@ impl PcreSub {
             }
         } else {
             let sr = self.stream_prefilter.get_or_init(|| {
-                strip_lookaround(&self.pattern)
+                superset(&self.pattern)
                     .filter(|s| *s != self.pattern)
                     .and_then(|p| StreamRegex::bytes_regex(&p, PCRE_NFA_LIMIT))
                     .map(Box::new)
@@ -1759,24 +1828,126 @@ impl ByteSource for Part<'_> {
 }
 
 /// Build a fast linear-engine *superset* of `pattern` for prefiltering the backtracking
-/// path: strip zero-width lookaround assertions and compile the result in the
-/// DoS-safe `regex` engine. Dropping a lookaround only relaxes the language, so
-/// the result matches a superset of the original: a non-match is a sound reason
-/// to skip the backtracking scan. Returns `None` when no superset can be formed
-/// (no lookaround to strip, a backreference is present, or the reduced pattern
-/// still won't compile), in which case the caller runs the full engine
+/// path: relax the pattern with [`superset`] and compile the result in the
+/// DoS-safe `regex` engine. A non-match is a sound reason to skip the
+/// backtracking scan. Returns `None` when no superset can be formed (nothing to
+/// relax, a backreference that cannot be widened, or the reduced pattern still
+/// won't compile), in which case the caller runs the full engine
 /// unconditionally (correct, just without the speedup).
 fn build_prefilter(pattern: &str) -> Option<regex::bytes::Regex> {
-    let stripped = strip_lookaround(pattern)?;
-    if stripped == pattern {
-        return None; // nothing was stripped → no cheaper superset to gain
+    let relaxed = superset(pattern)?;
+    if relaxed == pattern {
+        return None; // nothing was relaxed → no cheaper superset to gain
     }
-    regex::bytes::RegexBuilder::new(&stripped)
+    regex::bytes::RegexBuilder::new(&relaxed)
         .unicode(false)
         .size_limit(16 * 1024 * 1024)
         .dfa_size_limit(16 * 1024 * 1024)
         .build()
         .ok()
+}
+
+/// `pattern` relaxed to what the linear engine takes: its backreferences
+/// replaced by what their groups match and its lookarounds removed. It matches
+/// wherever `pattern` does.
+fn superset(pattern: &str) -> Option<String> {
+    strip_lookaround(&expand_backrefs(pattern)?)
+}
+
+/// Replace each `\k<N>` by the pattern of group `N`, matched in any case. A
+/// backreference repeats text its group matched, so this only matches more.
+/// `None` when a group's pattern cannot be written elsewhere (see
+/// [`context_free`]) or a group is named, which [`pcre::translate`] never does.
+fn expand_backrefs(pat: &str) -> Option<String> {
+    let b = pat.as_bytes();
+    // Capture groups by number, as `(first byte of the body, its end)`.
+    let mut groups = Vec::new();
+    let mut refs = Vec::new();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                if !in_class && b[i + 1..].starts_with(b"k<") {
+                    let digits = b[i + 3..].iter().take_while(|c| c.is_ascii_digit()).count();
+                    let end = i + 3 + digits;
+                    if digits == 0 || b.get(end) != Some(&b'>') {
+                        return None;
+                    }
+                    let n: usize = pat[i + 3..end].parse().ok()?;
+                    refs.push((i, end + 1, n));
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b']' if in_class => in_class = false,
+            _ if in_class => {}
+            b'[' => in_class = true,
+            // The number in `(?(N)` is no group.
+            b'(' if b[i + 1..].starts_with(b"?(") && b.get(i + 3) != Some(&b'?') => i += 2,
+            b'(' if b.get(i + 1) != Some(&b'?') => {
+                groups.push((i + 1, matching_paren(b, i)?));
+            }
+            b'(' if matches!(b.get(i + 2), Some(b'P' | b'<'))
+                && !matches!(b.get(i + 3), Some(b'=' | b'!')) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if refs.is_empty() {
+        return Some(pat.to_string());
+    }
+    let mut out = String::with_capacity(pat.len());
+    let mut at = 0;
+    for (start, end, n) in refs {
+        let &(lo, hi) = groups.get(n.checked_sub(1)?)?;
+        let body = &pat[lo..hi];
+        if !context_free(body) {
+            return None;
+        }
+        out.push_str(&pat[at..start]);
+        out.push_str("(?i:");
+        out.push_str(body);
+        out.push(')');
+        at = end;
+    }
+    out.push_str(&pat[at..]);
+    Some(out)
+}
+
+/// Whether a group's body matches at least the same text wherever it is
+/// written and in any case: only bytes, classes, alternation, repetition and
+/// `(?:` groups. Not a negated class, which matches less when case is ignored.
+fn context_free(body: &str) -> bool {
+    let b = body.as_bytes();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                // `\xNN` and escaped punctuation are bytes; a letter may assert.
+                match b.get(i + 1) {
+                    Some(b'x') => {}
+                    Some(c) if c.is_ascii_punctuation() => {}
+                    _ => return false,
+                }
+                i += 1;
+            }
+            b']' if in_class => in_class = false,
+            _ if in_class => {}
+            b'[' if b.get(i + 1) == Some(&b'^') => return false,
+            b'[' => in_class = true,
+            b'^' | b'$' => return false,
+            b'(' if !b[i + 1..].starts_with(b"?:") => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Remove top-of-token lookaround groups (`(?=…)`, `(?!…)`, `(?<=…)`, `(?<!…)`)
@@ -2142,8 +2313,8 @@ impl<'a> IconCtx<'a> {
 }
 
 /// One compiled variant of a body: tokens, anchor, prefix, nocase flag, offset,
-/// fullword flag.
-type Compiled = (Vec<Elem>, Vec<u8>, Prefix, bool, Offset, bool);
+/// `f` modifier (then the tokens are of fixed width).
+type Compiled = (Vec<Elem>, Vec<u8>, Prefix, bool, Offset, Fullword);
 
 /// Builds a [`SigEngine`] from `.ndb` / `.ldb` text.
 #[derive(Default)]
@@ -2157,7 +2328,7 @@ pub struct EngineBuilder {
     ldbs: Vec<Ldb>,
     unsupported: usize,
     /// `unsupported`, broken down by cause (see `unsupported_reasons`).
-    unsupported_by_reason: std::collections::HashMap<&'static str, usize>,
+    unsupported_by_reason: std::collections::HashMap<Cow<'static, str>, usize>,
     /// When false (the default, matching ClamAV's `DetectPUA off`), `PUA.*`
     /// signatures are dropped at load. Set true to include them.
     detect_pua: bool,
@@ -2188,6 +2359,7 @@ impl EngineBuilder {
     /// As [`Self::add_literal`], with `unofficial` provenance (a loose `.db`).
     pub fn add_literal_prov(&mut self, name: &str, bytes: &[u8], unofficial: bool) {
         if bytes.len() < MIN_ANCHOR {
+            self.skip("db: pattern too short");
             return;
         }
         self.push_anchor(bytes);
@@ -2225,10 +2397,7 @@ impl EngineBuilder {
             if is_pua(&name) && !self.detect_pua {
                 continue;
             }
-            let target: u8 = parts
-                .next()
-                .and_then(|t| t.trim().parse().ok())
-                .unwrap_or(0);
+            let target = parts.next().map_or("", str::trim);
             // Keep the raw text so a rejected offset can be attributed to its
             // KIND rather than to an opaque "unparseable".
             let offset_text = parts.next();
@@ -2242,18 +2411,18 @@ impl EngineBuilder {
                 Some(r) => {
                     let mut it = r.splitn(3, ':');
                     let hex = it.next().unwrap_or("");
-                    let min = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-                    let max = it
-                        .next()
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(u32::MAX);
-                    (Some(hex), flevel_ok(min, max))
+                    (Some(hex), parse::flevel_fields_ok(it.next(), it.next()))
                 }
                 None => (None, true),
             };
             if !flevel_ok_here {
                 continue; // sig is for a different engine flevel: skip like ClamAV
             }
+            // An empty one is 0, as in ClamAV.
+            let Ok(target) = (if target.is_empty() { "0" } else { target }).parse::<u8>() else {
+                self.skip("ndb: malformed target");
+                continue;
+            };
             match (offset, body) {
                 (Some(offset), Some(hex)) => match compile_body(hex, matches!(offset, Offset::Any))
                 {
@@ -2388,12 +2557,16 @@ impl EngineBuilder {
         };
         // Engine flevel window: load only when our flevel is in range (skips
         // future-engine sigs and deprecated ones).
-        let (emin, emax) = parse_tdb_engine(parts[1]);
-        if !flevel_ok(emin, emax) {
+        let (emin, emax) = match parse::parse_tdb_range(parts[1], "Engine") {
+            parse::TdbRange::Absent => (0, u64::MAX),
+            parse::TdbRange::Range(min, max) => (min, max),
+            parse::TdbRange::Malformed => return Err("ldb: malformed TDB range attribute"),
+        };
+        if !parse::flevel_ok(emin, emax) {
             return Err("ldb: engine flevel window excludes this build");
         }
         let name = parts[0].to_string();
-        let target = parse_tdb_target(parts[1]);
+        let target = parse_tdb_target(parts[1]).map_err(|()| "ldb: malformed Target: attribute")?;
         // A TDB attribute we cannot evaluate must not be quietly ignored: doing
         // so DROPS the constraint and the signature then fires more broadly than
         // intended. Refuse the signature instead, so the gap is counted and
@@ -2465,20 +2638,10 @@ impl EngineBuilder {
                 ParsedSub::Bodies(variants) => {
                     let mut ids = Vec::with_capacity(variants.len());
                     for (elems, anchor, prefix, nocase, offset, fullword) in variants {
-                        // Fullword needs the match's end, which only a fixed-width
-                        // pattern can supply. A variable-width one is REFUSED
-                        // rather than matched with the modifier dropped: dropping
-                        // it silently widens the signature, and refusing keeps it
-                        // in the unsupported count where it can be seen.
                         let fullword_len = match fullword {
-                            false => None,
-                            true => match fixed_width(&elems) {
-                                Some(n) => Some(n),
-                                None => {
-                                    self.unsupported += 1;
-                                    continue;
-                                }
-                            },
+                            Fullword::No => None,
+                            Fullword::Ascii => fixed_width(&elems),
+                            Fullword::Wide => fixed_width(&elems).map(|n| n | WIDE_WORD),
                         };
                         let elems = if is_literal_only(&elems, &prefix) {
                             None
@@ -2549,27 +2712,28 @@ impl EngineBuilder {
     /// ignored", but is not actionable. This breaks the same total down by
     /// cause so a coverage gap can be attributed to a concrete missing feature
     /// rather than guessed at.
-    pub fn unsupported_reasons(&self) -> Vec<(&'static str, usize)> {
-        let mut v: Vec<(&'static str, usize)> = self
+    pub fn unsupported_reasons(&self) -> Vec<(&str, usize)> {
+        let mut v: Vec<(&str, usize)> = self
             .unsupported_by_reason
             .iter()
-            .map(|(k, n)| (*k, *n))
+            .map(|(k, n)| (k.as_ref(), *n))
             .collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         v
     }
 
     /// Record `n` signatures another loader could not load, under `reason`.
-    pub(crate) fn skip_unloadable(&mut self, reason: &'static str, n: usize) {
-        for _ in 0..n {
-            self.skip(reason);
+    pub(crate) fn skip_unloadable(&mut self, reason: impl Into<Cow<'static, str>>, n: usize) {
+        if n > 0 {
+            self.unsupported += n;
+            *self.unsupported_by_reason.entry(reason.into()).or_insert(0) += n;
         }
     }
 
     /// Record one skipped signature under `reason`.
     fn skip(&mut self, reason: &'static str) -> bool {
         self.unsupported += 1;
-        *self.unsupported_by_reason.entry(reason).or_insert(0) += 1;
+        *self.unsupported_by_reason.entry(reason.into()).or_insert(0) += 1;
         false
     }
 
@@ -2626,8 +2790,8 @@ impl EngineBuilder {
         let old_buf = std::mem::take(&mut self.anchor_buf);
         let old_ranges = std::mem::take(&mut self.anchor_ranges);
         let bodies = &mut self.bodies;
-        let stats = GramStats::build(bodies.len(), |f| {
-            Self::for_each_candidate_literal(bodies, &old_buf, &old_ranges, f)
+        let stats = GramStats::build_over(bodies.len(), |range, f| {
+            Self::for_each_candidate_literal(&bodies[range.clone()], &old_buf, &old_ranges[range], f)
         });
         let mut buf = Vec::with_capacity(old_buf.len());
         let mut ranges = Vec::with_capacity(old_ranges.len());
@@ -2696,6 +2860,7 @@ impl EngineBuilder {
         let has_fuzzy = !fuzzy_ldbs.is_empty();
         let has_ooxml_container = any_ooxml_container(&self.ldbs);
         SigEngine {
+            signatures: count_signatures(&self.bodies, &self.ldbs),
             partitions,
             grams,
             pins,
@@ -2871,6 +3036,8 @@ pub struct SigEngine {
     bodies: Vec<Body>,
     ldbs: Vec<Ldb>,
     pub unsupported: usize,
+    /// [`Self::signature_count`], derived from `bodies` and `ldbs`.
+    signatures: usize,
     /// For each body id, the index of the logical signature it belongs to (a
     /// subsignature body), or `u32::MAX` for `.ndb` bodies. Lets a scan evaluate
     /// only the logical sigs whose subsigs actually matched, instead of all of
@@ -2928,6 +3095,15 @@ fn fuzzy_ldb_indices(ldbs: &[Ldb]) -> Vec<u32> {
         .filter(|(_, l)| l.subs.iter().any(|s| matches!(s, SubSig::Fuzzy(..))))
         .map(|(i, _)| i as u32)
         .collect()
+}
+
+/// The `.ndb` bodies and the logical signatures that are not bytecode triggers.
+fn count_signatures(bodies: &[Body], ldbs: &[Ldb]) -> usize {
+    bodies
+        .iter()
+        .filter(|b| matches!(b.owner, Owner::Ndb { .. }))
+        .count()
+        + ldbs.iter().filter(|l| l.bytecode.is_none()).count()
 }
 
 /// Build the `body_ldb` reverse index and the `fires_empty` list from the parsed
@@ -3060,7 +3236,13 @@ impl SigEngine {
     /// Reverse of [`write_cache`]. The bytes come from a database file this
     /// build wrote and validated (magic + version); the index checks its own
     /// tables as it reads them.
-    pub(crate) fn read_cache<R: crate::database::PayloadRead>(mut r: R) -> std::io::Result<Self> {
+    ///
+    /// `after` reads what follows the engine in `r`, on this thread while the
+    /// bodies and logical signatures decode on others.
+    pub(crate) fn read_cache<R: crate::database::PayloadRead, T>(
+        mut r: R,
+        after: impl FnOnce(&mut R) -> std::io::Result<T>,
+    ) -> std::io::Result<(Self, T)> {
         use crate::database::{alongside, dec, dec_bytes, dec_u32s};
         let corrupt = |what: &str| {
             std::io::Error::new(
@@ -3069,9 +3251,10 @@ impl SigEngine {
             )
         };
         let (bodies, ldbs) = (dec_bytes(&mut r)?, dec_bytes(&mut r)?);
-        let decode_bodies = || rmp_serde::from_slice::<Vec<Body>>(&bodies).map_err(std::io::Error::other);
-        let decode_ldbs = || rmp_serde::from_slice::<Vec<Ldb>>(&ldbs).map_err(std::io::Error::other);
-        let read_parts = || -> std::io::Result<(Vec<Partition>, Grams)> {
+        // Each owns its bytes, so that they are freed when it is done.
+        let decode_bodies = move || rmp_serde::from_slice::<Vec<Body>>(&bodies).map_err(std::io::Error::other);
+        let decode_ldbs = move || rmp_serde::from_slice::<Vec<Ldb>>(&ldbs).map_err(std::io::Error::other);
+        let read_parts = |mut r: &mut R| -> std::io::Result<(Vec<Partition>, Grams)> {
             let n_parts: u32 = dec(&mut r)?;
             // Not sized from `n_parts`: the checksum is checked after this
             // is read, and a damaged count would ask for gigabytes.
@@ -3089,17 +3272,23 @@ impl SigEngine {
             let grams = Grams::read(&mut r, &values)?;
             Ok((parts, grams))
         };
+        let read_rest = move || {
+            let (parts, grams) = read_parts(&mut r)?;
+            let pins: Pins = rmp_serde::from_slice(&dec_bytes(&mut r)?).map_err(std::io::Error::other)?;
+            let unsupported = dec(&mut r)?;
+            let body_ldb = dec_u32s(&mut r)?;
+            let fires_empty = dec_u32s(&mut r)?;
+            let fuzzy_ldbs = dec_u32s(&mut r)?;
+            let has_ooxml_container = dec(&mut r)?;
+            let after = after(&mut r)?;
+            std::io::Result::Ok((parts, grams, pins, unsupported, body_ldb, fires_empty, fuzzy_ldbs, has_ooxml_container, after))
+        };
         // Three threads where there are: the bodies and the logical signatures
-        // decode while this one reads the anchors.
-        let ((bodies, ldbs), parts) = alongside(|| alongside(decode_bodies, decode_ldbs), read_parts);
-        let (bodies, ldbs, (parts, grams)) = (bodies?, ldbs?, parts?);
-        let pins: Pins = rmp_serde::from_slice(&dec_bytes(&mut r)?).map_err(std::io::Error::other)?;
+        // decode while this one reads the rest.
+        let ((bodies, ldbs), rest) = alongside(|| alongside(decode_bodies, decode_ldbs), read_rest);
+        let (bodies, ldbs) = (bodies?, ldbs?);
+        let (parts, grams, pins, unsupported, body_ldb, fires_empty, fuzzy_ldbs, has_ooxml_container, after) = rest?;
         let pins = pins.load(&bodies).ok_or_else(|| corrupt("pinned bodies"))?;
-        let unsupported = dec(&mut r)?;
-        let body_ldb = dec_u32s(&mut r)?;
-        let fires_empty = dec_u32s(&mut r)?;
-        let fuzzy_ldbs = dec_u32s(&mut r)?;
-        let has_ooxml_container = dec(&mut r)?;
         let n_ldbs = ldbs.len();
         if parts.iter().any(|p| !p.groups.valid(bodies.len()))
             || body_ldb.len() != bodies.len()
@@ -3110,7 +3299,8 @@ impl SigEngine {
         }
         let partitions = parts;
         let has_fuzzy = !fuzzy_ldbs.is_empty();
-        Ok(SigEngine {
+        let engine = SigEngine {
+            signatures: count_signatures(&bodies, &ldbs),
             partitions,
             grams,
             pins,
@@ -3124,16 +3314,13 @@ impl SigEngine {
             has_ooxml_container,
             reaches: std::sync::OnceLock::new(),
             pcres_checked: true,
-        })
+        };
+        Ok((engine, after))
     }
 
     /// Number of loaded signatures (ndb bodies + logical signatures).
     pub fn signature_count(&self) -> usize {
-        self.bodies
-            .iter()
-            .filter(|b| matches!(b.owner, Owner::Ndb { .. }))
-            .count()
-            + self.ldbs.iter().filter(|l| l.bytecode.is_none()).count()
+        self.signatures
     }
 
     /// Whether any loaded logical sig is scoped to an OOXML container sub-type
@@ -3539,11 +3726,6 @@ impl SigEngine {
         rows
     }
 
-    /// As [`scan`], with PE layout for resolving `EP`/section-relative offsets.
-    /// Logical-sig indices to evaluate for a scan: those owning a matched subsig
-    /// body (`touched`) plus the always-check `fires_empty` set. Sorted+deduped,
-    /// so iterating the result preserves the first-match-by-index semantics of
-    /// scanning every ldb in order, while skipping the ~all that can't fire.
     /// The scanned object's 64-bit image perceptual hash, computed once per scan
     /// and only when a `fuzzy_img#` subsig is loaded and the bytes look like an
     /// image (so non-image scans pay nothing). Used by `SubSig::Fuzzy`.
@@ -3730,9 +3912,11 @@ impl SigEngine {
             // The pinned bodies first, each a group of its own in the
             // partition past the last: a few checks where their offsets put
             // them.
-            let wanted = |b: &Body| target_ok(b.target, ft) || (b.target == 5 && is_image);
+            let allowed = (0..32)
+                .filter(|&t| target_ok(t, ft) || (t == 5 && is_image))
+                .fold(0, |set, t| set | pins::target_bit(t));
             let pinned = self.partitions.len();
-            let whole = self.pins.visit(&self.bodies, buf, lower, layout, &wanted, &mut |bid, at| {
+            let whole = self.pins.visit(&self.bodies, buf, lower, layout, allowed, &mut |bid, at| {
                 take(pinned, bid as u32, at, 1)
             });
             let active = self.active(ft, is_image);
@@ -5022,7 +5206,7 @@ fn verify<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     occ: &mut OccCache,
 ) -> Option<u64> {
     let start = verify_inner(body, buf, anchor_start, layout, lower, budget, occ)?;
-    let Some(len) = body.fullword_len else {
+    let Some((len, wide)) = body.word() else {
         return Some(start);
     };
     // `::f`: the match must not be glued to a longer word on either side.
@@ -5036,9 +5220,16 @@ fn verify<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     // `0&1&2&3&4&5` expression is false, and ClamAV agrees.
     let s = start as usize;
     let word_at = |i: usize| i < buf.len() && is_word_byte(byte_at(buf, i));
-    let before_ok = s == 0 || !word_at(s - 1);
-    let after_ok = !word_at(s + len);
-    (before_ok && after_ok).then_some(start)
+    let end = s + len;
+    // A wide character is a word one when its high byte is zero. One cut off
+    // by the end of the object is taken for it, as clamscan does.
+    let zero_at = |i: usize| i >= buf.len() || byte_at(buf, i) == 0;
+    let glued = if wide {
+        (s >= 2 && word_at(s - 2) && zero_at(s - 1)) || (word_at(end) && zero_at(end + 1))
+    } else {
+        (s >= 1 && word_at(s - 1)) || word_at(end)
+    };
+    (!glued).then_some(start)
 }
 
 /// How far around an anchor hit [`verify`] can read: `(back, fwd)` with every
@@ -5059,10 +5250,11 @@ fn reach(body: &Body) -> Option<(usize, usize)> {
             ),
         },
     };
-    // `::f` reads one byte before the match and the one after its end.
-    if let Some(len) = body.fullword_len {
-        back += 1;
-        fwd = fwd.max(len + 1);
+    // `::f` reads the character before the match and the one after its end.
+    if let Some((len, wide)) = body.word() {
+        let char_len = 1 + usize::from(wide);
+        back += char_len;
+        fwd = fwd.max(len + char_len);
     }
     Some((back, fwd))
 }
@@ -5070,11 +5262,13 @@ fn reach(body: &Body) -> Option<(usize, usize)> {
 /// Whether a case-insensitive body has a nibble, which is compared with the
 /// raw byte, not the lowercased one the rest of the body is compared with.
 fn reads_raw_nibble(body: &Body) -> bool {
-    body.nocase
-        && body
-            .elems
-            .as_ref()
-            .is_some_and(|e| e.iter().any(|e| matches!(e, Elem::HiNibble(_) | Elem::LoNibble(_))))
+    let raw = |e: &Elem| {
+        matches!(
+            e,
+            Elem::HiNibble(_) | Elem::LoNibble(_) | Elem::AltMasked { .. }
+        )
+    };
+    body.nocase && body.elems.iter().flatten().any(raw)
 }
 
 /// Whether the bytes `from..to` of `buf` are all one value.
@@ -6358,10 +6552,6 @@ fn advance_literal_direct<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     }
 }
 
-/// Advance a reachable set across a single-byte class (`AnyByte`, `HiNibble`,
-/// `LoNibble`). `AnyByte` is a pure interval shift (no content test); the nibble
-/// classes test each position in the interval. Charges per source interval, plus
-/// per position scanned for the nibble classes.
 /// Advance over an alternation whose branches carry nibble wildcards. Unlike a
 /// literal branch there is no substring search to lean on, so every start
 /// position in the reachable set is tested against every branch, charged to the
@@ -6421,6 +6611,10 @@ fn advance_masked_alt<B: ByteSource + ?Sized>(
     }
 }
 
+/// Advance a reachable set across a single-byte class (`AnyByte`, `HiNibble`,
+/// `LoNibble`). `AnyByte` is a pure interval shift (no content test); the nibble
+/// classes test each position in the interval. Charges per source interval, plus
+/// per position scanned for the nibble classes.
 fn advance_class<B: ByteSource + ?Sized>(
     cur: &[(usize, usize)],
     buf: &B,
@@ -6482,8 +6676,9 @@ fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
     nocase: bool,
     out: &mut Vec<(usize, usize)>,
     budget: &mut u64,
-    max_reach: usize,
+    occ: &mut OccCache,
 ) {
+    let max_reach = occ.reach;
     let n = buf.len();
     let l = match opts.first() {
         Some(o) if !o.is_empty() => o.len(),
@@ -6515,11 +6710,18 @@ fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
         // so a run of matching windows is one hole.
         excluded.clear();
         for pat in pats {
-            let hole = |qa: usize, qb: usize| reach_push(&mut excluded, qa + l, qb + l, max_reach);
-            let whole = if nocase {
-                for_each_occurrence(lower, pat, lo, qmax, hole)
+            let mut hole = |qa: usize, qb: usize| reach_push(&mut excluded, qa + l, qb + l, max_reach);
+            // A long interval is most often what is left of the object after a
+            // gap, asked about again at each anchor hit: read from the memo.
+            let known = if qmax - lo >= OCC_BLOCK {
+                occ.visit(buf, lower, pat, nocase, lo, qmax, &mut hole)
             } else {
-                for_each_occurrence(buf, pat, lo, qmax, hole)
+                None
+            };
+            let whole = match known {
+                Some(whole) => whole,
+                None if nocase => for_each_occurrence(lower, pat, lo, qmax, hole),
+                None => for_each_occurrence(buf, pat, lo, qmax, hole),
             };
             if !whole {
                 return;
@@ -6622,7 +6824,7 @@ fn gap_split_match<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             }
             Elem::Alt { opts, neg: true } => {
                 next.clear();
-                advance_neg_alt(&cur, buf, lower, opts, nocase, &mut next, budget, occ.reach);
+                advance_neg_alt(&cur, buf, lower, opts, nocase, &mut next, budget, occ);
                 coalesce(&mut next);
                 std::mem::swap(&mut cur, &mut next);
             }
@@ -6750,7 +6952,7 @@ fn gap_split_match_backward<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
                 coalesce(&mut next);
             }
             Elem::Alt { opts, neg: true } => {
-                advance_neg_alt(cur, buf, lower, opts, nocase, &mut next, budget, occ.reach);
+                advance_neg_alt(cur, buf, lower, opts, nocase, &mut next, budget, occ);
                 coalesce(&mut next);
             }
             Elem::AltMasked { opts } => {
@@ -7213,6 +7415,25 @@ mod tests {
         reset_scan_truncated();
     }
 
+    /// A picture whose decoder panicked is said unread; a damaged one has no
+    /// hash and nothing to say, as in ClamAV.
+    #[cfg(feature = "image-hash")]
+    #[test]
+    fn a_picture_whose_decoder_panicked_is_said_unread() {
+        use exav_imagehash::Error;
+        reset_scan_truncated();
+        assert_eq!(decided(Some(Err(Error::Undecodable))), None);
+        assert!(!scan_was_truncated());
+        assert_eq!(decided(Some(Err(Error::Panicked))), None);
+        assert!(scan_was_truncated());
+        assert!(
+            scan_unreadable().is_some_and(|r| r.contains("decoder failed")),
+            "{:?}",
+            scan_unreadable()
+        );
+        reset_scan_truncated();
+    }
+
     #[cfg(feature = "image-hash")]
     #[test]
     fn fuzzy_img_ldb_fires_despite_target5_gate() {
@@ -7289,7 +7510,10 @@ mod tests {
 
     #[test]
     fn an_offset_from_the_entry_point_of_i64_min_matches_nothing() {
-        let e = ndb("T.Ep:0:EP-9223372036854775808:4142");
+        let mut b = EngineBuilder::new();
+        b.add_ndb("T.Ep:0:EP-9223372036854775808:4142", false);
+        assert_eq!(b.unsupported(), 0);
+        let e = b.build();
         let layout = PeLayout {
             entry: Some(4),
             section_rawptrs: vec![0],
@@ -7303,16 +7527,16 @@ mod tests {
     fn a_byte_comparison_with_an_offset_of_i64_max_matches_nothing() {
         let mut b = EngineBuilder::new();
         b.add_ldb("L.Cmp2;Engine:51-255,Target:0;0&1;41414141;0(>>9223372036854775807#ib4#=1)", false);
+        assert_eq!(b.unsupported(), 0);
         let e = b.build();
         assert!(e.scan(b"zzAAAAzzzzzz", FileType::Unknown).is_none());
     }
 
     #[test]
-    fn a_byte_comparison_with_an_offset_of_i64_min_loads_and_matches_nothing() {
+    fn a_byte_comparison_with_an_offset_of_i64_min_is_refused() {
         let mut b = EngineBuilder::new();
         b.add_ldb("L.Cmp;Engine:51-255,Target:0;0&1;41414141;0(<<-9223372036854775808#ib4#=1)", false);
-        let e = b.build();
-        assert!(e.scan(b"zzAAAAzzzzzz", FileType::Unknown).is_none());
+        assert_eq!(b.unsupported(), 1);
     }
 
     /// Past [`MAX_BUFFERED_HITS`] the sweep stops buffering its hits and
@@ -7655,15 +7879,16 @@ mod tests {
         let mut b = EngineBuilder::new();
         assert!(b.add_ldb_line("Test.Redos2;Target:0;0&1;6161;0/(?:(a+)\\1)+c/", false).is_ok());
         let e = b.build();
-        // 16 bytes (the object with no padding) are the floor, and get 1,000
-        // steps; each byte past it gets 62.5 more.
+        // 19 bytes (the object with no padding) are the floor, and get 1,000
+        // steps; each byte past it gets more. The "aAc" at the end matches the
+        // prefilter and not the pattern, so the backtracking search runs.
         let searched = |padding: usize| {
             let mut input = vec![b'x'; padding];
             input.extend([b'a'; 14]);
-            input.extend(b"bc");
+            input.extend(b"bcaAc");
             let limits = WholeLimits {
-                regex_steps: Some(1000 * 65_536),
-                regex_floor: 16,
+                regex_steps: Some(1000 * 65_536 * 16 / 19),
+                regex_floor: 19,
                 ..WholeLimits::NONE
             };
             reset_scan_truncated();
@@ -7699,11 +7924,13 @@ mod tests {
             reset_scan_truncated();
             (found.is_some(), stopped)
         };
-        let adversarial = vec![b'a'; 100]; // no trailing 'c'
+        // "aAc" matches the prefilter and not the pattern.
+        let mut adversarial = vec![b'a'; 100];
+        adversarial.extend(b"baAc");
         assert_eq!(searched("Test.Redos;Target:0;0&1;6161;0/(a+)+\\1c/", &adversarial), (false, true));
         // A repeat the backtracking engine runs itself.
         let mut adversarial = vec![b'a'; 100];
-        adversarial.extend(b"bc");
+        adversarial.extend(b"bcaAc");
         assert_eq!(
             searched("Test.Redos2;Target:0;0&1;6161;0/(?:(a+)\\1)+c/", &adversarial),
             (false, true)
@@ -7762,7 +7989,10 @@ mod tests {
     #[test]
     fn a_pcre_whose_backtracking_stack_fills_names_the_bound() {
         reset_scan_truncated();
-        assert!(!pcre_fires(r"(a|b)*\1c", "", &vec![b'a'; 1_100_000]));
+        // "Ac" matches the prefilter and not the pattern.
+        let mut hay = vec![b'a'; 1_100_000];
+        hay.extend(b"Ac");
+        assert!(!pcre_fires(r"(a|b)*\1c", "", &hay));
         assert!(scan_was_truncated());
         assert_eq!(
             scan_search_cut().as_deref(),
@@ -7776,7 +8006,8 @@ mod tests {
     /// none.
     #[test]
     fn the_backtracking_stack_holds_the_branches_the_limits_allow() {
-        let hay = vec![b'a'; 1500];
+        let mut hay = vec![b'a'; 1500];
+        hay.extend(b"Ac");
         let scan = |pcre_stack: usize| {
             reset_scan_truncated();
             let limits = WholeLimits { pcre_stack, ..WholeLimits::NONE };
@@ -7798,11 +8029,11 @@ mod tests {
 
     #[test]
     fn a_pcre_the_backtracking_engine_cannot_build_is_not_a_clean_scan() {
-        // A variable-length lookbehind on a high byte: the translation accepts
-        // it, so the signature loads, and neither engine compiles it. It is not
+        // Nested counts past the size limit of both engines: the translation
+        // accepts it, so the signature loads, and neither compiles it. It is not
         // looked for, and the scan is reported incomplete, with the reason.
         reset_scan_truncated();
-        assert!(!pcre_fires(r"(?<=\xe9{1,2})x", "", b"\xe9x"));
+        assert!(!pcre_fires(r"(?:(?:a{1000}){1000}){1000}", "", b"aaaa"));
         assert!(scan_was_truncated(), "a pattern that was never run counted as no match");
         assert_eq!(
             scan_search_cut().as_deref(),
@@ -8371,6 +8602,43 @@ mod tests {
             .build()
             .scan(&hx("6d00 6100 9900 6c00"), FileType::Unknown)
             .is_some());
+    }
+
+    #[test]
+    fn backreferences_widen_to_what_their_groups_match() {
+        let wider = superset(r"p([0-9a-z]{3,6})o\k<1>(?=x)w").unwrap();
+        assert_eq!(wider, "p([0-9a-z]{3,6})o(?i:[0-9a-z]{3,6})w");
+        let pf = build_prefilter(r"p([0-9a-z]{3,6})o\k<1>w").unwrap();
+        assert!(pf.is_match(b"pabcoabcw"));
+        assert!(!pf.is_match(b"powerful words"));
+        // A group whose pattern asserts where it is cannot be written elsewhere,
+        // nor one that matches less when case is ignored.
+        for pattern in [
+            r"(^a)\k<1>",
+            r"(a\b)\k<1>",
+            r"(a(b))\k<1>",
+            r"(?<n>a)\k<1>",
+            r"([^a])\k<1>",
+        ] {
+            assert!(superset(pattern).is_none(), "{pattern}");
+        }
+    }
+
+    /// What a pattern with a backreference matches, its prefilter does too.
+    #[test]
+    fn the_prefilter_of_a_backreference_hides_no_match() {
+        for (pattern, flags, hay) in [
+            (r"([^a])\1", "", &b"xAAx"[..]),
+            (r"([^a])\1", "i", b"xbBx"),
+            (r"(?i:(b))\1", "", b"BB"),
+            (r"(b)(?i:\1)", "", b"bB"),
+            (r"(.)\1", "s", b"\n\n"),
+            (r"((?:ab|cd)+)-\1", "", b"abcd-abcd"),
+            (r"(a)(?=b)b\1", "", b"aba"),
+            (r"(a)(?=(?(1)b|c))(.)\2", "", b"abb"),
+        ] {
+            assert!(pcre_fires(pattern, flags, hay), "{pattern}");
+        }
     }
 
     #[test]
@@ -10041,23 +10309,29 @@ mod tests {
         let e = b.build();
         // `i * SIZE` passes 32 bits.
         let place = |i: usize| 100 + (i as u64 * (SIZE as u64 - 4000) / BODIES as u64) as usize;
-        for matching in [None, Some(1000), Some(2000)] {
-            let mut buf = random(SIZE);
-            for i in 0..BODIES {
-                let at = place(i);
-                buf[at..at + 10].copy_from_slice(&heads[i]);
-                if i % 3 == 2 {
-                    buf[at + 14..at + 21].copy_from_slice(&mids[i]);
+        let objects: Vec<_> = [None, Some(1000), Some(2000)]
+            .into_iter()
+            .map(|matching| {
+                let mut buf = random(SIZE);
+                for i in 0..BODIES {
+                    let at = place(i);
+                    buf[at..at + 10].copy_from_slice(&heads[i]);
+                    if i % 3 == 2 {
+                        buf[at + 14..at + 21].copy_from_slice(&mids[i]);
+                    }
                 }
-            }
-            if let Some(i) = matching {
-                // The body is where its hit is, or its tokens are far from it.
-                let at = place(i);
-                if i % 3 == 1 {
-                    buf[at + 90_000..at + 90_007].copy_from_slice(&mids[i]);
+                if let Some(i) = matching {
+                    // The body is where its hit is, or its tokens are far from it.
+                    let at = place(i);
+                    if i % 3 == 1 {
+                        buf[at + 90_000..at + 90_007].copy_from_slice(&mids[i]);
+                    }
+                    buf[SIZE - 500 - i..SIZE - 494 - i].copy_from_slice(&tails[i]);
                 }
-                buf[SIZE - 500 - i..SIZE - 494 - i].copy_from_slice(&tails[i]);
-            }
+                (matching, buf)
+            })
+            .collect();
+        let check = |(matching, buf): (Option<usize>, Vec<u8>)| {
             let limits = WholeLimits { near_reach: 1 << 14, ..WholeLimits::NONE };
             let want_first = e.scan(&buf, FileType::Unknown);
             let mut want_all = Vec::new();
@@ -10075,7 +10349,16 @@ mod tests {
             assert_eq!(all, want_all, "{matching:?}");
             let reads = read.get() as f64 / SIZE as f64;
             assert!(reads < 1.4, "{matching:?}: the object was read {reads:.2} times");
-        }
+        };
+        #[cfg(target_family = "wasm")]
+        objects.into_iter().for_each(check);
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::scope(|s| {
+            for object in objects {
+                let check = &check;
+                s.spawn(move || check(object));
+            }
+        });
     }
 
     /// A body that reads far around its hit is verified after the sweep, in
@@ -10621,7 +10904,8 @@ mod tests {
                 advance_masked_alt(&cur, &buf[..], &[vec![(0, 0xff)]], false, out, budget, ROOM);
             })),
             ("negated alternation", Box::new(|out, budget| {
-                advance_neg_alt(&cur, &buf[..], &buf[..], &[vec![1u8]], false, out, budget, ROOM);
+                let mut occ = OccCache::new().with_reach(ROOM);
+                advance_neg_alt(&cur, &buf[..], &buf[..], &[vec![1u8]], false, out, budget, &mut occ);
             })),
         ];
         for (name, grow) in &grows {
@@ -10666,6 +10950,116 @@ mod tests {
         }
         reset_scan_truncated();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn ldb_matches(sub: &str, hay: &[u8]) -> bool {
+        let mut b = EngineBuilder::new();
+        b.add_ldb(&format!("S;Engine:81-255,Target:0;0;{sub}"), false);
+        assert_eq!(b.unsupported(), 0, "{sub}");
+        b.build().scan(hay, FileType::Unknown).is_some()
+    }
+
+    /// `::i` folds whole bytes: a nibble in an alternation is that of the raw
+    /// byte, also where another branch has no nibble.
+    #[test]
+    fn a_nibble_in_an_alternation_is_not_folded() {
+        for (sub, hay, want) in [
+            ("7878(4?|3?)7878::i", b"xxAxx", true),
+            ("7878(4?|3?)7878::i", b"xxaxx", false),
+            ("7878(6?|3?)7878::i", b"XXaXX", true),
+            ("7878(6?|3?)7878::i", b"XXAXX", false),
+            ("7878(61|3?)7878::i", b"xxAxx", true),
+        ] {
+            assert_eq!(ldb_matches(sub, hay), want, "{sub} on {hay:?}");
+        }
+    }
+
+    /// `::f` with a gap of a few widths looks at the characters around the
+    /// match whatever width the gap took; without a bound it is refused.
+    #[test]
+    fn fullword_with_a_bounded_gap() {
+        let sub = "636d643d{-1}2f63::f";
+        for (hay, want) in [
+            (" cmd=/c ", true),
+            (" cmd=x/c ", true),
+            (" cmd=xy/c ", false),
+            ("xcmd=/c ", false),
+            (" cmd=/cx", false),
+            (" cmd=x/cx", false),
+        ] {
+            assert_eq!(ldb_matches(sub, hay.as_bytes()), want, "{hay:?}");
+        }
+        let mut b = EngineBuilder::new();
+        b.add_ldb("S;Engine:81-255,Target:0;0;636d643d*2f63::f", false);
+        assert_eq!(
+            b.unsupported_reasons(),
+            vec![("ldb: fullword (::f) on a pattern of too many widths", 1)]
+        );
+    }
+
+    /// The word edges of a wide pattern are wide characters.
+    #[test]
+    fn fullword_of_a_wide_pattern() {
+        for (hay, want) in [
+            (b"a\0b\0c\0".as_slice(), true),
+            (b"xya\0b\0c\0", true),
+            (b"x\0a\0b\0c\0", false),
+            (b"a\0b\0c\0xy", true),
+            (b"a\0b\0c\0x\xff", true),
+            (b"a\0b\0c\0x\0", false),
+            (b"a\0b\0c\0x", false),
+        ] {
+            assert_eq!(ldb_matches("616263::fw", hay), want, "{hay:?}");
+        }
+    }
+
+    /// A field that does not read as its kind leaves the signature out and
+    /// counted.
+    #[test]
+    fn malformed_attributes_are_refused_and_counted() {
+        for line in [
+            "S:x:*:6162636465",
+            "S:300:*:6162636465",
+            "S:0:EP+0,x:6162636465",
+            "S;Engine:81-255,Target:x;0;6162636465",
+            "S;Engine:81,Target:0;0;6162636465",
+            "S;Engine:x-255,Target:0;0;6162636465",
+        ] {
+            let mut b = EngineBuilder::new();
+            if line.contains(';') {
+                b.add_ldb(line, false);
+            } else {
+                b.add_ndb(line, false);
+            }
+            assert_eq!(b.unsupported(), 1, "{line}");
+            assert!(b.build().scan(b"xabcdex", FileType::Unknown).is_none(), "{line}");
+        }
+        // The upper level left empty is 0.
+        let mut b = EngineBuilder::new();
+        b.add_ldb("S;Engine:81-,Target:0;0;6162636465", false);
+        assert!(b.build().scan(b"xabcdex", FileType::Unknown).is_none());
+        let mut b = EngineBuilder::new();
+        b.add_literal("Short", b"a");
+        assert_eq!(b.unsupported_reasons(), vec![("db: pattern too short", 1)]);
+    }
+
+    /// A negated alternation over a long interval reads its tokens from the
+    /// memo, with the positions the direct search gives.
+    #[test]
+    fn a_negated_alternation_over_a_long_interval_uses_the_memo() {
+        let mut buf = vec![b'.'; 3 * OCC_BLOCK];
+        for at in [0, 5, OCC_BLOCK - 1, OCC_BLOCK, 2 * OCC_BLOCK + 9] {
+            buf[at..at + 2].copy_from_slice(b"ab");
+        }
+        let run = |mut occ: OccCache| {
+            let (mut out, mut budget) = (Vec::new(), u64::MAX);
+            advance_neg_alt(&[(0, buf.len())], &buf[..], &buf[..], &[b"ab".to_vec()], false, &mut out, &mut budget, &mut occ);
+            (out, occ.total)
+        };
+        let (memo, held) = run(OccCache::new());
+        let (direct, none) = run(OccCache::with_cap(0));
+        assert_eq!(memo, direct);
+        assert!(memo.len() > 3 && held > 0 && none == 0, "{memo:?}, {held}, {none}");
     }
 
     /// `::f` reads the byte before a match and the one after it, so a run of

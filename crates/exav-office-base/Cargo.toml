@@ -1,0 +1,48 @@
+[package]
+name = "exav-office-base"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# The modules copied from BetterOffice are Apache-2.0; src/shim holds parts of
+# yrs (MIT) and tiny-skia (BSD-3-Clause). See NOTICE.
+license = "MIT AND Apache-2.0 AND BSD-3-Clause"
+description = "What exav's Word, Excel and PowerPoint drawing crates share."
+include = ["src/**", "README.md", "LICENSE", "LICENSE-APACHE", "LICENSE-TINY-SKIA", "NOTICE"]
+
+[lib]
+doctest = false
+
+# The import script writes upstream's features as `all()` and `any()`. Not an
+# attribute: clippy checks this before it reads any.
+[lints.clippy]
+non_minimal_cfg = "allow"
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+crc32fast = "1"
+exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, features = ["jpeg", "pictures", "woff2", "zip"] }
+flate2 = "1.1.10"
+harfrust = "0.16.2"
+image = { version = "=0.25.9", default-features = false, features = ["bmp", "gif", "png", "webp"] }
+indexmap = { version = "2", features = ["serde"] }
+kurbo = "0.13"
+libm = { version = "0.2", default-features = false }
+png = "=0.18.0"
+quick-xml = { version = "0.42", features = ["encoding"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
+sha2 = "0.11"
+simplecss = "=0.2.2"
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+svgtypes = "=0.16.2"
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-script = "0.5"
+vello_cpu = { version = "=0.4.0", default-features = false, features = ["std", "u8_pipeline"] }
+
+[dev-dependencies]
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["zip-write"] }
+image = { version = "=0.25.9", default-features = false, features = ["jpeg"] }

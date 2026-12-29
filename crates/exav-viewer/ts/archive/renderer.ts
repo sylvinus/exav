@@ -47,8 +47,11 @@ export const renderer: Renderer<ArchiveOptions> = {
     const list = async (archive: RangedArchive): Promise<ArchiveMember[]> => {
       try {
         if (ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
-        // Directories are left out: the tree is in the names.
+        // Directories are left out: the tree is in the names. A list cut short
+        // by a limit ends with an entry that says so, which @exav/unpack-wasm
+        // 0.0.4 gives neither index nor size.
         return (await archive.list())
+          .map((m, at) => ({ ...m, index: m.index ?? at, uncompressedSize: m.uncompressedSize ?? -1 }))
           .filter((m) => !m.name.endsWith("/"))
           .map((m) => {
             const member = { index: m.index, name: memberPath(m.name), uncompressedSize: m.uncompressedSize, encrypted: m.encrypted };

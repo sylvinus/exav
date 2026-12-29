@@ -6,7 +6,7 @@
  *   requests, or slices of a local file), and answers over the port. The
  *   frame never fetches; the host checks every request.
  * - "url": the frame is given the address. For video, audio and images an
- *   element shows it, unreadable to the frame's code; for PDF, pdf.js
+ *   element shows it, unreadable to the frame's code; for PDF, the engine
  *   fetches it, and reads whatever that origin lets a CORS request read.
  *   Only origins the frame's policy names, so a refused URL is an error
  *   here rather than a request the policy blocks.

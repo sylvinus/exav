@@ -597,7 +597,7 @@ fn installer(f: Vec<u8>) -> Vec<u8> {
     f
 }
 
-/// scanning an installer ends with its members, and never reached the import
+/// Scanning an installer ends with its members, and never reached the import
 /// hash of the executable: clamscan matches `.imp` signatures against it.
 #[test]
 fn the_executable_of_an_installer_matches_imp_signatures_and_imphash_lines() {
@@ -618,12 +618,11 @@ fn the_executable_of_an_installer_matches_imp_signatures_and_imphash_lines() {
     }
 }
 
-/// The TLSH digest of `f`, as a `.fdb` file holds it.
-fn tlsh_of(f: &[u8]) -> String {
-    let mut b = tlsh2::TlshDefaultBuilder::new();
-    b.update(f);
-    String::from_utf8_lossy(&b.build().expect("a digest").hash()).into_owned()
-}
+/// The TLSH digests, as `tlsh2` 1.1 gave them and a `.fdb` file holds them, of
+/// the installer below and of the self-extractor.
+const INSTALLER_TLSH: &str =
+    "T1AC51AB25E7A04E7EDE175BFD908F84DA3A9B9AE303CA012117F586D689503A0541EE1A";
+const SFX_TLSH: &str = "T1A051CE25E7955E3EDE131BFC908F54DE369F89E303CA012627F556D189102E0841EE5E";
 
 fn heuristics() -> ScanOptions {
     let mut opts = ScanOptions::default();
@@ -637,10 +636,21 @@ fn heuristics() -> ScanOptions {
 #[test]
 fn a_tlsh_line_matches_the_executable_of_an_installer() {
     let f = installer(two_hashes().remove(0).1);
-    let line = db(&[("a.fdb", &format!("tlsh:{}:Sig.Tlsh:0\n", tlsh_of(&f)))]);
+    let line = db(&[("a.fdb", &format!("tlsh:{INSTALLER_TLSH}:Sig.Tlsh:0\n"))]);
     assert_eq!(found(&line, &f, &heuristics()).as_deref(), Some("Sig.Tlsh"));
     assert_eq!(found(&line, &f, &ScanOptions::default()), None);
     assert_eq!(found(&line, &f, &ScanOptions::clamav_compat()), None);
+}
+
+/// An ignored `tlsh:` line does not keep another one from matching.
+#[test]
+fn an_ignored_tlsh_line_does_not_hide_another() {
+    let f = installer(two_hashes().remove(0).1);
+    let fdb = format!("tlsh:{INSTALLER_TLSH}:Sig.A:0\ntlsh:{INSTALLER_TLSH}:Sig.B:0\n");
+    for (ignored, left) in [("", "Sig.A"), ("Sig.A", "Sig.B"), ("Sig.B", "Sig.A")] {
+        let db = db(&[("a.fdb", &fdb), ("a.ign2", ignored)]);
+        assert_eq!(found(&db, &f, &heuristics()).as_deref(), Some(left));
+    }
 }
 
 /// An installer over the size an object is held at has its executable read
@@ -662,7 +672,7 @@ fn a_tlsh_line_for_an_installer_executable_over_the_size_an_object_is_held_at() 
             .verdict
     };
     let autoit = installer(two_hashes().remove(0).1);
-    let line = db(&[("a.fdb", &format!("tlsh:{}:Sig.Tlsh:0\n", tlsh_of(&autoit)))]);
+    let line = db(&[("a.fdb", &format!("tlsh:{INSTALLER_TLSH}:Sig.Tlsh:0\n"))]);
     let seen = verdict(&line, &autoit);
     assert!(
         matches!(&seen, Verdict::Infected { signature, .. } if signature == "Sig.Tlsh"),
@@ -680,12 +690,35 @@ fn a_tlsh_line_for_an_installer_executable_over_the_size_an_object_is_held_at() 
     let mut sfx = two_hashes().remove(0).1;
     sfx.extend((0..1000).map(|i| (i % 251) as u8));
     sfx.extend_from_slice(&z.finish().unwrap().into_inner());
-    let line = db(&[("a.fdb", &format!("tlsh:{}:Sig.Tlsh:0\n", tlsh_of(&sfx)))]);
+    let line = db(&[("a.fdb", &format!("tlsh:{SFX_TLSH}:Sig.Tlsh:0\n"))]);
     let seen = verdict(&line, &sfx);
     assert!(
         matches!(&seen, Verdict::Infected { signature, .. } if signature == "Sig.Tlsh"),
         "{seen:?}"
     );
+}
+
+/// An ignored import hash signature does not keep the others of the same file
+/// from being found, in a PE and in the executable of an installer.
+#[cfg(feature = "all-formats")]
+#[test]
+fn an_ignored_import_hash_does_not_hide_another() {
+    let (_, plain, usual, clamscan) = two_hashes().remove(0);
+    let (hash, size) = clamscan.expect("a clamscan hash");
+    let imp = format!("{hash}:{size}:Sig.Sized\n{hash}:*:Sig.Any\n");
+    let fdb = format!("imphash:{usual}:Sig.Usual\n");
+    let names = ["Sig.Sized", "Sig.Any", "Sig.Usual"];
+    for (what, f) in [("PE", plain.clone()), ("installer", installer(plain))] {
+        for ignored in 0..=names.len() {
+            let list = names[..ignored].join("\n");
+            let db = db(&[("a.imp", &imp), ("a.fdb", &fdb), ("a.ign2", &list)]);
+            assert_eq!(
+                found(&db, &f, &ScanOptions::default()).as_deref(),
+                names.get(ignored).copied(),
+                "{what}, {ignored} ignored"
+            );
+        }
+    }
 }
 
 /// The imports of the executable of an installer over the size an object is
@@ -762,7 +795,7 @@ fn a_member_of_an_installer_is_found_before_its_tlsh_line() {
     sfx.extend((0..1000).map(|i| (i % 251) as u8));
     sfx.extend_from_slice(&z.finish().unwrap().into_inner());
     let sigs = db(&[
-        ("a.fdb", &format!("tlsh:{}:Sig.Tlsh:0\n", tlsh_of(&sfx))),
+        ("a.fdb", &format!("tlsh:{SFX_TLSH}:Sig.Tlsh:0\n")),
         (
             "a.hdb",
             &format!(
@@ -780,7 +813,7 @@ fn a_member_of_an_installer_is_found_before_its_tlsh_line() {
 
 /// The static checks do not run on the executable of an installer, whose stub
 /// and payload they would score; only the signatures on its imports do.
-#[cfg(feature = "autoit")]
+#[cfg(any(feature = "autoit", feature = "all-formats"))]
 #[test]
 fn the_static_checks_do_not_run_on_the_executable_of_an_installer() {
     let (_, f, _, _) = two_hashes().remove(0);

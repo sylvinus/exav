@@ -21,13 +21,17 @@ mod curves;
 mod dimension;
 mod fill;
 mod font;
+mod frame;
 mod gradient;
 mod hatch;
+#[cfg(test)]
+mod layout_tests;
 mod linetype;
 mod metrics;
 mod palette;
 mod proxy;
 mod scene;
+mod shape_widths;
 pub mod stroke_font;
 mod tessellate;
 mod text;
@@ -37,7 +41,8 @@ mod wide;
 pub use curves::{flatten_arc, flatten_circle, flatten_ellipse};
 pub use fill::fill_even_odd;
 pub use font::{
-    FACE_COUNT, Face, Family, Metrics, TrueTypeFace, resolve_file, resolve_override, resolve_style,
+    FACE_COUNT, Face, Family, Metrics, ShapeFont, TrueTypeFace, resolve_file, resolve_override,
+    resolve_style,
 };
 pub use hatch::nesting_depths;
 pub use palette::Palette;
@@ -45,7 +50,7 @@ pub use scene::{Affine, FILL_BYTES, FILL_EDGE, STROKE_BYTES, Scene};
 pub use tessellate::{
     LayerInfo, LayoutInfo, SCENE_BUDGET, Sheet, Tessellator, Warnings, expand_bulges,
 };
-pub use text::{HAlign, TEXT_RECORD_BYTES, TextRun, VAlign, mtext_lines};
+pub use text::{HAlign, TEXT_RECORD_BYTES, TextRun, VAlign, baseline_offset, mtext_lines};
 
 /// Why a file did not parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,9 +72,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// A DWG starts with its version string (`AC1015`, `AC1032`...; a
-    /// release before R13 with its header too, `AC2.10` among them, so that
-    /// the reader refuses it by version). A binary DXF with its sentinel; an
+    /// A DWG starts with its version string (`AC1015`, `AC1032`...), or for a
+    /// release before R13 (`AC2.10` among them) with the version string and
+    /// the start of its header. A binary DXF with its sentinel; an
     /// ASCII one with group code 0 and `SECTION`, possibly after a comment
     /// (group 999) and blank padding.
     pub fn detect(head: &[u8]) -> Option<Kind> {
@@ -112,6 +117,12 @@ impl Document {
     /// instance instead, and the host replaces it.
     pub fn parse(bytes: &[u8]) -> Result<Document, ParseError> {
         Self::parse_with(bytes, &crate::cad::Limits::default())
+    }
+
+    /// A drawing read already.
+    #[cfg(all(feature = "text-pdf", feature = "qr"))]
+    pub(crate) fn from_model(doc: crate::cad::Drawing) -> Document {
+        Document { doc }
     }
 
     /// [`parse`](Self::parse) within `limits` (the bytes a DWG's compressed
@@ -394,7 +405,7 @@ impl Drawing {
             .collect();
         let files: Vec<String> = w.external_files.iter().map(|f| json_string(f)).collect();
         format!(
-            r#"{{"unknownEntities":{},"missingBlocks":{},"textRuns":{},"strokeGlyphs":{},"hatchPatternsMissing":{},"hatchPatternsTruncated":{},"externalReferences":{},"depthExceeded":{},"sceneTruncated":{},"proxyWithoutGraphics":{},"notDrawn":{{{}}},"externalFiles":[{}]}}"#,
+            r#"{{"unknownEntities":{},"missingBlocks":{},"textRuns":{},"strokeGlyphs":{},"hatchPatternsMissing":{},"hatchPatternsTruncated":{},"externalReferences":{},"depthExceeded":{},"sceneTruncated":{},"proxyWithoutGraphics":{},"outsideView":{},"outsideReach":{},"notDrawn":{{{}}},"externalFiles":[{}]}}"#,
             w.unknown_entities,
             w.missing_blocks,
             w.text_runs,
@@ -405,6 +416,8 @@ impl Drawing {
             w.depth_exceeded,
             w.scene_truncated,
             w.proxy_without_graphics,
+            w.outside_view,
+            json_number(w.outside_reach),
             not_drawn.join(","),
             files.join(",")
         )

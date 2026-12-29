@@ -57,7 +57,8 @@ Differences to know before swapping a socket (see
 
 ## Memory & large files
 
-ClamAV reads a file over about 2 GB, scans none of it, and reports `OK`.
+ClamAV reads a file over about 2 GB, scans none of it, and reports `OK`
+(measured with clamscan 1.4.6, with `--max-filesize=0 --max-scansize=0` too).
 
 exav gives every file the full engine. One up to `--max-object-bytes` (256 MiB
 by default) is held in memory; a larger one is read through a block cache
@@ -133,7 +134,7 @@ each axis. (For the catalogue see [Supported formats](/scanner/reference/formats
 | **Signature scope (`Target:`, TDB)** | Most `Target:` values ([details](#targets)), and every TDB attribute any engine implements. A signature with a constraint exav cannot evaluate is refused and counted ([details](#signature-metadata-tdb-attributes)). | none |
 | **YARA** | none | Seven modules work (`pe`, `elf`, `dotnet`, `math`, `hash`, `string`, `time`); rules importing another (such as `macho`, `dex` or `cuckoo`) are rejected per rule and counted, so one unsupported rule cannot drop a feed. Matching is cross-checked against `yara-x`. No wasmtime or Cranelift behind it. In ClamAV no module works; even `pe` fails to load. |
 | **Archive codecs** | none | ZIP members compressed with LZMA, zstd, XZ, PPMd, Shrink or Reduce are decoded (ClamAV reads stored, Deflate, Deflate64, bzip2 and Implode). Members whose sizes are deferred to a trailing data descriptor are carved and scanned. |
-| **Container formats** | none | Virtual disks ClamAV does not open: VHD, VHDX, QCOW2 (compressed clusters included) and VMDK (sparse and streamOptimized, as inside an OVA), reconstructed to the guest disk and rescanned, with the filesystems inside them (NTFS, FAT, exFAT, ext2/3/4, HFS+, APFS). Also SquashFS, cramfs, romfs, EROFS, UDF, WIM, KWAJ, LZ4, ARC and Unix `compress` (`.Z`). |
+| **Container formats** | none | Virtual disks ClamAV does not open: VHD, VHDX, QCOW2 (compressed clusters included), VMDK (sparse and streamOptimized, as inside an OVA), VDI and Android sparse images, reconstructed to the guest disk and rescanned, with the filesystems inside them (NTFS, FAT, exFAT, ext2/3/4, HFS+, APFS). Also `asar`, AppImage, SquashFS, cramfs, romfs, EROFS, UDF, WIM, KWAJ, LZ4, ARC and Unix `compress` (`.Z`). |
 | **Decryption** | none | ZIP, 7z and RAR3/RAR5 (encrypted headers included), encrypted DMG, PDF and Office are decrypted with the password pool and the built-in passwords ([details](/scanner/reference/formats/#encryption-and-passwords)). What stays encrypted, PKWARE Strong Encryption included, is reported `PASSWORD-PROTECTED`; ClamAV returns `OK` for an encrypted archive unless `--alert-encrypted-archive` is passed. |
 | **PE unpacking** | none | UPX is unpacked by a decoder, and the result is rebuilt in ClamAV's layout so ClamAV hash signatures over its rebuilt image match. Everything else that looks packed has its stub run under a bounded x86 interpreter ([how](/scanner/concepts/pe-emulation/)); ClamAV ships a hand-written unpacker per family. |
 | **PE trust** | Authenticode is parsed and matched against a block list (`.crb` block entries; trust entries are ignored). Signatures are not verified, and a file is never trusted for being signed. | none |
@@ -160,6 +161,10 @@ make exav skip content or crash, report it privately as a
 Each container, codec and decryption claim above was checked by scanning a
 container of the format with the EICAR test file inside: detection proves the
 container was decoded and walked, while recognising the type proves nothing.
+
+VDI, Android sparse, `asar` and AppImage were measured with ClamAV 1.4.6 and a
+hash signature that only an extracted file matches: it opens none of the four. A
+ZIP stored in one piece inside them is still found, as in any other file.
 
 ClamAV has no support for NTFS, FAT12/16/32, VHD, VHDX, QCOW2 or VMDK: no file
 type is defined for any of them, and images containing EICAR came back clean. It
@@ -283,6 +288,7 @@ reached, and the scan can come back clean.
 | ext2/3/4, exFAT, SquashFS, cramfs, romfs, EROFS | No support | Decoded |
 | ZOO | No support | Decoded |
 | VHD, VHDX, QCOW2, VMDK, NTFS, FAT, HFS+, APFS | No support | Decoded |
+| VDI, Android sparse, `asar`, AppImage | No support | Decoded |
 | InstallShield InstallScript cabinet | No support | Decoded (files in other cabinets of a set reported `UNSCANNABLE`) |
 | AppleSingle / AppleDouble | No support | Decoded |
 | The pictures stored in a JPEG (Exif thumbnail, multi-picture file), a TIFF (its other directories) and a camera RAW file (its previews) | Typed as one graphic, the pictures inside are not extracted | Each is a member, scanned as a file of its own |
@@ -387,7 +393,7 @@ positives (observed: a Java CVE signature firing on APK members).
 | 0 | Any file | Supported |
 | 1 | PE | Supported |
 | 2 | OLE2 | Supported |
-| 3 | HTML | Supported (restricted to HTML and RTF) |
+| 3 | HTML | Supported (HTML, RTF, and a text or GIF that holds an HTML tag ClamAV looks for) |
 | 4 | Mail | Supported |
 | 5 | Graphics | Supported: an object that reads as an image, or one a `HandlerType:CL_TYPE_GRAPHICS` signature re-typed |
 | 6 | ELF | Supported, with `EP` and section offsets (see below) |
@@ -406,8 +412,11 @@ image is graphics too, which `sigtool --fuzzy-img` hashes but clamscan does
 not while scanning, and so is a JPEG 2000 or JBIG2 image, which neither
 reads: it hashes as the same pixels do in a PNG. A build without the
 `image-hash` feature keeps to the five. `Target:5` signatures run on graphics, and a `fuzzy_img#` subsignature
-is matched against them whatever its target. The hash is ClamAV's to the bit
-([exav-imagehash](/subprojects/exav-imagehash/)), and an image is hashed up to
+is matched against them whatever its target. Where ClamAV has a hash, ours is the
+same to the bit, but for a baseline JPEG with a scan for each component, which
+ClamAV does not read whole; that one, and an image its decoder refuses, is
+hashed as exav shows it
+([exav-imagehash](/subprojects/exav-imagehash/#how-exact)). An image is hashed up to
 the same size: twice `--max-object-bytes` of pixels, 512 MiB at the default
 (about 179 megapixels of RGB). An image past it has no hash in either, and one
 that fits that but not the memory a scan is given is `LIMITS-EXCEEDED` in exav.
@@ -470,7 +479,7 @@ size limit (`--max-pcre-bytes`), and none of the rest.
 
 | Missing | ClamAV default | Why it matters |
 |---|---|---|
-| `MAX_SCANTIME` | 120 s | exav has no in-engine wall-clock limit. Its in-core budgets count bytes, members and steps; wall clock is bounded by the kernel-level `--max-scan-secs` (120 s per job under the prefork daemon, opt-in on a one-shot run). Under the daemon the job's clock includes the time a client takes to send an `INSTREAM`, which ClamAV's does not. There is none under `--workers threads`, on Windows, or in a library embedding. |
+| `MAX_SCANTIME` | 120 s | exav has no in-engine wall-clock limit. Its in-core budgets count bytes, members and steps; wall clock is bounded by the kernel-level `--max-scan-secs` (120 s per job under the prefork daemon, opt-in on a one-shot run). As with ClamAV's, the time a client takes to send an `INSTREAM` is not counted. There is none under `--workers threads`, on Windows, or in a library embedding. |
 | `PCRE_MATCH_LIMIT` / `PCRE_RECMATCH_LIMIT` | 100000 / 2000 | Backtracking PCRE subsignatures run under a step limit that is counted differently (`--max-regex-steps`, per MiB of the object, 100 million steps for an object under 50 MiB), not in match calls. |
 | `CACHE_SIZE` / `DISABLE_CACHE` | 65536 entries | ClamAV caches clean-file hashes; exav does not, which costs time on trees with repeated files. |
 | `MAX_EMBEDDEDPE`, `MAX_HTMLNORMALIZE`, `MAX_HTMLNOTAGS`, `MAX_SCRIPTNORMALIZE`, `MAX_ZIPTYPERCG`, `MAX_PARTITIONS`, `MAX_ICONSPE`, `MAX_RECHWP3` | various | Per-subsystem caps exav applies globally or not at all. |
@@ -576,7 +585,7 @@ answering on a socket. Three ClamAV features are deliberately not implemented:
 |---|---|
 | **Quarantine actions** (`--move`, `--copy`, `--remove`) | Act on the [exit code](/scanner/reference/verdicts/#process-exit-code) or the result line; `--files-from` and `--log` give the same batch plumbing. |
 | **`VirusEvent`** (run a command on detection) | Drive it from the daemon's reply or the scan output. |
-| **On-access scanning** (`OnAccess*`, fanotify) | Not supported. Keep ClamAV if you depend on real-time protection. |
+| **On-access scanning** (`OnAccess*`, fanotify) | Run ClamAV's `clamonacc` against the exav daemon: see [Check files as they are opened](/scanner/guides/on-access/). |
 
 **`clamd.conf` is not read.** exav is configured with CLI flags and environment
 variables (see [Configuration](/scanner/reference/configuration/)); there is no

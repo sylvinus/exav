@@ -2,7 +2,7 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest";
 
 import { FormatMismatch } from "../core/mismatch.js";
 import type { Controllers, Detector, RenderContext, Status } from "../core/types.js";
-import { decodeInWorker as decode } from "./decode.js";
+import { decodeInWorker as decode, toCanvas } from "./decode.js";
 import type { ImageOptions } from "./index.js";
 import { renderer } from "./renderer.js";
 
@@ -181,6 +181,37 @@ it("says a camera RAW file with no preview holds none, in a status of its own", 
   const { statuses, handle } = await mountUndrawable("no-preview");
   expect(handle).toBeDefined();
   expect(statuses).toEqual([{ phase: "loading" }, { phase: "error", error: { code: "image_no_preview", cause: expect.any(Error) } }]);
+});
+
+it.each([
+  ["is shown by a thumbnail", { smallPreview: true, uncorrected: false }, "raw_small_preview"],
+  ["lacks a mandatory correction", { smallPreview: false, uncorrected: true }, "raw_uncorrected"],
+])("warns that a camera RAW file %s", async (_, flags, key) => {
+  vi.stubGlobal("Image", function () {
+    const img = document.createElement("img");
+    Object.defineProperty(img, "src", {
+      get: () => "",
+      set: (value: string) => {
+        if (value) queueMicrotask(() => img.onerror?.(new Event("error")));
+      },
+    });
+    return img;
+  });
+  const canvas = document.createElement("canvas");
+  vi.mocked(toCanvas).mockReturnValue(canvas);
+  decodeInWorker.mockResolvedValue({ width: 320, height: 240, rgba: new ArrayBuffer(0), ...flags });
+  let published: Controllers | undefined;
+  const ctx = {
+    options: { wasmDecoders: true },
+    file: { id: "a", name: "IMG_0001.CR3", source: { url: "a.cr3" } },
+    source: { url: async () => "a.cr3", bytes: async () => new Uint8Array([1, 2, 3]) },
+    signal: new AbortController().signal,
+    status() {},
+    controllers: (c: Controllers) => (published = c),
+  } as unknown as RenderContext<ImageOptions>;
+  const handle = await renderer.mount(document.createElement("div"), ctx);
+  expect(published!.warnings!.get()).toEqual([{ key, count: 1 }]);
+  handle.destroy();
 });
 
 it("says the bytes are another format, for the session to route, when the decoders refuse a file the detection types otherwise", async () => {

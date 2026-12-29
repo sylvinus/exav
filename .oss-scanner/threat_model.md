@@ -13,13 +13,18 @@ hasher (`exav-imagehash`), the renderers behind a browser viewer
   nesting: `crates/exav-core` (file typing, PE/ELF/Mach-O parsing, the
   bytecode interpreter, the YARA engine, `.ndb`/`.ldb` matching),
   `crates/exav-unpack` (about 80 archive, disk image, filesystem, document and
-  packer decoders), `crates/exav-x86` and `crates/exav-pe-emu` (an x86
-  emulator that runs packer stubs), and `crates/exav-render` (PDF, image, DWG,
-  DXF, IFC, STL decoding for the viewer).
+  packer decoders, among them the PDF parser in `src/hayro/`),
+  `crates/exav-x86` and `crates/exav-pe-emu` (an x86 emulator that runs packer
+  stubs), `crates/exav-qr` (the QR code reader) and `crates/exav-render` (image,
+  PDF page image, DWG, DXF, IFC, STEP, STL, DICOM and electronic invoice decoding for the viewer and
+  `--qr`).
 - **Network input**: the daemon's clamd protocol (`crates/exav/src/daemon.rs`),
   the ICAP listener (`crates/exav/src/icap/`, which parses straight off the
-  socket), and with `--features http` the `SCANURL` command and the signature
+  socket), the HTTP listener (`crates/exav/src/daemon/http/`: no password, and
+  a web page of any origin may call it), and with `--features http` the `SCANURL` command and the signature
   updater (`crates/exav-update`).
+- **Drawing** (`crates/exav-render`, `crates/exav-office*`): the daemon's
+  thumbnails and the pages `--qr` reads draw the same hostile files.
 - **Command-line and daemon arguments** reach `exav-imagehash`, `exav-grep`
   and the `exav` options; they come from the operator, not from a file.
 - **The 32-bit WebAssembly build** (`crates/exav-unpack-wasm`,
@@ -29,23 +34,26 @@ hasher (`exav-imagehash`), the renderers behind a browser viewer
 
 ## Components that matter most / least
 
-Most: the decoders in `crates/exav-unpack/src/formats/`, the PE emulator
+Most: the decoders in `crates/exav-unpack/src/formats/`, the PDF parser and
+interpreter in `crates/exav-unpack/src/hayro/` (copies of the hayro crates,
+edited as exav's own code, so their bugs are exav's), the PE emulator
 (`crates/exav-pe-emu`, `crates/exav-x86`), the bytecode interpreter
 (`crates/exav-core/src/bytecode/`), the signature matching engine
 (`crates/exav-core/src/engine/`), the daemon and ICAP code, and the code that
 decides a result is `OK` rather than `PARTIAL`.
 
 Least: `www/` (the documentation site), `scripts/`, `packaging/`, `corpus/`,
-`tmp/`, the test suites and fixtures, and `crates/exav-viewer`'s JavaScript
-beyond the places it hands bytes to the Rust or wasm decoders.
+the test suites and fixtures, and `crates/exav-viewer`'s JavaScript beyond the
+places it hands bytes to the Rust or wasm decoders.
 
 ## How to exercise it
 
 - Everything is built in `/src/target/debug` and on `PATH`: `exav`,
   `exav-unpack`, `exav-grep`, `exav-imagehash`.
-- `exav-unpack FILE` extracts any supported container in memory with the
-  default budgets; this is the shortest path to a decoder. `exav-unpack -l`
-  lists. It never writes to a path named by the archive.
+- `exav-unpack FILE` extracts any supported container with the default budgets;
+  this is the shortest path to a decoder. It writes the members into the current
+  directory (or `-d DIR`) under the names the archive records: run it from an
+  empty one. `exav-unpack -l` lists, `-t` decodes without writing.
 - `exav` refuses to scan with no signature database. A minimal one for a
   test is a `.ndb` file in a directory: `echo 'Test.Sig:0:*:4558415600' >
   /tmp/db/t.ndb`, then `exav -d /tmp/db FILE`. A `.cbc` bytecode program or
@@ -65,11 +73,14 @@ beyond the places it hands bytes to the Rust or wasm decoders.
 
 - **Critical**: code execution or memory corruption in the exav process from
   scanned bytes (this needs `unsafe`, which is confined to
-  `crates/exav/src/daemon.rs`, `crates/exav/src/main.rs` and third-party
-  crates); a file-system write outside what the operator configured (the
-  extractor decodes in memory and spills only to unnamed temp files, so a
-  write to a path taken from an archive is a finding); a remote client of the
-  daemon or ICAP port running code or reading files it should not.
+  `crates/exav/src/daemon.rs`, `crates/exav/src/daemon/front.rs`,
+  `crates/exav/src/daemon/stop.rs`, `crates/exav/src/main.rs`,
+  `crates/exav/src/metrics.rs` and third-party crates); a file-system write
+  outside what the operator configured (the scanner and the libraries spill only
+  to unnamed temp files, so a write by them to a path taken from an archive is a
+  finding; the `exav-unpack` command extracts, so for it the finding is a write
+  outside the extraction directory); a remote client of the daemon or ICAP port
+  running code or reading files it should not.
 - **High**: a file reported `OK` (clean) that was not fully scanned, or whose
   malicious content a signature should have seen: a member skipped, a decoder
   that returns a prefix and no error, a limit that is hit and not reported. This
@@ -98,9 +109,11 @@ beyond the places it hands bytes to the Rust or wasm decoders.
   build.
 - A panic that the walk reports as `decoder panicked` with the container then
   marked `PARTIAL` is the designed behaviour, not a bug.
-- Findings in third-party crates (hayro, zune, image, ruzstd, xz4rust and the
-  like) are welcome only when exav's use of them is what makes them reachable
-  or unbounded; report the dependency's own bugs upstream.
+- Findings in third-party crates (zune, image, ruzstd, xz4rust, the hayro image
+  decoders and the like) are welcome only when exav's use of them is what makes
+  them reachable or unbounded; report the dependency's own bugs upstream. The
+  copies in this repository, `crates/exav-unpack/src/hayro/` among them, are
+  exav's code.
 - Detection quality (a malware family not detected, a false positive) is not a
   security finding.
 - `exav-viewer` rendering differences from the original application are not

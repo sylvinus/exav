@@ -6,7 +6,9 @@
 //! clamd://0.0.0.0:3310        the clamd protocol over TCP
 //! clamd:///var/run/exav.sock  the clamd protocol over a Unix socket
 //! icap://0.0.0.0:1344         ICAP over TCP
-//! 0.0.0.0:3310                no scheme: clamd, the older of the two
+//! http://127.0.0.1:8080       HTTP over TCP
+//! http:///run/exav/http.sock  HTTP over a Unix socket
+//! 0.0.0.0:3310               no scheme: clamd, the older of the two
 //! /var/run/exav.sock          no scheme, a path: clamd over a Unix socket
 //! ```
 //!
@@ -21,6 +23,19 @@
 //! rather than a new flag.
 
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Default of `?queue-secs=` on a scan address.
+pub(crate) const DEFAULT_QUEUE: Duration = Duration::from_secs(30);
+
+/// The wait `?queue-secs=` asks for, `None` for as long as it takes.
+pub(crate) fn queue_limit(secs: Option<u64>) -> Option<Duration> {
+    match secs {
+        Some(0) => None,
+        Some(n) => Some(Duration::from_secs(n)),
+        None => Some(DEFAULT_QUEUE),
+    }
+}
 
 /// A protocol exav speaks on a socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +44,8 @@ pub(crate) enum Proto {
     Clamd,
     /// ICAP (RFC 3507), for a proxy's or upload scanner's adaptation hook.
     Icap,
-    /// HTTP, for a health listener only: `GET /healthz` and `GET /metrics`.
+    /// HTTP: the scan listener on `--listen`; on `--listen-health`,
+    /// `GET /healthz` and `GET /metrics`.
     Http,
 }
 
@@ -145,9 +161,10 @@ pub(crate) struct Endpoint {
     /// Requests served on one ICAP connection before it is closed, from
     /// `?max-requests=100`. `Some(0)` (`off`): no limit; `None`: the default.
     pub max_requests: Option<u64>,
-    /// The most seconds an ICAP request waits for a scan worker when every one
-    /// is busy, from `?queue-secs=30`. `Some(0)` (`off`): as long as it takes;
-    /// `None`: the default.
+    /// The most seconds an ICAP request or a clamd command waits for a scan
+    /// worker when every one is busy, and a clamd connection past
+    /// `max-connections` for one to close, from `?queue-secs=30`. `Some(0)`
+    /// (`off`): as long as it takes; `None`: [`DEFAULT_QUEUE`].
     pub queue_secs: Option<u64>,
     /// The largest ICAP head plus encapsulated HTTP headers of one request,
     /// from `?max-header-bytes=64K`.
@@ -348,15 +365,9 @@ impl Endpoint {
                 "`{s}`: ICAP is a TCP protocol; give it a host:port"
             ));
         }
-        if proto == Proto::Http && matches!(addr, Addr::Unix { .. }) {
-            return Err(format!(
-                "`{s}`: HTTP is a TCP protocol here; give it a host:port"
-            ));
-        }
         if proto != Proto::Icap {
             for (set, key) in [
                 (opts.max_requests.is_some(), "max-requests"),
-                (opts.queue_secs.is_some(), "queue-secs"),
                 (opts.max_header_bytes.is_some(), "max-header-bytes"),
             ] {
                 if set {
@@ -788,10 +799,14 @@ impl std::fmt::Display for Endpoint {
 /// environment, which is where a container is configured.
 pub(crate) fn listeners(values: &[String]) -> Result<Vec<Endpoint>, String> {
     let out = listeners_of("--listen", values)?;
-    if let Some(e) = out.iter().find(|e| e.proto == Proto::Http) {
+    // One request to a connection, so there is no session to bound.
+    if let Some(e) = out
+        .iter()
+        .find(|e| e.proto == Proto::Http && e.session_secs.is_some())
+    {
         return Err(format!(
-            "`{e}`: an http address answers /healthz and /metrics and scans nothing; it is \
-             for --listen-health"
+            "`{e}`: session-secs bounds a connection of several requests, and an http \
+             connection has one"
         ));
     }
     Ok(out)
@@ -853,6 +868,11 @@ pub(crate) fn health_listeners_of(values: &[String]) -> Result<Vec<Endpoint>, St
         .into_iter()
         .filter_map(|(set, key)| set.then_some(key))
         .collect();
+        if e.proto == Proto::Http && matches!(e.addr, Addr::Unix { .. }) {
+            return Err(format!(
+                "`{e}`: an http health address is a TCP one; give it a host:port"
+            ));
+        }
         // Its OPTIONS answer is fixed, and it blocks nothing.
         unread.extend(e.icap_service_options());
         if !unread.is_empty() {
@@ -881,17 +901,20 @@ mod tests {
         assert_eq!(ep("ICAP://0.0.0.0:1344").proto, Proto::Icap);
     }
 
-    /// An http address is for a health listener: a scan listener refuses it, and
-    /// it takes none of the options of the other protocols.
+    /// An http address takes none of the options of ICAP. A scan listener has
+    /// the Unix form and the queue; a health listener has neither.
     #[test]
-    fn an_http_address_is_a_health_address_and_takes_no_service() {
+    fn an_http_address_takes_no_service_and_its_options_by_role() {
         assert_eq!(ep("http://0.0.0.0:9090").proto, Proto::Http);
         let health = health_listeners_of(&["http://0.0.0.0:9090?max-connections=4".to_string()]);
         assert_eq!(health.unwrap()[0].max_connections, Some(4));
-        let listen = listeners(&["http://0.0.0.0:9090".to_string()]).unwrap_err();
-        assert!(listen.contains("--listen-health"), "{listen}");
+        let one = |v: &str| vec![v.to_string()];
+        for scan in ["http://0.0.0.0:9090?queue-secs=5", "http:///run/x.sock"] {
+            assert_eq!(listeners(&one(scan)).unwrap()[0].proto, Proto::Http);
+            assert!(health_listeners_of(&one(scan)).is_err(), "{scan}");
+        }
+        assert!(listeners(&one("http://h:1?session-secs=5")).is_err());
         for bad in [
-            "http:///run/exav.sock",
             "http://0.0.0.0:9090/metrics",
             "http://0.0.0.0:9090?service=a",
             "http://0.0.0.0:9090?max-requests=1",
@@ -1185,10 +1208,18 @@ mod tests {
         }
     }
 
-    /// How long an ICAP request waits for a scan worker: a number of seconds,
-    /// `off` for as long as it takes, and ICAP's alone.
+    /// How long a scan waits for its turn: a number of seconds, `off` for as
+    /// long as it takes, on a clamd or an ICAP address.
     #[test]
-    fn an_icap_address_carries_its_wait_for_a_worker() {
+    fn a_scan_address_carries_its_wait_for_a_worker() {
+        assert_eq!(ep("h:1?queue-secs=5").queue_secs, Some(5));
+        assert_eq!(ep("/run/x.sock?queue-secs=off").queue_secs, Some(0));
+        assert_eq!(
+            ep("h:1?queue-secs=9").to_string(),
+            "clamd://h:1?queue-secs=9"
+        );
+        assert_eq!(queue_limit(None), Some(DEFAULT_QUEUE));
+        assert_eq!(queue_limit(Some(0)), None);
         assert_eq!(ep("icap://h:1?queue-secs=5").queue_secs, Some(5));
         assert_eq!(ep("icap://h:1?queue-secs=off").queue_secs, Some(0));
         assert_eq!(ep("icap://h:1?queue-secs=0").queue_secs, Some(0));
@@ -1204,11 +1235,6 @@ mod tests {
         for bad in ["icap://h:1?queue-secs=soon", "icap://h:1?queue-secs=-1"] {
             let e = Endpoint::parse(bad).unwrap_err();
             assert!(e.contains("queue-secs"), "{bad}: {e}");
-        }
-        // ICAP's alone, as `max-requests` is.
-        for bad in ["h:1?queue-secs=5", "/run/x.sock?queue-secs=5"] {
-            let e = Endpoint::parse(bad).unwrap_err();
-            assert!(e.contains("ICAP"), "{bad}: {e}");
         }
         let e =
             health_listeners_of(&["icap://127.0.0.1:1345?queue-secs=5".to_string()]).unwrap_err();

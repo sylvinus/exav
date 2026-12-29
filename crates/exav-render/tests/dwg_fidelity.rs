@@ -342,6 +342,8 @@ fn an_image_frame_follows_its_crop() {
     let bounds = |left: bool| {
         let pts: Vec<[f64; 2]> = all
             .iter()
+            // The frames' edges, not the letters of the file name inside.
+            .filter(|(s, _)| (s[2] - s[0]).hypot(s[3] - s[1]) > 10.0)
             .filter(|(s, _)| (s[0] < 150.0) == left)
             .flat_map(|(s, _)| [[s[0], s[1]], [s[2], s[3]]])
             .collect();

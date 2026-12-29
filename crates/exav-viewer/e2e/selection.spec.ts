@@ -28,19 +28,16 @@ const DOCS: Doc[] = [
     file: "notes.docx",
     line: "1. The schedule is confirmed for the spring.",
     find: (root) => {
-      // One run per word.
-      const runs = root.locator("[data-ooxml-selection-run]");
-      const start = runs.filter({ hasText: /^1\. $/ });
-      return { start, end: runs.filter({ hasText: /^spring\.$/ }), sheet: root.locator('[data-ooxml-selection-surface][data-page-index="0"]'), ready: start };
+      const run = root.locator(".exav-viewer-pdf-text span", { hasText: /^1\. The schedule/ });
+      return { start: run, end: run, sheet: root.locator(".exav-viewer-pdf-page").first(), ready: root.locator(".exav-viewer-pdf-text-end").first() };
     },
   },
   {
     file: "visit.pptx",
     line: "Roof inspected.",
     find: (root) => {
-      // One run per run of the slide.
-      const run = root.locator("[data-ooxml-selection-run]", { hasText: /^Roof inspected\.$/ });
-      return { start: run, end: run, sheet: root.locator("[data-ooxml-selection-surface]").first(), ready: run };
+      const run = root.locator(".exav-viewer-pdf-text span", { hasText: /^Roof inspected\.$/ });
+      return { start: run, end: run, sheet: root.locator(".exav-viewer-slides-slide"), ready: run };
     },
   },
 ];

@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 mod tmpfile;
 use tmpfile::TempDir;
 
+mod stored_zip;
+use stored_zip::zip;
+
 const SIGS: &str = "Exav.Test.Wild:0:*:57494c44??4f4e45\nExav.Test.Wild2:0:*:5345434f??44\n";
 
 /// Matches `Exav.Test.Wild`.
@@ -352,6 +355,46 @@ fn stdin_gets_the_options_a_file_gets() {
             "{how}: {out}"
         );
         assert_eq!(code, 1, "{how}: {out}");
+    }
+}
+
+/// A category `--partial-as` lets through does not deliver an object another
+/// category holds back, whichever way it arrives, and the line names the one
+/// that holds it. With equal settings the line names password protection.
+#[test]
+fn a_category_let_through_leaves_the_others_standing() {
+    let sigs = sig_dir();
+    let locked: (&str, u16, u16, &[u8]) = ("locked", 1, 0, b"twelve bytes and more");
+    let odd: (&str, u16, u16, &[u8]) = ("odd", 0, 97, b"of a method nobody reads");
+    let blob = zip(&[locked, odd]);
+    let pass = ["--partial-as", "password-protected=ok"];
+    for extra in [&[][..], &["--all-matches"], &["--json"]] {
+        for (args, category) in [(&[][..], "PASSWORD-PROTECTED"), (&pass[..], "UNSCANNABLE")] {
+            for (how, code, out) in cli_verdicts(sigs.path(), &blob, &[args, extra].concat()) {
+                assert!(out.contains(category), "{how} {args:?} {extra:?}: {out}");
+                assert_eq!(code, 3, "{how} {args:?} {extra:?}: {out}");
+            }
+        }
+    }
+    // Beside a detection, the line of what was not examined goes by it too.
+    let found = zip(&[locked, odd, ("hit", 0, 0, PAYLOAD)]);
+    let args = [&pass[..], &["--all-matches"]].concat();
+    for (how, code, out) in cli_verdicts(sigs.path(), &found, &args) {
+        assert!(out.contains("Exav.Test.Wild FOUND"), "{how}: {out}");
+        assert!(out.contains("UNSCANNABLE PARTIAL"), "{how}: {out}");
+        assert_eq!(code, 1, "{how}: {out}");
+    }
+
+    let d = Daemon::start(sigs.path(), &pass);
+    for verb in ["INSTREAM", "EXINSTREAM"] {
+        let out = d.stream(verb, &blob);
+        assert!(out.contains("UNSCANNABLE"), "{verb}: {out}");
+    }
+    let f = d._dir.path().join("mixed.zip");
+    std::fs::write(&f, &blob).unwrap();
+    for verb in ["SCAN", "ALLMATCHSCAN"] {
+        let out = d.command(&format!("{verb} {}", f.display()));
+        assert!(out.contains("UNSCANNABLE ERROR"), "{verb}: {out}");
     }
 }
 

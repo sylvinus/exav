@@ -21,6 +21,9 @@
 #   scripts/release.sh --skip-tests   # leave out `make test-native`, for a run
 #                                     # right after one that passed it (the
 #                                     # rest of the gate still runs)
+#   scripts/release.sh --resume       # finish a publish that stopped partway:
+#                                     # skip the crates crates.io already has
+#                                     # (from the commit tagged v<version>)
 #
 # REQUIREMENTS:
 #   - a crates.io token (`cargo login`) for a real publish
@@ -32,44 +35,67 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 CARGO="${CARGO:-cargo}"
+# `cargo publish` of one crate resolves the workspace crates published just
+# before it, which the minimum age of .cargo/config.toml would leave out.
+export CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow
 GATE_ONLY=0
 DRY_RUN=0
 ASSUME_YES=0
 SKIP_TESTS=0
+RESUME=0
 for arg in "$@"; do
   case "$arg" in
     --gate-only) GATE_ONLY=1 ;;
     --dry-run)   DRY_RUN=1 ;;
     --yes|-y)    ASSUME_YES=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
+    --resume)    RESUME=1 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
 # Publish order. Each crate needs the ones before it already on crates.io, so
 # this list is a dependency topological sort, not an alphabetical one.
-CRATES=(exav-x86 exav-update exav-qr exav-pe-emu exav-unpack exav-render exav-imagehash exav-core exav-grep exav)
+CRATES=(exav-x86 exav-update exav-qr exav-pe-emu exav-unpack exav-office-base exav-office-word exav-office exav-render exav-imagehash exav-core exav-grep exav)
 
 # The packages with a binary, which `cargo install` builds with their own
 # `[profile]`: the workspace's is not packaged, so its two are copied into these
 # manifests for the packaging and the publish, and put back on exit.
-BINS=(exav-pe-emu exav-unpack exav-imagehash exav-grep exav)
+BINS=(exav-pe-emu exav-unpack exav-render exav-imagehash exav-grep exav)
 
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() { printf '\033[31mFAILED: %s\033[0m\n' "$*" >&2; exit 1; }
 
+# The binaries that build a crate the profiles override (zune-jpeg 0.4, for
+# TIFF): in the others cargo would warn of an override that matches nothing.
+OVERRIDE_BINS=(exav-render exav-imagehash exav-grep exav)
+
+# Which sections of a manifest are the two profiles: `overrides` 1 takes their
+# per-package sections too.
+PROFILE_SECTION='function wanted(s) {
+  return s == "[profile.release]" || s == "[profile.fast-build]" ||
+         (overrides && s ~ /^\[profile\.(release|fast-build)\.package\./)
+}'
+
+overrides_of() {
+  [[ " ${OVERRIDE_BINS[*]} " == *" $1 "* ]] && echo 1 || echo 0
+}
+
 # `[profile.release]` and `[profile.fast-build]` of the root Cargo.toml, as
-# appended to a manifest.
+# appended to the manifest of a binary ($1 as for `wanted`).
 profile_block() {
-  awk '/^\[/ { on = ($0 == "[profile.release]" || $0 == "[profile.fast-build]"); if (on) print "" }
+  awk -v overrides="$1" "$PROFILE_SECTION"'
+       /^\[/ { on = wanted($0); if (on) print "" }
        on && NF && !/^#/' Cargo.toml
 }
 
-# The keys of those two in manifest $1, one `[section] key = value` per line,
-# sorted: cargo reorders them when it packages.
+# The keys of those in manifest $1 ($2 as for `wanted`), one
+# `[section] key = value` per line, sorted: cargo reorders them when it
+# packages.
 profile_keys() {
-  awk '/^\[/ { sec = $0; next }
-       (sec == "[profile.release]" || sec == "[profile.fast-build]") && NF && !/^#/ { print sec " " $0 }' "$1" | sort
+  awk -v overrides="$2" "$PROFILE_SECTION"'
+       /^\[/ { sec = $0; next }
+       wanted(sec) && NF && !/^#/ { print sec " " $0 }' "$1" | sort
 }
 
 saved=""
@@ -104,20 +130,70 @@ step "Clean tree"
 # Publishing from a dirty tree ships bytes that are in nobody's git history.
 [ -z "$(git status --porcelain)" ] || fail "working tree is dirty: commit or stash first"
 
-step "Version $VERSION is not already published"
+if [ "$RESUME" = 1 ]; then
+  step "The tree is at the tag v$VERSION"
+  HEAD_SHA="$(git rev-parse HEAD)"
+  tagged="$(git rev-parse -q --verify "refs/tags/v$VERSION^{commit}")" \
+    || fail "no tag v$VERSION: tag the commit the published crates came from"
+  [ "$tagged" = "$HEAD_SHA" ] || fail "HEAD is not the commit tagged v$VERSION: check out the tag"
+fi
+
+# Fails unless the $1 $VERSION on crates.io is this release: not yanked, and
+# packaged from HEAD.
+check_published() {
+  local c="$1" api="https://crates.io/api/v1/crates/$1/$VERSION" sha
+  curl -sSf -A "exav-release-check/$VERSION" "$api" \
+    | python3 -I -c 'import json, sys
+v = json.load(sys.stdin)["version"]
+sys.exit(v["num"] != sys.argv[1] or v["yanked"] is not False)' "$VERSION" \
+    || fail "$c: crates.io does not answer with a $VERSION that is not yanked"
+  sha="$(curl -sSfL -A "exav-release-check/$VERSION" "$api/download" \
+    | tar xzOf - "$c-$VERSION/.cargo_vcs_info.json" \
+    | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["git"]["sha1"])')" \
+    || fail "$c $VERSION: cannot read the commit of the published crate"
+  [ "$sha" = "$HEAD_SHA" ] \
+    || fail "$c $VERSION on crates.io was packaged from $sha, not from v$VERSION: bump the version"
+}
+
+step "What crates.io has of version $VERSION"
 # crates.io answers 403 to a request with no User-Agent, so one is set here:
 # without it every probe looks like "already published" and the gate blocks a
 # perfectly good release. Only 404 means free; only 200 means taken; anything
 # else is an unknown answer and must not be read as either.
+published=" "
 for c in "${CRATES[@]}"; do
   code="$(curl -sS -A "exav-release-check/$VERSION" -o /dev/null \
             -w '%{http_code}' "https://crates.io/api/v1/crates/$c/$VERSION" || echo 000)"
   case "$code" in
     404) ;;
-    200) fail "$c $VERSION already exists on crates.io: bump the version" ;;
+    200)
+      [ "$RESUME" = 1 ] \
+        || fail "$c $VERSION already exists on crates.io: bump the version (or --resume a publish that stopped partway)"
+      check_published "$c"
+      published+="$c "
+      echo "  $c: published, will be passed over"
+      ;;
     *)   fail "crates.io returned HTTP $code for $c $VERSION: cannot tell whether it is published" ;;
   esac
 done
+is_published() { [[ "$published" == *" $1 "* ]]; }
+
+step "The npm packages carry the version too, and the changelog describes it"
+# The release workflow refuses the tag otherwise, once the crates are published.
+for d in crates/exav-unpack-wasm crates/exav-viewer; do
+  got="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$d/package.json")"
+  [ "$got" = "$VERSION" ] || fail "$d/package.json is $got, not $VERSION"
+  got="$(sed -n 's/^version = "\(.*\)"/\1/p' "$d/Cargo.toml" | head -1)"
+  [ "$got" = "$VERSION" ] || fail "$d/Cargo.toml is $got, not $VERSION"
+done
+python3 -I scripts/release-notes.py --version "$VERSION" >/dev/null \
+  || fail "CHANGELOG.md has no section for $VERSION"
+
+step "The lock files are up to date"
+# Before the cargo calls below, which rewrite a stale one. The last two are
+# those of the npm packages, which the release workflow checks.
+scripts/check-locked.sh Cargo.toml crates/exav-unpack-wasm/Cargo.toml crates/exav-viewer/Cargo.toml \
+  || fail "a Cargo.lock is out of date: update it and commit"
 
 step "Format and lint"
 $CARGO fmt --all --check || fail "cargo fmt"
@@ -125,7 +201,7 @@ $CARGO clippy --all-targets --features exav-core/http -- -D warnings || fail "cl
 $CARGO clippy -p exav-core --all-targets --features unstable-internals -- -D warnings || fail "clippy (unstable-internals)"
 # exav-render's drawing and model readers sit behind features no other crate turns on.
 $CARGO clippy -p exav-render --all-targets --features dwg -- -D warnings || fail "clippy (exav-render dwg)"
-$CARGO clippy -p exav-render --all-targets --no-default-features --features ifc,stl,obj,ply,gltf -- -D warnings || fail "clippy (exav-render ifc,stl,obj,ply,gltf)"
+$CARGO clippy -p exav-render --all-targets --no-default-features --features ifc,step,invoice,dicom,stl,obj,ply,gltf -- -D warnings || fail "clippy (exav-render ifc,step,invoice,stl,obj,ply,gltf)"
 $CARGO clippy -p exav-render --all-targets --no-default-features --features office,office-test-util -- -D warnings || fail "clippy (exav-render office)"
 
 step "Tests"
@@ -154,16 +230,16 @@ fi
 
 step "Build profiles in the manifests of ${BINS[*]}"
 # Added after the builds above, where cargo would warn that a member's profile
-# is ignored. These five are recorded `dirty` in their `.cargo_vcs_info.json`
+# is ignored. They are recorded `dirty` in their `.cargo_vcs_info.json`
 # and carry the profiles in their `Cargo.toml.orig`.
-PROFILES="$(profile_block)"
+PROFILES="$(profile_block 1)"
 [ -n "$PROFILES" ] || fail "no [profile.release] in Cargo.toml"
 saved="$(mktemp -d)"
 for c in "${BINS[@]}"; do
   m="crates/$c/Cargo.toml"
   ! grep -q '^\[profile\.' "$m" || fail "$m has a [profile] of its own, which the copy would duplicate"
   cp "$m" "$saved/$c.toml"
-  printf '%s\n' "$PROFILES" >>"$m"
+  printf '%s\n' "$(profile_block "$(overrides_of "$c")")" >>"$m"
 done
 only_profiles_added
 
@@ -171,14 +247,15 @@ step "Package contents"
 # What actually lands in the tarballs, which is not what `cargo build` sees:
 # `exclude` keys, missing files, and anything accidentally swept in. Dirty by
 # the profiles alone, which `only_profiles_added` checked.
-$CARGO package --workspace --no-verify --allow-dirty || fail "cargo package"
+$CARGO package --locked --workspace --no-verify --allow-dirty || fail "cargo package"
 
 step "The published manifests carry the build profiles"
 # Without them `cargo install` builds with cargo's default release profile: no
 # overflow checks, no LTO.
-want="$(profile_keys Cargo.toml)"
 for c in "${BINS[@]}"; do
-  got="$(profile_keys <(tar xzOf "target/package/$c-$VERSION.crate" "$c-$VERSION/Cargo.toml"))"
+  overrides="$(overrides_of "$c")"
+  want="$(profile_keys Cargo.toml "$overrides")"
+  got="$(profile_keys <(tar xzOf "target/package/$c-$VERSION.crate" "$c-$VERSION/Cargo.toml") "$overrides")"
   [ "$got" = "$want" ] || fail "$c-$VERSION.crate: its Cargo.toml does not carry the workspace's [profile.release] and [profile.fast-build]"
 done
 
@@ -213,6 +290,9 @@ resolver = "2"
 exav-x86 = { path = "exav-x86-$VERSION" }
 exav-pe-emu = { path = "exav-pe-emu-$VERSION" }
 exav-unpack = { path = "exav-unpack-$VERSION" }
+exav-office-base = { path = "exav-office-base-$VERSION" }
+exav-office-word = { path = "exav-office-word-$VERSION" }
+exav-office = { path = "exav-office-$VERSION" }
 exav-render = { path = "exav-render-$VERSION" }
 exav-imagehash = { path = "exav-imagehash-$VERSION" }
 exav-core = { path = "exav-core-$VERSION" }
@@ -249,9 +329,11 @@ needle="$(printf '*H+H$!ELIF-TSET-SURIVITNA-DRADNATS-RACIE$}7)CC7)^P(45XZP\\4[PA
 for c in "${CRATES[@]}"; do
   crate_file="target/package/$c-$VERSION.crate"
   [ -f "$crate_file" ] || fail "missing $crate_file"
-  if tar xzOf "$crate_file" 2>/dev/null | grep -qF "$needle"; then
-    fail "$c-$VERSION.crate carries the EICAR test string: every scanner that sees this download will quarantine it"
-  fi
+  # Not `grep -q`, which stops at the match: tar then fails, and under
+  # `pipefail` the match would read as none.
+  found="$(tar xzOf "$crate_file" | { grep -cF "$needle" || true; })" || fail "cannot read $crate_file"
+  [ "$found" = 0 ] \
+    || fail "$c-$VERSION.crate carries the EICAR test string: every scanner that sees this download will quarantine it"
 done
 
 step "No EICAR literal anywhere in the tracked tree"
@@ -298,6 +380,7 @@ Read before continuing:
   * the CHANGELOG entry for $VERSION, if there is one
 
 Order: ${CRATES[*]}
+Already on crates.io, passed over:$published
 EOF
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -311,8 +394,9 @@ if [ "$DRY_RUN" = 1 ]; then
   only_profiles_added
   skipped=()
   for c in "${CRATES[@]}"; do
+    ! is_published "$c" || continue
     log="$(mktemp)"
-    if $CARGO publish -p "$c" --dry-run --allow-dirty >"$log" 2>&1; then
+    if $CARGO publish --locked -p "$c" --dry-run --allow-dirty >"$log" 2>&1; then
       echo "  $c: ok"
     elif grep -qE "no matching package named \`exav|failed to select a version for the requirement \`exav-" "$log"; then
       # The second is the same fact after a first release: the sibling's
@@ -349,8 +433,9 @@ fi
 # Checked again: the pause above is time for an edit to land in the tree.
 only_profiles_added
 for c in "${CRATES[@]}"; do
+  ! is_published "$c" || continue
   step "Publishing $c $VERSION"
-  $CARGO publish -p "$c" --allow-dirty || fail "publish of $c: the crates before it are already live; fix, bump the version, and resume from here"
+  $CARGO publish --locked -p "$c" --allow-dirty || fail "publish of $c: the crates before it are already live. If the tree needs no change, tag this commit v$VERSION (do not push it yet) and run with --resume; otherwise bump the version"
   # crates.io indexes asynchronously; the next crate's dependency resolution
   # fails if it runs before this one is queryable.
   echo "waiting for the index to catch up..."
@@ -363,5 +448,10 @@ for c in "${CRATES[@]}"; do
 done
 
 step "Published $VERSION"
-echo "Tag the release to trigger the container build:"
-echo "  git tag -a v$VERSION -m 'exav $VERSION' && git push origin v$VERSION"
+if [ "$RESUME" = 1 ]; then
+  echo "Push the tag to trigger the release builds:"
+  echo "  git push origin v$VERSION"
+else
+  echo "Tag the release to trigger the container build:"
+  echo "  git tag -a v$VERSION -m 'exav $VERSION' && git push origin v$VERSION"
+fi

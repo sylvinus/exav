@@ -4,6 +4,7 @@
 //! precision, then re-emitted as f32 relative to a per-drawing origin. See
 //! DESIGN.md section 4.4.
 
+use super::frame;
 use super::tiles::Tile;
 
 /// 2D affine transform, applied as the block/insert stack is walked.
@@ -272,12 +273,6 @@ pub struct Mark {
     fills: usize,
     texts: usize,
     searches: usize,
-}
-
-impl Mark {
-    pub fn strokes(&self) -> usize {
-        self.strokes
-    }
 }
 
 #[derive(Default)]
@@ -728,6 +723,18 @@ impl Scene {
         out
     }
 
+    /// The extents, when anything has been drawn.
+    pub fn bounds(&self) -> Option<[f64; 4]> {
+        self.min_x
+            .is_finite()
+            .then_some([self.min_x, self.min_y, self.max_x, self.max_y])
+    }
+
+    /// Put back extents [`bounds`](Self::bounds) gave.
+    pub fn set_bounds(&mut self, b: [f64; 4]) {
+        [self.min_x, self.min_y, self.max_x, self.max_y] = b;
+    }
+
     /// Declare the extents instead of deriving them from the geometry.
     ///
     /// A paper-space tab is framed by its sheet, not by its contents: drawings
@@ -761,27 +768,157 @@ impl Scene {
         }
     }
 
-    /// Narrow the extents to where the drawing is when a few strays lie far
-    /// off it (a point left at the origin of a drawing in national grid
-    /// coordinates): the f32 origin, the fitted view and the culling grid
-    /// then serve the drawing, not the empty space between it and them,
-    /// which cost it centimetres of precision and showed it as a speck.
-    /// The core is what lies between the 0.5th and 99.5th percentiles on
-    /// each axis, with a margin; the strays are still drawn.
-    pub fn focus_on_core(&mut self) {
-        let points = self.strokes.len() * 2 + self.fills.len() + self.texts.len();
-        if points < 200 || !self.min_x.is_finite() {
+    /// The entities with nothing inside the extents, those on `hidden` layers
+    /// apart: how many, and how far past an edge the farthest one starts.
+    /// The extents are taken 4% wider on each side, as a picture of them is.
+    pub fn outside_extents(&self, hidden: &[bool]) -> Option<(u32, f64)> {
+        let [x0, y0, x1, y1] = self.bounds()?;
+        let pad = (x1 - x0).max(y1 - y0) * 0.04;
+        let frame = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
+        // How far a box starts from the frame; 0 when they touch.
+        let gap = |b: [f64; 4]| {
+            let dx = (frame[0] - b[2]).max(b[0] - frame[2]).max(0.0);
+            let dy = (frame[1] - b[3]).max(b[1] - frame[3]).max(0.0);
+            dx.hypot(dy)
+        };
+        let shapes = || {
+            let strokes = self
+                .strokes
+                .iter()
+                .map(|s| (s.order, s.attr, stroke_box(s)));
+            let fills = self
+                .fills
+                .iter()
+                .map(|v| (v.order, v.attr, [v.x, v.y, v.x, v.y]));
+            let texts = self
+                .texts
+                .iter()
+                .map(|r| (r.order, r.attr, [r.x, r.y, r.x, r.y]));
+            strokes.chain(fills).chain(texts).filter(|(_, attr, _)| {
+                !hidden
+                    .get((attr & 0xFFFF) as usize)
+                    .copied()
+                    .unwrap_or(false)
+            })
+        };
+        // Every primitive of an entity carries its draw order.
+        let mut out = std::collections::BTreeMap::<u32, f64>::new();
+        for (order, _, b) in shapes() {
+            let d = gap(b);
+            if d > 0.0 {
+                let nearest = out.entry(order).or_insert(d);
+                *nearest = nearest.min(d);
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        for (order, _, b) in shapes() {
+            if gap(b) == 0.0 {
+                out.remove(&order);
+            }
+        }
+        let far = out.values().copied().fold(0.0, f64::max);
+        (!out.is_empty()).then(|| (u32::try_from(out.len()).unwrap_or(u32::MAX), far))
+    }
+
+    /// Set the extents to where the drawing is, which the f32 origin, the
+    /// fitted view and the culling grid then serve. What lies outside them is
+    /// still drawn.
+    ///
+    /// Geometry on the `hidden` layers does not count, nor do the parts
+    /// [`frame::strays`] leaves out, given the saved `views`. A few strays
+    /// nearer than that (a point left at the origin of a drawing in national
+    /// grid coordinates) are narrowed away last: the core is what lies between
+    /// the 0.5th and 99.5th percentiles on each axis, with a margin.
+    pub fn focus_on_core(&mut self, hidden: &[bool], views: &[frame::Bounds]) {
+        if !self.min_x.is_finite() {
             return;
         }
-        let stride = (points / 50_000).max(1);
-        let all = self
-            .strokes
-            .iter()
-            .flat_map(|s| [[s.x0, s.y0], [s.x1, s.y1]])
-            .chain(self.fills.iter().map(|v| [v.x, v.y]))
-            .chain(self.texts.iter().map(|r| [r.x, r.y]));
+        let visible = |attr: u32| {
+            !hidden
+                .get((attr & 0xFFFF) as usize)
+                .copied()
+                .unwrap_or(false)
+        };
+        let total = self.strokes.len() * 2 + self.fills.len() + self.texts.len();
+        // With every layer off or frozen there is only the hidden to frame.
+        let any_visible = self.strokes.iter().any(|s| visible(s.attr))
+            || self.fills.iter().any(|v| visible(v.attr))
+            || self.texts.iter().any(|r| visible(r.attr));
+        let counts = |attr: u32| !any_visible || visible(attr);
+        let all = || {
+            let strokes = self
+                .strokes
+                .iter()
+                .filter(|s| counts(s.attr))
+                .flat_map(|s| [[s.x0, s.y0], [s.x1, s.y1]].map(|at| (at, false)));
+            let fills = self.fills.iter().filter(|v| counts(v.attr));
+            let texts = self.texts.iter().filter(|r| counts(r.attr));
+            strokes
+                .chain(fills.map(|v| ([v.x, v.y], false)))
+                .chain(texts.map(|r| ([r.x, r.y], true)))
+                // Coordinates past this are not a drawing's.
+                .filter(|(at, _)| at.iter().all(|c| c.abs() < 1e16))
+        };
+        let stride = (total / 50_000).max(1);
+        let sample: Vec<frame::Point> = all()
+            .step_by(stride)
+            .map(|(at, text)| frame::Point { at, text })
+            .collect();
+        let parts = frame::strays(&sample, views);
+        let keeps = |p: [f64; 2]| {
+            p.iter().all(|c| c.abs() < 1e16) && parts.as_ref().is_none_or(|s| s.keeps(p))
+        };
+
+        let hides = any_visible
+            && (self.strokes.iter().any(|s| !visible(s.attr))
+                || self.fills.iter().any(|v| !visible(v.attr))
+                || self.texts.iter().any(|r| !visible(r.attr)));
+        if hides || parts.is_some() {
+            let strokes = self
+                .strokes
+                .iter()
+                .filter(|s| counts(s.attr) && keeps([s.x0, s.y0]))
+                .map(stroke_box);
+            let fills = self
+                .fills
+                .iter()
+                .filter(|v| counts(v.attr) && keeps([v.x, v.y]))
+                .map(|v| [v.x, v.y, v.x, v.y]);
+            let texts = self
+                .texts
+                .iter()
+                .filter(|r| counts(r.attr) && keeps([r.x, r.y]))
+                .map(|r| [r.x, r.y, r.x, r.y]);
+            let b = strokes.chain(fills).chain(texts).fold(
+                [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ],
+                |a, b| {
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                },
+            );
+            if b[0].is_finite() {
+                [self.min_x, self.min_y, self.max_x, self.max_y] = b;
+            }
+        }
+
+        // Over every part, left out or not: without the strays the same core
+        // would be small beside the rest, and cut into it.
         let (mut xs, mut ys): (Vec<f64>, Vec<f64>) =
-            all.step_by(stride).map(|p| (p[0], p[1])).unzip();
+            sample.iter().map(|p| (p.at[0], p.at[1])).unzip();
+        if total < 200 || xs.is_empty() {
+            return;
+        }
         let span = |v: &mut Vec<f64>| -> (f64, f64) {
             let n = v.len();
             let (lo, hi) = (n / 200, (n - 1) - n / 200);
@@ -797,10 +934,16 @@ impl Scene {
         if !(core_w > 0.0 && core_h > 0.0) || (full_w <= 4.0 * core_w && full_h <= 4.0 * core_h) {
             return;
         }
-        self.min_x = self.min_x.max(core[0]);
-        self.min_y = self.min_y.max(core[1]);
-        self.max_x = self.max_x.min(core[2]);
-        self.max_y = self.max_y.min(core[3]);
+        let core = [
+            self.min_x.max(core[0]),
+            self.min_y.max(core[1]),
+            self.max_x.min(core[2]),
+            self.max_y.min(core[3]),
+        ];
+        // A core wholly in what was left out narrows nothing.
+        if core[0] <= core[2] && core[1] <= core[3] {
+            [self.min_x, self.min_y, self.max_x, self.max_y] = core;
+        }
     }
 
     /// Highest draw-order value used, for normalising depth.
@@ -1574,7 +1717,7 @@ mod extrusion_tests {
             h_align: HAlign::Left,
             v_align: VAlign::Baseline,
             text: "A".to_string(),
-            face: Face::Stroke,
+            face: Face::Stroke(Default::default()),
             order: 0,
             clip: 0,
         };

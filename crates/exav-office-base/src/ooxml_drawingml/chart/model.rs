@@ -1,0 +1,514 @@
+// From BetterOffice 0.7.1 (Apache-2.0), changed by exav (paths, removed items): see exav-office's UPSTREAM.md.
+use serde::{Deserialize, Serialize};
+
+/// A parsed `c:chartSpace`, free of any host-package metadata.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartSpace {
+    pub chart_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legend: Option<ChartLegend>,
+    pub series: Vec<ChartSeries>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axes: Option<ChartAxes>,
+    pub plot_groups: Vec<ChartPlotGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_list: Option<Vec<ChartAxis>>,
+    /// `c:txPr` on `c:chartSpace`: the root of chart text inheritance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<ChartTextProperties>,
+    /// `c:txPr` on `c:title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_text: Option<ChartTextProperties>,
+    /// `c:chartSpace/c:spPr`: the chart's own background paint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<ChartFill>,
+    /// `c:plotArea/c:layout/c:manualLayout`, when it places the inner plot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plot_layout: Option<ChartManualLayout>,
+    /// The shapes of the `c:userShapes` part, which the chart part does not
+    /// hold: the host reads that part and fills this in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_shapes: Vec<ChartUserShape>,
+}
+
+/// One shape a `c:userShapes` part lays over its chart, in paint order. A
+/// group is flattened into the shapes it holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartUserShape {
+    pub anchor: ChartUserShapeAnchor,
+    /// Where a grouped shape sits in its anchor's box, as fractions of it;
+    /// absent when the shape fills the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<ChartManualLayout>,
+    /// `a:prstGeom/@prst`; absent draws a rectangle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<String>,
+    /// Absent paints nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<ChartFill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<ChartLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<ChartShapeText>,
+}
+
+/// `cdr:relSizeAnchor` or `cdr:absSizeAnchor`. Positions are fractions of the
+/// chart's frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChartUserShapeAnchor {
+    Relative {
+        x: f64,
+        y: f64,
+        to_x: f64,
+        to_y: f64,
+    },
+    Absolute {
+        x: f64,
+        y: f64,
+        cx_emu: f64,
+        cy_emu: f64,
+    },
+}
+
+/// A shape's `txBody`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartShapeText {
+    pub paragraphs: Vec<ChartShapeParagraph>,
+    /// `a:bodyPr/@anchor`: `t`, `ctr` or `b`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    /// `a:bodyPr` left, top, right and bottom insets, in EMU.
+    pub insets_emu: [f64; 4],
+    /// `a:bodyPr/@wrap` is not `none`.
+    pub wrap: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartShapeParagraph {
+    /// `a:pPr/@algn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    /// What an empty paragraph keeps its line height from.
+    #[serde(default, skip_serializing_if = "ChartTextProperties::is_empty")]
+    pub style: ChartTextProperties,
+    pub runs: Vec<ChartShapeRun>,
+}
+
+/// An `a:r` or `a:fld` with its cached text, or an `a:br` as `"\n"`. The style
+/// already carries the paragraph and list defaults it inherits.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartShapeRun {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "ChartTextProperties::is_empty")]
+    pub style: ChartTextProperties,
+}
+
+/// A `c:manualLayout` that places a chart part as fractions of the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartManualLayout {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// The fill of a `c:spPr`. Absent means the host paints its own default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChartFill {
+    /// `a:noFill`: nothing is painted, so whatever sits behind shows through.
+    None,
+    Solid {
+        color: String,
+    },
+    /// `a:pattFill`, kept as its two colours: no host paints a hatch yet.
+    Pattern {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<String>,
+    },
+    /// `a:gradFill`, kept as its stop colours.
+    Gradient {
+        colors: Vec<String>,
+    },
+    /// Another fill, such as `a:blipFill`, painted in the host's default.
+    Unsupported,
+}
+
+/// The `a:ln` of a `c:spPr`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartLine {
+    /// `a:ln/a:noFill`: the outline is declared and switched off.
+    pub none: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// `a:ln/@w`, in EMU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_emu: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChartLegend {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    pub visible: bool,
+    /// `c:overlay`: the legend sits on the plot instead of taking a band of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<ChartTextProperties>,
+}
+
+/// Run properties read off a `c:txPr`, all optional so an absent one inherits.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartTextProperties {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_pt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// `a:defRPr/@spc`, in points: tracking added after every cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing_pt: Option<f64>,
+}
+
+impl ChartTextProperties {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `self` over `base`, field by field.
+    pub fn over(self, base: &Self) -> Self {
+        Self {
+            font: self.font.or_else(|| base.font.clone()),
+            size_pt: self.size_pt.or(base.size_pt),
+            bold: self.bold.or(base.bold),
+            italic: self.italic.or(base.italic),
+            color: self.color.or_else(|| base.color.clone()),
+            spacing_pt: self.spacing_pt.or(base.spacing_pt),
+        }
+    }
+}
+
+/// A cell the sheet left blank has no number. It travels as `null`, because
+/// JSON has no NaN and the plot has to keep the blank in place to line the
+/// values up with their categories.
+pub mod blank_numbers {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(values: &[f64], serializer: S) -> Result<S::Ok, S::Error> {
+        values
+            .iter()
+            .map(|value| value.is_finite().then_some(*value))
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<f64>, D::Error> {
+        Ok(Vec::<Option<f64>>::deserialize(deserializer)?
+            .into_iter()
+            .map(|value| value.unwrap_or(f64::NAN))
+            .collect())
+    }
+
+    pub mod optional {
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub fn serialize<S: Serializer>(
+            values: &Option<Vec<f64>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            values
+                .as_ref()
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|value| value.is_finite().then_some(*value))
+                        .collect::<Vec<_>>()
+                })
+                .serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<f64>>, D::Error> {
+            Ok(
+                Option::<Vec<Option<f64>>>::deserialize(deserializer)?.map(|values| {
+                    values
+                        .into_iter()
+                        .map(|value| value.unwrap_or(f64::NAN))
+                        .collect()
+                }),
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartSeries {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub categories: Vec<String>,
+    #[serde(with = "blank_numbers")]
+    pub values: Vec<f64>,
+    pub color: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_formula: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_formula: Option<String>,
+    /// `c:val/c:numRef/c:numCache/c:formatCode`: the format the values were
+    /// cached with, which source-linked data labels read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<ChartPoint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grouping: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<ChartMarker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smooth: Option<bool>,
+    /// `c:xVal` of a scatter or bubble series.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "blank_numbers::optional"
+    )]
+    pub x_values: Option<Vec<f64>>,
+    /// `c:bubbleSize` of a bubble series.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "blank_numbers::optional"
+    )]
+    pub bubble_sizes: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_labels: Option<ChartDataLabels>,
+    /// `c:ser/c:spPr/a:ln`: the stroke of this series' own line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<ChartLine>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChartMarker {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChartPoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explosion: Option<f64>,
+    pub color: String,
+}
+
+/// A `c:dLbls`, every switch optional so an unset one inherits its parent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartDataLabels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_value: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_category_name: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_series_name: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_percent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_legend_key: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_bubble_size: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_format: Option<String>,
+    /// `c:numFmt/@sourceLinked`: the label reads the format its values were
+    /// cached with, and `number_format` only when they cached none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_linked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<ChartTextProperties>,
+    /// Per-point `c:dLbl` overrides; never nested further.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<ChartPointLabel>>,
+}
+
+/// One `c:dLbl`: an index plus the switches that override the series default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartPointLabel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<f64>,
+    /// Literal `c:tx` text, which replaces every composed field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `c:tx` split at its `a:fld` boundaries, when it has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Vec<ChartLabelRun>>,
+    pub labels: ChartDataLabels,
+}
+
+/// A piece of a `c:tx` label: text the deck wrote, or a field PowerPoint
+/// recomputes from the point every time it draws.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChartLabelRun {
+    Text(String),
+    /// `a:fld/@type`, e.g. `VALUE` or `CATEGORYNAME`.
+    Field(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartPlotGroup {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grouping: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_width: Option<f64>,
+    pub axis_ids: Vec<String>,
+    pub series: Vec<ChartSeries>,
+    pub vary_colors: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_slice_angle: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole_size: Option<f64>,
+    pub show_data_labels: bool,
+    /// `c:scatterStyle`: `lineMarker`, `marker`, `smoothMarker`, `line`, `smooth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scatter_style: Option<String>,
+    /// `c:radarStyle`: `standard`, `marker`, `filled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radar_style: Option<String>,
+    /// `c:bubbleScale`, a percentage of the default bubble size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bubble_scale: Option<f64>,
+    /// `c:sizeRepresents`: `area` or `w`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_represents: Option<String>,
+    /// `c:wireframe` of a surface chart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireframe: Option<bool>,
+    /// `c:hiLowLines` of a stock or line chart.
+    #[serde(default)]
+    pub hi_low_lines: bool,
+    /// `c:upDownBars` of a stock or line chart.
+    #[serde(default)]
+    pub up_down_bars: bool,
+    /// `c:marker` of a line chart, which switches every series marker off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_labels: Option<ChartDataLabels>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChartAxes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<ChartAxis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<ChartAxis>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartAxis {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+    pub axis_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_axis_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crosses: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crosses_at: Option<f64>,
+    /// `c:crossBetween`: `midCat` puts the points on the category ticks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_between: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub major_unit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minor_unit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logarithmic_base: Option<f64>,
+    pub reversed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub major_tick_mark: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minor_tick_mark: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tick_label_position: Option<String>,
+    pub hidden: bool,
+    #[serde(default)]
+    pub major_gridlines: bool,
+    #[serde(default)]
+    pub minor_gridlines: bool,
+    /// `c:majorGridlines/c:spPr/a:ln`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub major_gridline_line: Option<ChartLine>,
+    /// `c:minorGridlines/c:spPr/a:ln`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minor_gridline_line: Option<ChartLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<ChartTextProperties>,
+    /// `c:spPr/a:ln` of this axis: the rule drawn along the plot's edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<ChartLine>,
+}

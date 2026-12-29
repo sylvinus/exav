@@ -10,6 +10,10 @@ use std::process::ExitCode;
 use clap::Args;
 use exav_grep::{Event, Options};
 use exav_unpack::Limits;
+use exav_unpack::limit_args::{
+    FormatSetting, PerFormat, parse_count, parse_count_per_format, parse_size,
+    parse_size_per_format,
+};
 use exav_unpack::tree::path_bytes;
 
 /// How files are read and what is opened in them.
@@ -36,10 +40,13 @@ pub struct ReadArgs {
     /// document has beyond four times its size, a picture of a PDF read for
     /// its text, and in a drawing the entities, the items of one entity, one
     /// string and the warnings kept.
+    ///
+    /// A format can have a value of its own, in force while a container of it
+    /// is read: `256M,ntfs=1G`. The names are those of --max-members.
     #[arg(
         long = "max-object-bytes",
         env = "EXAV_MAX_OBJECT_BYTES",
-        value_name = "SIZE|off"
+        value_name = "SIZE|off[,FORMAT=SIZE]"
     )]
     max_object_bytes: Option<String>,
 
@@ -87,17 +94,28 @@ pub struct ReadArgs {
     /// Max members to visit inside each input file (default 100000); `off` or
     /// `0` sets no limit. The budget is per file, not a total across the tree:
     /// a directory of N archives may yield N times this many members.
-    #[arg(long = "max-members", env = "EXAV_MAX_MEMBERS", value_name = "N|off")]
+    ///
+    /// A format can have a value of its own: `10000,ntfs=1000000`. Its members
+    /// are then counted apart. FORMAT is the name of a format exav reads as a
+    /// container: zip, 7z, ntfs, ole, email and so on (a .docx is a zip).
+    #[arg(
+        long = "max-members",
+        env = "EXAV_MAX_MEMBERS",
+        value_name = "N|off[,FORMAT=N]"
+    )]
     max_members: Option<String>,
 
     /// Leave out a member that decodes to more than N times its size, once it
     /// is past --max-object-bytes (default 1000); the other members are still
     /// searched and the file is reported as not fully read. `off` or `0` sets
     /// no limit.
+    ///
+    /// A format can have a value of its own: `1000,zip=200`. The names are
+    /// those of --max-members.
     #[arg(
         long = "max-compression-ratio",
         env = "EXAV_MAX_COMPRESSION_RATIO",
-        value_name = "N|off"
+        value_name = "N|off[,FORMAT=N]"
     )]
     max_compression_ratio: Option<String>,
 
@@ -138,7 +156,7 @@ pub struct ReadArgs {
 
     /// Most base64 assets (`data:` URIs, inline images) decoded from one page
     /// of HTML or flat-XML Office, and most Script Encoder scripts decoded
-    /// from one text (default 16). A further one is left out and the file is
+    /// from one text (default 256). A further one is left out and the file is
     /// reported not fully read. `off` or `0` sets no limit. The scanner's
     /// `--max-page-assets`.
     #[arg(
@@ -255,8 +273,31 @@ impl ReadArgs {
     pub fn options(&self) -> Result<Options, String> {
         let defaults = Options::default();
         let mut limits = Limits::default();
-        if let Some(v) = self.max_object_bytes.as_deref() {
-            limits.max_buffer_bytes = size_limit("--max-object-bytes", v)?.unwrap_or(u64::MAX);
+        for (flag, value, setting, parse) in [
+            (
+                "--max-object-bytes",
+                &self.max_object_bytes,
+                FormatSetting::ObjectBytes,
+                parse_size_per_format as fn(&str) -> Result<PerFormat, String>,
+            ),
+            (
+                "--max-members",
+                &self.max_members,
+                FormatSetting::Members,
+                parse_count_per_format,
+            ),
+            (
+                "--max-compression-ratio",
+                &self.max_compression_ratio,
+                FormatSetting::CompressionRatio,
+                parse_count_per_format,
+            ),
+        ] {
+            if let Some(v) = value.as_deref() {
+                parse(v.trim())
+                    .map_err(|e| format!("{flag}: {e}"))?
+                    .apply(setting, &mut limits);
+            }
         }
         if let Some(v) = self.max_extracted_bytes.as_deref() {
             limits.max_extracted_bytes =
@@ -267,13 +308,6 @@ impl ReadArgs {
         }
         if let Some(v) = self.max_hole_bytes.as_deref() {
             limits.max_hole_bytes = size_limit("--max-hole-bytes", v)?.unwrap_or(u64::MAX);
-        }
-        if let Some(v) = self.max_members.as_deref() {
-            limits.max_members = count_limit("--max-members", v)?.unwrap_or(u64::MAX);
-        }
-        if let Some(v) = self.max_compression_ratio.as_deref() {
-            limits.max_compression_ratio =
-                count_limit("--max-compression-ratio", v)?.unwrap_or(u64::MAX);
         }
         if let Some(v) = self.max_pe_emulation_steps.as_deref() {
             limits.max_pe_emulation_steps =
@@ -405,9 +439,8 @@ pub struct QrArgs {
     )]
     max_qr_frames: Option<String>,
 
-    /// Shapes that may be kept of one page of a PDF read for the codes it
-    /// draws (each polygon a shape is made of counts, and each dictionary
-    /// looked at for a form or picture hidden by default; default 2000000). A
+    /// Shapes that may be kept of one page of a PDF or drawing read for the codes it
+    /// draws (each polygon a shape is made of counts; default 2000000). A
     /// page with more is reported unreadable. `off` or `0` keeps them all.
     #[cfg(feature = "qr")]
     #[arg(
@@ -513,44 +546,18 @@ fn limit_or_off(v: Option<&str>, default: u64, flag: &str) -> Result<Option<u64>
 /// A count given as a number or `off`: `None` for `off` or `0`, as `exav`
 /// reads them. `Err` names the flag.
 fn count_limit(flag: &str, value: &str) -> Result<Option<u64>, String> {
-    let n = value.trim();
-    if n.eq_ignore_ascii_case("off") {
-        return Ok(None);
-    }
-    match n.parse::<u64>() {
-        Ok(0) => Ok(None),
-        Ok(n) => Ok(Some(n)),
-        Err(_) => Err(format!("{flag}: expected a number or `off`, got `{n}`")),
-    }
+    let n = parse_count(value.trim()).map_err(|e| format!("{flag}: {e}"))?;
+    Ok((n != 0).then_some(n))
 }
 
 /// A size given as the scanner's flags take one: bytes with an optional
 /// K/M/G/T suffix (base 1024), where `off` and `0` mean no limit (`None`).
 /// `Err` names the flag.
 fn size_limit(flag: &str, value: &str) -> Result<Option<u64>, String> {
-    let s = value.trim();
-    if s.eq_ignore_ascii_case("off") {
-        return Ok(None);
-    }
-    let (digits, shift) = match s.char_indices().last() {
-        Some((i, 'k' | 'K')) => (&s[..i], 10),
-        Some((i, 'm' | 'M')) => (&s[..i], 20),
-        Some((i, 'g' | 'G')) => (&s[..i], 30),
-        Some((i, 't' | 'T')) => (&s[..i], 40),
-        _ => (s, 0),
-    };
-    match digits
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(1 << shift))
-    {
-        Some(0) => Ok(None),
-        Some(n) => Ok(Some(n)),
-        None => Err(format!(
-            "{flag}: expected a size (bytes, or K/M/G/T suffixes) or `off`, got `{value}`"
-        )),
-    }
+    let n = parse_size(value).map_err(|_| {
+        format!("{flag}: expected a size (bytes, or K/M/G/T suffixes) or `off`, got `{value}`")
+    })?;
+    Ok((n != 0).then_some(n))
 }
 
 #[cfg(test)]
@@ -585,6 +592,25 @@ mod tests {
             l.max_pe_stub_steps,
             l.max_pe_idle_steps,
         )
+    }
+
+    #[test]
+    fn a_format_has_limits_of_its_own() {
+        use exav_unpack::Format;
+        let l = limits(&[
+            "--max-members",
+            "7,zip=off",
+            "--max-object-bytes",
+            "ntfs=2M",
+            "--max-compression-ratio",
+            "9,compress=3",
+        ]);
+        assert_eq!((l.max_members, l.max_compression_ratio), (7, 9));
+        assert_eq!(l.max_buffer_bytes, Limits::default().max_buffer_bytes);
+        let own = |f| l.per_format.get(&f).copied().unwrap_or_default();
+        assert_eq!(own(Format::Zip).max_members, Some(u64::MAX));
+        assert_eq!(own(Format::Ntfs).max_buffer_bytes, Some(2 << 20));
+        assert_eq!(own(Format::Lzw).max_compression_ratio, Some(3));
     }
 
     #[test]
@@ -635,7 +661,7 @@ mod tests {
     #[test]
     fn page_assets_page_links_and_kdf_rounds_are_set_by_their_flags() {
         let pick = |l: &Limits| (l.max_page_assets, l.max_page_links, l.max_kdf_rounds);
-        assert_eq!(pick(&limits(&[])), (16, 4096, 4_194_304));
+        assert_eq!(pick(&limits(&[])), (256, 4096, 4_194_304));
         let set = limits(&[
             "--max-page-assets",
             "2",

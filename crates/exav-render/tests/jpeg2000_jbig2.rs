@@ -170,38 +170,51 @@ fn a_file_of_several_jbig2_pages_gives_the_first_not_a_merge() {
 /// never a panic.
 #[test]
 fn damaged_files_are_errors_not_panics() {
-    watch_panics();
-    for file in [
-        "rgb.jp2",
-        "rgb.j2k",
-        "grey.j2k",
-        "rgba.jp2",
-        "generic.jb2",
-        "generic-random.jb2",
-        "symbol.jb2",
-    ] {
-        let data = fixture(file);
-        for cut in 0..data.len() {
-            let _ = decode_any(&data[..cut], DECODE_MAX);
-            assert!(!panicked(), "{file} cut at {cut}");
+    each_in_a_thread(
+        [
+            "rgb.jp2",
+            "rgb.j2k",
+            "grey.j2k",
+            "rgba.jp2",
+            "generic.jb2",
+            "generic-random.jb2",
+            "symbol.jb2",
+        ],
+        |file| {
+            watch_panics();
+            let data = fixture(file);
+            for cut in 0..data.len() {
+                let _ = decode_any(&data[..cut], DECODE_MAX);
+                assert!(!panicked(), "{file} cut at {cut}");
+            }
+            for at in 0..data.len() {
+                let mut d = data.clone();
+                d[at] ^= 0xFF;
+                let _ = decode_any(&d, 16 << 20);
+                assert!(!panicked(), "{file} with byte {at} inverted");
+            }
+            // The decoders show what a damaged file holds; the size stays the
+            // file's.
+            let full = decode_any(&data, DECODE_MAX).unwrap();
+            if let Ok(half) = decode_any(&data[..data.len() / 2], DECODE_MAX) {
+                assert_eq!(
+                    (half.width, half.height),
+                    (full.width, full.height),
+                    "{file} cut in half"
+                );
+            }
+        },
+    );
+}
+
+/// Runs `check` over the files at once: a decoder reads one for seconds.
+fn each_in_a_thread<const N: usize>(files: [&str; N], check: impl Fn(&str) + Sync) {
+    std::thread::scope(|s| {
+        for file in files {
+            let check = &check;
+            s.spawn(move || check(file));
         }
-        for at in 0..data.len() {
-            let mut d = data.clone();
-            d[at] ^= 0xFF;
-            let _ = decode_any(&d, 16 << 20);
-            assert!(!panicked(), "{file} with byte {at} inverted");
-        }
-        // The decoders show what a damaged file holds; the size stays the
-        // file's.
-        let full = decode_any(&data, DECODE_MAX).unwrap();
-        if let Ok(half) = decode_any(&data[..data.len() / 2], DECODE_MAX) {
-            assert_eq!(
-                (half.width, half.height),
-                (full.width, full.height),
-                "{file} cut in half"
-            );
-        }
-    }
+    });
 }
 
 /// The same for pdf.js's decoders, which do not catch panics: in the
@@ -217,7 +230,7 @@ fn damaged_pdf_streams_are_errors_not_panics() {
         }));
         all
     };
-    for file in ["rgb.jp2", "rgb.j2k", "rgba.jp2"] {
+    each_in_a_thread(["rgb.jp2", "rgb.j2k", "rgba.jp2"], |file| {
         for d in mangled(&fixture(file)) {
             for num_components in [0, 1, 3, 4] {
                 let p = JpxParams {
@@ -230,7 +243,7 @@ fn damaged_pdf_streams_are_errors_not_panics() {
                 let _ = decode_jpx(&d, p, 16 << 20);
             }
         }
-    }
+    });
     for file in ["generic.jb2", "symbol.jb2"] {
         for d in mangled(&fixture(file)[13..]) {
             let _ = decode_jbig2(&d, 83, 37, None, 16 << 20);
@@ -569,6 +582,47 @@ fn jpx_brings_subsampled_components_to_the_images_size() {
     assert_eq!(own.data, want);
 }
 
+/// A grey picture stored at half the size each way: what is shown has the size
+/// of the image area (T.800 B.2, B.3), what is hashed that of the component.
+#[test]
+fn a_subsampled_jpeg_2000_is_shown_at_the_size_of_its_image_area() {
+    let (w, h) = LAYOUT;
+    let file = fixture("layout-sub-all.j2k");
+    let shown = decode_any(&file, DECODE_MAX).unwrap();
+    assert_eq!((shown.width, shown.height), (w as u32, h as u32));
+    let want: Vec<u8> = (0..w * h)
+        .map(|i| covering(0, (2, 2), (0, 0), i % w, i / w))
+        .collect();
+    assert_eq!(bytes(&shown), want);
+    let hashed = decode(&file, Format::Jpeg2000, DECODE_MAX).unwrap();
+    assert_eq!((hashed.width, hashed.height), (w as u32 / 2, h as u32 / 2));
+    // The budget counts the size shown: enough for the components' own is not
+    // enough for it.
+    let budget = (1..)
+        .find(|&b| decode(&file, Format::Jpeg2000, b * 1024).is_ok())
+        .unwrap()
+        * 1024;
+    assert_eq!(decode_any(&file, budget), Err(Error::TooLarge));
+}
+
+/// Signed 4-bit samples -8, -3, -1, 0, 1, 3, 5, 7 (opj_compress of those plus
+/// 8, unsigned, with the sign bit of Ssiz then set):
+/// pdf.js scales them as signed numbers to 8 bits and clamps them to a byte.
+#[test]
+fn a_signed_jpx_is_scaled_and_clamped_as_pdfjs_does() {
+    const J2K: &str = "ff4fff510029000000000004000000020000000000000000000000040000000200000000000000000001830101ff52000c00000001000004040001ff5c00044020ff640025000143726561746564206279204f70656e4a5045472076657273696f6e20322e352e33ff90000a0000000000170001ff93df206007f47803e5bfffd9";
+    let file: Vec<u8> = (0..J2K.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&J2K[i..i + 2], 16).unwrap())
+        .collect();
+    let params = JpxParams {
+        num_components: 1,
+        ..JpxParams::default()
+    };
+    let got = decode_jpx(&file, params, 1 << 30).unwrap().unwrap();
+    assert_eq!(got.data, [0, 0, 0, 0, 16, 48, 80, 112]);
+}
+
 /// Found by the `imagehash` fuzz target: hayro-jpeg2000 0.4.1 places a
 /// reduced decode's samples with full-resolution coordinates, and panics on
 /// an image area offset, on a subsampled component in more than one tile and
@@ -653,18 +707,25 @@ fn an_embedded_jbig2_stream_gives_the_page_as_rows_of_bits() {
 /// generic region of `side` by `side`, page association on one byte: the
 /// headers and the data parts, in order.
 fn page_with_a_region(side: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let segment = |number: u32, kind: u8, data: Vec<u8>| {
-        let mut h = number.to_be_bytes().to_vec();
-        h.extend_from_slice(&[kind, 0, 1]);
-        h.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        (h, data)
-    };
+    page_with_a_region_of(side, side)
+}
+
+/// One JBIG2 segment (T.88 7.2) of page 1: its header and its data.
+fn segment(number: u32, kind: u8, data: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let mut h = number.to_be_bytes().to_vec();
+    h.extend_from_slice(&[kind, 0, 1]);
+    h.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    (h, data)
+}
+
+/// [`page_with_a_region`] with a region of `width` by `height`.
+fn page_with_a_region_of(width: u32, height: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut page = [120u32, 64, 0, 0].map(u32::to_be_bytes).concat();
     page.extend_from_slice(&[0, 0, 0]);
     // Region information (size, position, combination), then the generic
     // region's flags (template 0, arithmetic), its four AT pixels, and
     // coded data the decoder reads past the end of.
-    let mut region = [side, side, 0, 0].map(u32::to_be_bytes).concat();
+    let mut region = [width, height, 0, 0].map(u32::to_be_bytes).concat();
     region.extend_from_slice(&[0, 0, 3, 0xFF, 0xFD, 0xFF, 2, 0xFE, 0xFE, 0xFE]);
     region.extend_from_slice(&[0x5A; 16]);
     vec![
@@ -708,7 +769,13 @@ fn a_jbig2_region_larger_than_the_budget_is_refused() {
     for file in [&sequential, &random] {
         assert_eq!(Format::detect(file), Some(Format::Jbig2));
         assert_eq!(decode(file, Format::Jbig2, budget), Err(Error::TooLarge));
-        assert!(decode(file, Format::Jbig2, DECODE_MAX).is_ok());
+        // The coded data of the region is cut short: hayro-jbig2 0.5 refuses
+        // that in strict mode, so only the viewer's reading is decoded.
+        assert_ne!(
+            decode(file, Format::Jbig2, DECODE_MAX),
+            Err(Error::TooLarge)
+        );
+        assert!(decode_any(file, DECODE_MAX).is_ok());
     }
     let want = bilevel();
     for file in ["generic.jb2", "generic-random.jb2"] {
@@ -722,6 +789,49 @@ fn a_jbig2_region_larger_than_the_budget_is_refused() {
         decode_jbig2(stream, want.width, want.height, None, budget).unwrap(),
         packed(&want)
     );
+}
+
+/// A bitmap is rows of 32-bit words: a region one pixel wide takes four bytes
+/// a pixel, not an eighth of a byte, and the estimate before decoding counts
+/// them so.
+#[test]
+fn a_narrow_jbig2_region_counts_its_rows_of_words_against_the_budget() {
+    let embedded: Vec<u8> = page_with_a_region_of(1, 400_000)
+        .iter()
+        .flat_map(|(h, d)| [&h[..], &d[..]].concat())
+        .collect();
+    // 400,000 pixels fit the budget at a byte each, their 1.6 MB of words
+    // do not.
+    assert_eq!(
+        decode_jbig2(&embedded, 120, 64, None, 1_000_000).map_err(|e| e.message()),
+        Err("Image too large")
+    );
+    assert!(decode_jbig2(&embedded, 120, 64, None, 2 << 20).is_ok());
+}
+
+/// A pattern dictionary's bitmap is not a region: the estimate before
+/// decoding does not see it, the decoder's own count does.
+#[test]
+fn a_jbig2_pattern_dictionary_over_the_budget_is_refused_by_the_decoder() {
+    // Template 0, arithmetic coding, 16 by 16 patterns, 256 of them: a
+    // bitmap of 4,096 by 16 pixels, 8 KB. A dictionary that runs out of data
+    // is an error, so it has enough.
+    let mut dictionary = vec![0, 16, 16];
+    dictionary.extend_from_slice(&255u32.to_be_bytes());
+    dictionary.extend_from_slice(&[0x5A; 16384]);
+    let mut page = [120u32, 64, 0, 0].map(u32::to_be_bytes).concat();
+    page.extend_from_slice(&[0, 0, 0]);
+    let embedded: Vec<u8> = [
+        segment(0, 48, page),
+        segment(1, 16, dictionary),
+        segment(2, 49, Vec::new()),
+    ]
+    .iter()
+    .flat_map(|(h, d)| [&h[..], &d[..]].concat())
+    .collect();
+    assert!(decode_jbig2(&embedded, 120, 64, None, 1 << 20).is_ok());
+    // The page and the output are 2 KB: the estimate lets this through.
+    assert!(decode_jbig2(&embedded, 120, 64, None, 4096).is_err());
 }
 
 /// A region's pixels cost time, a few seconds for the half billion that
@@ -831,6 +941,151 @@ fn rows_a_ccitt_stream_does_not_reach_are_zero() {
     assert!(out.iter().all(|&b| b == 0));
 }
 
+/// `/Rows` under the height of the image does not end it.
+#[test]
+fn the_rows_of_a_fax_go_to_the_height_of_the_image() {
+    let want = bilevel();
+    let p = CcittParams {
+        width: want.width,
+        height: want.height,
+        k: -1,
+        end_of_line: false,
+        encoded_byte_align: false,
+        black_is_1: false,
+        columns: want.width,
+        rows: 10,
+    };
+    let rows = decode_ccitt(&fixture("bilevel.g4"), p, 1 << 30).unwrap();
+    assert_eq!(rows, packed(&want));
+}
+
+/// Only what is decoded for the first page counts against the budget: its own
+/// regions and those of no page.
+#[test]
+fn the_regions_of_the_later_pages_of_a_jbig2_file_are_not_counted() {
+    let file = |random: bool, region_page: u8| {
+        let mut parts = page_with_a_region_of(120, 64);
+        let mut two = page_with_a_region(2048);
+        for (i, (header, _)) in two.iter_mut().enumerate() {
+            header[3] = 3 + i as u8;
+            // The page information and the end of page are of page 2.
+            header[6] = if i == 1 { region_page } else { 2 };
+        }
+        parts.extend(two);
+        parts.push(segment(6, 51, Vec::new()));
+        let mut file = b"\x97JB2\r\n\x1a\n".to_vec();
+        file.extend_from_slice(&[u8::from(!random), 0, 0, 0, 2]);
+        if random {
+            parts.iter().for_each(|(h, _)| file.extend(h));
+            parts.iter().for_each(|(_, d)| file.extend(d));
+        } else {
+            parts.iter().for_each(|(h, d)| {
+                file.extend(h);
+                file.extend(d);
+            });
+        }
+        file
+    };
+    for random in [false, true] {
+        // The region is 4 MiB of pixels.
+        let later = decode(&file(random, 2), Format::Jbig2, 1 << 20).unwrap();
+        assert_eq!((later.width, later.height), (120, 64));
+        assert_eq!(
+            decode(&file(random, 1), Format::Jbig2, 1 << 20),
+            Err(Error::TooLarge)
+        );
+    }
+}
+
+/// A region of unknown length (T.88 7.2.7) ends with a marker, and what
+/// follows it counts too.
+#[test]
+fn a_jbig2_region_after_one_of_unknown_length_is_counted() {
+    let mut parts = page_with_a_region_of(8, 8);
+    let (header, data) = &mut parts[1];
+    let at = header.len() - 4;
+    header[at..].copy_from_slice(&[0xFF; 4]);
+    data.extend([0xFF, 0xAC, 0, 0, 0, 8]);
+    let (mut header, data) = page_with_a_region(2048).swap_remove(1);
+    header[3] = 2;
+    parts[2] = (header, data);
+    let stream: Vec<u8> = parts
+        .into_iter()
+        .flat_map(|(h, d)| [h, d].concat())
+        .collect();
+    let error = decode_jbig2(&stream, 120, 64, None, 1 << 20).unwrap_err();
+    assert_eq!(error.message(), "Image too large");
+}
+
+/// A codestream of `side` by `side` in one tile with no coded data, in blocks
+/// of 4 << `block` samples a side.
+fn empty_codestream(side: u32, components: u16, layers: u16, block: u8) -> Vec<u8> {
+    let mut v = vec![0xFF, 0x4F, 0xFF, 0x51];
+    v.extend((38 + 3 * components).to_be_bytes());
+    v.extend([0, 0]);
+    for n in [side, side, 0, 0, side, side, 0, 0] {
+        v.extend(n.to_be_bytes());
+    }
+    v.extend(components.to_be_bytes());
+    v.extend([7, 1, 1].repeat(components.into()));
+    v.extend([0xFF, 0x52, 0, 12, 0, 0]);
+    v.extend(layers.to_be_bytes());
+    v.extend([0, 0, block, block, 0, 1, 0xFF, 0x5C, 0, 4, 0x40, 0x40]);
+    v.extend([0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0x93]);
+    v.extend([0; 8]);
+    v.extend([0xFF, 0xD9]);
+    v
+}
+
+/// 3,000 by 3,000 samples are 45 MB decoded, and their blocks of 4 by 4 with
+/// 32 layers several times that.
+#[test]
+fn the_structures_a_jpeg_2000_header_asks_for_are_counted() {
+    let data = empty_codestream(3_000, 1, 32, 0);
+    assert_eq!(
+        decode(&data, Format::Jpeg2000, 256 << 20),
+        Err(Error::TooLarge)
+    );
+    let error = decode_jpx(&data, JpxParams::default(), 256 << 20).unwrap_err();
+    assert_eq!(error.message(), "Image too large");
+}
+
+/// The decoder holds every component stored, not only the one that a palette
+/// takes its indices from.
+#[test]
+fn the_components_under_a_jpeg_2000_palette_are_counted() {
+    fn jp2_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        v.extend(kind);
+        v.extend(body);
+        v
+    }
+    let file = |components: u16| {
+        let mut size = [500u32; 2].map(u32::to_be_bytes).concat();
+        size.extend(components.to_be_bytes());
+        size.extend([7, 7, 0, 0]);
+        let header = [
+            jp2_box(b"ihdr", &size),
+            jp2_box(b"colr", &[1, 0, 0, 0, 0, 0, 16]),
+            // Two entries of three columns.
+            jp2_box(b"pclr", &[0, 2, 3, 7, 7, 7, 255, 0, 0, 0, 0, 255]),
+            jp2_box(b"cmap", &[0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2]),
+        ];
+        [
+            jp2_box(b"jP  ", &[0x0D, 0x0A, 0x87, 0x0A]),
+            jp2_box(b"ftyp", b"jp2 \0\0\0\0jp2 "),
+            jp2_box(b"jp2h", &header.concat()),
+            jp2_box(b"jp2c", &empty_codestream(500, components, 1, 4)),
+        ]
+        .concat()
+    };
+    let budget = 64 << 20;
+    // The strict decoder of `decode` refuses a tile with no coded data.
+    assert!(decode_any(&file(1), budget).is_ok());
+    // 250 MB of samples.
+    assert_eq!(decode_any(&file(200), budget), Err(Error::TooLarge));
+}
+
 /// Text regions without the symbols of their /JBIG2Globals: pdf.js's decoder
 /// in the viewer gets a white page, the scanner an error.
 #[test]
@@ -842,5 +1097,5 @@ fn a_jbig2_stream_lacking_its_symbols_is_an_error_for_the_scanner_only() {
     let stream = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let page = decode_jbig2(&stream, 120, 64, None, 1 << 30).unwrap();
     assert!(page.iter().all(|&b| b == 0xFF));
-    assert!(decode_jbig2_strict(&stream, 120, 64, None, 1 << 30).is_err());
+    assert!(decode_jbig2_strict(&stream, 120, 64, None, 1 << 30, None).is_err());
 }

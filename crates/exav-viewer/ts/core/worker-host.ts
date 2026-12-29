@@ -1,3 +1,5 @@
+import { timeLimit } from "./time-limit.js";
+
 /**
  * A worker hosting one of the WebAssembly modules, called request by request.
  *
@@ -8,9 +10,9 @@
  */
 export interface WorkerHost<Req, Res> {
   /**
-   * With `timeoutMs`, a request not answered in time terminates the worker
-   * (a damaged file can keep a decoder busy long after anyone waits for it)
-   * and is rejected; so are the others it had.
+   * With `timeoutMs` (0: none), a request not answered in time terminates the
+   * worker (a damaged file can keep a decoder busy long after anyone waits for
+   * it) and is rejected; so are the others it had.
    */
   call(request: Req, transfer?: Transferable[], timeoutMs?: number): Promise<Res>;
   destroy(): void;
@@ -57,18 +59,22 @@ export function createWorkerHost<Req, Res>(start: () => Worker): WorkerHost<Req,
       if (destroyed) return Promise.reject(new Error("destroyed"));
       return new Promise<Res>((resolve, reject) => {
         const id = next++;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const settle = () => clearTimeout(timer);
+        let settle = () => {};
         pending.set(id, {
           resolve: (v) => (settle(), resolve(v)),
           reject: (e) => (settle(), reject(e)),
         });
-        if (timeoutMs !== undefined) {
-          timer = setTimeout(() => {
-            if (pending.has(id)) stop(`no answer within ${timeoutMs} ms`);
-          }, timeoutMs);
+        settle = timeLimit(timeoutMs, () => {
+          if (pending.has(id)) stop(`no answer within ${timeoutMs} ms`);
+        });
+        try {
+          ensure().postMessage({ id, request }, transfer);
+        } catch (error) {
+          // Never sent: its deadline must not stop the worker of the others.
+          pending.delete(id);
+          settle();
+          reject(error);
         }
-        ensure().postMessage({ id, request }, transfer);
       });
     },
     destroy: () => {

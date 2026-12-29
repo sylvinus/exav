@@ -189,8 +189,9 @@ fn a_member_split_across_volumes_is_reported() {
     // must be surfaced rather than skipped.
     let e = members(&fixture("vol_rar4.part01.rar"));
     assert!(
-        e.iter()
-            .any(|x| x.unsupported == Some("RAR member continues in another volume")),
+        e.iter().any(|x| x
+            .unsupported
+            .is_some_and(|w| w.contains("continues in another volume"))),
         "a split member must be reported as such, got {:?}",
         e.iter()
             .map(|x| (&x.name, x.unsupported))

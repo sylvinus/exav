@@ -33,8 +33,9 @@ column is for [library users](/subprojects/exav-core/) (`Limits` in exav-unpack,
 | `--max-members` | `Limits::max_members` | 100000 | Member-count blowup; also MFT records, ISO and UDF directories and partition table entries, and the entries an ARC, ZOO, InstallShield Z or WIM image is walked through (the resources and the directory entries of a WIM) |
 | `--max-extracted-bytes` (lowered by `--max-process-bytes`) | `Limits::max_extracted_bytes` | 1 GiB (400M under `--clamav-compat`) | What formats that decode a member into memory themselves have produced so far in one scan; never released. A member handed over as a stream is not counted (ZIP, 7z, TAR, CAB and the stream codecs): the scan holds it up to `--max-object-bytes` and reads a larger one in place or from a spill file, within `--max-matcher-bytes` |
 | `--max-bytecode-memory-bytes` (lowered by `--max-process-bytes`) | `Limits::max_bytecode_memory_bytes` | 256 MiB | What one run of a bytecode signature holds: its `malloc`s, its call frames and the globals it reads, and the most one buffer it extracts may take; past it the run stops as incomplete |
+| `--max-list-items` | `Limits::max_list_items` | 1048576, growing with `--max-object-bytes` | Entries of one list of an office document read for its text (cells of a table row, comments of a sheet, drawings of a slide), with `visible-text-office`; further ones are left out |
 | `--max-bytecode-steps` | `Limits::max_bytecode_steps` | 1,000,000,000 | The instructions one run of a bytecode signature may execute; a run that reaches it stops as incomplete, and the scan is `LIMITS-EXCEEDED` unless something is found |
-| `--max-kdf-rounds` | `Limits::max_kdf_rounds` | 4,194,304 | The password derivation work one scan may spend, in PBKDF2 iterations: RAR 5 and disk image derivations count their iterations, a 7z or RAR 3 one a sixteenth of its SHA-256 or SHA-1 rounds. A derivation past it is not made: the member is still reported encrypted, with a reason naming the flag, and the scan is `LIMITS-EXCEEDED` unless something is found. RAR 5 archives at the default count use 32,768 of it for each password, so it allows 128 |
+| `--max-kdf-rounds` | `Limits::max_kdf_rounds` | 4,194,304 | The password derivation work one scan may spend, in PBKDF2 iterations: RAR 5 and disk image derivations count their iterations, a 7z or RAR 3 one a sixteenth of its SHA-256 or SHA-1 rounds; AES ZIP and ARJ GOST members count too. A derivation past it is not made: the member is still reported encrypted, with a reason naming the flag, and the scan is `LIMITS-EXCEEDED` unless something is found. RAR 5 archives at the default count use 32,768 of it for each password, so it allows 128 |
 | `--max-page-links` | `Limits::max_page_links` | 4096 | Links whose label differs from their target kept from one document for the phishing check, and the links of one document looked up in the phishing allow-list (`.wdb`), one lookup for each link that would otherwise be reported; a further one is dropped, or not looked up, and the scan is `LIMITS-EXCEEDED` unless something is found |
 | `--object-cache-bytes` (lowered by `--max-process-bytes`) | `ScanOptions::object_cache_bytes` | 32 MiB | Memory held by the block cache of each object read in place, by the decoded units a virtual disk or DMG image keeps, and by the state tables of each direction of a YARA regexp searched alone; not a limit on what is scanned, only on how often the source is read again. A VMDK whose grains are over half of it is not read |
 | `--object-cache-block-bytes` | `ScanOptions::object_cache_block_bytes` | 1 MiB | The unit of that cache, and of a request that does not continue the previous one over HTTP |
@@ -46,7 +47,7 @@ column is for [library users](/subprojects/exav-core/) (`Limits` in exav-unpack,
 | `--max-carved-archives` | `Limits::max_carved_archives` | 32 | Archives carved from one object |
 | `--max-base64-payloads` | `Limits::max_base64_payloads` | 8 | Executables or archives [decoded from the base64 runs](/scanner/reference/formats/#found-inside-other-files) of one text |
 | `--max-base64-runs` | `Limits::max_base64_runs` | 64 | Base64 runs of one text that start like an executable or an archive and are decoded to see |
-| `--max-page-assets` | `Limits::max_page_assets` | 16 | Base64 assets (`data:` URIs, inline images) decoded from one page of HTML or flat-XML Office, and Script Encoder scripts decoded from one text |
+| `--max-page-assets` | `Limits::max_page_assets` | 256 | Base64 assets (`data:` URIs, inline images) decoded from one page of HTML or flat-XML Office, and Script Encoder scripts decoded from one text |
 
 Each bound has one spelling; `clamscan`'s names (`--max-filesize`,
 `--max-scansize`, `--max-files`) are refused with an error naming the exav flag.
@@ -62,7 +63,7 @@ ZIP, 7z, TAR or CAB that unpacks to several gigabytes is scanned, within
 `--clamav-compat`), `off` or `0` removes it, and `--max-process-bytes` lowers
 it, together with `--max-object-bytes` and `--max-bytecode-memory-bytes`, to what fits
 the memory a scan gets (see
-[the kernel backstops](#the-kernel-backstops)): beside an object held whole, an
+[the kernel backstops](#the-kernel-backstops)): beside an object held whole,
 the hash of an image can take twice as much again, for its pixels, their grey
 copy and the resize, so one
 object is kept to a quarter of that memory, and the total to what leaves room
@@ -74,13 +75,23 @@ default 2 G changes neither the default limits nor `--clamav-compat`'s.
 and `--max-members` to 10000, and holds 400M per file in total: ClamAV's scan
 size. The largest object held whole stays at `--max-object-bytes`.
 
+### A value for one format
+
+`--max-members`, `--max-object-bytes` and `--max-compression-ratio` also take a
+value for one format, after the plain value or alone:
+`--max-members 10000,ntfs=1000000`. The library has them in
+`Limits::per_format`. [Command line](/scanner/reference/cli/) says how each
+applies.
+
 ### `0` and `off`
 
 - On a limit (every `--max-` flag except `--max-unpack-depth`, which includes
-  `--max-jobs-per-worker`, plus `?request-secs=`, `?max-requests=` and
-  `?queue-secs=` on a listener's address), `0` and `off` both mean no limit. An explicit `0` wins
-  over the `--clamav-compat` default. `--startup-wait-secs 0` and `off` both
-  mean no wait.
+  `--max-jobs-per-worker`, plus `--http-timeout-secs`, `--update-max-bytes`,
+  `--update-timeout-secs` and `--update-max-backoff-secs`, and `?request-secs=`,
+  `?max-requests=` and `?queue-secs=` on a listener's address), `0` and `off`
+  both mean no limit. An explicit `0` wins
+  over the `--clamav-compat` default. On `--startup-wait-secs` and
+  `--shutdown-wait-secs`, `0` and `off` both mean no wait.
 - Where no limit would be unsafe, there is no `off`: `--max-unpack-depth` (each
   level costs stack), `?idle-secs=` and `?max-header-bytes=` on a listener's
   address (a client could hold a connection forever). `0` is refused too, but
@@ -96,7 +107,8 @@ size. The largest object held whole stays at `--max-object-bytes`.
   (`--spill-dir off` keeps streams in RAM); on an ICAP address,
   `?preview-bytes=0` previews headers only and `off` leaves the header out, and
   `?options-ttl-secs=0` expires at once and `off` never does. `--min-scan-bytes 0` scans every
-  object and has no `off`.
+  object and has no `off`. `--http-max-redirects 0` follows no redirect, and
+  `off` follows any number.
 - A threshold of findings (`--dlp-credit-cards`, `--dlp-ssns`) refuses `0`,
   which would alert on every file; leave the flag out instead.
 - `--workers` refuses `0`; the in-process model is `--workers threads`.
@@ -134,9 +146,9 @@ Notes:
   `--max-matcher-bytes`, and the other members of its container are still
   scanned; the container is then `LIMITS-EXCEEDED` unless something is found.
 
-One more bound is charged against the rules rather than the file: each buffer
+One more bound is charged against the rules rather than the file: a scan
 gets `--max-yara-steps` (20 million by default) YARA condition-evaluation steps,
-shared by every rule in the set; a `hash` or `math` call also costs one step
+shared by every rule in the set and every object of the file; a `hash` or `math` call also costs one step
 per KiB it reads.
 A YARA range loop takes its size from the rule text, so
 `for any i in (0..200000000)` would otherwise stall every scan. A YARA string also
@@ -168,6 +180,33 @@ toward `--max-matcher-bytes` (see
 See [Buffering a stream](/scanner/reference/cli/#buffering-a-stream-spill) for how they
 nest and what `--spill-dir off` changes.
 
+## Requests, updates and databases
+
+| Flag | Default | Bounds |
+|---|---|---|
+| `--max-request-files` | 1024 | Files in one `EXINSTREAM MULTI` request; a request past it is answered with an error |
+| `--update-max-bytes` | 4 GiB | One download of the updater, after gzip is decoded |
+| `--update-timeout-secs` | 300 | One request of the updater |
+| `--update-max-backoff-secs` | 86400 | The wait after a server refused the updater |
+| `--max-database-bytes` | 2 GiB | One signature file, read or unpacked; a database past it is not loaded |
+
+The files of one `EXINSTREAM MULTI` request share one `--spill-threshold-bytes`
+of memory and the rest spills. With `--spill-dir off`, each keeps that threshold
+and `--max-process-bytes` bounds them together; without that setting they share
+the one threshold. Each spilled file holds a descriptor: the daemon raises its
+limit on open files to the hard one at start, and a request that still runs out
+is answered with an error.
+
+A clamd connection past `?max-connections=`, and a command that no worker is
+free to take, wait `?queue-secs=` (30 s) on the address, then are answered
+`ERROR`.
+
+An HTTP listener holds `?max-connections=` (100) connections, one request each,
+and reads at most 8 KiB of a request's line and headers. A request has
+`?request-secs=` (600 s) to arrive and waits `?queue-secs=` (30 s) for a
+worker. `?keepalive=` is 1 to 3600 seconds. See
+[HTTP scanning](/scanner/guides/http/).
+
 ## QR codes
 
 With `--qr` (feature `qr`, a default), the reading of the QR codes in one image is
@@ -183,9 +222,24 @@ bound a page that is drawn too; the last three bound the drawing itself.
 | `--max-qr-finders` | 1000 | Finder patterns found in one image |
 | `--max-qr-grids` | 256 | Groups of three finder patterns tried as a QR code in one image |
 | `--max-qr-frames` | 64 | Frames or entries read from one file that holds several (a GIF, an animated PNG or WebP, an ICO); each is read under the limits above |
-| `--max-qr-draw-ops` | 2000000 | Shapes (each polygon a shape is made of counts) kept of one page of a PDF whose drawing is read for codes (a build with `visible-text-pdf`); each dictionary looked at for a form or a picture hidden by default counts as one |
-| `--max-qr-pages` | 32 | Pages of one PDF whose drawing is read for codes |
+| `--max-qr-draw-ops` | 2000000 | Shapes (each polygon a shape is made of counts) kept of one page of a PDF, or one layout of a DWG or DXF, whose drawing is read for codes (a build with `visible-text-pdf`) |
+| `--max-qr-pages` | 32 | Pages of one PDF, or layouts of one DWG or DXF, whose drawing is read for codes |
 | `--max-qr-grid-cells` | 4000000 | Cells (squares of one module's size) of the grid a drawn code is read in |
+
+## Thumbnails
+
+With `--thumbnail` (a build with the `thumbnail` feature), each drawing of the
+daemon is bounded. Past a bound there is no picture and the answer gives the
+reason; the verdict does not change. `off` removes the bound.
+
+| Flag | Default | Bounds |
+|---|---|---|
+| `--thumbnail-secs` | `10` | The time one drawing may take |
+| `--thumbnail-max-edge` | `512` | The longest side of the picture; a larger box is reduced |
+| `--thumbnail-max-bytes` | `512M` | The address space a drawing may add to its worker, and the largest object drawn |
+| `--thumbnail-max-pixels` | `50000000` | The pixels of an image decoded for drawing |
+
+See [Thumbnails](/scanner/guides/daemon/#thumbnails).
 
 ## The kernel backstops
 
@@ -194,7 +248,7 @@ a third-party decoder, or a loop that produces no output.
 
 | Flag | Bounds | Default | Where it applies |
 |---|---|---|---|
-| `--max-scan-secs SECS` | Wall clock, and CPU time in the pool | 120 in the pool, unset otherwise | Per job in the worker pool (a clamd connection, or one ICAP scan); the whole run in a one-shot scan, which the limit ends where it is, the files after it unscanned, with the exit status of what was found by then (`1` for a detection, `2` for an error) and otherwise the one `--partial-as` gives a `LIMITS-EXCEEDED` (`3`). Refused under `--workers threads`. |
+| `--max-scan-secs SECS` | Wall clock, and CPU time in the pool | 120 in the pool, unset otherwise | Per job in the worker pool (a clamd command that scans, or one ICAP scan); the whole run in a one-shot scan, which the limit ends where it is, the files after it unscanned, with the exit status of what was found by then (`1` for a detection, `2` for an error) and otherwise the one `--partial-as` gives a `LIMITS-EXCEEDED` (`3`). A folder scan of several files at once first prints what is done and [names the files not scanned](/scanner/reference/verdicts/). Refused under `--workers threads`. |
 | `--max-process-bytes SIZE` | Address space (`RLIMIT_AS`) | 2G in the pool, unset otherwise | Per worker in the pool; the whole process in a one-shot scan or under `--workers threads`. |
 
 An ICAP scan is a job of the pool like a clamd one, and both limits apply to it
@@ -212,11 +266,9 @@ then fires first and reports a limit instead of the kernel killing the scan. In 
 also lowered to what the host can back: RAM, less a third for the rest of the
 system, less the shared database, divided by `--workers`. A daemon job stopped
 by `--max-scan-secs` is answered `LIMITS-EXCEEDED` before its worker exits. In
-the pool the clock starts when the command is read, so the time a client takes to
-send an `INSTREAM` counts: a slow client is answered `LIMITS-EXCEEDED`, and a
-stream reaches `--max-spill-bytes` (2G) within 120 s only if it is sent at about
-17 MiB a second. ClamAV's `MaxScanTime` does not count that time, and an ICAP
-object, received in full before a worker takes it, is not counted either.
+the pool a command and its data, or an ICAP object, are received before a worker
+takes the job, so the time a client takes to send them does not count, as with
+ClamAV's `MaxScanTime`; `?request-secs=` bounds it.
 
 For a worked example on one machine, see [sizing a server](/scanner/guides/sizing/).
 
@@ -234,10 +286,12 @@ elsewhere.
 
 The worker pool contains both, for clamd and for ICAP: `RLIMIT_AS` bounds each
 worker, and a worker that dies is replaced, so one hostile file costs one job
-(for ICAP, one request, answered with the block page). The pool's ICAP child
-holds the connections and not the scans, and has no such cap: if it dies it is
-replaced too, but every ICAP connection it held goes with it. What its buffered
-bodies hold is bounded by `?max-connections=` times `--spill-threshold-bytes`. A
+(for ICAP, one request, answered with the block page). The pool's clamd and
+ICAP children hold the connections and not the scans, and have no such cap: if
+one dies it is replaced too, but every connection it held goes with it. What the
+ICAP child's buffered bodies hold is bounded by `?max-connections=` times
+`--spill-threshold-bytes`, and the clamd child's uploads held in memory also by
+`--max-process-bytes` over all of them: past it they spill. A
 one-shot run applies the same rlimits when
 `--max-process-bytes` / `--max-scan-secs` are set, but there is no second
 process to fall back on, so the run ends. A

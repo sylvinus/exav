@@ -548,6 +548,16 @@ fn html_after_header_lines_is_read_as_well_as_the_headers() {
 #[cfg(feature = "text-pdf")]
 mod pdf {
     use super::*;
+    use exav_unpack::hayro::interpret::font::{Glyph, GlyphRun};
+    use exav_unpack::hayro::interpret::{
+        BlendMode, ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps, PageMemory, Paint,
+        SoftMask,
+    };
+    use exav_unpack::hayro::syntax::Pdf;
+    use exav_unpack::hayro::syntax::page::Page;
+    use exav_unpack::text::{PageLacks, PdfDraw, PdfPages, PdfUnread, extract_pdf};
+    use kurbo::{Affine, BezPath, Rect, Shape};
+    use std::sync::Arc;
 
     /// A PDF of one page with the text drawn by `content`, in the font
     /// dictionary `font` (not embedded: a standard font).
@@ -613,7 +623,7 @@ mod pdf {
     }
 
     /// A one-page PDF drawing `content` in Helvetica, with Link annotations
-    /// `annots` (the dictionaries of each).
+    /// `annots` (the dictionaries of each), after an entry that is none.
     fn pdf_linking(content: &str, annots: &[&str]) -> Vec<u8> {
         let refs: String = (0..annots.len())
             .map(|i| format!("{} 0 R ", 6 + i))
@@ -621,7 +631,7 @@ mod pdf {
         let mut out = format!(
             "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
              2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
-             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R/Annots[{refs}]>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R/Annots[null {refs}]>>endobj\n\
              4 0 obj<</Length {}>>\nstream\n{content}\nendstream\nendobj\n\
              5 0 obj{HELVETICA}endobj\n",
             content.len()
@@ -678,6 +688,107 @@ mod pdf {
             e.text,
             "Visit www.paypal.com (https://evil.example/x) today\n"
         );
+    }
+
+    /// No table, and `<<` after `<<` ahead of the objects: the rebuild does
+    /// not read all of them to the end.
+    #[test]
+    fn a_table_rebuilt_from_part_of_the_file_is_said() {
+        let mut p = b"%PDF-1.4\n".to_vec();
+        p.extend_from_slice(&b"<< ".repeat(100_000));
+        let content = "BT /F1 12 Tf 72 700 Td (still here) Tj ET";
+        for (n, body) in [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R>>",
+            &format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()),
+            HELVETICA,
+        ]
+        .iter()
+        .enumerate()
+        {
+            p.extend_from_slice(format!("\n{} 0 obj\n{body}\nendobj", n + 1).as_bytes());
+        }
+        let e = extract(Kind::Pdf, &p, 1 << 20, &Limits::default());
+        assert_eq!(e.text, "still here\n", "{e:?}");
+        assert!(e.truncated);
+        assert_eq!(
+            e.cut.as_deref(),
+            Some(
+                "the cross-reference table of the PDF is damaged, and only part of the file was read to rebuild it"
+            )
+        );
+    }
+
+    /// The font is drawn and read with a stand-in, and that is said.
+    #[test]
+    fn a_font_program_that_cannot_be_read_is_said() {
+        let font = "<</Type/Font/Subtype/Type1/BaseFont/Broken/FontDescriptor<</Type/FontDescriptor\
+                    /FontName/Broken/Flags 32/FontFile 6 0 R>>>>";
+        let program = "<</Length 7>>\nstream\nnothing\nendstream";
+        let p = pdf_objects("BT /F1 12 Tf 72 700 Td (stand-in) Tj ET", font, program);
+        let e = extract(Kind::Pdf, &p, 1 << 20, &Limits::default());
+        assert_eq!(e.text, "stand-in\n");
+        assert!(e.truncated);
+        assert_eq!(
+            e.cut.as_deref(),
+            Some("a font of page 1 of the PDF could not be read, so its text is not to be trusted")
+        );
+    }
+
+    #[test]
+    fn a_font_that_is_not_there_is_said() {
+        let p = pdf("BT /F9 12 Tf 72 700 Td (stand-in) Tj ET", HELVETICA);
+        let e = extract(Kind::Pdf, &p, 1 << 20, &Limits::default());
+        assert_eq!(e.text, "stand-in\n");
+        assert!(e.truncated);
+        assert_eq!(
+            e.cut.as_deref(),
+            Some("a font of page 1 of the PDF could not be read, so its text is not to be trusted")
+        );
+    }
+
+    /// Where a glyph's shape ends is not where the next one is: a period of a
+    /// fixed-width font, a glyph the reader has no shape for, a Type 3 one.
+    #[test]
+    fn a_word_is_told_by_the_widths_of_the_font() {
+        let courier = "<</Type/Font/Subtype/Type1/BaseFont/Courier/Encoding/WinAnsiEncoding>>";
+        let p = pdf("BT /F1 12 Tf 72 700 Td (evil.example a) Tj ET", courier);
+        assert_eq!(text(&p), "evil.example a\n");
+
+        let map = "beginbfchar <0001> <0062> <0002> <0061> <0003> <0064> <0004> <0021> endbfchar";
+        let map = stream_object(
+            "",
+            &format!("1 begincodespacerange <0000> <FFFF> endcodespacerange 4 {map}"),
+        );
+        let composite = "<</Type/Font/Subtype/Type0/BaseFont/NotThere/Encoding/Identity-H\
+             /ToUnicode 6 0 R/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/NotThere\
+             /CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 800>>]>>";
+        let show = "BT /F1 12 Tf 72 700 Td [<000100020003> -400 <0004>] TJ ET";
+        assert_eq!(text(&pdf_objects(show, composite, &map)), "bad !\n");
+
+        let glyph = stream_object("", "900 0 0 0 100 100 d1 0 0 100 100 re f");
+        let type_3 = "<</Type/Font/Subtype/Type3/FontBBox[0 0 900 900]/FontMatrix[.001 0 0 .001 0 0]\
+             /CharProcs<</b 6 0 R/a 6 0 R/d 6 0 R>>/Encoding<</Differences[97/a/b 100/d]>>\
+             /FirstChar 97/LastChar 100/Widths[900 900 900 900]/Resources<<>>>>";
+        let show = "BT /F1 12 Tf 72 700 Td [(bad) -400 (bad)] TJ ET";
+        assert_eq!(text(&pdf_objects(show, type_3, &glyph)), "bad bad\n");
+    }
+
+    /// The way text goes on the page is that of its glyphs.
+    #[test]
+    fn turned_text_is_read_in_lines_and_words() {
+        for matrix in [
+            ".7 .7 -.7 .7 100 100",
+            "0 1 -1 0 100 100",
+            "0 -1 1 0 100 500",
+        ] {
+            let content = format!(
+                "BT /F1 12 Tf {matrix} Tm [(evil.exa) 5 (mple) -300 (now)] TJ 0 -20 Td (more) Tj ET"
+            );
+            let p = pdf(&content, HELVETICA);
+            assert_eq!(text(&p), "evil.example now\nmore\n", "{matrix}");
+        }
     }
 
     #[test]
@@ -816,7 +927,7 @@ mod pdf {
         let mut v = format!(
             "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
              3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 4 0 R>>endobj\n\
-             4 0 obj<</Length {}/Filter/{filter}>>\nstream\n",
+             4 0 obj<</Length {}/Subtype/Image/Filter/{filter}>>\nstream\n",
             stream.len()
         )
         .into_bytes();
@@ -824,6 +935,10 @@ mod pdf {
         v.extend_from_slice(b"\nendstream\nendobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");
         v
     }
+
+    /// Said of a page whose content is the data of a picture that passes the
+    /// check of sizes.
+    const NOT_CONTENT: &str = "part of the content of page 1 of the PDF could not be read";
 
     #[test]
     fn image_data_whose_header_declares_a_huge_page_is_not_read() {
@@ -857,7 +972,7 @@ mod pdf {
             1 << 20,
             &Limits::default(),
         );
-        assert!(!ok.truncated, "{ok:?}");
+        assert_eq!(ok.cut.as_deref(), Some(NOT_CONTENT));
 
         // A JPEG of 65535 by 65535, and one of 640 by 480.
         let jpeg = |w: u16, h: u16| {
@@ -876,14 +991,16 @@ mod pdf {
             )
             .truncated
         );
-        assert!(
-            !extract(
+        assert_eq!(
+            extract(
                 Kind::Pdf,
                 &pdf_with_stream("DCTDecode", &jpeg(640, 480)),
                 1 << 20,
                 &Limits::default()
             )
-            .truncated
+            .cut
+            .as_deref(),
+            Some(NOT_CONTENT)
         );
 
         // A JPEG 2000 codestream whose SIZ says 100000 by 100000.
@@ -912,6 +1029,27 @@ mod pdf {
             unread.cut.as_deref(),
             Some("the size of a picture of the PDF cannot be read from its data")
         );
+    }
+
+    /// A page that would make the interpreter hold more than the object limit
+    /// is read in part, and says so.
+    #[test]
+    fn a_page_that_holds_more_than_the_object_limit_is_said() {
+        let content = format!("0 0 m {} BT /F1 12 Tf (end) Tj ET", "1 1 l ".repeat(40_000));
+        let data = pdf(&content, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>");
+        let mut limits = Limits::default();
+        limits.max_buffer_bytes = 1 << 20;
+        let e = extract(Kind::Pdf, &data, 1 << 20, &limits);
+        assert!(e.truncated, "{e:?}");
+        assert_eq!(
+            e.cut.as_deref(),
+            Some(
+                "page 1 of the PDF holds more at once than --max-object-bytes, \
+                 and is read in part"
+            )
+        );
+        let whole = extract(Kind::Pdf, &data, 1 << 20, &Limits::default());
+        assert!(!whole.truncated, "{whole:?}");
     }
 
     /// A picture whose stream decodes past the object limit cannot be screened,
@@ -971,19 +1109,107 @@ mod pdf {
         );
     }
 
-    /// The drawings of a PDF's pages, read as `extract_drawn` does with no
-    /// limit: each page's number and scene, and the text.
-    fn drawn(pdf: &[u8]) -> (String, Vec<(usize, exav_unpack::Scene)>) {
-        use exav_unpack::text::{Drawing, extract_drawn};
-        let mut pages = Vec::new();
-        let mut keep = |number: usize, scene: exav_unpack::Scene| {
-            pages.push((number, scene));
-            true
-        };
-        let mut drawing = Drawing::new(&mut keep);
-        let e = extract_drawn(Kind::Pdf, pdf, 1 << 20, &Limits::default(), &mut drawing);
-        assert!(drawing.gaps.is_empty(), "{:?}", drawing.gaps);
-        (e.text, pages)
+    /// What the pages of a PDF hand a device: each path and glyph that has a
+    /// shape, and what the reading says is missing.
+    #[derive(Default)]
+    struct Seen {
+        unread: Vec<PdfUnread>,
+        pages: Vec<SeenPage>,
+    }
+
+    #[derive(Default)]
+    struct SeenPage {
+        lacks: PageLacks,
+        /// Each shape's bounds in the page's user space, and its colour.
+        shapes: Vec<(Rect, [u8; 4])>,
+    }
+
+    impl PdfPages for Seen {
+        fn open<'a>(&'a mut self, _: &'a Pdf<'a>) -> Box<dyn PdfDraw<'a> + 'a> {
+            Box::new(Keep(&mut self.pages))
+        }
+
+        fn unread(&mut self, why: PdfUnread) {
+            self.unread.push(why);
+        }
+    }
+
+    struct Keep<'s>(&'s mut Vec<SeenPage>);
+
+    impl<'a> PdfDraw<'a> for Keep<'_> {
+        fn page(
+            &mut self,
+            _: usize,
+            _: &Page<'a>,
+        ) -> Option<(&mut dyn Device<'a>, Arc<PageMemory>)> {
+            self.0.push(SeenPage::default());
+            Some((self.0.last_mut()?, PageMemory::new(None)))
+        }
+
+        fn end(&mut self, _: usize, lacks: PageLacks) {
+            if let Some(page) = self.0.last_mut() {
+                page.lacks = lacks;
+            }
+        }
+    }
+
+    impl SeenPage {
+        fn shape(&mut self, path: &BezPath, to: Affine, paint: &Paint<'_>) {
+            if path.elements().is_empty() {
+                return;
+            }
+            let colour = match paint {
+                Paint::Color(c) => c.to_rgba().to_rgba8(),
+                Paint::Pattern(_) => [0; 4],
+            };
+            self.shapes
+                .push((to.transform_rect_bbox(path.bounding_box()), colour));
+        }
+    }
+
+    impl<'a> Device<'a> for SeenPage {
+        fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
+            self.shape(path, props.transform, &props.paint);
+        }
+
+        fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+            for glyph in run.glyphs() {
+                if let Glyph::Outline(g) = &**glyph {
+                    let to = props.transform * glyph.transform();
+                    self.shape(&g.outline(), to, &props.paint);
+                }
+            }
+        }
+
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(
+            &mut self,
+            _: f32,
+            _: Option<SoftMask<'a>>,
+            _: BlendMode,
+            _: bool,
+            _: bool,
+        ) {
+        }
+        fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+        fn pop_clip(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+        fn set_hidden(&mut self, _: bool) {}
+    }
+
+    /// The pages of a PDF read with no limit, and the text.
+    fn drawn(pdf: &[u8]) -> (String, Seen) {
+        let mut seen = Seen::default();
+        let e = extract_pdf(pdf, 1 << 20, &Limits::default(), &mut seen);
+        (e.text, seen)
+    }
+
+    /// Nothing is missing of the file or of any page.
+    fn nothing_missing(seen: &Seen) {
+        assert!(seen.unread.is_empty(), "{:?}", seen.unread);
+        for page in &seen.pages {
+            assert_eq!(page.lacks, PageLacks::default());
+        }
     }
 
     /// One interpretation gives both: the text is what it is without the
@@ -994,51 +1220,29 @@ mod pdf {
             "BT /F1 12 Tf 72 700 Td (Hello World) Tj ET 10 20 30 40 re f",
             HELVETICA,
         );
-        let (kept, pages) = drawn(&p);
+        let (kept, seen) = drawn(&p);
+        nothing_missing(&seen);
         assert_eq!(kept, text(&p));
         assert_eq!(kept, "Hello World\n");
-        assert_eq!(pages.len(), 1);
+        assert_eq!(seen.pages.len(), 1);
         // The ten letters and the rectangle.
-        assert_eq!(pages[0].1.fills.len(), 11);
+        assert_eq!(seen.pages[0].shapes.len(), 11);
     }
 
-    /// A page is drawn as a person sees it: from the top left, in the units of
-    /// the page, in the grey of its paint.
+    /// The device is given the page in its user space, with the paint.
     #[test]
-    fn a_rectangle_is_a_shape_in_the_pages_own_space() {
+    fn a_rectangle_is_given_in_the_pages_user_space() {
         let p = pdf("0.5 g 10 20 30 40 re f", HELVETICA);
-        let (_, pages) = drawn(&p);
-        let scene = &pages[0].1;
-        assert_eq!(scene.bounds, [0.0, 0.0, 612.0, 792.0]);
-        assert_eq!(scene.fills.len(), 1);
-        assert_eq!(scene.fills[0].grey, 128);
-        let fill = &scene.fills[0];
-        let points: Vec<[f32; 2]> = scene
-            .contours(fill.contours.clone())
-            .flatten()
-            .copied()
-            .collect();
-        let xs = points.iter().map(|p| p[0]);
-        let ys = points.iter().map(|p| p[1]);
-        assert_eq!(xs.clone().fold(f32::MAX, f32::min), 10.0);
-        assert_eq!(xs.fold(f32::MIN, f32::max), 40.0);
-        // 792 - 60 to 792 - 20.
-        assert_eq!(ys.clone().fold(f32::MAX, f32::min), 732.0);
-        assert_eq!(ys.fold(f32::MIN, f32::max), 772.0);
+        let (_, seen) = drawn(&p);
+        let shapes = &seen.pages[0].shapes;
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].0, Rect::new(10.0, 20.0, 40.0, 60.0));
+        assert_eq!(shapes[0].1, [128, 128, 128, 255]);
     }
 
     fn fixture(name: &str) -> Vec<u8> {
         let path = format!("{}/tests/fixtures/pdf/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
-    }
-
-    /// The text of a PDF, and what its drawing could not give.
-    fn gaps(pdf: &[u8]) -> (String, Vec<exav_unpack::Gap>) {
-        use exav_unpack::text::{Drawing, extract_drawn};
-        let mut keep = |_: usize, _: exav_unpack::Scene| true;
-        let mut drawing = Drawing::new(&mut keep);
-        let e = extract_drawn(Kind::Pdf, pdf, 1 << 20, &Limits::default(), &mut drawing);
-        (e.text, drawing.gaps)
     }
 
     /// A one-page PDF whose page has the resources `resources` and draws
@@ -1066,83 +1270,6 @@ mod pdf {
         )
     }
 
-    /// The gaps of the pages of `pdf`, drawn on a thread with half the stack of
-    /// a Windows main thread, the smallest a scan runs on. Nesting that is not
-    /// bounded overflows it and ends the test binary.
-    fn page_gaps_on_a_small_stack(pdf: Vec<u8>) -> Vec<exav_unpack::Gap> {
-        use exav_unpack::text::{Drawing, extract_drawn};
-        std::thread::Builder::new()
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let mut found = Vec::new();
-                {
-                    let mut keep = |_: usize, scene: exav_unpack::Scene| {
-                        found.extend(scene.gaps);
-                        true
-                    };
-                    let mut drawing = Drawing::new(&mut keep);
-                    extract_drawn(Kind::Pdf, &pdf, 1 << 20, &Limits::default(), &mut drawing);
-                }
-                found
-            })
-            .unwrap()
-            .join()
-            .unwrap()
-    }
-
-    /// A Type 3 glyph that shows text in its own font, which its program finds
-    /// among the page's fonts: each level draws the glyph again.
-    #[test]
-    fn a_type_3_glyph_that_shows_itself_is_not_followed_without_end() {
-        let font = "<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]\
-                    /FontMatrix[0.001 0 0 0.001 0 0]/CharProcs<</g 6 0 R>>\
-                    /Encoding<</Type/Encoding/Differences[97/g]>>\
-                    /FirstChar 97/LastChar 97/Widths[1000]>>";
-        let objects = [
-            font.to_string(),
-            stream_object("", "1000 0 d0 BT /F1 4 Tf (a) Tj ET"),
-        ];
-        let p = pdf_with(
-            "/Font<</F1 5 0 R>>",
-            "BT /F1 4 Tf 60 100 Td (a) Tj ET",
-            &objects,
-        );
-        assert_eq!(page_gaps_on_a_small_stack(p), [exav_unpack::Gap::Nesting]);
-    }
-
-    /// Patterns whose cells are painted with the next one: a chain of
-    /// distinct objects, as hayro does not follow a reference back to an object
-    /// it is reading.
-    #[test]
-    fn tiling_patterns_nested_deeper_than_the_reader_follows_are_not_followed() {
-        let n = 200;
-        let objects: Vec<String> = (0..n)
-            .map(|i| {
-                let (resources, content) = if i + 1 < n {
-                    (
-                        format!("/Resources<</Pattern<</P1 {} 0 R>>>>", 6 + i),
-                        "/Pattern cs /P1 scn 10 10 30 30 re f",
-                    )
-                } else {
-                    (String::new(), "10 10 30 30 re f")
-                };
-                stream_object(
-                    &format!(
-                        "/Type/Pattern/PatternType 1/PaintType 1/TilingType 1\
-                         /BBox[0 0 50 50]/XStep 50/YStep 50{resources}"
-                    ),
-                    content,
-                )
-            })
-            .collect();
-        let p = pdf_with(
-            "/Pattern<</P1 5 0 R>>",
-            "/Pattern cs /P1 scn 10 10 30 30 re f",
-            &objects,
-        );
-        assert_eq!(page_gaps_on_a_small_stack(p), [exav_unpack::Gap::Nesting]);
-    }
-
     /// One page with "Hello World" and a rectangle, written by `qpdf --encrypt
     /// "" owner N` (qpdf 12.2): RC4 with 40 and 128 bits, AES with 128 (also
     /// with its objects in an object stream) and 256. The user password is
@@ -1159,10 +1286,10 @@ mod pdf {
         ] {
             let p = fixture(name);
             assert_eq!(text(&p), "Hello World\n", "{name}");
-            let (kept, pages) = drawn(&p);
+            let (kept, seen) = drawn(&p);
             assert_eq!(kept, "Hello World\n", "{name}");
             // The ten letters and the rectangle.
-            assert_eq!(pages[0].1.fills.len(), 11, "{name}");
+            assert_eq!(seen.pages[0].shapes.len(), 11, "{name}");
         }
     }
 
@@ -1173,43 +1300,456 @@ mod pdf {
             "BT /F1 12 Tf 72 700 Td (the /Encrypt entry) Tj ET",
             HELVETICA,
         );
-        assert_eq!(gaps(&p), ("the /Encrypt entry\n".to_string(), vec![]));
+        let (text, seen) = drawn(&p);
+        nothing_missing(&seen);
+        assert_eq!(text, "the /Encrypt entry\n");
     }
 
-    /// A PDF with a user password has no text, and its drawing says so; so does
-    /// one whose encryption dictionary names a version (`/V 3`) that this crate
-    /// opens and hayro does not.
+    fn read(pdf: &[u8]) -> exav_unpack::text::Extracted {
+        extract(Kind::Pdf, pdf, 1 << 20, &Limits::default())
+    }
+
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn a_pdf_with_a_user_password_is_read_with_it() {
+        use exav_unpack::text::Access;
+        let user = fixture("page_user_password_aes_256.pdf");
+        let limits = Limits::default();
+        let passwords = ["other".to_string(), "user".to_string()];
+        let access = Access {
+            limits: &limits,
+            passwords: &passwords,
+        };
+        let read = extract(Kind::Pdf, &user, 1 << 20, access);
+        assert_eq!((read.text.as_str(), read.cut), ("Hello World\n", None));
+    }
+
+    /// An operator with operands missing or in excess is passed over.
+    #[test]
+    fn text_after_a_malformed_operator_is_read() {
+        let many = "0 ".repeat(34) + "n";
+        let names = "/a ".repeat(34) + "n";
+        // Where drawing gives the content up.
+        let paths = "m ".repeat(20);
+        let bads = ["m", "1 l", "re", ">>", &many, &names, &paths];
+        for bad in bads {
+            let p = pdf(&format!("{bad} BT /F1 12 Tf (after) Tj ET"), HELVETICA);
+            let read = read(&p);
+            assert_eq!((read.text.as_str(), read.cut), ("after\n", None), "{bad}");
+        }
+    }
+
+    #[test]
+    fn content_that_is_given_up_is_said_and_the_next_page_is_read() {
+        let noise = "<zz ".repeat(200);
+        let content = |s: &str| format!("<</Length {}>>stream\n{s}\nendstream", s.len());
+        let show = |s: &str| format!("BT /F1 12 Tf ({s}) Tj ET");
+        let page = |c: u32| {
+            format!(
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents {c} 0 R\
+                 /Resources<</Font<</F1 7 0 R>>>>>>"
+            )
+        };
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>".to_string(),
+            page(5),
+            page(6),
+            content(&format!("{} {noise} {}", show("one"), show("lost"))),
+            content(&show("two")),
+            HELVETICA.to_string(),
+        ];
+        let read = read(&whole(&objects, ""));
+        assert_eq!(read.text, "one\ntwo\n");
+        assert_eq!(read.cut.as_deref(), Some(NOT_CONTENT));
+    }
+
+    /// A PDF of `objects`, numbered from 1, the first its catalog.
+    fn whole(objects: &[String], tail: &str) -> Vec<u8> {
+        let mut out = String::from("%PDF-1.7\n");
+        for (i, body) in objects.iter().enumerate() {
+            out.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        out.push_str(&format!("{tail}trailer<</Root 1 0 R>>\n%%EOF\n"));
+        out.into_bytes()
+    }
+
+    /// What a stamp or a form field shows is text of the page.
+    #[test]
+    fn the_text_of_an_annotation_s_appearance_is_read() {
+        let p = whole(
+            &[
+                "<</Type/Catalog/Pages 2 0 R>>".into(),
+                "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R\
+                 /Resources<</Font<</F1 5 0 R>>>>/Annots[null 6 0 R]>>"
+                    .into(),
+                "<</Length 36>>stream\nBT /F1 12 Tf 9 700 Td (page) Tj ET   \nendstream".into(),
+                HELVETICA.into(),
+                "<</Type/Annot/Subtype/FreeText/Rect[0 0 200 50]/AP<</N 7 0 R>>>>".into(),
+                "<</Type/XObject/Subtype/Form/BBox[0 0 200 50]\
+                 /Resources<</Font<</F1 5 0 R>>>>/Length 34>>stream\n\
+                 BT /F1 12 Tf 5 5 Td (stamp) Tj ET \nendstream"
+                    .into(),
+            ],
+            "",
+        );
+        assert_eq!(text(&p), "page\nstamp\n");
+    }
+
+    /// A note and a form field with no appearance are drawn by the viewer: their
+    /// contents and value are text of the page. A hidden one is not.
+    #[test]
+    fn the_text_of_notes_and_fields_with_no_appearance_is_read() {
+        let p = whole(
+            &[
+                "<</Type/Catalog/Pages 2 0 R>>".into(),
+                "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R\
+                 /Resources<</Font<</F1 5 0 R>>>>/Annots[6 0 R 7 0 R 9 0 R]>>"
+                    .into(),
+                "<</Length 36>>stream\nBT /F1 12 Tf 9 700 Td (page) Tj ET   \nendstream".into(),
+                HELVETICA.into(),
+                "<</Type/Annot/Subtype/Text/Rect[0 0 20 20]/Contents(a note)>>".into(),
+                "<</Type/Annot/Subtype/Widget/Rect[0 40 200 60]/Parent 8 0 R>>".into(),
+                "<</FT/Tx/T(name)/V(a value)/Kids[7 0 R]>>".into(),
+                "<</Type/Annot/Subtype/Text/Rect[0 0 20 20]/F 2/Contents(hidden)>>".into(),
+            ],
+            "",
+        );
+        assert_eq!(text(&p), "page\na note\na value\n");
+    }
+
+    /// A sticky note's appearance is its icon, so its contents are read all the
+    /// same.
+    #[test]
+    fn the_text_of_a_sticky_note_with_an_icon_of_its_own_is_read() {
+        let p = whole(
+            &[
+                "<</Type/Catalog/Pages 2 0 R>>".into(),
+                "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Annots[4 0 R]>>".into(),
+                "<</Type/Annot/Subtype/Text/Rect[0 0 20 20]/Contents(a note)/AP<</N 5 0 R>>>>"
+                    .into(),
+                "<</Type/XObject/Subtype/Form/BBox[0 0 20 20]/Length 2>>stream\n \nendstream"
+                    .into(),
+            ],
+            "",
+        );
+        assert_eq!(text(&p), "a note\n");
+    }
+
+    /// Notes named again and again are read as far as the extraction limit goes,
+    /// and the text is said to be cut there.
+    #[test]
+    fn notes_past_the_extraction_limit_are_said() {
+        let note = "n".repeat(1000);
+        let p = whole(
+            &[
+                "<</Type/Catalog/Pages 2 0 R>>".into(),
+                "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+                format!(
+                    "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Annots[{}]>>",
+                    "4 0 R ".repeat(100)
+                ),
+                format!("<</Type/Annot/Subtype/Text/Rect[0 0 20 20]/Contents({note})>>"),
+            ],
+            "",
+        );
+        let within = |max_extracted_bytes| {
+            let mut limits = Limits::default();
+            limits.max_extracted_bytes = max_extracted_bytes;
+            extract(Kind::Pdf, &p, 1 << 20, &limits)
+        };
+        assert_eq!(within(1 << 20).cut, None);
+        let cut = within(50_000);
+        assert!(cut.text.contains(&note));
+        let why = cut.cut.expect("said");
+        assert!(why.contains("--max-extracted-bytes"), "{why}");
+    }
+
+    /// The widgets of a field share its list of choices: each reading of the
+    /// list counts, empty choices included.
+    #[test]
+    fn a_list_of_choices_shared_by_many_widgets_counts_each_time() {
+        let form = |widgets: usize, choices: usize| {
+            whole(
+                &[
+                    "<</Type/Catalog/Pages 2 0 R>>".into(),
+                    "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+                    format!(
+                        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Annots[{}]>>",
+                        "4 0 R ".repeat(widgets)
+                    ),
+                    "<</Type/Annot/Subtype/Widget/Rect[0 0 20 20]/Parent 5 0 R>>".into(),
+                    format!("<</FT/Ch/V[(one){}(two)]>>", "()".repeat(choices)),
+                ],
+                "",
+            )
+        };
+        let within = |p: &[u8]| {
+            let mut limits = Limits::default();
+            limits.max_extracted_bytes = 1 << 20;
+            extract(Kind::Pdf, p, 1 << 20, &limits)
+        };
+        let few = within(&form(2, 2));
+        assert_eq!((few.text.as_str(), few.cut), ("one\ntwo\none\ntwo\n", None));
+        let cut = within(&form(200, 4_000));
+        assert!(cut.text.starts_with("one\ntwo\n"));
+        let why = cut.cut.expect("said");
+        assert!(why.contains("--max-extracted-bytes"), "{why}");
+    }
+
+    /// Object streams whose length is each in the next one: reading the first
+    /// reads them all, one inside the other. Run on a small stack, which
+    /// reading them without a bound overflows.
+    #[test]
+    fn object_streams_that_need_each_other_are_followed_a_few_deep() {
+        const N: usize = 3_000;
+        const FIRST: usize = 10;
+        let length_of = |i: usize| FIRST + N + i;
+        let mut out = b"%PDF-1.7\n".to_vec();
+        // The type, and the place in the file or the object stream.
+        let mut table = vec![(0u8, 0usize); length_of(N)];
+        let mut put = |out: &mut Vec<u8>, number: usize, body: String| {
+            table[number] = (1, out.len());
+            out.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        let content = "BT /F1 12 Tf (deep) Tj ET";
+        put(&mut out, 1, "<</Type/Catalog/Pages 2 0 R>>".into());
+        put(&mut out, 2, "<</Type/Pages/Kids[3 0 R]/Count 1>>".into());
+        put(
+            &mut out,
+            3,
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R\
+             /Resources<</Font<</F1 5 0 R>>>>>>"
+                .into(),
+        );
+        put(
+            &mut out,
+            4,
+            format!(
+                "<</Length {} 0 R>>stream\n{content}\nendstream",
+                length_of(0)
+            ),
+        );
+        put(&mut out, 5, HELVETICA.into());
+        for i in 0..N {
+            // Stream `i` holds the length of the one before it.
+            let head = format!("{} 0 ", length_of(i));
+            let value = if i == 0 { content.len() } else { 40 };
+            let body = format!("{:<40}", format!("{head}{value}"));
+            let length = if i + 1 < N {
+                format!("{} 0 R", length_of(i + 1))
+            } else {
+                "40".into()
+            };
+            put(
+                &mut out,
+                FIRST + i,
+                format!(
+                    "<</Type/ObjStm/N 1/First {}/Length {length}>>stream\n{body}\nendstream",
+                    head.len()
+                ),
+            );
+        }
+        for i in 0..N {
+            table[length_of(i)] = (2, FIRST + i);
+        }
+        let start = out.len();
+        let rows: String = table
+            .iter()
+            .map(|(kind, at)| format!("{kind:02x}{at:08x}00"))
+            .collect();
+        out.extend_from_slice(
+            format!(
+                "9 0 obj\n<</Type/XRef/Size {}/W[1 4 1]/Root 1 0 R/Filter/ASCIIHexDecode\
+                 /Length {}>>stream\n{rows}>\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n",
+                table.len(),
+                rows.len() + 1
+            )
+            .as_bytes(),
+        );
+        let read = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || read(&out))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(read.text, "deep\n");
+        assert_eq!(
+            read.cut.as_deref(),
+            Some(
+                "objects of the PDF past the reading limits were not read, and its text may \
+                 be in them"
+            )
+        );
+    }
+
+    /// A long name, or a long dictionary, is not read again for each glyph or
+    /// each instruction that names it. Without that each file takes minutes.
+    #[test]
+    fn long_names_and_dictionaries_are_read_once() {
+        let started = std::time::Instant::now();
+        let name = "a_".repeat(500_000) + "a";
+        let p = pdf(
+            &format!("BT /F1 1 Tf ({}) Tj ET", "a".repeat(100_000)),
+            &format!(
+                "<</Type/Font/Subtype/Type1/BaseFont/Helvetica\
+                 /Encoding<</Differences[97/{name}]>>>>"
+            ),
+        );
+        read(&p);
+        let p = pdf(
+            &format!("BT {} (words) Tj ET", "/F1 12 Tf ".repeat(200_000)),
+            &format!(
+                "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Junk[{}]>>",
+                "0 ".repeat(2 << 20)
+            ),
+        );
+        assert_eq!(text(&p), "words\n");
+        assert!(started.elapsed().as_secs() < 30);
+    }
+
+    /// Forms and functions of a few bytes that each name the next one twice:
+    /// followed one by one they are millions.
+    #[test]
+    fn what_a_few_objects_repeat_without_end_is_bounded_and_said() {
+        let n = 40;
+        let forms: Vec<String> = (0..n)
+            .map(|i| {
+                stream_object(
+                    &format!(
+                        "/Type/XObject/Subtype/Form/BBox[0 0 9 9]\
+                         /Resources<</XObject<</X {} 0 R>>>>",
+                        6 + i
+                    ),
+                    if i + 1 < n {
+                        "/X Do /X Do"
+                    } else {
+                        "0 0 1 1 re f"
+                    },
+                )
+            })
+            .collect();
+        let p = pdf_with("/XObject<</X 5 0 R>>", "/X Do", &forms);
+        let mut limits = Limits::default();
+        limits.max_extracted_bytes = 1 << 20;
+        let read = extract(Kind::Pdf, &p, 1 << 20, &limits);
+        assert!(
+            read.cut
+                .as_deref()
+                .is_some_and(|why| why.contains("--max-extracted-bytes")),
+            "{:?}",
+            read.cut
+        );
+
+        let functions: Vec<String> = (0..24)
+            .map(|i| {
+                if i < 23 {
+                    let next = 6 + i;
+                    format!(
+                        "<</FunctionType 3/Domain[0 1]/Bounds[0.5]/Encode[0 1 0 1]\
+                         /Functions[{next} 0 R {next} 0 R]>>"
+                    )
+                } else {
+                    "<</FunctionType 2/Domain[0 1]/N 1/C0[0]/C1[1]>>".into()
+                }
+            })
+            .collect();
+        let p = pdf_with(
+            "/ColorSpace<</S[/Separation/a/DeviceGray 5 0 R]>>",
+            "/S cs 1 scn 0 0 9 9 re f",
+            &functions,
+        );
+        let started = std::time::Instant::now();
+        extract(Kind::Pdf, &p, 1 << 20, &Limits::default());
+        assert!(started.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn many_links_over_the_same_text_are_counted_and_said() {
+        let content = format!("BT /F1 12 Tf 72 700 Td ({}) Tj ET", "a".repeat(4000));
+        let link = "/Rect[0 0 612 792]/A<</S/URI/URI(https://a.example)>>";
+        let p = pdf_linking(&content, &[link; 200]);
+        let mut limits = Limits::default();
+        assert_eq!(extract(Kind::Pdf, &p, 1 << 20, &limits).cut, None);
+        limits.max_extracted_bytes = 1 << 18;
+        let cut = extract(Kind::Pdf, &p, 1 << 20, &limits).cut;
+        assert!(
+            cut.as_deref()
+                .is_some_and(|why| why.starts_with("the pages of the PDF, with what they draw")),
+            "{cut:?}"
+        );
+    }
+
+    /// Two pictures of 100 KB each before their codec, in a file of 5 KB.
+    #[test]
+    fn the_data_of_the_pictures_of_a_pdf_is_bounded_in_all() {
+        let mut data = "12".to_string() + "0000000030000100000013";
+        data += "0000000900000009";
+        data += &"8100".repeat(100_000 / 128);
+        data += "80";
+        let picture = stream_object(
+            "/Type/XObject/Subtype/Image/Width 9/Height 9\
+             /Filter[/ASCIIHexDecode/RunLengthDecode/JBIG2Decode]",
+            &data,
+        );
+        let p = pdf_with(
+            "/Font<</F1 5 0 R>>",
+            "BT /F1 12 Tf (words) Tj ET",
+            &[HELVETICA.to_string(), picture.clone(), picture],
+        );
+        let mut limits = Limits::default();
+        let read = extract(Kind::Pdf, &p, 1 << 20, &limits);
+        assert_eq!((read.text.as_str(), read.cut), ("words\n", None));
+        limits.max_extracted_bytes = 150_000;
+        let read = extract(Kind::Pdf, &p, 1 << 20, &limits);
+        assert_eq!(
+            (read.text.as_str(), read.cut.as_deref()),
+            (
+                "",
+                Some(
+                    "the streams of the pictures of the PDF decode to more than \
+                     --max-extracted-bytes"
+                )
+            )
+        );
+    }
+
+    /// A PDF with a user password has no text, and its drawing says so.
     #[test]
     fn an_encrypted_pdf_that_does_not_open_is_not_read_and_says_so() {
-        use exav_unpack::Gap;
         let user = fixture("page_user_password_aes_256.pdf");
-        assert_eq!(gaps(&user), (String::new(), vec![Gap::Encrypted]));
+        let (text, seen) = drawn(&user);
+        assert_eq!(text, "");
+        assert_eq!(seen.unread, [PdfUnread::Encrypted]);
+    }
 
+    /// An encryption dictionary with `/V 3` (not a published version, read as
+    /// 2 by pdf.js) is read: the text and the members come from one reader.
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn an_encrypted_pdf_of_version_3_is_read() {
         let mut v3 = fixture("page_rc4_128.pdf");
         let at = v3.windows(5).position(|w| w == b"/V 2 ").expect("/V 2");
         v3[at + 3] = b'3';
-        assert_eq!(gaps(&v3), (String::new(), vec![Gap::Encrypted]));
+        let (text, seen) = drawn(&v3);
+        nothing_missing(&seen);
+        assert_eq!(text, "Hello World\n");
     }
 
-    /// A stray byte in the hex string of `/U` is skipped by this crate (as
-    /// pdf.js skips it) and the file decrypts. hayro does not read the string,
-    /// so it does not read the encryption dictionary and opens the file as a
-    /// plain one, with cipher text for what the pages show: not read, and the
-    /// drawing says so.
+    /// A stray byte in the hex string of `/U` is skipped, as pdf.js skips it,
+    /// and the file decrypts: the one reader gives its text.
     #[cfg(feature = "decrypt")]
     #[test]
-    fn an_encrypted_pdf_whose_dictionary_hayro_cannot_read_is_not_read_and_says_so() {
-        use exav_unpack::Gap;
+    fn an_encrypted_pdf_with_a_stray_byte_in_a_hex_string_is_read() {
         let mut p = fixture("page_aes_128.pdf");
         let at = p.windows(4).position(|w| w == b"/U <").expect("/U") + 4 + 10;
         p.insert(at, 1);
-        assert_eq!(gaps(&p), (String::new(), vec![Gap::Unopened]));
-        let e = extract(Kind::Pdf, &p, 1 << 20, &Limits::default());
-        assert!(e.truncated && e.text.is_empty(), "{e:?}");
-        assert_eq!(
-            e.cut.as_deref(),
-            Some("the encryption of the PDF could not be read, so its text is cipher text")
-        );
+        let (text, seen) = drawn(&p);
+        nothing_missing(&seen);
+        assert_eq!(text, "Hello World\n");
     }
 
     /// The streams of an encrypted file are screened as they decrypt, not as
@@ -1255,9 +1795,9 @@ mod pdf {
         ] {
             let p = fixture(name);
             assert_eq!(text(&p), "Hello World\n", "{name}");
-            let (kept, pages) = drawn(&p);
+            let (kept, seen) = drawn(&p);
             assert_eq!(kept, "Hello World\n", "{name}");
-            assert_eq!(pages[0].1.fills.len(), 11, "{name}");
+            assert_eq!(seen.pages[0].shapes.len(), 11, "{name}");
         }
     }
 
@@ -1319,6 +1859,95 @@ mod pdf {
         assert_eq!(small.text, "Hello World\n");
         let huge = extract(Kind::Pdf, &file(65535), 1 << 20, &Limits::default());
         assert!(huge.truncated && huge.text.is_empty(), "{huge:?}");
+    }
+
+    /// The text of a layer hidden by default, and of a form whose own `/OC`
+    /// entry hides it, is read like any other, and the page is not said to
+    /// leave anything out.
+    #[test]
+    fn the_text_of_a_layer_hidden_by_default_is_read() {
+        let catalog = "/OCProperties<</OCGs[7 0 R]/D<</OFF[7 0 R]>>>>";
+        let file = |content: &str, resources: &str| {
+            let mut pdf = pdf_with(
+                &format!("/Font<</F1 5 0 R>>{resources}"),
+                content,
+                &[
+                    HELVETICA.to_string(),
+                    stream_object(
+                        "/Type/XObject/Subtype/Form/BBox[0 0 612 792]/OC 7 0 R\
+                         /Resources<</Font<</F1 5 0 R>>>>",
+                        "BT /F1 12 Tf 72 600 Td (in a form) Tj ET",
+                    ),
+                    "<</Type/OCG/Name(hidden)>>".to_string(),
+                ],
+            );
+            let text = String::from_utf8_lossy(&pdf).replace(
+                "1 0 obj<</Type/Catalog",
+                &format!("1 0 obj<<{catalog}/Type/Catalog"),
+            );
+            pdf.clear();
+            pdf.extend_from_slice(text.as_bytes());
+            pdf
+        };
+        let pdf = file(
+            "/OC /L1 BDC BT /F1 12 Tf 72 700 Td (in a layer) Tj ET EMC\n/Fm1 Do",
+            "/Properties<</L1 7 0 R>>/XObject<</Fm1 6 0 R>>",
+        );
+        let (text, seen) = drawn(&pdf);
+        nothing_missing(&seen);
+        assert_eq!(text, "in a layer\nin a form\n");
+    }
+
+    /// A content stream that the walk by headers does not see (an object the
+    /// cross-reference table points into the data of another) is decoded
+    /// within `--max-object-bytes` too: cut there, and said.
+    #[test]
+    fn a_stream_the_walk_does_not_see_is_cut_at_the_decoder_bound() {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let chunk = vec![b' '; 1 << 20];
+        for _ in 0..16 {
+            z.write_all(&chunk).unwrap();
+        }
+        let z = z.finish().unwrap();
+        let mut inner = format!(
+            "4 0 obj<</Length {}/Filter/FlateDecode>>\nstream\n",
+            z.len()
+        )
+        .into_bytes();
+        inner.extend_from_slice(&z);
+        inner.extend_from_slice(b"\nendstream\nendobj\n");
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut at = Vec::new();
+        for body in [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 4 0 R>>",
+        ] {
+            at.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj{body}endobj\n", at.len()).as_bytes());
+        }
+        out.extend_from_slice(format!("6 0 obj<</Length {}>>\nstream\n", inner.len()).as_bytes());
+        // Object 4 sits in the data of object 6.
+        at.push(out.len());
+        out.extend_from_slice(&inner);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for o in &at {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer<</Size 5/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        let mut limits = Limits::default();
+        limits.max_buffer_bytes = 1 << 20;
+        let e = extract(Kind::Pdf, &out, 1 << 20, &limits);
+        assert!(e.truncated, "{e:?}");
+        assert_eq!(
+            e.cut.as_deref(),
+            Some("a stream of the PDF decodes to more than --max-object-bytes")
+        );
     }
 
     #[test]

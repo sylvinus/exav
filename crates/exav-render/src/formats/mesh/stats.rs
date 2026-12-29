@@ -37,8 +37,8 @@ pub struct Stats {
     /// Edges that two triangles both run along in the same direction: facets
     /// that disagree on which side is out.
     pub flipped_edges: usize,
-    /// The file held more triangles than were read: these are the figures of
-    /// what was read.
+    /// The file held more triangles than were read, or a face was not drawn
+    /// exactly: these are the figures of what was read.
     pub partial: bool,
 }
 
@@ -327,7 +327,7 @@ pub fn measure(scene: &Scene) -> Option<Stats> {
         open_edges,
         non_manifold_edges,
         flipped_edges,
-        partial: scene.warnings.truncated > 0,
+        partial: scene.warnings.truncated > 0 || scene.warnings.inexact_faces > 0,
     };
     // A solid turned inside out has a negative sum.
     if stats.closed() {
