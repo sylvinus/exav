@@ -123,7 +123,8 @@ pub(crate) fn star_destination(p: &mut Parser<'_>, w: &str, n: Option<i32>) -> b
             p.top().dest = Dest::Body;
             true
         }
-        "ud" => {
+        // The Unicode branch must not re-open a skipped destination.
+        "ud" if p.top().dest != Dest::Skip => {
             p.top().dest = Dest::Body;
             true
         }
@@ -219,7 +220,7 @@ impl Parser<'_> {
                 self.top().dest = Dest::Skip;
                 return Ok(());
             }
-            "upr" => {
+            "upr" if dest != Dest::Skip => {
                 self.top().dest = Dest::Upr;
                 return Ok(());
             }
