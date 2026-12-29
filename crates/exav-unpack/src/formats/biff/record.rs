@@ -2,7 +2,7 @@
 //! a bare BIFF stream, as records, with the payload of the CONTINUE records
 //! of the records that are continued joined to them.
 
-use crate::bytes::u16_at;
+use crate::bytes::{u16_at, u32_at};
 use std::borrow::Cow;
 
 pub struct Rec<'a> {
@@ -16,6 +16,7 @@ pub struct Rec<'a> {
 }
 
 pub const CONTINUE: u16 = 0x003C;
+const MSODRAWINGGROUP: u16 = 0x00EB;
 /// The BOF record of BIFF8 and BIFF5, BIFF4, BIFF3 and BIFF2.
 pub const BOF_IDS: [u16; 4] = [0x0809, 0x0409, 0x0209, 0x0009];
 
@@ -25,7 +26,7 @@ fn continued(id: u16) -> bool {
         id,
         0x00FC // SST
             | 0x01B6 // TXO
-            | 0x00EB // MSODRAWINGGROUP
+            | MSODRAWINGGROUP
             | 0x00EC // MSODRAWING
             | 0x0018 // NAME
             | 0x0006 // FORMULA
@@ -78,7 +79,19 @@ impl<'a> Iterator for Records<'a> {
         let mut data = Cow::Borrowed(&self.stream[range]);
         let mut breaks = vec![];
         if continued(id) {
-            while let Some((CONTINUE, more)) = self.header(self.p) {
+            while let Some((next, more)) = self.header(self.p) {
+                // [MS-XLS] Appendix A, note 6: Excel can repeat MsoDrawingGroup
+                // in place of the first Continue. Only join an unfinished
+                // OfficeArtDggContainer (8-byte header, then recLen bytes).
+                let repeated = next == MSODRAWINGGROUP
+                    && id == MSODRAWINGGROUP
+                    && breaks.is_empty()
+                    && data.len() >= 8
+                    && u16_at(&data, 2) == 0xF000
+                    && (u32_at(&data, 4) as usize) > data.len() - 8;
+                if next != CONTINUE && !repeated {
+                    break;
+                }
                 breaks.push(data.len());
                 data.to_mut().extend_from_slice(&self.stream[more.clone()]);
                 self.p = more.end;
@@ -163,6 +176,24 @@ mod tests {
         );
         assert!(matches!(r[1].data, Cow::Borrowed(_)));
         assert_eq!(r[2].id, CONTINUE);
+    }
+
+    // Excel 可用第二个绘图组记录代替首个续段，完整的相邻绘图组应保持独立。
+    #[test]
+    fn drawing_group_can_repeat_its_id_for_the_first_continuation() {
+        let group = b"\x0f\x00\x00\xf0\x06\x00\x00\x00abcdef";
+        let mut s = rec(0x00EB, &group[..10]);
+        s.extend(rec(0x00EB, b"cd"));
+        s.extend(rec(CONTINUE, b"ef"));
+        let next = s.len();
+        s.extend(rec(0x00EB, group));
+        s.extend(rec(0x00EB, group));
+        let r: Vec<_> = records(&s).collect();
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].data.as_ref(), group);
+        assert_eq!(r[0].breaks, [10, 12]);
+        assert_eq!(r[1].pos, next);
+        assert!(matches!(r[1].data, Cow::Borrowed(_)));
     }
 
     #[test]
