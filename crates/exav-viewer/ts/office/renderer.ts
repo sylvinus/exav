@@ -114,6 +114,7 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
       let zoomable: Zoomable | null = null;
       let pager: Omit<PagesController, keyof typeof pages> = {};
       let sheets: SheetsController | null = null;
+      let sheetCount = 0;
       let stopSelection: (() => void) | null = null;
       const note = (error: unknown) => console.warn(`office: ${kind}`, error);
       const canvas = (parent: HTMLElement = root) => {
@@ -250,12 +251,11 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
           followBoxes = () => watchBoxes(root, refreshView.run);
           await v.load(data);
         } else if (kind === "xlsx" || kind === "csv") {
-          const { XlsxSheetViewer } = await import("@silurus/ooxml/xlsx");
+          const xlsx = await import("@silurus/ooxml/xlsx");
           // The bare sheet: its tabs are the `sheets` controller's, drawn by
           // the UI.
           const surface = canvas();
-          const v = new XlsxSheetViewer(surface, {
-            ...common,
+          const options = {
             ...range,
             resizable: true,
             onReady: () => (painted = true),
@@ -265,8 +265,35 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
             },
             onViewportChange: requestSheet,
             onError: note,
-          });
-          engine = v;
+          };
+          // Only the workbook exposes visibility. Borrow it for the screen
+          // when filtering, keeping the original indices for picture pages.
+          const book = kind === "xlsx" && ctx.options.hiddenSheetMode === "skip"
+            ? await xlsx.XlsxWorkbook.load(await bytes(), common)
+            : null;
+          let v;
+          if (book) {
+            engine = book;
+            const first = book.sheetNames.findIndex((_, i) => !book.isHidden(i));
+            if (first < 0) throw new Error("the workbook has no visible sheets");
+            const viewer = xlsx.XlsxSheetViewer.fromWorkbook(surface, book, { ...options, hiddenSheetMode: "skip" });
+            engine = {
+              // 借用工作簿的视图不负责释放工作簿，先关视图再释放工作簿。
+              destroy() {
+                try {
+                  viewer.destroy();
+                } finally {
+                  book.destroy();
+                }
+              },
+            };
+            v = viewer;
+            await v.goToSheet(first);
+          } else {
+            v = new xlsx.XlsxSheetViewer(surface, { ...common, ...options });
+            engine = v;
+            await v.load(kind === "csv" ? await asWorkbook() : await bytes());
+          }
           zoomable = v;
           // A sheet's page is its used area, which only the document's model
           // says: the viewport is worked out (from the second copy) when
@@ -309,12 +336,15 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
                 }
               });
           };
-          if (kind === "csv") {
-            await v.load(await asWorkbook());
-          } else {
-            await v.load(await bytes());
-            sheetState.set({ items: v.sheetNames.map((name, index) => ({ index, name })), current: v.sheetIndex });
-            sheets = { ...sheetState, select: (index) => v.goToSheet(index) };
+          if (kind === "xlsx") {
+            const names = v.sheetNames;
+            sheetCount = names.length;
+            const items = names.map((name, index) => ({ index, name })).filter(({ index }) => !book?.isHidden(index));
+            sheetState.set({ items, current: v.sheetIndex });
+            sheets = {
+              ...sheetState,
+              select: (index) => book && !items.some((item) => item.index === index) ? Promise.resolve() : v.goToSheet(index),
+            };
           }
         } else {
           const { PptxViewer } = await import("@silurus/ooxml/pptx");
@@ -390,7 +420,7 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
         ctx.status({ phase: "ready", partial: true });
       }
 
-      // Pictures: the pages the viewer lays out, or the sheets it lists.
+      // Picture pages include hidden sheets, even when the tabs omit them.
       const { controller: pictures, state: count } = createPictures({
         count: 0,
         space: "page",
@@ -399,7 +429,7 @@ export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<Of
           return exporter.raster(page, options, current);
         },
       });
-      const pageCount = () => (kind === "docx" || kind === "pptx" ? (pages.get()?.total ?? 0) : kind === "csv" ? 1 : sheetState.get().items.length);
+      const pageCount = () => (kind === "docx" || kind === "pptx" ? (pages.get()?.total ?? 0) : kind === "csv" ? 1 : sheetCount);
       const countPages = () => count.set({ count: pageCount(), space: "page" });
       countPages();
       const stopCount = (kind === "docx" || kind === "pptx" ? pages : sheetState).subscribe(countPages);

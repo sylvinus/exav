@@ -34,6 +34,10 @@ import { docsFirst, slidesFirst } from "./route.js";
 export interface OfficeOptions {
   /** Must stay false under a CSP without fonts.googleapis.com. Default false. */
   useGoogleFonts?: boolean;
+  /** XLSX tabs, also after conversion. "skip" omits hidden and very hidden
+   * sheets from navigation. Picture pages keep their workbook numbers.
+   * Default "show". */
+  hiddenSheetMode?: "show" | "skip";
   /**
    * Where the engines parse and paint: "main" (default) parses in a worker
    * made from an inline module and paints on the page; "worker" does both in
