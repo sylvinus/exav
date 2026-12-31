@@ -9,21 +9,19 @@
 # engine. `cargo test` covers the Rust side and cannot reach any of it, so
 # without this script the published package's public API goes unverified.
 #
-# Two passes:
-#   1. vitest: pure-JS helper units, no browser, no wasm. Fast.
-#   2. playwright: the real `pkg/` wasm loaded in headless Chromium, which is
-#                   the environment the package actually ships into.
-#
-# The e2e pass rebuilds `pkg/` from the current Rust source first: testing a
+# Two passes on `pkg/`, built first from the current Rust source: testing a
 # stale artifact would pass while the code it claims to cover is broken.
+#   1. vitest: the module in Node, no browser.
+#   2. playwright: the module loaded in headless Chromium, which is the
+#                   environment the package actually ships into.
 #
 # USAGE:
 #   scripts/test-js.sh            # both passes
-#   scripts/test-js.sh --unit     # vitest only (no wasm-pack/browser needed)
+#   scripts/test-js.sh --unit     # vitest only, on the pkg/ built last
 #
 # REQUIREMENTS:
 #   - node + npm
-#   - e2e only: `wasm-pack` (auto-installed via cargo if absent), a chromium
+#   - beyond --unit: `wasm-pack` (auto-installed via cargo if absent), a chromium
 #     download (~110 MB, cached), and python3 for the static file server.
 set -euo pipefail
 
@@ -41,10 +39,9 @@ if [ ! -d node_modules ]; then
   npm ci || npm install
 fi
 
-echo "== vitest (pure-JS helpers) =="
-npx vitest run tests/helpers.test.ts
-
 if [ "${1:-}" = "--unit" ]; then
+  echo "== vitest (on the pkg/ built last) =="
+  npx vitest run
   exit 0
 fi
 

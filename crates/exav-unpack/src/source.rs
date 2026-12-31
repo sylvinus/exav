@@ -170,7 +170,7 @@ impl ByteSource for [u8] {
 
 impl ByteSource for Vec<u8> {
     fn len(&self) -> usize {
-        self.as_slice().len()
+        Vec::len(self)
     }
 
     fn window(&self, off: usize, len: usize) -> Cow<'_, [u8]> {

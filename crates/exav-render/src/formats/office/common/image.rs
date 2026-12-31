@@ -80,7 +80,7 @@ pub fn natural_emu(d: &[u8]) -> Option<(i64, i64)> {
             let (l, t, r, b) = (c.i16(), c.i16(), c.i16(), c.i16());
             let inch = f64::from(c.u16()).max(1.0);
             let (w, h) = (f64::from(r) - f64::from(l), f64::from(b) - f64::from(t));
-            (w > 0.0 && h > 0.0).then(|| ((w / inch * EMU_IN) as i64, (h / inch * EMU_IN) as i64))
+            (w > 0.0 && h > 0.0).then_some(((w / inch * EMU_IN) as i64, (h / inch * EMU_IN) as i64))
         }
         "png" => {
             let (w, h) = pixel_size(d)?;

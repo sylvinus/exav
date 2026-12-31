@@ -126,6 +126,3 @@ pub use formats::text;
 pub use formats::text_view;
 #[cfg(feature = "threemf")]
 pub use formats::threemf;
-
-#[cfg(feature = "_office-draw")]
-use exav_render_shared::image_codecs;

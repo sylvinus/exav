@@ -744,7 +744,7 @@ mod tests {
             for size in [1, 2, 7, 61, 1000, 1054, 4097] {
                 let mut search = Search::new();
                 let mut at = 0;
-                for w in data.as_slice().chunks(size) {
+                for w in data[..].chunks(size) {
                     at += w.len();
                     search.feed(at - w.len(), w, at == data.len());
                 }

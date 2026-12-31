@@ -592,7 +592,7 @@ pub(super) fn maker_note(data: &[u8], scan: &Scan, le: bool) -> Option<Maker> {
         black: None,
         valid_bits: None,
         size: None,
-        balance: ok.then(|| [r / g, 1.0, blue / g]),
+        balance: ok.then_some([r / g, 1.0, blue / g]),
     })
 }
 

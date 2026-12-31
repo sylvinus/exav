@@ -203,7 +203,7 @@ impl Val<'_> {
             } else {
                 (f64::from(n), f64::from(d))
             };
-            (d != 0.0).then(|| n / d)
+            (d != 0.0).then_some(n / d)
         };
         let short = || w(2).map(|w| num16(w[0], w[1], le));
         let long = || w(4).map(|w| num32([w[0], w[1], w[2], w[3]], le));

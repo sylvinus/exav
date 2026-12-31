@@ -871,6 +871,21 @@ fn cell_text(mut text: String) -> String {
 """,
         ),
     ],
+    "xlsx_render/src/geometry.rs": [
+        # `isolate_lowest_one` is stable from Rust 1.97; exav promises 1.95.
+        (
+            "            let parent = index + index.isolate_lowest_one();\n",
+            "            let parent = index + (index & index.wrapping_neg());\n",
+        ),
+        (
+            "            current += current.isolate_lowest_one();\n",
+            "            current += current & current.wrapping_neg();\n",
+        ),
+        (
+            "(node.isolate_lowest_one() * SIZE_CHUNK_LEN)",
+            "((node & node.wrapping_neg()) * SIZE_CHUNK_LEN)",
+        ),
+    ],
     "xlsx_render/src/number_format.rs": [
         # The character that fills a cell can be very narrow.
         (

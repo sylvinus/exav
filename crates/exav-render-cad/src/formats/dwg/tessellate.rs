@@ -4043,7 +4043,7 @@ fn spline_points(s: &crate::cad::Spline) -> Vec<[f64; 2]> {
         let tangent = |v: Option<crate::cad::Vec3>| {
             let v = v?;
             let len = (v.x * v.x + v.y * v.y).sqrt();
-            (len > 1e-9).then(|| [v.x / len, v.y / len])
+            (len > 1e-9).then_some([v.x / len, v.y / len])
         };
         return curves::fit_spline(
             &fit,

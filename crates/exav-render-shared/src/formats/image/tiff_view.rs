@@ -393,6 +393,21 @@ fn fill_order_2(d: &mut Decoder<Cursor<&[u8]>>) -> bool {
     tag(Tag::FillOrder) == Some(2) && tag(Tag::Compression).unwrap_or(1) == 1
 }
 
+/// The size of the image once [`oriented`], without decoding its pixels.
+pub(super) fn shown_size(data: &[u8]) -> Result<(u32, u32), TiffError> {
+    let mut d = Decoder::new(Cursor::new(data))?;
+    let (width, height) = d.dimensions()?;
+    let turned = matches!(
+        d.find_tag_unsigned::<u16>(Tag::Orientation),
+        Ok(Some(5..=8))
+    );
+    Ok(if turned {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
 /// The image turned as the file's Orientation tag says it is to be shown
 /// (what libtiff does, and a viewer): 2 mirrors it left to right, 3 turns it
 /// round, 4 mirrors it top to bottom, 5 to 8 are those with the rows and

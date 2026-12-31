@@ -1259,7 +1259,7 @@ mod tests {
         bits.resize(bits.len().div_ceil(8) * 8 + 8, 0);
         let mut out = b"EA06".to_vec();
         out.extend_from_slice(&(plain.len() as u32).to_be_bytes());
-        let packed = bits.as_slice().chunks(8);
+        let packed = bits[..].chunks(8);
         out.extend(packed.map(|c| c.iter().fold(0u8, |a, &b| a << 1 | b)));
         out
     }

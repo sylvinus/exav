@@ -761,7 +761,7 @@ impl Sizes {
             chunk.sized += u32::from(value > 0.0);
         }
         for index in 1..=chunks.len() {
-            let parent = index + index.isolate_lowest_one();
+            let parent = index + (index & index.wrapping_neg());
             if parent <= chunks.len() {
                 chunks[parent - 1].sum += chunks[index - 1].sum;
                 chunks[parent - 1].count += chunks[index - 1].count;
@@ -838,7 +838,7 @@ impl Sizes {
             self.chunks[current - 1].count -= removed;
             self.chunks[current - 1].sized += u32::from(is_sized && !was_sized);
             self.chunks[current - 1].sized -= u32::from(was_sized && !is_sized);
-            current += current.isolate_lowest_one();
+            current += current & current.wrapping_neg();
         }
         self.count += added;
         self.count -= removed;
@@ -883,7 +883,7 @@ impl Sizes {
         }
         let sized = |node: usize| {
             let chunk = &self.chunks[node - 1];
-            let unset = (node.isolate_lowest_one() * SIZE_CHUNK_LEN) as u32 - chunk.count;
+            let unset = ((node & node.wrapping_neg()) * SIZE_CHUNK_LEN) as u32 - chunk.count;
             chunk.sized + if implicit { unset } else { 0 }
         };
         let mut total = 0;

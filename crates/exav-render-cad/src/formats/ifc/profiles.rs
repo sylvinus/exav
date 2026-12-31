@@ -485,7 +485,7 @@ fn thicken(c: &[V2], t: f64) -> Option<Vec<V2>> {
     let normal = |a: V2, b: V2| -> Option<V2> {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let l = dx.hypot(dy);
-        (l > 0.0).then(|| [-dy / l, dx / l])
+        (l > 0.0).then_some([-dy / l, dx / l])
     };
     let mut left = Vec::with_capacity(c.len());
     let mut right = Vec::with_capacity(c.len());

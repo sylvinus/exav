@@ -456,16 +456,11 @@ impl Dicom {
             out.push(',');
             string(out, &format!("{:04X},{:04X}", e.tag >> 16, e.tag & 0xFFFF));
             out.push(',');
-            let name = dict::lookup(e.tag).map_or_else(
-                || {
-                    if (e.tag >> 16) % 2 == 1 {
-                        "Private element"
-                    } else {
-                        ""
-                    }
-                },
-                |(_, name)| name,
-            );
+            let name = match dict::lookup(e.tag) {
+                Some((_, name)) => name,
+                None if (e.tag >> 16) % 2 == 1 => "Private element",
+                None => "",
+            };
             string(out, name);
             out.push(',');
             string(out, &self.show(e));

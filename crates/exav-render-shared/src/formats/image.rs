@@ -543,6 +543,12 @@ pub fn decode_any(data: &[u8], max_alloc: u64) -> Result<Pixels, Error> {
     decode_any_with(data, max_alloc, How::DISPLAY)
 }
 
+/// The width and height of the picture [`decode_any`] makes of a TIFF file,
+/// without decoding it. `Err` says what is wrong with the file.
+pub fn tiff_size(data: &[u8]) -> Result<(u32, u32), String> {
+    tiff_view::shown_size(data).map_err(|e| e.to_string())
+}
+
 /// [`decode_any`] for the scanner (the QR reading): a truncated or damaged
 /// JPEG 2000 or JBIG2 file is refused, and one of these or a JPEG still decoding
 /// at the deadline is [`Error::OutOfTime`].

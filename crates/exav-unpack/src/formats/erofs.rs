@@ -270,7 +270,7 @@ impl Erofs {
         };
         let bs = crate::bytes::to_usize(self.bs);
         let mut intact = true;
-        for block in bytes.as_slice().chunks(bs.max(1)) {
+        for block in bytes[..].chunks(bs.max(1)) {
             intact &= dirents(block, &mut out, limit);
             if out.len() >= limit {
                 break;

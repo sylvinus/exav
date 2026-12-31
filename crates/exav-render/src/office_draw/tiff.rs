@@ -1,17 +1,13 @@
 //! The TIFF decoder the format crates are given: it reads what [`decode_any`] does,
 //! turned as the file's Orientation tag says.
 
-use std::io::Cursor;
-
 use image::error::{
     DecodingError, ImageFormatHint, LimitError, LimitErrorKind, UnsupportedError,
     UnsupportedErrorKind,
 };
 use image::{ColorType, ImageDecoder, ImageError, ImageFormat, ImageResult, Limits};
 
-use crate::formats::image::{Error, decode_any};
-use crate::image_codecs::tiff::decoder::Decoder;
-use crate::image_codecs::tiff::tags::Tag;
+use crate::formats::image::{Error, decode_any, tiff_size};
 
 struct Tiff<'a> {
     data: &'a [u8],
@@ -34,17 +30,7 @@ pub(super) fn open(data: &[u8], format: ImageFormat) -> ImageResult<Box<dyn Imag
             ),
         ));
     }
-    let mut decoder = Decoder::new(Cursor::new(data)).map_err(|e| damaged(e.to_string()))?;
-    let (width, height) = decoder.dimensions().map_err(|e| damaged(e.to_string()))?;
-    let turned = matches!(
-        decoder.find_tag_unsigned::<u16>(Tag::Orientation),
-        Ok(Some(5..=8))
-    );
-    let (width, height) = if turned {
-        (height, width)
-    } else {
-        (width, height)
-    };
+    let (width, height) = tiff_size(data).map_err(damaged)?;
     Ok(Box::new(Tiff {
         data,
         width,

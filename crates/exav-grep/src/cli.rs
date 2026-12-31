@@ -560,6 +560,125 @@ fn size_limit(flag: &str, value: &str) -> Result<Option<u64>, String> {
     Ok((n != 0).then_some(n))
 }
 
+/// What the walk over the paths of a command line left unsaid.
+#[derive(Default)]
+pub struct Walked {
+    /// A path could not be searched, or is a directory without `-r`.
+    pub io_error: bool,
+    /// Paths of a directory the filesystem walk could not reach. Counted like
+    /// an unreadable member, because it is the same fact one level up: a
+    /// subtree nobody could open is not a subtree with nothing in it.
+    pub unreachable: u64,
+}
+
+/// Call `search` on each file of `paths`, those of a directory too under
+/// `recursive`, until it answers `Ok(false)`. An error from `search` is said
+/// on stderr under the name of the command, `prog`, and ends in
+/// [`Walked::io_error`]; so does a directory without `recursive`. A path the
+/// walk of a directory could not reach is said too, unless `quiet`.
+pub fn each_file(
+    prog: &str,
+    paths: &[PathBuf],
+    recursive: bool,
+    quiet: bool,
+    mut search: impl FnMut(&Path) -> io::Result<bool>,
+) -> Walked {
+    let mut walked = Walked::default();
+    for p in paths {
+        let files: Vec<PathBuf> = if p.is_dir() {
+            if !recursive {
+                say(prog, &path_bytes(p), "is a directory (use -r)");
+                walked.io_error = true;
+                continue;
+            }
+            let mut files = Vec::new();
+            for entry in walkdir::WalkDir::new(p) {
+                match entry {
+                    Ok(e) if e.file_type().is_file() => files.push(e.into_path()),
+                    Ok(_) => {}
+                    Err(e) => {
+                        walked.unreachable += 1;
+                        if !quiet {
+                            // The error names the path too, as text: the path
+                            // is said once, as its bytes.
+                            let why = e
+                                .io_error()
+                                .map_or_else(|| e.to_string(), |io| io.to_string());
+                            say(
+                                prog,
+                                &path_bytes(e.path().unwrap_or(p)),
+                                &format!("unreadable: {why}"),
+                            );
+                        }
+                    }
+                }
+            }
+            files
+        } else {
+            vec![p.clone()]
+        };
+        for f in files {
+            match search(&f) {
+                // The sink asked to stop, a closed pipe say. Carrying on
+                // writes into a pipe nobody is reading for the rest of the
+                // tree.
+                Ok(false) => return walked,
+                Ok(true) => {}
+                Err(e) => {
+                    say(prog, &path_bytes(&f), &e.to_string());
+                    walked.io_error = true;
+                }
+            }
+        }
+    }
+    walked
+}
+
+/// Say on stderr, as `prog: path: what`, something about a file. The path is
+/// written as its bytes, not as text.
+pub fn say(prog: &str, path: &[u8], what: &str) {
+    let line = [prog.as_bytes(), b": ", path, b": ", what.as_bytes(), b"\n"].concat();
+    let _ = io::stderr().write_all(&line);
+}
+
+/// Say that the member `path` could not be read, and why.
+pub fn unreadable(prog: &str, path: &[u8], reason: &str) {
+    say(prog, path, &format!("could not read ({reason})"));
+}
+
+/// Write the line of `ev` and its terminator, the path and the line as the
+/// bytes they are.
+pub fn print(out: &mut dyn Write, ev: &Event) -> io::Result<()> {
+    ev.write_to(out)?;
+    out.write_all(b"\n")
+}
+
+/// The exit code of a run: 2 when a result could not be written or a path
+/// could not be searched, 0 when something was `found`, 3 when nothing was
+/// but some of the input was not examined (`unreadable` members, or paths the
+/// walk could not reach), else 1. The 3 is the one a script has to handle:
+/// "nothing found" is only an answer about what was read.
+pub fn exit_code(
+    prog: &str,
+    walked: &Walked,
+    write_failed: bool,
+    found: usize,
+    unreadable: usize,
+) -> ExitCode {
+    if write_failed {
+        eprintln!("{prog}: could not write results");
+        ExitCode::from(2)
+    } else if walked.io_error {
+        ExitCode::from(2)
+    } else if found > 0 {
+        ExitCode::SUCCESS
+    } else if unreadable > 0 || walked.unreachable > 0 {
+        ExitCode::from(3)
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,124 +799,5 @@ mod tests {
             "off",
         ]);
         assert_eq!(pick(&off), (u64::MAX, u64::MAX, u64::MAX));
-    }
-}
-
-/// What the walk over the paths of a command line left unsaid.
-#[derive(Default)]
-pub struct Walked {
-    /// A path could not be searched, or is a directory without `-r`.
-    pub io_error: bool,
-    /// Paths of a directory the filesystem walk could not reach. Counted like
-    /// an unreadable member, because it is the same fact one level up: a
-    /// subtree nobody could open is not a subtree with nothing in it.
-    pub unreachable: u64,
-}
-
-/// Call `search` on each file of `paths`, those of a directory too under
-/// `recursive`, until it answers `Ok(false)`. An error from `search` is said
-/// on stderr under the name of the command, `prog`, and ends in
-/// [`Walked::io_error`]; so does a directory without `recursive`. A path the
-/// walk of a directory could not reach is said too, unless `quiet`.
-pub fn each_file(
-    prog: &str,
-    paths: &[PathBuf],
-    recursive: bool,
-    quiet: bool,
-    mut search: impl FnMut(&Path) -> io::Result<bool>,
-) -> Walked {
-    let mut walked = Walked::default();
-    for p in paths {
-        let files: Vec<PathBuf> = if p.is_dir() {
-            if !recursive {
-                say(prog, &path_bytes(p), "is a directory (use -r)");
-                walked.io_error = true;
-                continue;
-            }
-            let mut files = Vec::new();
-            for entry in walkdir::WalkDir::new(p) {
-                match entry {
-                    Ok(e) if e.file_type().is_file() => files.push(e.into_path()),
-                    Ok(_) => {}
-                    Err(e) => {
-                        walked.unreachable += 1;
-                        if !quiet {
-                            // The error names the path too, as text: the path
-                            // is said once, as its bytes.
-                            let why = e
-                                .io_error()
-                                .map_or_else(|| e.to_string(), |io| io.to_string());
-                            say(
-                                prog,
-                                &path_bytes(e.path().unwrap_or(p)),
-                                &format!("unreadable: {why}"),
-                            );
-                        }
-                    }
-                }
-            }
-            files
-        } else {
-            vec![p.clone()]
-        };
-        for f in files {
-            match search(&f) {
-                // The sink asked to stop, a closed pipe say. Carrying on
-                // writes into a pipe nobody is reading for the rest of the
-                // tree.
-                Ok(false) => return walked,
-                Ok(true) => {}
-                Err(e) => {
-                    say(prog, &path_bytes(&f), &e.to_string());
-                    walked.io_error = true;
-                }
-            }
-        }
-    }
-    walked
-}
-
-/// Say on stderr, as `prog: path: what`, something about a file. The path is
-/// written as its bytes, not as text.
-pub fn say(prog: &str, path: &[u8], what: &str) {
-    let line = [prog.as_bytes(), b": ", path, b": ", what.as_bytes(), b"\n"].concat();
-    let _ = io::stderr().write_all(&line);
-}
-
-/// Say that the member `path` could not be read, and why.
-pub fn unreadable(prog: &str, path: &[u8], reason: &str) {
-    say(prog, path, &format!("could not read ({reason})"));
-}
-
-/// Write the line of `ev` and its terminator, the path and the line as the
-/// bytes they are.
-pub fn print(out: &mut dyn Write, ev: &Event) -> io::Result<()> {
-    ev.write_to(out)?;
-    out.write_all(b"\n")
-}
-
-/// The exit code of a run: 2 when a result could not be written or a path
-/// could not be searched, 0 when something was `found`, 3 when nothing was
-/// but some of the input was not examined (`unreadable` members, or paths the
-/// walk could not reach), else 1. The 3 is the one a script has to handle:
-/// "nothing found" is only an answer about what was read.
-pub fn exit_code(
-    prog: &str,
-    walked: &Walked,
-    write_failed: bool,
-    found: usize,
-    unreadable: usize,
-) -> ExitCode {
-    if write_failed {
-        eprintln!("{prog}: could not write results");
-        ExitCode::from(2)
-    } else if walked.io_error {
-        ExitCode::from(2)
-    } else if found > 0 {
-        ExitCode::SUCCESS
-    } else if unreadable > 0 || walked.unreachable > 0 {
-        ExitCode::from(3)
-    } else {
-        ExitCode::from(1)
     }
 }

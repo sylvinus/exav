@@ -408,6 +408,28 @@ fn tiff_with(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
     tiff
 }
 
+#[test]
+fn the_size_of_a_tiff_is_the_one_it_is_shown_in() {
+    for orientation in 1..=8 {
+        let entries = [
+            (258, 3, short(8)),
+            (259, 3, short(1)),
+            (262, 3, short(1)),
+            (273, 4, 8u32.to_le_bytes().to_vec()),
+            (274, 3, short(orientation)),
+            (277, 3, short(1)),
+            (278, 4, 2u32.to_le_bytes().to_vec()),
+            (279, 4, 6u32.to_le_bytes().to_vec()),
+        ];
+        let file = tiff_strip(3, 2, &[1, 2, 3, 4, 5, 6], &entries);
+        let shown = decode_any(&file, DECODE_MAX).unwrap();
+        let want = if orientation < 5 { (3, 2) } else { (2, 3) };
+        assert_eq!((shown.width, shown.height), want, "{orientation}");
+        assert_eq!(tiff_size(&file), Ok(want), "{orientation}");
+    }
+    assert!(tiff_size(b"II*\0").is_err());
+}
+
 /// Work the size of the file and of the image do not bound: strips that name
 /// the same bytes, JPEG data larger than its strip, the padding of a tile.
 #[test]
