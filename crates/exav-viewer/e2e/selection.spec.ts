@@ -4,7 +4,7 @@
 // fixtures/make-samples.mjs writes them.
 import { expect, test, type FrameLocator, type Locator, type Page } from "@playwright/test";
 
-import { openSample } from "./samples.js";
+import { laidOut, openSample } from "./samples.js";
 
 interface Doc {
   file: string;
@@ -85,13 +85,20 @@ for (const doc of DOCS) {
     test.describe(`${doc.file}, ${mode}`, () => {
       async function open(page: Page) {
         await openSample(page, doc.file, mode === "page" ? { mode } : {});
-        await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+        await laidOut(page, doc.file);
         const root = mode === "sandbox" ? page.frameLocator(".demo-frame iframe.exav-viewer-sandbox") : page.locator(".demo-frame");
         const found = doc.find(root);
         await expect(found.start).toHaveCount(1);
         await expect(found.ready).toBeAttached();
         // Placed: an attached run has no box until the layout reaches it.
         await expect(found.start).toBeVisible();
+        // Fitted beside the panel: the frame hears of its new size after the page does.
+        await expect
+          .poll(async () => {
+            const [sheet, surface] = [await found.sheet.boundingBox(), await page.locator(".demo-frame .exav-viewer-surface").boundingBox()];
+            return !!sheet && !!surface && sheet.x + sheet.width <= surface.x + surface.width;
+          })
+          .toBe(true);
         return found;
       }
 

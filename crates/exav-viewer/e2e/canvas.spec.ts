@@ -7,7 +7,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { failOnViolations } from "./csp.js";
 import { decodePng, difference } from "./pixels.js";
-import { openSample } from "./samples.js";
+import { laidOut, openSample } from "./samples.js";
 import { needsWebGL } from "./webgl.js";
 
 declare global {
@@ -40,7 +40,7 @@ const canvasOf = (page: Page, css: string) => page.locator(`.demo-frame ${css}`)
 
 async function open(page: Page, name: string, css: string, params: Record<string, string> = {}): Promise<Locator> {
   await openSample(page, name, { mode: "page", ...params });
-  await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+  await laidOut(page, name);
   const canvas = canvasOf(page, css);
   await expect(canvas).toHaveCount(1);
   return canvas;
@@ -105,18 +105,7 @@ test.describe("the keyboard moves the view", () => {
       });
       const seen = () => page.evaluate(() => (window as unknown as { seen: [string, boolean][] }).seen.filter(([k]) => k !== "Shift" && k !== "Control"));
       await canvas.focus();
-      // The first layout of the page settles (the canvas's shape is in the camera).
-      let before = "";
-      await expect
-        .poll(async () => {
-          const now = JSON.stringify(await region(page));
-          const same = now === before;
-          before = now;
-          await page.waitForTimeout(300);
-          return same;
-        })
-        .toBe(true);
-      const start = (await region(page)) as Region;
+      const start = await still(page);
       const moved = async (key: string) => {
         const before = JSON.stringify(await region(page));
         await page.keyboard.press(key);
@@ -166,18 +155,7 @@ test.describe("arrowKeys: vertical leaves Left and Right to the page", () => {
       const canvas = await open(page, file, css, { arrowKeys: "vertical" });
       const seen = await listen(page);
       await canvas.focus();
-      // The first layout of the page settles (the canvas's shape is in the camera).
-      let before = "";
-      await expect
-        .poll(async () => {
-          const now = JSON.stringify(await region(page));
-          const same = now === before;
-          before = now;
-          await page.waitForTimeout(300);
-          return same;
-        })
-        .toBe(true);
-      const start = JSON.stringify(await region(page));
+      const start = JSON.stringify(await still(page));
       await page.keyboard.press("ArrowRight");
       await page.keyboard.press("ArrowLeft");
       // Up is taken by the canvas: the view moves, so the view would have moved for Left and Right too.
@@ -317,7 +295,7 @@ test.describe("wheel: what a plain wheel does on a canvas", () => {
     test(`${file} (sandbox): the option reaches the frame`, async ({ page }) => {
       for (const wheel of ["zoom", "pan", "page"] as const) {
         await openSample(page, file, { wheel });
-        await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+        await laidOut(page, file);
         const canvas = page.frameLocator(".demo-frame iframe.exav-viewer-sandbox").locator(css);
         await expect(canvas).toHaveCount(1);
         await scrollable(page);

@@ -15,7 +15,7 @@ import { expect, test, type Frame, type FrameLocator, type Locator, type Page } 
 
 import { failOnViolations } from "./csp.js";
 import { bands, decodePng, difference, find, type Pixels } from "./pixels.js";
-import { openSample, pick, sample } from "./samples.js";
+import { laidOut, openSample, pick, sample } from "./samples.js";
 import { skipWithoutWebGL } from "./webgl.js";
 import { ar, cpio, storedZip, tar } from "./zip.js";
 
@@ -93,7 +93,7 @@ for (const mode of ["sandbox", "page"] as const) {
   async function open(page: Page, name: string, lang = "en") {
     await skipWithoutWebGL(page, name);
     await openSample(page, name, { lang, ...(mode === "page" && { mode }) });
-    await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
+    await laidOut(page, name);
   }
 
   /** What the engine put on screen: in the frame's document, or in the page's. */
