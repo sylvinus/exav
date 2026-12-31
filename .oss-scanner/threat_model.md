@@ -16,14 +16,14 @@ hasher (`exav-imagehash`), the renderers behind a browser viewer
   packer decoders, among them the PDF parser in `src/hayro/`),
   `crates/exav-x86` and `crates/exav-pe-emu` (an x86 emulator that runs packer
   stubs), `crates/exav-qr` (the QR code reader) and `crates/exav-render` (image,
-  PDF page image, DWG, DXF, IFC, STEP, STL, DICOM and electronic invoice decoding for the viewer and
+  PDF page (`src/hayro/`), DWG, DXF, IFC, STEP, STL, DICOM and electronic invoice decoding for the viewer and
   `--qr`).
 - **Network input**: the daemon's clamd protocol (`crates/exav/src/daemon.rs`),
   the ICAP listener (`crates/exav/src/icap/`, which parses straight off the
   socket), the HTTP listener (`crates/exav/src/daemon/http/`: no password, and
   a web page of any origin may call it), and with `--features http` the `SCANURL` command and the signature
   updater (`crates/exav-update`).
-- **Drawing** (`crates/exav-render`, `crates/exav-office*`): the daemon's
+- **Drawing** (`crates/exav-render`, `crates/exav-render-*`): the daemon's
   thumbnails and the pages `--qr` reads draw the same hostile files.
 - **Command-line and daemon arguments** reach `exav-imagehash`, `exav-grep`
   and the `exav` options; they come from the operator, not from a file.
@@ -34,9 +34,10 @@ hasher (`exav-imagehash`), the renderers behind a browser viewer
 
 ## Components that matter most / least
 
-Most: the decoders in `crates/exav-unpack/src/formats/`, the PDF parser and
-interpreter in `crates/exav-unpack/src/hayro/` (copies of the hayro crates,
-edited as exav's own code, so their bugs are exav's), the PE emulator
+Most: the decoders in `crates/exav-unpack/src/formats/`, the PDF parser in
+`crates/exav-unpack/src/hayro/` and the PDF fonts and interpreter in
+`crates/exav-render-pdf/src/hayro/` (copies of the hayro crates, edited as exav's
+own code, so their bugs are exav's), the PE emulator
 (`crates/exav-pe-emu`, `crates/exav-x86`), the bytecode interpreter
 (`crates/exav-core/src/bytecode/`), the signature matching engine
 (`crates/exav-core/src/engine/`), the daemon and ICAP code, and the code that
@@ -104,7 +105,7 @@ places it hands bytes to the Rust or wasm decoders.
   the instruction cap is a failsafe against exav's own bugs. A parser bug
   reachable with a crafted database (a panic or abort on load) is in scope
   at low severity only.
-- The `testing-faults` feature lets a scanned file ask a decoder to panic or
+- The `_testing-faults` feature lets a scanned file ask a decoder to panic or
   abort so tests can check the reporting; it is never enabled in a shipped
   build.
 - A panic that the walk reports as `decoder panicked` with the container then
@@ -112,8 +113,8 @@ places it hands bytes to the Rust or wasm decoders.
 - Findings in third-party crates (zune, image, ruzstd, xz4rust, the hayro image
   decoders and the like) are welcome only when exav's use of them is what makes
   them reachable or unbounded; report the dependency's own bugs upstream. The
-  copies in this repository, `crates/exav-unpack/src/hayro/` among them, are
-  exav's code.
+  copies in this repository, the two `src/hayro/` of exav-unpack and
+  exav-render-pdf among them, are exav's code.
 - Detection quality (a malware family not detected, a false positive) is not a
   security finding.
 - `exav-viewer` rendering differences from the original application are not

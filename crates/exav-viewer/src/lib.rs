@@ -11,7 +11,8 @@
 //! `table`, its CSV to XLSX converter; with `sniff`, exav's detection of what a file is from its first bytes, and
 //! exav-unpack's reader of a ZIP's central directory; with `pdf`, exav-render's
 //! PDF pages, text and outline; with `office-docx`,
-//! `office-pptx` and `office-xlsx`, exav-office's pages and sheets. Each runs in a
+//! `office-pptx` and `office-xlsx`, the pages and sheets of the exav-render
+//! Office crates. Each runs in a
 //! worker, and only finished pixels, vertex buffers or lists cross back to
 //! the page.
 

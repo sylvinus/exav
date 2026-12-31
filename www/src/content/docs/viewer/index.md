@@ -68,7 +68,7 @@ file you open in it stays in your browser.
 | PPT (.ppt, .pps, .pot; PowerPoint 95 and 97 to 2003); ODP (.odp, .otp, .fodp); Keynote (.key, every version); ODG (.odg, .otg, .fodg); Visio 2013 and later (.vsdx, .vsdm, .vstx, .vstm) | `ppt()`, `odp()`, `keynote()`, `odg()`, `visio()`, `@exav/viewer/office`, with `pptx()` | exav-render's `slides`, in a worker: converted to PPTX, shown by `pptx()`; a page of a drawing is a slide | |
 | RTF (.rtf); DOC (.doc, .dot; Word 6 to 2003); ODT (.odt, .ott, .fodt); Pages (.pages; Pages 5 and later) | `rtf()`, `doc()`, `odt()`, `pages()`, `@exav/viewer/office`, with `docx()` | exav-render's `docs` (a prototype), in a worker: converted to DOCX, shown by `docx()` | |
 | What none of those converters reads: binary Visio (.vsd, .vst), Visio 2003 XML (.vdx, .vtx), CorelDRAW (.cdr, .cmx), Publisher (.pub), PageMaker (6 to 7), FreeHand (3 to 11), QuarkXPress (3.1 to 4.1), Zoner Draw (4, 5), WordPerfect Graphics (.wpg); a CSV or DIF saved as .xls | `visio()`, `coreldraw()`, `publisher()`, `pagemaker()`, `freehand()`, `quarkxpress()`, `zonerdraw()`, `wpg()`, `@exav/viewer/office`, with `pdf()` and `xlsx()` | an [external converter](/viewer/integration/#the-external-converter) the host names; without one the file ends in the `needs_converter` error | the converter's package |
-| Text: .txt, .text, .log; Markdown (.md, .markdown); JSON (.json, .geojson); XML (.xml, .xsd, .xsl, .xslt, .rss, .atom, .kml, .gpx, .rdf, .wsdl, .plist); HTML as source (.html, .htm, .xhtml); YAML, TOML, INI and conf files, .jsonl, .srt and .vtt subtitles, diffs (.diff, .patch); source code and scripts (.js, .ts, .py, .sh, .css, .c, .h, .rs, .go, .java and the like) | `text()`, `@exav/viewer/text` | written for the viewer, in TypeScript; no dependency | |
+| Text: .txt, .text, .log; Markdown (.md, .markdown); JSON (.json, .geojson); XML (.xml, .xsd, .xsl, .xslt, .rss, .atom, .kml, .gpx, .rdf, .wsdl, .plist); HTML as source (.html, .htm, .xhtml); YAML, TOML, INI and conf files, .jsonl, .srt and .vtt subtitles, diffs (.diff, .patch); source code and scripts (.js, .ts, .py, .sh, .css, .c, .h, .rs, .go, .java and the like) | `text()`, `@exav/viewer/text` | written for the viewer, in TypeScript, with a small wasm module | |
 | IFC (IFC2X3, IFC4, IFC4X3) | `ifc()`, `@exav/viewer/ifc` | exav-render, in a worker; drawn with three.js | `three` |
 | STEP (.stp, .step, gzipped .stpz; AP203, AP214, AP242) | `step()`, `@exav/viewer/step` | exav-render, in a worker; drawn with three.js. Solids and surface models, placed as the assembly places them, in the file's colours and units, the parts listed by their path in the assembly. Tessellated shapes (AP242) are drawn unless they repeat an exact one that is shown. Dimensions, tolerances and notes, and wireframes are not drawn, and a warning says so | `three` |
 | [DICOM](#dicom) (.dcm, .dicom, and files named anything): told by their bytes | `dicom()`, `@exav/viewer/dicom` | exav-render, in a worker: frames with window and level, the data elements, an encapsulated PDF. Not for diagnosis | |
@@ -142,10 +142,18 @@ daemon's thumbnails draw with: a changed, render-only copy of
 [BetterOffice](https://github.com/openooxml/betteroffice) (Apache-2.0). No
 office library is installed beside the package.
 
-- **Word and PowerPoint** have what the PDF view has: zoom, pan, pinch, text
-  selection and copy, find, links, pictures and printing. A long Word document
+- **Word and PowerPoint** have what the PDF view has: text selection and copy,
+  find, highlights, links, pictures and printing, and for Word zoom, pan and
+  pinch (a slide is always fitted to the view). A long Word document
   shows its first pages before the rest is laid out, and tracked changes are
   marked: insertions underlined, deletions struck through.
+- **Comments of a Word document** are hidden, so that a page shows as it prints.
+  When there are some, a button lists them in the side panel and marks the text
+  they are about; one opens in a box with its replies, and a resolved one
+  says so in the list and in the box. One in a header or a footer is listed
+  without a place.
+  Comments of DOC and OpenDocument files are shown too, those of RTF files are
+  not.
 - **Slides** show one at a time, and a panel lists them. Speaker notes unfold
   below, and Present shows the slides alone in full screen: a click, Space, the
   arrows or a swipe turn them, Esc ends it. Animations and transitions are not
@@ -161,13 +169,14 @@ office library is installed beside the package.
   headers and footers. Pictures in a header and printed cell comments are left
   out.
 - **Fonts** the file does not hold come from the package (Arimo, Tinos,
-  Cousine) and from [`@exav/fonts`](/viewer/api/#fonts-a-pdf-does-not-hold)
-  served by the host: Exav Sans C (Carlito renamed) and Caladea, which have the
-  widths of Calibri and Cambria, and other scripts, symbols, mathematics and
-  emoji (in one colour).
+  Cousine) and from the [font packages](/viewer/api/#fonts-a-pdf-does-not-hold)
+  the host serves: `@exav/fonts` has Exav Sans C (Carlito renamed) and Caladea,
+  which have the widths of Calibri and Cambria, and other scripts, symbols,
+  mathematics and emoji (in one colour); `@exav/fonts-cjk` has Chinese, Japanese
+  and Korean.
   The same files draw on the server, so lines break alike there. A character
   none of them has is drawn with the device's own font, letter by letter:
-  without `@exav/fonts`, Chinese and Japanese read well, and scripts whose
+  without these packages, Chinese and Japanese read well, and scripts whose
   letters join, such as Arabic, do not.
 
 SVG pictures are drawn from the PNG copy that Office stores beside them.
@@ -274,7 +283,7 @@ its elements, less any standing apart from all the others (an object an
 export left a kilometre away, a geo-referencing marker), which are still
 drawn; the wheel zooms towards the pointer.
 
-A PDF's pages are drawn by the engine chosen, those near the screen only. Over each
+A PDF's pages are drawn by exav's engine, those near the screen only. Over each
 lies its text, transparent, to select and copy, and its links: to a place
 in the document, which scrolls there, to an `http:` or `https:` address,
 opened in a new tab, or to a `mailto:` one, opened in the mail program (both

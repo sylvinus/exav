@@ -66,10 +66,10 @@ test.beforeEach(async ({ page }) => {
 
 /**
  * What the host sent of `types`, with the frame's numbers. Without what it
- * says of a PDF's notes, which its panel follows.
+ * says of a PDF's comments, which its panel follows.
  */
 const sent = (page: Page, ...types: string[]) =>
-  page.evaluate((types) => (window as unknown as Recorded).__sent.filter((m) => types.includes(m.type!) && m.key !== "notes").map((m) => `${m.type}:${m.session}:${m.key}`), types);
+  page.evaluate((types) => (window as unknown as Recorded).__sent.filter((m) => types.includes(m.type!) && m.key !== "comments").map((m) => `${m.type}:${m.session}:${m.key}`), types);
 
 /** The `state` messages for the viewport the frame has sent. */
 const reported = (page: Page) => page.evaluate(() => (window as unknown as Recorded).__got.filter((m) => m.type === "state" && m.key === "viewport").length);

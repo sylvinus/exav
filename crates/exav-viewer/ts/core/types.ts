@@ -130,7 +130,7 @@ export interface ViewerFile<Meta = unknown> extends FileInfo {
   meta?: Meta;
   /**
    * Passages drawn marked over the document, where the format has the
-   * `highlights` capability (PDF, text). On open the view goes to
+   * `highlights` capability (PDF, Word, PowerPoint, text). On open the view goes to
    * `focusHighlight`, or to the first of them.
    */
   highlights?: readonly Highlight[];
@@ -354,7 +354,7 @@ export type Capability =
   | "selection"
   | "info"
   | "find"
-  | "notes"
+  | "comments"
   | "attachments"
   | "image-surface"
   | "nested"
@@ -373,10 +373,21 @@ export interface FormatPlugin<Options = unknown> {
   /** Always a dynamic import: nothing heavy may be reachable before it. */
   load(): Promise<Renderer<Options>>;
   /**
-   * What `Viewer.prefetch` fetches besides the engine's code, so the format
-   * opens offline later: the URLs to fetch.
+   * What `Viewer.prefetch` fetches besides the chunk `load` imports, so the
+   * format opens offline later: the URLs to fetch. It may fetch by itself what
+   * has no URL to give, such as a worker or another chunk. Optional, as a
+   * format may need nothing more; the built-in ones must say (`BuiltinPlugin`).
    */
   prefetch?(assetBase: string): Promise<readonly string[]>;
+}
+
+/** What the plugins of this package are: one that does not say what it fetches does not compile. */
+export interface BuiltinPlugin<Options = unknown> extends FormatPlugin<Options> {
+  id: BuiltinFormat;
+  /** Everything a file of the format needs (`fetchNeeds`), or an empty list. */
+  prefetch(assetBase: string): Promise<readonly string[]>;
+  /** The formats a converted file is shown as, whose plugins are prefetched with it. */
+  shownAs?: readonly BuiltinFormat[];
 }
 
 export interface Renderer<Options = unknown> {
@@ -515,8 +526,8 @@ export interface Controllers {
   info?: Store<Record<string, number>>;
   /** DWG and DXF: a search of the drawing's text. PDF drawn by exav's engine: of its pages'. */
   find?: FindController;
-  /** PDF drawn by exav's engine, unless its `notes` option is off. */
-  notes?: NotesController;
+  /** PDF, and a Word file that has comments, unless their `comments` option is off. */
+  comments?: CommentsController;
   /** A page drawn with words of the viewer's own: invoices, DICOM, a PDF's link labels. */
   page?: { localize(t: Translate, locale?: string): void };
   image?: ImageSurface;
@@ -694,21 +705,21 @@ export interface FindController extends Store<FindState> {
   takeKey?(take: boolean): void;
 }
 
-/** An answer to a note. Every string is the file's, as plain text. */
-export interface NoteReply {
+/** An answer to a comment. Every string is the file's, as plain text. */
+export interface CommentReply {
   author: string;
   /** ISO 8601, or "". */
   date: string;
   text: string;
 }
 
-/** A note of a PDF: a sticky note, or the text attached to a markup. Every string is the file's, as plain text. */
-export interface DocumentNote {
-  /** For `NotesController.open`; good for this document only. */
+/** A comment of a Word file or of a PDF (a sticky note, or the text attached to a markup). Every string is the file's, as plain text. */
+export interface DocumentComment {
+  /** For `CommentsController.open`; good for this document only. */
   id: string;
   /** 1-based. */
   page: number;
-  /** The annotation's type: "Text", "Highlight", "FileAttachment" and the others. */
+  /** The annotation's type: "Text", "Highlight", "FileAttachment" and the others; "Comment" of a Word file. */
   type: string;
   author: string;
   /** When it was last changed, ISO 8601, or "". */
@@ -717,37 +728,44 @@ export interface DocumentNote {
   text: string;
   /** The name of the file attached to it; `attachments` opens it. */
   file?: string;
+  /** Word: marked as resolved. */
+  resolved?: true;
   /** Where it is, in fractions of the page as shown; null when the file does not say. */
   area: RasterRect | null;
-  replies: readonly NoteReply[];
+  replies: readonly CommentReply[];
 }
 
-export interface NotesState {
+export interface CommentsState {
   /** By page, then in the order of the file. */
-  items: readonly DocumentNote[];
-  /** The note whose box is open. */
+  items: readonly DocumentComment[];
+  /** The comment whose box is open. */
   open: string | null;
   /** Pages are still being read. */
   reading: boolean;
-  /** More notes than are listed (`maxNotes`), or more than a page is read for. */
+  /** More comments than are listed (`maxComments`), or more than a page is read for. */
   capped: boolean;
-  /** The file is read from the web in parts: the list is not read until `NotesController.read`. */
+  /** The file is read from the web in parts: the list is not read until `CommentsController.read`. */
   ask?: boolean;
-  /** `NotesController.read` was called for this document. */
+  /** `CommentsController.read` was called for this document. */
   asked?: boolean;
 }
 
 /**
- * The notes of a PDF drawn by exav's engine. Pages are read only while
- * someone subscribes: a list not shown reads nothing. Of a file read in
- * parts, nothing is read for the list before `read`.
+ * The comments of a PDF or a Word file. Pages are read only while someone
+ * subscribes: a list not shown reads nothing. Of a file read in parts,
+ * nothing is read for the list before `read`.
  */
-export interface NotesController extends Store<NotesState> {
-  /** Goes to the note and opens its box beside it; null closes the box. */
+export interface CommentsController extends Store<CommentsState> {
+  /** Goes to the comment and opens its box beside it; null closes the box. */
   open(id: string | null): void;
   /** Reads the list where the state says `ask`. */
   read(): void;
-  /** The language of the box and of the notes' labels on the pages. */
+  /**
+   * The document has comments, known before its pages are read, and its pages
+   * show where they are only while the list is followed: a Word file.
+   */
+  readonly known?: true;
+  /** The language of the box and of the comments' labels on the pages. */
   localize?(t: Translate, locale?: string): void;
 }
 
@@ -1106,10 +1124,8 @@ export interface Viewport {
  * null while nothing is drawn. Pass it as `region` to `pictures.raster`
  * (with `region: "current"`, or change it first) to draw what the user sees.
  *
- * Worked out for the formats where that costs (Word, PowerPoint, Excel, CSV,
- * PDF) only while the store has a listener, and once for each `get` without
- * one. A spreadsheet's is measured on a second copy of the workbook: its `get`
- * returns the last one measured and starts the next. In the sandboxed frame a
+ * Worked out for the formats where that costs (PDF, Word) only while the store
+ * has a listener, and once for each `get` without one. In the sandboxed frame a
  * `get` returns the last value the frame reported and asks it for a fresh
  * one: subscribe to follow the viewport.
  */
@@ -1211,7 +1227,7 @@ export interface Viewer extends Detector {
   readonly assetBase: string;
   /** Renders `file` into `host`: one session per file id. */
   mount(host: HTMLElement, file: ViewerFile): Session;
-  /** Fetches these formats' engines and assets without opening anything, for offline use. */
+  /** Fetches all that files of these formats need, without opening anything, for offline use. */
   prefetch(formats: readonly FormatId[]): Promise<void>;
 }
 

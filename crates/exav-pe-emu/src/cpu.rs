@@ -408,6 +408,13 @@ pub struct Cpu {
     pub tf: bool,
     /// The ID flag: a program that can change it takes `cpuid` to be there.
     id: bool,
+    /// Debug registers, which ring 3 sets through the `CONTEXT` of an
+    /// exception. `dr[..4]` are the breakpoint addresses.
+    pub dr: [u32; 4],
+    pub dr6: u32,
+    pub dr7: u32,
+    /// Resume flag: the next instruction takes no instruction breakpoint.
+    pub rf: bool,
     /// Linear base the `fs:` override resolves to (the synthetic TEB).
     pub fs_base: u32,
     pub gs_base: u32,
@@ -471,6 +478,10 @@ impl Cpu {
             df: false,
             tf: false,
             id: false,
+            dr: [0; 4],
+            dr6: 0,
+            dr7: 0,
+            rf: false,
             fs_base: 0,
             gs_base: 0,
             tsc: 0x0001_0000,
@@ -531,6 +542,21 @@ impl Cpu {
         self.df = f & (1 << 10) != 0;
         self.of = f & (1 << 11) != 0;
         self.id = f & (1 << 21) != 0;
+    }
+
+    /// The DR6 bits of the enabled instruction breakpoints at `eip`, zero when
+    /// none (Intel SDM volume 3, "Debug Registers"). Data breakpoints are not
+    /// emulated.
+    pub fn instruction_breakpoints(&self) -> u32 {
+        let mut hit = 0;
+        for (i, &at) in self.dr.iter().enumerate() {
+            let enabled = self.dr7 >> (2 * i) & 3 != 0;
+            let executes = self.dr7 >> (16 + 4 * i) & 3 == 0;
+            if enabled && executes && at == self.eip {
+                hit |= 1 << i;
+            }
+        }
+        hit
     }
 
     pub fn push32(&mut self, mem: &mut Mem, v: u32) -> Result<(), Stop> {

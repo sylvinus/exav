@@ -49,6 +49,50 @@ SOURCES = [
 # absent: the CRT reference does not map functions to it.
 DLLS = ["kernel32.dll", "ntdll.dll", "user32.dll", "advapi32.dll"]
 
+# The DLLs programs commonly import besides those: a stub that resolves the
+# program's imports by hashing export names searches their tables too.
+LOADED_DLLS = [
+    "activeds.dll",
+    "cabinet.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "crypt32.dll",
+    "dbghelp.dll",
+    "dwmapi.dll",
+    "gdi32.dll",
+    "imagehlp.dll",
+    "imm32.dll",
+    "iphlpapi.dll",
+    "mpr.dll",
+    "msi.dll",
+    "msimg32.dll",
+    "netapi32.dll",
+    "ole32.dll",
+    "oleacc.dll",
+    "oleaut32.dll",
+    "oledlg.dll",
+    "powrprof.dll",
+    "psapi.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "setupapi.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "userenv.dll",
+    "uxtheme.dll",
+    "version.dll",
+    "virtdisk.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "winmm.dll",
+    "winspool.drv",
+    "wintrust.dll",
+    "wldap32.dll",
+    "ws2_32.dll",
+    "wsock32.dll",
+    "wtsapi32.dll",
+]
+
 # Names added by hand, each with its justification. The documentation records
 # the DLLs a function is exported from, and a few user-mode ntdll exports are
 # documented only under the kernel.
@@ -59,6 +103,35 @@ ADDED = {
         # Alienyze resolves it there by hashing ntdll's export names; without
         # it the stub skips decompression.
         "RtlDecompressBuffer",
+    ],
+    # The rest have reference pages that name no DLL, or none at all, in the
+    # archive. The published page of the function gives the DLL.
+    "comdlg32.dll": [
+        "ChooseColorA",
+        "ChooseColorW",
+        "ChooseFontA",
+        "ChooseFontW",
+        "PageSetupDlgA",
+        "PageSetupDlgW",
+        "PrintDlgA",
+        "PrintDlgExA",
+        "PrintDlgExW",
+        "PrintDlgW",
+    ],
+    "ole32.dll": ["CoGetInstanceFromFile"],
+    "setupapi.dll": [
+        "SetupDiGetDeviceInterfaceDetailA",
+        "SetupDiGetDeviceInterfaceDetailW",
+    ],
+    "winmm.dll": ["PlaySoundA", "PlaySoundW", "mciSendStringA", "mciSendStringW"],
+    "winspool.drv": [
+        "ClosePrinter",
+        "DocumentPropertiesA",
+        "DocumentPropertiesW",
+        "GetJobA",
+        "GetJobW",
+        "OpenPrinterA",
+        "OpenPrinterW",
     ],
 }
 
@@ -130,7 +203,7 @@ def sha256(path):
 def main():
     if len(sys.argv) != len(SOURCES) + 1:
         sys.exit("usage: gen-exports.py sdk-api.tar.gz windows-driver-docs-ddi.tar.gz")
-    out = {dll: set() for dll in DLLS}
+    out = {dll: set() for dll in DLLS + LOADED_DLLS}
     for src, path in zip(SOURCES, sys.argv[1:]):
         got = sha256(path)
         if got != src["sha256"]:
@@ -140,7 +213,7 @@ def main():
         out[dll].update(names)
     out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "exports")
     os.makedirs(out_dir, exist_ok=True)
-    for dll in DLLS:
+    for dll in DLLS + LOADED_DLLS:
         names = sorted(out[dll])[:MAX_PER_MODULE]
         dest = os.path.join(out_dir, dll.removesuffix(".dll") + ".txt")
         with open(dest, "w") as f:

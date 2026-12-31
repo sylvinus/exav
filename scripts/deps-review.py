@@ -246,6 +246,7 @@ RELEASE_BUILDS = {
     "exav-qr": ["-p", "exav-grep"],
     "exav-pe-emu": ["-p", "exav-pe-emu"],
     "exav-imagehash": ["-p", "exav-imagehash"],
+    "exav-render": ["-p", "exav-render", "--features", "cli"],
 }
 
 

@@ -77,8 +77,8 @@ export const FACE_COUNT = FAMILIES.length * 4
  * its DWG height divided by this, a measurement that moves would make text
  * change size whenever the atlas is rasterised again at a new zoom.
  *
- * And these are the same numbers `crates/exav-render/scripts/font-tables.py` compiles into
- * `crates/exav-render/src/formats/dwg/metrics.rs`, so the host places glyphs on exactly the
+ * And these are the same numbers `crates/exav-render-cad/scripts/font-tables.py` compiles into
+ * `crates/exav-render-cad/src/formats/dwg/metrics.rs`, so the host places glyphs on exactly the
  * figures the tessellator wrapped them with.
  *
  * Bold and italic share a family's cap height; measured, they are identical.
@@ -92,7 +92,7 @@ export const CAP_RATIO: Record<FamilyName, number> = {
 /**
  * How far below the baseline each family's descenders reach, in cap heights
  * (OS/2 sTypoDescender over sCapHeight): where Bottom alignment puts the
- * baseline. `descent` in crates/exav-render/src/formats/dwg/text.rs has the same.
+ * baseline. `descent` in crates/exav-render-cad/src/formats/dwg/text.rs has the same.
  */
 export const DESCENT: Record<FamilyName, number> = {
   sans: 434 / 1409,
@@ -109,7 +109,7 @@ export interface Face {
 /**
  * Decode the face byte a text record carries.
  *
- * Must stay in step with `TrueTypeFace::to_byte` in `crates/exav-render/src/formats/dwg/font.rs`,
+ * Must stay in step with `TrueTypeFace::to_byte` in `crates/exav-render-cad/src/formats/dwg/font.rs`,
  * which packs `family * 4 + bold * 2 + italic`.
  */
 export function decodeFace(byte: number): Face {
@@ -138,6 +138,13 @@ export function setFontsUrl(url: string | null) {
     loaded.clear()
   }
 }
+
+/** Relative to the page, as a path in CSS would be ("/static/fonts"). */
+const urlOf = (spec: FaceFile, dir: string | null | undefined) =>
+  dir ? new URL(spec.file, new URL(dir.endsWith('/') ? dir : `${dir}/`, location.href)).href : spec.url
+
+/** Every file of the bundle, in `dir` or the package's own. */
+export const fontUrls = (dir?: string): string[] => FONT_FILES.map((spec) => urlOf(spec, dir))
 
 /** Files already loaded or in flight, by file name. */
 const loaded = new Map<string, Promise<void>>()
@@ -174,10 +181,13 @@ export async function loadFamilies(
     if (!wanted.has(spec.family)) continue
     let job = loaded.get(spec.file)
     if (!job) {
-      // Relative to the page, as a path in CSS would be ("/static/fonts").
-      const url = fontsUrl ? new URL(spec.file, new URL(fontsUrl.endsWith('/') ? fontsUrl : `${fontsUrl}/`, location.href)).href : spec.url
+      const url = urlOf(spec, fontsUrl)
       job = (async () => {
-        const face = new FontFace(CSS_FAMILY[spec.family], `url(${JSON.stringify(url)})`, {
+        // Not by `url()`: in the sandboxed frame, Firefox gives a font it loads
+        // itself nothing of what `prefetch` left in its cache.
+        const response = await fetch(url)
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const face = new FontFace(CSS_FAMILY[spec.family], await response.arrayBuffer(), {
           weight: spec.weight,
           style: spec.style,
         })

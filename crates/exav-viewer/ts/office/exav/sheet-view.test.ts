@@ -31,9 +31,12 @@ const y = (row: number) => 22 + (row > 2 ? row - 1 : row) * 20 + 10;
 let asked: SheetRequest[];
 let host: HTMLElement;
 let view: SheetView;
+/** What the engine waits for before it answers a request. */
+let before: (r: SheetRequest) => Promise<void> | undefined;
 
 beforeEach(async () => {
   asked = [];
+  before = () => undefined;
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -41,6 +44,7 @@ beforeEach(async () => {
     list: { sheets: [{ name: "First" }, { name: "Second" }], active: 0, gaps: [] },
     ask: vi.fn(async (r: SheetRequest) => {
       asked.push(r);
+      await before(r);
       if (r.op === "sheet") return { ...structuredClone(SHEET), ...(r.sheet === 1 && { rows: 150_000, gridRows: 150_020 }) };
       if (r.op === "cells") return `${r.top},${r.left}\t${r.bottom},${r.right}`;
       if (r.op === "content") return { text: `${r.row},${r.col}`, ...(r.col === 1 && { formula: "A1*2" }) };
@@ -50,10 +54,12 @@ beforeEach(async () => {
     destroy() {},
   } as unknown as Workbook;
   host = document.body.appendChild(document.createElement("div"));
-  view = createSheetView(host, book, { name: "a.xlsx", minZoom: 0.25, maxZoom: 4 }, { onError: (e) => { throw e; }, onGaps() {}, onSheet() {} });
+  view = createSheetView(host, book, { name: "a.xlsx", minZoom: 0.25, maxZoom: 4 }, { onError: (e) => { throw e; }, onGaps() {}, onSheet() {}, onWidth: widened });
   await vi.waitFor(() => expect(view.data()).not.toBeNull());
 });
+const widened = vi.fn();
 afterEach(() => {
+  widened.mockClear();
   view.destroy();
   host.remove();
   vi.restoreAllMocks();
@@ -77,7 +83,55 @@ describe("a sheet on screen", () => {
     expect(copy.defaultPrevented).toBe(true);
   });
 
-  it("selects a whole column, a whole row or all of it by the headers", () => {
+  it("reads a selection being dragged once at a time, and only when it changes", async () => {
+    await vi.waitFor(() => expect(view.sheets.get().selected?.range).toBe("A1"));
+    asked.length = 0;
+    let answer = () => {};
+    before = (r) => (r.op === "cells" ? new Promise((resolve) => (answer = resolve)) : undefined);
+    const reads = () => asked.filter((r) => r.op === "cells");
+    pointer("pointerdown", [x(1), y(0)]);
+    for (let row = 1; row < 10; row++) pointer("pointermove", [x(1), y(row)]);
+    expect(reads()).toHaveLength(1);
+    before = () => undefined;
+    answer();
+    await vi.waitFor(() => expect(view.sheets.get().selected?.range).toBe("B1:B10"));
+    expect(reads().at(-1)).toMatchObject({ top: 0, bottom: 9 });
+    expect(reads()).toHaveLength(2);
+    // Within the same cell.
+    pointer("pointermove", [x(1) + 3, y(9) + 2]);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(reads()).toHaveLength(2);
+  });
+
+  it("shows the sheet asked for last, whichever is read first", async () => {
+    let answer = () => {};
+    before = (r) => (r.op === "sheet" ? new Promise((resolve) => (answer = resolve)) : undefined);
+    const second = view.sheets.select(1);
+    await view.sheets.select(0);
+    answer();
+    await second;
+    expect(view.current()).toBe(0);
+    expect(view.sheets.get().current).toBe(0);
+  });
+
+  it("marks only the matches and comments in view", () => {
+    const clip = vi.fn();
+    const ctx = new Proxy({}, { get: (_, key) => (key === "clip" ? clip : () => {}), set: () => true });
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(ctx as never);
+    const clips = (matches: [number, number][]) => {
+      clip.mockClear();
+      view.mark(matches, -1);
+      return clip.mock.calls.length;
+    };
+    const none = clips([]);
+    expect(clips([[3, 1]])).toBe(none + 1);
+    expect(clips([[90, 1], [3, 20]])).toBe(none);
+    // The comment is at row 1.
+    scroller().scrollTop = 400;
+    expect(clips([])).toBe(none - 1);
+  });
+
+  it("selects a whole column, a whole row or all of it by the headers", async () => {
     click([x(2), 5]);
     expect(view.selection()).toEqual({ top: 0, left: 2, bottom: 99, right: 2 });
     click([10, y(3)]);
@@ -85,7 +139,7 @@ describe("a sheet on screen", () => {
     click([10, 5]);
     expect(view.selection()).toEqual({ top: 0, left: 0, bottom: 99, right: 25 });
     // Read as far as the sheet is used.
-    expect(asked.filter((r) => r.op === "cells").at(-1)).toEqual({ op: "cells", sheet: 0, top: 0, left: 0, bottom: 49, right: 9 });
+    await vi.waitFor(() => expect(asked.filter((r) => r.op === "cells").at(-1)).toEqual({ op: "cells", sheet: 0, top: 0, left: 0, bottom: 49, right: 9 }));
   });
 
   it("extends whole columns and rows with Shift or by dragging, and takes all of it with Ctrl+A", () => {
@@ -108,6 +162,12 @@ describe("a sheet on screen", () => {
     expect(view.selection()).toEqual({ top: 11, left: 1, bottom: 12, right: 2 });
     await vi.waitFor(() => expect(view.sheets.get().selected).toEqual({ range: "B12", text: "11,1", formula: "A1*2", copies: true }));
     expect(asked.filter((r) => r.op === "cells").at(-1)).toMatchObject({ top: 11, left: 1, bottom: 11, right: 1 });
+    // Looked for by the key and by the selection, not at each row of the merged cell.
+    const looked = vi.spyOn(view.data()!.merges, "find");
+    key("ArrowDown");
+    expect(view.selection()).toEqual({ top: 13, left: 2, bottom: 13, right: 2 });
+    expect(looked.mock.calls.length).toBeLessThanOrEqual(2);
+    click([x(2), y(12)]);
     key("ArrowUp");
     expect(view.selection()).toEqual({ top: 10, left: 2, bottom: 10, right: 2 });
     // One that a merged cell taken in brings in turn.
@@ -216,6 +276,7 @@ describe("a sheet on screen", () => {
     expect(asked.find((r) => r.op === "width")).toEqual({ op: "width", sheet: 0, col: 1, width: 130 });
     expect(view.data()!.colSizes).toEqual([[1, 130]]);
     await vi.waitFor(() => expect(host.querySelector<HTMLElement>(".exav-viewer-sheet-spacer")!.style.width).toBe("2676px"));
+    expect(widened.mock.calls).toEqual([[0]]);
   });
 
   it("shows a comment as text over its cell", () => {

@@ -5,11 +5,7 @@ import init, { invoiceContent, parseInvoice } from "../../wasm/exav_viewer_invoi
 import { serve } from "../core/worker-host.js";
 import type { Reply, Request } from "./engine.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<Request, Reply>(async ({ bytes, maxBytes, maxMemoryBytes }) => {
-  ready ??= init();
-  await ready;
+serve<Request, Reply>(init, async ({ bytes, maxBytes, maxMemoryBytes }) => {
   const json = parseInvoice(bytes, maxBytes, maxMemoryBytes);
   const content = invoiceContent(bytes);
   return { value: { json, content }, transfer: content ? [content.buffer as ArrayBuffer] : [] };

@@ -6,6 +6,8 @@ follow [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-31
+
 exav now scans files over HTTP, reads PDFs as other readers do, and opens more
 formats. A file it could not examine whole is still never called clean. The
 daemon can send back a thumbnail with its verdict. The file viewer draws PDFs
@@ -21,6 +23,8 @@ server draws with.
 - **Viewer: the sandboxed frame's policy is tighter** (`style-src 'self'`,
   `trusted-types exav-worker`). A host that sends its own copy of the header
   takes the new one from the security page.
+- **Viewer: a `fontsUrl` of drawings on another origin** has to be allowed by the
+  page's `connect-src`.
 
 - **clamd under the worker pool**: one process holds the connections and hands a
   worker one command, received whole, so idle sessions and slow uploads no
@@ -46,22 +50,35 @@ server draws with.
   start and at each reload, unless it is named on the command line. A `.cvd` or
   `.cld` that does not unpack whole is refused, where it could load fewer
   signatures without an error.
+- **YARA**: a `global` rule applies to the rules of its own file, not to every
+  file loaded, and `0 of them` means that none is there, as in yara-x, where it
+  was always true.
+- **`@exav/unpack-wasm`**: a limit that makes no sense (negative, a fraction,
+  not a number) or an unknown name in `limits` is an error, and `Infinity` lifts
+  a limit other than `maxRecursion`. Both were ignored.
 - **Output**: control characters and text-direction marks in file names are
   written as codes (`\n`, `\x1b`, `\u{202e}`) by every command, in the logs and
   by the daemon. A folder scan names what it does not scan: `Symbolic link`, and
   `Not supported file type` for a FIFO, a socket or a device.
 - **Libraries**:
   - exav-unpack: `text::extract_drawn`, `Scene` and its parts (`Clip`, `Fill`,
-    `FillRule`, `Gap`, `Picture`, `SOFT_MASK`) are gone; `text::extract_pdf` hands
-    each page to a `PdfPages`. `text::extract` takes an `Access`, and
+    `FillRule`, `Gap`, `Picture`, `SOFT_MASK`) are gone. The text of a PDF and
+    its feature `text-pdf` are exav-render's: `text::extract_pdf`, which hands
+    each page to a `PdfPages`, is in `exav_render::text`, and `text::Kind::Pdf`
+    is gone. `text::extract` takes an `Access`, and
     `also_reads_as` returns a `Vec`. `LimitHit::also` holds the second reason
     of a container that is both damaged and cut by a limit.
   - exav-core: `ScanReport::also_partial` and `AllMatchOutcome::Several` carry
     the other reasons a scan is partial (`also_partial` in the JSON of the WASI
     module too). `CvdLimits::max_files` is gone, and `Phishing::add_text` returns
     the kinds of lines it skipped.
-  - exav-render: `scene` is gone, and `qr::search`, `text::visible_text` and
-    `text::document` take other arguments.
+  - exav-render: `scene` and `pdf_image` are gone, and `qr::search`,
+    `text::visible_text` and `text::document` take other arguments.
+- **Build options renamed**: `visible-text`, `visible-text-pdf` and
+  `visible-text-office` of `exav` and `exav-core` are now `text`, `text-pdf` and
+  `text-office`, as in `exav-grep` and `exav-render`. Those that only tests and
+  debugging use start with `_`: `unstable-internals` is `_unstable-internals`,
+  `testing-faults` is `_testing-faults`.
 - **Viewer: PDFs are drawn by exav's own engine** and pdf.js is gone:
   `pdfjs-dist` is no longer needed, there is no engine option, and
   `createPdfEngine`, `documentOptions`, `pdfjsAssetDir` and `pdfjsWasmDir` are
@@ -81,6 +98,12 @@ server draws with.
 - **Viewer: Ctrl+F (Cmd+F on a Mac) opens the find** of a PDF or a drawing when
   the keyboard is in the viewer; `findKey={false}` leaves it to the browser. The
   side panel of a PDF starts folded without an outline of two entries or more.
+- **`.exavdb` is format version 6**: build a prebuilt database again with
+  `exav -d <signatures> --build-db <file.exavdb>`. An older file is refused; a
+  running daemon keeps the database it has.
+- **A packed program that was not unpacked whole is `PARTIAL`**
+  (`UNSCANNABLE`, with the cause), where part of it recovered gave `OK`. Every
+  program a packer places in memory is scanned, no longer the first four.
 
 ### Added
 
@@ -93,8 +116,18 @@ server draws with.
   by default): `EXINSTREAM THUMBNAIL=256` adds a small PNG to the verdict,
   `EXTHUMBNAIL` draws without scanning, and HTTP has `POST /v1/thumbnail`. They
   are drawn in the pool's workers, and never for a detection.
+- **The parts of `exav-render` are crates of their own**, for a program that
+  wants one format: `exav-render-pdf`, `exav-render-cad`, `exav-render-docx`,
+  `exav-render-xlsx` and `exav-render-pptx`. `exav-render` keeps its paths and
+  features.
 - **Word, Excel and PowerPoint pages**: `exav-render` draws them, thumbnails
-  included, and `--qr` reads the QR codes drawn in them.
+  included. In a build with the feature `docx`, `xlsx` or `pptx`, or
+  `office-draw` for all three (off by default), `--qr` reads the QR codes drawn
+  in the files of that kind too, in `exav`, `exav-grep` and `exav-qr`. An
+  `exav` built with `thumbnail` has all three. The memory a document takes once
+  laid out counts towards the limit: past it, the pages read so far are drawn. A
+  page, slide or sheet drawn in part, or with characters in no font, says so, in
+  the viewer too.
 - **Guides**: checking files as they are opened on Linux (ClamAV's `clamonacc`
   with the exav daemon), and mail servers (Rspamd and Postfix).
 - **More files are opened**: signed and compressed S/MIME (`.p7m`, `.p7z`; the
@@ -135,16 +168,17 @@ server draws with.
   time, and says what it could not show. `--view` takes a region, sizes, a layout
   or layers as JSON, `--fonts DIR` fonts the file does not hold, and
   `--xrefs DIR` the drawings a plan refers to. The library draws them too
-  (features `pdf`, `office-draw` and `cad-draw`).
+  (features `pdf`, `docx`, `xlsx`, `pptx` and `cad-draw`).
 - **Thumbnails**: `exav-render FILE -o small.png --thumbnail 320x180` writes a
   small PNG of an image, a camera RAW file, a PDF, an Office file or a DWG or DXF
   drawing, as does `exav_render::thumbnail` (feature `thumbnail`).
-- **`exav_unpack::pdf`** (feature `text-pdf`) gives a PDF's links, outline, page
+- **`exav_render::pdf_model`** (feature `pdf`) gives a PDF's links, outline, page
   labels, layers, notes, form fields, structure tree and properties as data.
-- **`@exav/fonts`**, a new npm package with a version of its own (0.1.0): fonts
-  for documents that do not hold theirs, in Chinese, Japanese, Korean, Arabic,
-  Thai, Indic and other scripts, symbols, mathematics and emoji (one colour).
-  The viewer uses it with `pdf({ fonts: { url } })`.
+- **`@exav/fonts` and `@exav/fonts-cjk`**, two new npm packages with versions of
+  their own (0.1.0): fonts for documents that do not hold theirs. The first has
+  Arabic, Thai, Indic and other scripts, symbols, mathematics and emoji (one
+  colour); the second, much larger, has Chinese, Japanese and Korean. The viewer
+  uses one or both with `pdf({ fonts: { url } })`, an address or a list.
 - **Calibri and Cambria are drawn with Carlito and Caladea**, which have their
   widths: built into `exav-render`, and in `@exav/fonts` for the viewer.
 - **Viewer: electronic invoices** (UBL invoices and credit notes, self-billed
@@ -158,8 +192,8 @@ server draws with.
   window and level, and the data elements, with those that can identify the
   patient folded.
 - **Viewer: PDFs** ask for their password, can be searched
-  (`controllers.find`), and have a page box, notes and comments
-  (`controllers.notes`; `pdf({ notes: false })` turns them off) and layers
+  (`controllers.find`), and have a page box, comments (`controllers.comments`;
+  `pdf({ comments: false })` turns them off) and layers
   (`controllers.layers`). A tagged PDF gives screen readers its structure.
   `printPictures` prints each page on paper of its own size. A file read by
   ranges is fetched as its pages need it.
@@ -179,6 +213,9 @@ server draws with.
   viewer or downloaded (`controllers.attachments`;
   `pdf({ attachments: false })` turns them off, `maxAttachments` and
   `maxAttachmentBytes` bound them).
+- **Viewer: comments of Word files** are listed, with their replies and whether
+  they are resolved, by a button shown when there are some
+  (`docx({ comments: false })` leaves them out).
 - **Viewer: Word, Excel and PowerPoint files with a password** (DOCX, XLSX, PPTX)
   open, and so do AVIF pictures.
 - **Colour profiles are applied** when a TIFF, BMP, JPEG 2000, JPEG XL or camera
@@ -208,6 +245,8 @@ server draws with.
   or a transparency and those of hidden layers included. A layer hidden by
   default no longer makes the scan `PARTIAL`. `--max-qr-millis` covers the
   decoding of an image too, and `--max-qr-draw-ops` counts polygons only.
+- **A progressive JPEG counts for all the memory it takes**: one over about 40
+  megapixels needs `--max-object-bytes 512M` for a thumbnail or `--qr`.
 - **The updater leaves a server that refuses it alone** for as long as its
   `Retry-After` says, else longer at each refusal, a day at most
   (`--update-max-backoff-secs`, 86400). Library: `exav_update::Refused`.
@@ -252,6 +291,9 @@ server draws with.
   in wide text, and logical expressions that mix `&` and `|` or count a group
   with an `&`. An ignored signature no longer hides another that matches the
   same file. Malformed signature lines are left out and counted.
+- **The `(B)`, `(L)` and `(W)` markers of ClamAV signatures**, for the edge of a
+  word or a line, count. They were skipped, so a signature could match inside a
+  longer word.
 - **A build without `phishing` or `dlp`** refuses `--detect phishing` (and `all`),
   `--dlp-credit-cards` and `--dlp-ssns`, where it scanned as if they were off.
 - **YARA**: an invalid `base64` alphabet is an error instead of a crash, a rule
@@ -260,7 +302,13 @@ server draws with.
 - **The PE emulator follows Windows and the Intel manual more closely**:
   exceptions resume at the right instruction, segment overrides reach string
   operations, x87 moves keep every bit, about twenty API calls answer as
-  documented, and work done inside them counts against the step limit.
+  documented, and work done inside them counts against the step limit. It also
+  takes the hardware breakpoints a program sets and names the exports of more
+  system DLLs, so more packed programs are unpacked whole.
+- **`--log` on an ICAP listener** holds the objects blocked and those that
+  `--partial-as ok` let through. It stayed empty.
+- **`exav-grep -l` and `-c`** no longer slow down with the square of the number
+  of matching members of an archive.
 - **Said `OK` or nothing, now `PARTIAL`**: an archive or a program found at the
   last level of `--max-unpack-depth`, a file that starts as a ZIP and holds
   nothing readable, an encrypted OpenDocument, a filesystem image, ISO or XAR
@@ -273,10 +321,17 @@ server draws with.
   `PASSWORD-PROTECTED`.
 - **More files that are two things at once are read as both**: archives, PDFs and
   disc images inside or after another format.
-- **Memory and time are bounded** on more damaged or hostile files: PDF, JPEG
-  2000 and JBIG2 pictures, RAR5, CAB sets, mail with very many headers, and very
+- **Encrypted PDFs**: scripts and links kept in object streams are found when a
+  stream's length is a reference.
+- **STEP and IFC**: the text of repeated, complex and damaged records is scanned.
+- **Memory and time are bounded** on more damaged or hostile files: PDF, DWG,
+  STEP, IFC and TIFF files that name one part many times, JPEG 2000, JBIG2 and
+  progressive JPEG pictures, IFC models with many costly booleans, drawings with
+  deeply nested blocks, RAR5, CAB sets, mail with very many headers, and very
   long names in compound files, WIM, TNEF, tar and filesystem images. So is the
   reading of scripts made of numbers or of one very long name.
+- **QR codes in JPEG and TIFF files** are read by `exav-qr` and `exav-grep --qr`,
+  which read none and did not say so.
 - **Mail**: yEnc attachments, uuencoded files in a large mail, the compressed RTF
   bodies of Outlook messages and the objects in TNEF properties are scanned. A
   binary file sent as text is scanned with its own bytes. A multipart whose
@@ -349,12 +404,14 @@ server draws with.
   as `detectFormat` report an error instead. A Worker that cannot start is
   reported as such. The last line of a listing cut by a limit says why in
   `unsupported`.
-- **Viewer**: `createSandboxedViewer().prefetch` did nothing; it fetches what the
-  formats need. `pdf({ drag })` works in the sandboxed frame. A document put in
-  place of one that failed shows. In the dialog, Left and Right scroll a wide PDF
-  before they change the file. The sandboxed viewer keeps its controls for a PDF
-  with a very long page label or a very large page, and lifting one of three
-  fingers no longer makes a drawing jump.
+- **Viewer**: `prefetch` fetches all that a file of each format needs to open
+  offline, the engines and converters included, not the code alone, and works
+  in `createSandboxedViewer()`, where it did nothing. `pdf({ drag })` works in the
+  sandboxed frame. A document put in place of one that failed shows. In the
+  dialog, Left and Right scroll a wide PDF before they change the file. The
+  sandboxed viewer keeps its controls for a PDF with a very long page label or a
+  very large page, and lifting one of three fingers no longer makes a drawing
+  jump.
 - **Viewer, ZIP read by ranges**: a member that crashes the decoder fails alone.
   The next one is read by a new worker, under what is left of the archive's
   extraction limit.

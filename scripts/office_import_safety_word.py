@@ -4,7 +4,7 @@ PAIRS has the form of SUBSTITUTE there: (module, file) to (old, new) texts,
 applied in order. Each old text occurs once.
 """
 
-GUARD = "exav_office_base::shim::guard"
+GUARD = "exav_render_ooxml::shim::guard"
 LEFT_OUT = f"{GUARD}::left_out({GUARD}::Reason::LeftOut);"
 
 PAIRS = {
@@ -86,7 +86,7 @@ PAIRS = {
 """,
             """        let (parsed, original_parts, media, nesting_depth) =
             crate::docx_parse::s9::parse_docx_s9_wire_with_media_and_depth(
-                exav_office_base::ooxml_opc::PackageBytes::from(bytes),
+                exav_render_ooxml::ooxml_opc::PackageBytes::from(bytes),
                 S9ParseOptions {
                     source_ordinals: true,
                     ..S9ParseOptions::default()
@@ -134,7 +134,7 @@ PAIRS = {
         (
             "                Err(error) => return Err(error),\n            };\n            let metafile = ",
             """                Err(_) => {
-                    exav_office_base::shim::guard::left_out(exav_office_base::shim::guard::Reason::LeftOut);
+                    exav_render_ooxml::shim::guard::left_out(exav_render_ooxml::shim::guard::Reason::LeftOut);
                     continue;
                 }
             };
@@ -315,8 +315,8 @@ PAIRS = {
             """            .map_err(|error| malformed(reader, part, error))?
             .into_owned();
         let value = if value.len() > 64 && is_short_value(&name, &key) {
-            exav_office_base::shim::guard::up_to(
-                exav_office_base::shim::guard::limits().word_name_chars,
+            exav_render_ooxml::shim::guard::up_to(
+                exav_render_ooxml::shim::guard::limits().word_name_chars,
                 value.chars(),
             )
             .collect()
@@ -1349,7 +1349,7 @@ const MAX_WRAP_PHASES: usize = 32;
         (
             "    if opaque_total > OPAQUE_SEED_BUDGET_BYTES {\n",
             "    if opaque_total > OPAQUE_SEED_BUDGET_BYTES\n"
-            "        && !exav_office_base::shim::guard::memory(4 * opaque_total)\n"
+            "        && !exav_render_ooxml::shim::guard::memory(4 * opaque_total)\n"
             "    {\n",
         ),
         # A colour that is not ASCII cannot be cut at bytes.

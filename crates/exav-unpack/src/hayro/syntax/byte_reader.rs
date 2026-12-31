@@ -2,7 +2,7 @@ use core::ops::Range;
 
 /// How the end of a stream's data was found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum StreamEnding {
+pub enum StreamEnding {
     /// Where its `/Length` says, the end of the stream after it.
     #[default]
     Declared,

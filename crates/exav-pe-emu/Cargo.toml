@@ -36,7 +36,7 @@ emu = ["dep:exav-x86", "dep:rustc-hash"]
 # here more than anywhere else in exav: this is the one component where a
 # scanned file supplies control flow rather than data, so the bytes reach the
 # decoder directly and in volume.
-exav-x86 = { path = "../exav-x86", version = "0.0.4", optional = true }
+exav-x86 = { path = "../exav-x86", version = "0.0.5", optional = true }
 # The emulator looks pages and export traps up once per executed instruction,
 # tens of millions of times per packed file. `HashMap`'s DoS-resistant hasher
 # costs more than the lookup; `FxHashMap` hashes a `u32` key in a multiply and
@@ -58,7 +58,7 @@ name = "corpus-outcomes"
 required-features = ["emu"]
 
 # docs.rs builds with every feature on, so the parts gated behind a feature
-# (in particular exav-core's `unstable-internals`) appear on the rendered page
+# (in particular exav-core's `_unstable-internals`) appear on the rendered page
 # instead of silently missing from it.
 [package.metadata.docs.rs]
 all-features = true

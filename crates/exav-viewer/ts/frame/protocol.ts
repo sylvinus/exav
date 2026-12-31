@@ -13,14 +13,14 @@ import { clipText, MAX_TEXT, shownName, shownPassage } from "../core/names.js";
 import { WHEELS, type CanvasWheel } from "../core/wheel.js";
 import { checkRasterOptions, checkRegion, isRasterErrorCode, MAX_PICTURE_EDGE, MAX_PICTURE_PIXELS, regionMatches, type RasterErrorCode } from "../core/pictures.js";
 import { checkTheme, isColor, type FrameTheme } from "../core/theme.js";
-import { plain } from "../pdf/notes.js";
+import { plain } from "../comments/comments.js";
 import { ARCHIVE_REFUSALS, ATTACHMENT_FAILURES, ERROR_CODES, LOAD_STEPS, REGION_SPACES } from "../core/vocab.js";
 import { MAX_FIND_QUERY, MAX_HIGHLIGHT_RECTS, MAX_HIGHLIGHT_TEXT, MAX_HIGHLIGHTS } from "../core/highlights.js";
 import type {
   AttachmentsState,
   BuiltinErrorCode,
   BuiltinFormat,
-  DocumentNote,
+  DocumentComment,
   PicturesState,
   ElementDetails,
   FindState,
@@ -29,8 +29,8 @@ import type {
   LayerItem,
   LoadStep,
   MediaState,
-  NoteReply,
-  NotesState,
+  CommentReply,
+  CommentsState,
   OutlineEntry,
   PlacedHighlight,
   PropertyEntry,
@@ -236,11 +236,11 @@ export interface FrameOptions {
   locale?: string;
   pdf?: {
     /**
-     * The `@exav/fonts` folder, relative to the frame's page. The frame's policy
-     * lets it be read from the frame's own origin and from `origins.connect`.
-     * `timeoutMs`: as in `PdfFonts`.
+     * The folder of a font package, or a list of at most 16, relative to the
+     * frame's page. The frame's policy lets them be read from the frame's own
+     * origin and from `origins.connect`. `timeoutMs`: as in `PdfFonts`.
      */
-    fonts?: { url?: string; timeoutMs?: number };
+    fonts?: { url?: string | readonly string[]; timeoutMs?: number };
     minZoom?: number;
     maxZoom?: number;
     drag?: "pan" | "select";
@@ -250,8 +250,8 @@ export interface FrameOptions {
     outlineMaxDepth?: number;
     outlineMaxEntries?: number;
     maxFindHits?: number;
-    notes?: boolean;
-    maxNotes?: number;
+    comments?: boolean;
+    maxComments?: number;
     maxKeptPictureBytes?: number;
     attachments?: boolean;
     maxAttachments?: number;
@@ -260,7 +260,7 @@ export interface FrameOptions {
   /** For `docx()`, `xlsx()`, `pptx()` and `csv()`. */
   office?: {
     /** As `pdf.fonts`. */
-    fonts?: { url?: string; timeoutMs?: number };
+    fonts?: { url?: string | readonly string[]; timeoutMs?: number };
     minZoom?: number;
     maxZoom?: number;
     drag?: "pan" | "select";
@@ -275,6 +275,9 @@ export interface FrameOptions {
     maxPartBytes?: number;
     maxPages?: number;
     maxSheetCells?: number;
+    comments?: boolean;
+    maxComments?: number;
+    maxCommentBytes?: number;
     timeoutMs?: number;
   };
   image?: {
@@ -471,7 +474,7 @@ export const COMMANDS = {
   layouts: ["select"],
   ground: ["set"],
   find: ["setQuery", "next", "prev", "takeKey"],
-  notes: ["open", "read"],
+  comments: ["open", "read"],
   archive: ["open", "back"],
   attachments: ["open", "save"],
   media: ["play", "pause", "seek", "setVolume", "setMuted", "setRate"],
@@ -501,7 +504,7 @@ export interface CommandMessage {
  * working its value out costs: the frame reports it (`state`) from a `watch`
  * until the matching `unwatch`. Until then its value in `controllers` is null.
  */
-export const WATCHED_KEYS = ["viewport", "notes"] as const satisfies readonly ControllerKey[];
+export const WATCHED_KEYS = ["viewport", "comments"] as const satisfies readonly ControllerKey[];
 export type WatchedKey = (typeof WATCHED_KEYS)[number];
 
 /** Someone follows the store of `key` (a first listener, or a read), or no one does any more. */
@@ -573,7 +576,7 @@ export interface Snapshots {
   info: Record<string, number>;
   find: FindState;
   /** Null until the host follows it (`WATCHED_KEYS`). */
-  notes: NotesState | null;
+  comments: CommentsState | null;
   warnings: readonly Warning[];
   archive: ArchiveSnapshot;
   attachments: AttachmentsState;
@@ -591,6 +594,7 @@ export type ControllerKey = keyof Snapshots;
 export interface Statics {
   pages?: { goTo: boolean; label: boolean; step: boolean };
   ground?: { light: string; dark: string };
+  comments?: { known: boolean };
 }
 
 export type FrameMessage =
@@ -813,21 +817,21 @@ const CHECKS: { [K in ControllerKey]: (v: unknown) => Snapshots[K] | undefined }
     if (v.searching !== undefined && typeof v.searching !== "boolean") return undefined;
     return { query: v.query, count: v.count, current: v.current, capped: v.capped, ...(v.searching !== undefined && { searching: v.searching }) };
   },
-  notes(v) {
+  comments(v) {
     if (v === null) return null;
     if (!isObject(v) || !isList(v.items, caps.items) || !(v.open === null || isText(v.open)) || typeof v.reading !== "boolean" || typeof v.capped !== "boolean") return undefined;
     let room = caps.items;
     const answer = (r: unknown) => (isObject(r) && isText(r.author) && isText(r.date) && isText(r.text) ? { author: shownName(r.author), date: shownName(r.date), text: plain(r.text) } : null);
-    const items: DocumentNote[] = [];
+    const items: DocumentComment[] = [];
     for (const n of v.items) {
-      if (!isObject(n) || !isText(n.id) || !isInt(n.page, 1) || !isInfoKey(n.type) || !isList(n.replies) || !(n.file === undefined || isText(n.file))) return undefined;
+      if (!isObject(n) || !isText(n.id) || !isInt(n.page, 1) || !isInfoKey(n.type) || !isList(n.replies) || !(n.file === undefined || isText(n.file)) || !(n.resolved === undefined || n.resolved === true)) return undefined;
       const own = answer(n);
       const area = n.area === null ? null : isObject(n.area) ? checkRects([n.area])?.[0] : undefined;
       room -= n.replies.length;
       if (!own || area === undefined || room < 0) return undefined;
       const replies = n.replies.map(answer);
       if (replies.some((r) => r === null)) return undefined;
-      items.push({ id: n.id, page: n.page, type: n.type, ...own, ...(n.file !== undefined && { file: shownName(n.file) }), area, replies: replies as NoteReply[] });
+      items.push({ id: n.id, page: n.page, type: n.type, ...own, ...(n.file !== undefined && { file: shownName(n.file) }), ...(n.resolved === true && { resolved: true }), area, replies: replies as CommentReply[] });
     }
     if ([v.ask, v.asked].some((b) => b !== undefined && typeof b !== "boolean")) return undefined;
     return { items, open: v.open, reading: v.reading, capped: v.capped, ...(v.ask === true && { ask: true }), ...(v.asked === true && { asked: true }) };
@@ -1022,8 +1026,8 @@ export function fitSnapshot<K extends ControllerKey>(key: K, value: Snapshots[K]
     case "warnings":
       out = fitWarnings(v as Snapshots["warnings"]);
       break;
-    case "notes":
-      out = v === null ? null : fitNotes(v as NotesState);
+    case "comments":
+      out = v === null ? null : fitComments(v as CommentsState);
       break;
     case "pages": {
       const p = v as Snapshots["pages"];
@@ -1136,10 +1140,10 @@ function checkDetails(v: unknown): Selection["details"] | undefined {
   return { type: kind, materials, sets, truncated: v.truncated };
 }
 
-/** The list of notes, its strings and its replies cut to what the host takes. */
-function fitNotes(state: NotesState): NotesState {
+/** The list of comments, its strings and its replies cut to what the host takes. */
+function fitComments(state: CommentsState): CommentsState {
   const text = (s: string) => clipText(s, caps.text);
-  const said = <T extends NoteReply>(r: T) => ({ ...r, author: text(r.author), date: text(r.date), text: text(r.text) });
+  const said = <T extends CommentReply>(r: T) => ({ ...r, author: text(r.author), date: text(r.date), text: text(r.text) });
   let room = caps.items;
   let cut = state.capped || state.items.length > caps.items;
   const items = state.items.slice(0, caps.items).map((n) => {
@@ -1190,6 +1194,10 @@ export function checkStatics(v: unknown): Statics | null {
     const g = v.ground;
     if (!isObject(g) || !isColor(g.light) || !isColor(g.dark)) return null;
     out.ground = { light: g.light, dark: g.dark };
+  }
+  if (v.comments !== undefined) {
+    if (!isObject(v.comments) || typeof v.comments.known !== "boolean") return null;
+    out.comments = { known: v.comments.known };
   }
   return out;
 }
@@ -1476,9 +1484,14 @@ function checkTextOptions(text: Record<string, unknown>): NonNullable<FrameOptio
   return defined({ kinds, extensions });
 }
 
+const isString = (v: unknown): v is string => typeof v === "string";
+
+/** One address, or a list of them without what is not one. */
+const checkFontUrl = (url: unknown) => (isString(url) ? url : isList(url, 16) ? url.filter(isString) : undefined);
+
 /** The options the PDF and the Office views share. */
 const checkPageOptions = (o: Record<string, unknown>) => ({
-  fonts: isObject(o.fonts) ? defined({ url: typeof o.fonts.url === "string" ? o.fonts.url : undefined, timeoutMs: num(o.fonts.timeoutMs) }) : undefined,
+  fonts: isObject(o.fonts) ? defined({ url: checkFontUrl(o.fonts.url), timeoutMs: num(o.fonts.timeoutMs) }) : undefined,
   minZoom: num(o.minZoom),
   maxZoom: num(o.maxZoom),
   drag: oneOf(o.drag, ["pan", "select"] as const) ? o.drag : undefined,
@@ -1516,8 +1529,8 @@ export function checkOptions(v: unknown): FrameOptions {
   if (isObject(pdf))
     out.pdf = defined({
       ...checkPageOptions(pdf),
-      notes: typeof pdf.notes === "boolean" ? pdf.notes : undefined,
-      maxNotes: num(pdf.maxNotes),
+      comments: typeof pdf.comments === "boolean" ? pdf.comments : undefined,
+      maxComments: num(pdf.maxComments),
       maxKeptPictureBytes: num(pdf.maxKeptPictureBytes),
       attachments: typeof pdf.attachments === "boolean" ? pdf.attachments : undefined,
       maxAttachments: num(pdf.maxAttachments),
@@ -1531,6 +1544,9 @@ export function checkOptions(v: unknown): FrameOptions {
       maxPartBytes: num(office.maxPartBytes),
       maxPages: num(office.maxPages),
       maxSheetCells: num(office.maxSheetCells),
+      comments: typeof office.comments === "boolean" ? office.comments : undefined,
+      maxComments: num(office.maxComments),
+      maxCommentBytes: num(office.maxCommentBytes),
       timeoutMs: num(office.timeoutMs),
     });
   if (isObject(image))

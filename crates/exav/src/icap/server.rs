@@ -747,19 +747,22 @@ fn request_target(req_hdr: &[u8]) -> Option<String> {
     }
 }
 
-/// Record a block. Clean objects are not logged: at proxy volumes that is every
-/// request, and a log nobody can read is a log nobody reads.
+/// Record a block, on stderr and in the `--log` file. Clean objects are not
+/// logged: at proxy volumes that is every request, and a log nobody can read is
+/// a log nobody reads.
 fn log_block(req: &RequestHead, decision: &Decision, member: Option<&str>) {
     // A member's name is the sender's.
     let within = member.map_or_else(String::new, |m| {
         format!(" in '{}'", response::header_safe(m))
     });
-    eprintln!(
+    let line = format!(
         "exav: icap: {} {} blocked ({}{within})",
         method_name(req),
         req.service,
         exav_core::unpack::tree::shown_text(&decision.summary())
     );
+    eprintln!("{line}");
+    crate::log_line(line.as_bytes());
 }
 
 /// Record an object policy let through without exav having fully examined it.
@@ -769,12 +772,14 @@ fn log_block(req: &RequestHead, decision: &Decision, member: Option<&str>) {
 /// risk the deployment accepted, and accepting it must not also mean losing
 /// sight of how often it fires.
 fn log_pass(req: &RequestHead, decision: &Decision) {
-    eprintln!(
+    let line = format!(
         "exav: icap: {} {} passed unscanned by policy ({})",
         method_name(req),
         req.service,
         exav_core::unpack::tree::shown_text(&decision.summary())
     );
+    eprintln!("{line}");
+    crate::log_line(line.as_bytes());
 }
 
 fn method_name(req: &RequestHead) -> &'static str {
@@ -788,7 +793,7 @@ fn method_name(req: &RequestHead) -> &'static str {
 /// What the fuzz target drives: the requests in `input`, one after another as
 /// on a kept-alive connection, answered into the returned bytes. The loop is
 /// `serve_connection`'s, over memory in place of a socket.
-#[cfg(feature = "fuzzing")]
+#[cfg(feature = "_fuzzing")]
 pub(crate) fn fuzz_exchange(input: &[u8], db: Arc<Scanner>, opts: &ScanOptions) -> Vec<u8> {
     struct Fixed(Arc<Scanner>);
     impl Signatures for Fixed {

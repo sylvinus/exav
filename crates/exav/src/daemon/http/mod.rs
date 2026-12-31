@@ -410,7 +410,7 @@ pub(crate) fn forked_child(server: Server) -> super::SideListener {
 }
 
 /// One request answered from memory, for the fuzz target.
-#[cfg(feature = "fuzzing")]
+#[cfg(feature = "_fuzzing")]
 pub(crate) fn fuzz_exchange(input: &[u8], scanner: &Scanner, opts: &ScanOptions) -> Vec<u8> {
     let context = Context {
         scanner,

@@ -70,4 +70,4 @@ pub(crate) mod win;
 #[cfg(feature = "emu")]
 pub use mem::PAGE_SIZE;
 #[cfg(feature = "emu")]
-pub use run::{EmuLimits, Report, Unpacked, unpack};
+pub use run::{EmuLimits, End, Report, Unpacked, unpack};

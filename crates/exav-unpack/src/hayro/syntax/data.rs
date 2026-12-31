@@ -150,7 +150,7 @@ impl Sparse {
 
     /// How often a read has found bytes missing: a reading during which this
     /// grew is not one of the file.
-    pub(crate) fn misses(&self) -> u64 {
+    pub fn misses(&self) -> u64 {
         self.misses.load(Ordering::Relaxed)
     }
 

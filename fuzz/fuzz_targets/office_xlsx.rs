@@ -1,5 +1,5 @@
 #![no_main]
-//! A workbook into pictures, as `exav-office` draws it. The input is the
+//! A workbook into pictures, as `exav-render-xlsx` draws it. The input is the
 //! parts of the package (`office_check`), so mutations reach the XML. Seeds:
 //! `fuzz/seeds/office/make.py`. Run with `-max_len=65536`.
 use libfuzzer_sys::fuzz_target;

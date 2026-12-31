@@ -344,6 +344,8 @@ pub(super) fn widen_elems(elems: Vec<Elem>) -> Vec<Elem> {
     for e in elems {
         match e {
             Elem::Bytes(v) => out.push(Elem::Bytes(widen_bytes(&v))),
+            // It looks at one raw byte beside the wide text.
+            e @ Elem::Edge { .. } => out.push(e),
             Elem::AnyByte => {
                 out.push(Elem::AnyByte);
                 out.push(Elem::Bytes(vec![0]));
@@ -446,30 +448,20 @@ pub(super) fn parse_elems(hex: &str) -> Option<Vec<Elem>> {
                 flush!();
                 let end = hex[i..].find(')')? + i;
                 let inner = &hex[i + 2..end];
-                // ClamAV special character classes (negated):
-                // !(B) = negated word boundary, !(L) = negated line boundary,
-                // !(W) = negated non-alphanumeric word marker.
-                // These are boundary markers, not hex alternations: skip them.
-                if inner.len() == 1 && matches!(inner.as_bytes()[0], b'B' | b'L' | b'W') {
-                    i = end + 1;
-                    continue;
-                }
-                elems.push(parse_alt(inner, true)?);
+                elems.push(match marker(inner, true) {
+                    Some(edge) => edge,
+                    None => parse_alt(inner, true)?,
+                });
                 i = end + 1;
             }
             b'(' => {
                 flush!();
                 let end = hex[i..].find(')')? + i;
                 let inner = &hex[i + 1..end];
-                // ClamAV special character classes:
-                // (B) = word boundary, (L) = CR/CRLF line boundary,
-                // (W) = non-alphanumeric word marker.
-                // These are boundary markers, not hex alternations: skip them.
-                if inner.len() == 1 && matches!(inner.as_bytes()[0], b'B' | b'L' | b'W') {
-                    i = end + 1;
-                    continue;
-                }
-                elems.push(parse_alt(inner, false)?);
+                elems.push(match marker(inner, false) {
+                    Some(edge) => edge,
+                    None => parse_alt(inner, false)?,
+                });
                 i = end + 1;
             }
             _ => {
@@ -502,8 +494,45 @@ pub(super) fn parse_elems(hex: &str) -> Option<Vec<Elem>> {
     if elems.is_empty() {
         None
     } else {
-        Some(elems)
+        Some(place_markers(elems))
     }
+}
+
+/// `(B)`, `(L)` and `(W)` look like alternations of one branch and are markers.
+/// [`place_markers`] gives each its place once the body is read.
+fn marker(inner: &str, neg: bool) -> Option<Elem> {
+    let mark = match inner {
+        "B" => Mark::Word,
+        "L" => Mark::Line,
+        "W" => Mark::NonAlnum,
+        _ => return None,
+    };
+    Some(Elem::Edge { mark, side: Side::Mid, neg })
+}
+
+/// A marker first or last in a body looks at the byte outside the match. One
+/// in the middle takes one byte, and a line break may also be the two of CRLF.
+fn place_markers(elems: Vec<Elem>) -> Vec<Elem> {
+    if !elems.iter().any(|e| matches!(e, Elem::Edge { .. })) {
+        return elems;
+    }
+    let last = elems.len() - 1;
+    let mut out = Vec::with_capacity(elems.len() + 1);
+    for (i, e) in elems.into_iter().enumerate() {
+        match e {
+            Elem::Edge { mark, neg, .. } if i == 0 || i == last => {
+                let side = if i == 0 { Side::Before } else { Side::After };
+                out.push(Elem::Edge { mark, side, neg });
+            }
+            Elem::Edge { mark: Mark::Line, neg: false, .. } => out.push(Elem::Alt {
+                opts: vec![b"\r\n".to_vec(), b"\r".to_vec(), b"\n".to_vec()],
+                neg: false,
+            }),
+            e @ Elem::Edge { .. } => out.extend([e, Elem::AnyByte]),
+            e => out.push(e),
+        }
+    }
+    out
 }
 
 /// A gap bound, as wide as the file can be: a number that does not fit a

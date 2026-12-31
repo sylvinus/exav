@@ -35,8 +35,9 @@ The same is described in [OpenAPI 3.1](/openapi.json).
 | Request | Answer |
 |---|---|
 | `POST /v1/scan` | The verdict on the body |
+| `POST /v1/thumbnail` | A small picture of the body, with no scan: see [Thumbnails](#thumbnails) |
 | `GET /v1/version` | `{"v":1,"exav":"…","database":"…"}`; also what `exav --ping` asks |
-| `OPTIONS` on either | What a browser asks before a request from another origin |
+| `OPTIONS` on any of them | What a browser asks before a request from another origin |
 
 Any other path is `404`.
 
@@ -51,6 +52,7 @@ undone, and one that cannot be is `PARTIAL`. `Expect: 100-continue` is answered.
 |---|---|
 | `name=report.pdf` | A label for the log, percent-encoded |
 | `keepalive=10` | For long scans: see [below](#long-scans) |
+| `thumbnail=256` | A picture with the verdict: see [Thumbnails](#thumbnails) |
 
 An unknown or repeated parameter is refused with `400`.
 
@@ -103,15 +105,17 @@ and needs HTTP/1.1.
 ## Thumbnails
 
 With `--thumbnail` (a build with `--features thumbnail`, under the worker
-pool), a PNG of a picture, a PDF's first page or a DWG or DXF drawing can be
-asked for. A size is `N` or `WxH`; the picture keeps its proportions inside that
-box.
+pool), a PNG can be asked for of a picture or a camera RAW file, of a PDF's
+first page, of the first page, sheet or slide of a Word, Excel, PowerPoint,
+RTF or OpenDocument file, or of a DWG or DXF drawing. A size is `N` or `WxH`;
+the picture keeps its proportions inside that box.
 
 - `POST /v1/scan?thumbnail=256` adds a `thumbnail` member to the answer: `type`,
   `width`, `height`, `data` (base64) and `gaps` when something is missing, or
   `reason`.
-- `POST /v1/thumbnail?size=256` answers the PNG itself and scans nothing, or
-  `422` with the reason.
+- `POST /v1/thumbnail?size=256` answers the PNG itself and scans nothing.
+  Without one, it answers `415` when this kind of file is not drawn
+  (`unsupported`), and `422` with the reason for any other.
 - On clamd, `zEXINSTREAM THUMBNAIL=256` and `zEXTHUMBNAIL 256`, the latter with
   no `status` in its answer.
 

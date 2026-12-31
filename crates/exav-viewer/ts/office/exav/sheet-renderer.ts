@@ -7,6 +7,7 @@ import { xlsxOfTable } from "../table.js";
 import { DEFAULT_MAX_SHEET_CELLS, type OfficeViewOptions } from "./options.js";
 import { askPassword } from "./password.js";
 import { createSheetView, printedPicture, sheetPicture } from "./sheet-view.js";
+import { warningsOf } from "../../pdf/exav/protocol.js";
 import type { SheetData } from "./sheet-protocol.js";
 import { openWorkbook } from "./workbook.js";
 
@@ -19,26 +20,30 @@ export function sheetRenderer(csv: boolean): Renderer<OfficeViewOptions> {
       const o = ctx.options;
       const data = csv ? new Uint8Array(await xlsxOfTable(await ctx.source.bytes(), o.maxSheetCells === 0 ? Infinity : (o.maxSheetCells ?? DEFAULT_MAX_SHEET_CELLS), { signal: ctx.signal, timeoutMs: o.timeoutMs })) : (await ctx.source.bytes()).slice();
       const book = await openWorkbook(data, o, ctx.signal, askPassword(ctx));
-      const warnings = writable<readonly Warning[]>(book.list.gaps.length ? [{ key: "pdf_content_missing", count: 1 }] : []);
+      /** The sheets something could not be shown of, by the warning that says it. */
+      const short = new Map<string, Set<number>>();
+      const warnings = writable<readonly Warning[]>([]);
+      const warn = (gaps: string, sheet: number) => {
+        const before = [...short.values()].reduce((n, sheets) => n + sheets.size, 0);
+        for (const key of warningsOf(gaps)) short.set(key, (short.get(key) ?? new Set()).add(sheet));
+        const now = [...short].map(([key, sheets]) => ({ key, count: sheets.size }));
+        if (now.reduce((n, w) => n + w.count, 0) > before) warnings.set(now);
+      };
+      warn(book.list.gaps.join("\n"), 0);
       const fail = (error: unknown) => {
         if (ctx.signal.aborted) return;
         console.warn("office: the spreadsheet could not be drawn", error);
         ctx.status({ phase: "error", error: { code: "office", cause: error } });
       };
-      /** The sheets something could not be shown of. */
-      const short = new Set<number>(book.list.gaps.length ? [0] : []);
       const view = createSheetView(
         host,
         book,
         { name: ctx.file.name, minZoom: o.minZoom ?? 0.25, maxZoom: o.maxZoom ?? 4 },
         {
           onError: fail,
-          onGaps(gaps, sheet) {
-            if (!gaps || short.has(sheet)) return;
-            short.add(sheet);
-            warnings.set([{ key: "pdf_content_missing", count: short.size }]);
-          },
+          onGaps: warn,
           onSheet: () => find.restart(),
+          onWidth: (sheet) => sheetData.delete(sheet + 1),
         },
       );
 
@@ -65,7 +70,10 @@ export function sheetRenderer(csv: boolean): Renderer<OfficeViewOptions> {
               store.update((s) => ({ ...s, capped: found.capped }));
               show(matches.length ? 0 : -1);
             },
-            (error) => console.warn("office: the sheet could not be searched", error),
+            (error) => {
+              console.warn("office: the sheet could not be searched", error);
+              if (mine === asked) store.update((s) => ({ ...s, searching: false }));
+            },
           );
         };
         const step = (by: number) => {

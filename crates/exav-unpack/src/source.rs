@@ -31,7 +31,7 @@ pub const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Bytes handed to a chunk visitor at a time when the source is not in memory.
 /// Small in tests, so a small object crosses many seams.
-pub const CHUNK: usize = if cfg!(any(test, feature = "small-chunks")) {
+pub const CHUNK: usize = if cfg!(any(test, feature = "_small-chunks")) {
     4096
 } else {
     1024 * 1024

@@ -81,7 +81,7 @@ until = "a later major version that all three take."
 
 [[pin]]
 crate = "hayro-postscript"
-why = "CMap and Type 1 parsing of the PDF reader (the copies in exav-unpack); a 0.x crate pinned with `=` so `cargo install` builds what was tested, at the version the copies were taken against."
+why = "CMap and Type 1 parsing of the PDF reader (the copies in exav-render); a 0.x crate pinned with `=` so `cargo install` builds what was tested, at the version the copies were taken against."
 until = "1.0, or a reason to follow its releases."
 
 [[pin]]
@@ -121,7 +121,7 @@ until = "a later release is read against raster.rs and the pages drawn with it c
 
 [[pin]]
 crate = "simplecss"
-why = "The CSS declarations of the SVG pictures in Office files (exav-office-base, src/ooxml_raster/svg/). The limits on their cost there were set from what this version does. A 0.x crate pinned with `=` so `cargo install` builds what was tested."
+why = "The CSS declarations of the SVG pictures in Office files (exav-render-ooxml, src/ooxml_raster/svg/). The limits on their cost there were set from what this version does. A 0.x crate pinned with `=` so `cargo install` builds what was tested."
 until = "a later release is read against those limits."
 
 [[pin]]
@@ -198,7 +198,7 @@ version = "0.4.21"
 off = { x86 = 19, neon = 21 }
 manifests = ["crates/exav-render/Cargo.toml"]
 setting = "default-features = false, features = [\"std\"]: `x86` and `neon` off"
-why = "For the JPEG strips of a TIFF. All of the crate's `unsafe` is its SIMD code: with `x86` and `neon` off it is `forbid(unsafe_code)`. 40 `unsafe` tokens, 19 x86 and 21 NEON, none compiled. The vendored TIFF decoder over it (crates/exav-render/src/image_codecs/tiff) is there because `tiff` cannot turn them off."
+why = "For the JPEG strips of a TIFF. All of the crate's `unsafe` is its SIMD code: with `x86` and `neon` off it is `forbid(unsafe_code)`. 40 `unsafe` tokens, 19 x86 and 21 NEON, none compiled. The vendored TIFF decoder over it (crates/exav-render-shared/src/image_codecs/tiff) is there because `tiff` cannot turn them off."
 until = "zune-jpeg's SIMD has no `unsafe`, or the decode time of JPEG is worth it."
 
 [[switch]]
@@ -223,7 +223,7 @@ until = "never: nothing in exav needs the unchecked path."
 crate = "moxcms"
 version = "0.8.1"
 off = { avx = 139, sse = 79, avx512 = 9, neon = 117 }
-manifests = ["crates/exav-unpack/Cargo.toml"]
+manifests = ["crates/exav-unpack/Cargo.toml", "crates/exav-render/Cargo.toml"]
 setting = "default-features = false, features = [\"in_place\", \"lut\"]: every SIMD feature off"
 why = "ICC colour profiles (`icc`). All of the crate's `unsafe` is in src/conversions/{avx,sse,avx512,neon}, 344 tokens, and the crate is `forbid(unsafe_code)` with the four features off. The copy at 0.7.11 comes with `image`, which leaves them on, and is not this entry's."
 until = "the SIMD has no `unsafe`, or the time of a colour conversion is worth it."
@@ -258,7 +258,7 @@ why = "Backtracking engine for PCRE lookaround, backreferences and atomic groups
 return_when = "a release has saturating size arithmetic in analyze.rs and compile.rs, the optimizer guard, the repeat fix, the caseless back reference fix and 7b7e86140, and the work accounting can live outside the engine; the README lists the steps back, checked by cargo test -p exav-core pcre against the crate."
 
 [[vendored]]
-path = "crates/exav-render/src/image_codecs/jpeg.rs"
+path = "crates/exav-render-shared/src/image_codecs/jpeg.rs"
 upstream = "image"
 track = "crates"
 version = "0.25.9"
@@ -270,7 +270,7 @@ why = "image's JPEG decoder over the copy of zune-jpeg in crates/exav-unpack/src
 return_when = "the copy of zune-jpeg goes."
 
 [[vendored]]
-path = "crates/exav-render/src/image_codecs/tiff_image.rs"
+path = "crates/exav-render-shared/src/image_codecs/tiff_image.rs"
 upstream = "image"
 track = "crates"
 version = "0.25.9"
@@ -285,7 +285,7 @@ why = "image's TIFF decoder over the vendored tiff one, below."
 return_when = "zune-jpeg's SIMD is a feature image can leave off, or the SIMD `unsafe` is gone."
 
 [[vendored]]
-path = "crates/exav-render/src/image_codecs/tiff"
+path = "crates/exav-render-shared/src/image_codecs/tiff"
 upstream = "tiff"
 track = "crates"
 version = "0.10.3"
@@ -739,7 +739,7 @@ why = "Export name lists of kernel32, ntdll, user32, advapi32 (CC BY 4.0), extra
 return_when = "never: regenerate by the script at a newer commit."
 
 [[vendored]]
-path = "crates/exav-render/fonts/newstroke.bene"
+path = "crates/exav-render-cad/fonts/newstroke.bene"
 upstream = "NewStroke via fontobene-converters"
 track = "none"
 version = "1.1"
@@ -748,16 +748,16 @@ why = "Stroke font for SHX text (CC0-1.0)."
 return_when = "never."
 
 [[vendored]]
-path = "crates/exav-office"
+path = "crates/exav-render-ooxml"
 upstream = "betteroffice-docx"
 track = "crates"
 version = "0.7.1"
 kind = "adapted copy"
-why = "Draws Word, Excel and PowerPoint pages (Apache-2.0), with crates/exav-office-base and crates/exav-office-word. Drawing only: stand-in modules replace yrs, tiny-skia, resvg, rustybuzz and zip, and no C code is built. scripts/office-import.py writes the copy; UPSTREAM.md lists each difference."
+why = "Draws Word, Excel and PowerPoint pages (Apache-2.0), with crates/exav-render-docx, -xlsx and -pptx. Drawing only: stand-in modules replace yrs, tiny-skia, resvg, rustybuzz and zip, and no C code is built. scripts/office-import.py writes the copy; UPSTREAM.md lists each difference."
 return_when = "no return planned: a release is imported again by the script."
 
 [[vendored]]
-path = "crates/exav-office-base/src/shim/yrs"
+path = "crates/exav-render-ooxml/src/shim/yrs"
 upstream = "yrs"
 track = "crates"
 version = "0.27.4"
@@ -766,7 +766,7 @@ why = "The document model the Office copy is written against (MIT), in memory on
 return_when = "never: written here."
 
 [[vendored]]
-path = "crates/exav-office-base/src/shim/tiny_skia"
+path = "crates/exav-render-ooxml/src/shim/tiny_skia"
 upstream = "tiny-skia"
 track = "crates"
 version = "0.12.0"
@@ -775,7 +775,7 @@ why = "tiny-skia's API over vello_cpu and kurbo, so that one rasterizer is compi
 return_when = "never: written here."
 
 [[vendored]]
-path = "crates/exav-office-base/src/shim/resvg/render.rs"
+path = "crates/exav-render-ooxml/src/shim/resvg/render.rs"
 upstream = "resvg"
 track = "crates"
 version = "0.48.1"
@@ -789,7 +789,7 @@ upstream = "hayro-syntax"
 track = "crates"
 version = "0.10.0"
 kind = "adapted copy"
-why = "The one PDF parser of the scanner, with exav's edge cases and the readings of pdf.js patched in, bounded decoding, the cross-reference walk the scanner reads objects through, and no `unsafe` (upstream's page cache used a transmute). The README beside it lists each difference. Its dependencies are exav-unpack's own: under `pdf` miniz_oxide (the version flate2 resolves to, so one inflater is compiled) and rustc-hash; under `decrypt` md-5, sha2, aes, cbc and stringprep, with no cipher or hash of the copy's own; under `text-pdf` the image filters' decoders (the copy of zune-jpeg below, hayro-jpeg2000, hayro-jbig2, hayro-ccitt, the ones exav-render uses)."
+why = "The one PDF parser of the scanner, with exav's edge cases and the readings of pdf.js patched in, bounded decoding, the cross-reference walk the scanner reads objects through, and no `unsafe` (upstream's page cache used a transmute). The README beside it lists each difference. Its dependencies are exav-unpack's own: under `pdf` miniz_oxide (the version flate2 resolves to, so one inflater is compiled) and rustc-hash; under `decrypt` md-5, sha2, aes, cbc and stringprep, with no cipher or hash of the copy's own; under `pdf-pages` the image filters' decoders (the copy of zune-jpeg below, hayro-jpeg2000, hayro-jbig2, hayro-ccitt, the ones exav-render uses)."
 return_when = "no return planned: the copy is exav's own code, and a release is merged by hand."
 
 [[vendored]]
@@ -802,7 +802,7 @@ why = "The JPEG decoder of PDFs, pictures, DICOM and picture hashes (MIT OR Apac
 return_when = "upstream can round as 0.5.15 did, SIMD code can be left out of it, and the fixes in the README are in; checked by the JPEG tests of exav-imagehash and exav-render against the crate."
 
 [[vendored]]
-path = "crates/exav-unpack/src/hayro/cmap"
+path = "crates/exav-render-pdf/src/hayro/cmap"
 upstream = "hayro-cmap"
 track = "crates"
 version = "0.1.2"
@@ -813,21 +813,21 @@ why = "The CMaps of the PDF reader. The browser is handed the predefined ones at
 return_when = "upstream takes the tables at run time."
 
 [[vendored]]
-path = "crates/exav-unpack/src/hayro/font"
+path = "crates/exav-render-pdf/src/hayro/font"
 upstream = "hayro-font"
 track = "crates"
 version = "0.6.0"
 kind = "adapted copy"
-why = "Fonts of the PDF text reader, which uses hayro-syntax's types, so it follows that copy. The Foxit fonts of the standard 14 are embedded (BSD-3-Clause, NOTICE), but in the viewer, which hands them over (`pdf-fonts-handed`); the predefined CJK CMaps come with `pdf-cmaps`, for drawing. Its dependencies are exav-unpack's own under `text-pdf`: bitflags, phf, siphasher, skrifa, kurbo and rustc-hash."
+why = "Fonts of the PDF text reader, which uses hayro-syntax's types, so it follows that copy. The Foxit fonts of the standard 14 are embedded (BSD-3-Clause, NOTICE), but in the viewer, which hands them over (`pdf-fonts-handed`); the predefined CJK CMaps come with `pdf-cmaps`, for drawing. Its dependencies are exav-render's own under `text-pdf` or `pdf`: bitflags, phf, siphasher, skrifa, kurbo and rustc-hash."
 return_when = "no return planned, as hayro-syntax."
 
 [[vendored]]
-path = "crates/exav-unpack/src/hayro/interpret"
+path = "crates/exav-render-pdf/src/hayro/interpret"
 upstream = "hayro-interpret"
 track = "crates"
 version = "0.10.0"
 kind = "adapted copy"
-why = "The PDF content interpreter, which reads layers hidden by default like the rest and tells its device which shapes they hold, over the hayro-syntax and hayro-font copies. The CMYK profile it carries is CC0-1.0 (NOTICE). Its dependencies are exav-unpack's own under `text-pdf`: hayro-postscript, bitflags, siphasher, kurbo, moxcms and rustc-hash."
+why = "The PDF content interpreter, which reads layers hidden by default like the rest and tells its device which shapes they hold, over the hayro-syntax and hayro-font copies. The CMYK profile it carries is CC0-1.0 (NOTICE). Its dependencies are exav-render's own under `text-pdf` or `pdf`: hayro-postscript, bitflags, siphasher, kurbo, moxcms and rustc-hash."
 return_when = "no return planned, as hayro-syntax."
 
 # ---------------------------------------------------------------- reviews

@@ -3,10 +3,10 @@ exav-render: notices
 
 exav-render is licensed under the MIT License (see LICENSE). This file
 covers the office converters (the `office-sheets`, `office-slides` and
-`office-docs` features, `src/formats/office/`), the command's fonts and the camera RAW
-previews (the `raw` feature, below). The vendored image decoders
-keep their licences in `src/image_codecs/` and the stroke font its
-dedication in `fonts/`; the notices of the rest of the workspace are in the
+`office-docs` features, `src/formats/office/`) and the command's fonts. The
+notices of the image decoders, the rasterizer and the camera RAW previews are
+in exav-render-shared, of the PDF engine in exav-render-pdf, of the drawing and
+model readers in exav-render-cad, and of the rest of the workspace in the
 repository's NOTICE.
 
 Fonts of the `exav-render` command
@@ -27,32 +27,12 @@ of the first three. The other two, from github.com/google/fonts:
 
 Without the feature, the library holds none of them.
 
-Hershey font widths
--------------------
-
-src/formats/dwg/shape_widths.rs holds the advance widths of four Hershey
-fonts (roman simplex, duplex, triplex and complex). The Hershey Fonts were
-originally created by Dr. A. V. Hershey while working at the U. S. National
-Bureau of Standards. The format of the font data they were taken from was
-originally created by James Hurt, Cognition, Inc., 900 Technology Park Drive,
-Billerica, MA 01821 (mit-eddie!ci-dandelion!hurt).
-
-hayro, Apache-2.0 OR MIT (source derivative)
---------------------------------------------
-
-src/draw/raster.rs takes stroke adjustment and the layout of tiling cells
-from the render crate of hayro 0.10.0. Used under the MIT License,
-whose text is below with the data of other projects.
-
-Upstream: https://github.com/LaurenzV/hayro
-Copyright (c) The Hayro Authors
-
 Office converters
 -----------------
 
 This part is about the converters and text readers in src/formats/office/. The
-pages of Word, Excel and PowerPoint files are drawn by the exav-office crates, a
-modified copy of BetterOffice (Apache-2.0), whose notices are in those crates.
+pages of Word, Excel and PowerPoint files are drawn by the exav-render-docx, -xlsx,
+-pptx and -ooxml crates, a modified copy of BetterOffice (Apache-2.0), whose notices are in those crates.
 
 The converters are written from published specifications and from the black-box
 behaviour of other converters (their output on sample files). No code of another
@@ -168,17 +148,6 @@ Formats nobody published
   root style sheet's. The gradient patterns 25 to 40 are approximations of
   the pictures in [MS-VSDX]. Formats the reader leaves out: the binary .vsd
   and the Visio 2003 XML .vdx.
-
-Camera RAW previews (`raw`)
----------------------------
-
-src/formats/image/raw.rs and raw/ are written from TIFF 6.0, the Adobe
-Digital Negative (DNG) Specification 1.7.1.0, Exif 2.32 (CIPA DC-008-2019),
-ITU-T T.81 and ISO/IEC 14496-12, and from CC0 sample files; the repository's
-NOTICE (section 1o) says more. The DNG Specification's patent licence asks
-for this notice:
-
-  This product includes DNG technology under license by Adobe.
 
 Data from other projects
 ------------------------

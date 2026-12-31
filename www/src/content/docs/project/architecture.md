@@ -23,14 +23,27 @@ with `exav-qr` (its `qr` feature). exav-render reads DWG and DXF
 with exav-unpack's drawing parsers (its `dwg` feature), and its text layer
 reads HTML and the XML parts of documents with exav-unpack's (its `text`
 feature). That layer, the text a reader sees in a document, is also what the
-scanner (`exav-core`'s `visible-text` feature) and the archive grep (its
+scanner (`exav-core`'s `text` feature) and the archive grep (its
 `text` feature) read documents through. The scanner draws for two things:
-`--qr`, to read the codes in the pages of PDFs and Office files and the layouts
-of drawings, and the daemon's thumbnails.
+`--qr`, to read the codes in the pages of PDFs and the layouts of drawings (in a
+build with `text-pdf`) and in Office files (with `office-draw`), and the
+daemon's thumbnails (with `thumbnail`).
 `exav-update`, behind the `http-update` feature (part of `http`), sits to the
 side, feeding fresh signatures out of band.
 
-`exav-render` is one crate, with the office converters in it as modules:
+`exav-render` is the entry point to everything that is drawn, and the crate to
+use. Its larger parts are crates of their own, below it and not in the graph,
+none of which uses another format's:
+
+- `exav-render-pdf`: the pages of a PDF, its text, links and outline;
+- `exav-render-cad`: DWG and DXF drawings, IFC and STEP, and the mesh formats;
+- `exav-render-docx`, `exav-render-xlsx` and `exav-render-pptx`: Word, Excel and
+  PowerPoint files;
+- `exav-render-shared` (the rasterizer and the picture formats, for the first
+  two) and `exav-render-ooxml` (what the Office ones share) are internal: their
+  interface changes without notice.
+
+The office converters are modules of `exav-render`:
 spreadsheets (`sheets`) to XLSX, presentations and drawings (`slides`) to
 PPTX and text documents (`docs`) to DOCX, each behind a feature
 (`office-sheets`, `office-slides`, `office-docs`, or `office` for the three),
@@ -39,12 +52,10 @@ compound files, iWork archives) that is not public. None is in the default
 feature set. Under the office features the crate adds `quick-xml`,
 `encoding_rs`, `md-5` and `sha1` to its dependencies; ZIP packages are read
 and written by exav-unpack. The scanner links all of them
-already, through exav-unpack, so `visible-text-office` adds code but no crate.
+already, through exav-unpack, so `text-office` adds code but no crate.
 The viewer builds `sheets`, `slides` and `docs` into one wasm module each.
 
-Word, Excel and PowerPoint files are drawn by three crates below `exav-render`,
-not in the graph: `exav-office` (PPTX and XLSX), `exav-office-word` (DOCX) and
-`exav-office-base` (what they share). They are a changed, render-only copy of
+The Word, Excel and PowerPoint crates are a changed, render-only copy of
 BetterOffice, with stand-ins for the outside crates it called, and they open
 packages through exav-unpack's ZIP reader. The server and the browser run the
 same code.
@@ -62,7 +73,7 @@ labelled with.
   exav-core, and on exav-update behind the http-update feature. exav-core also
   builds exav-wasm, its wasm32-wasip1 binary. exav-core depends on
   exav-imagehash behind the image-hash feature, on exav-render behind the
-  visible-text feature, on exav-unpack, on exav-pe-emu for the PE reader, and
+  text feature, on exav-unpack, on exav-pe-emu for the PE reader, and
   on exav-x86 for the bytecode disassembly API. exav-imagehash and exav-viewer
   depend on exav-render, and exav-grep does behind its text feature.
   exav-imagehash also depends on exav-unpack, and exav-viewer does behind its
@@ -133,7 +144,7 @@ labelled with.
   <g fill="currentColor" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" opacity="0.72" text-anchor="start">
     <text x="46" y="134">http-update</text>
     <text x="346" y="194">image-hash</text>
-    <text x="306" y="362">visible-text</text>
+    <text x="306" y="362">text</text>
     <text x="506" y="300">text</text>
     <text x="418" y="496">dwg · text</text>
     <text x="529" y="496" text-anchor="end">text</text>

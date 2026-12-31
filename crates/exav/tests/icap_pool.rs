@@ -8,7 +8,7 @@
 //! then gets a `503`, which a proxy never takes for clean.
 //!
 //! The tests that need a scan to be held, or a decoder to abort, run with
-//! `--features testing-faults` (a scan whose request target names
+//! `--features _testing-faults` (a scan whose request target names
 //! `__exav_hold_<secs>__` is held that long) and skip themselves without it.
 
 #![cfg(target_os = "linux")]
@@ -37,7 +37,7 @@ fn eicar() -> &'static [u8] {
 }
 
 /// A scan whose request target holds it for `secs` seconds, in a build with
-/// `testing-faults`.
+/// `_testing-faults`.
 fn hold(secs: u64) -> String {
     format!("/__exav_hold_{secs}__/x")
 }
@@ -46,8 +46,8 @@ fn hold(secs: u64) -> String {
 /// no way to ask for either.
 macro_rules! needs_faults {
     () => {
-        if !cfg!(feature = "testing-faults") {
-            eprintln!("skipped: needs --features testing-faults");
+        if !cfg!(feature = "_testing-faults") {
+            eprintln!("skipped: needs --features _testing-faults");
             return;
         }
     };
@@ -1230,7 +1230,7 @@ fn a_reload_closes_the_idle_connections_and_answers_the_request_in_progress() {
     let mut idle = s.conn();
     clean(&mut idle);
     let mut busy = s.conn();
-    let held = cfg!(feature = "testing-faults");
+    let held = cfg!(feature = "_testing-faults");
     if held {
         let idle_fds = s.idle_fds();
         busy.send(&reqmod(&hold(3), b"body", true));

@@ -36,11 +36,11 @@ describe("prefetch with the default engine", () => {
     const started = workerSaying({ type: "loaded" });
     const fetched = vi.fn();
     vi.stubGlobal("fetch", fetched);
-    const urls = await pdf({ fonts: { url: "/cjk/" } }).prefetch!("/assets/");
+    const urls = await pdf({ fonts: { url: ["/more/", "/cjk/"] } }).prefetch!("/assets/");
     expect(started.map((w) => w.terminated)).toEqual([true]);
-    // Neither `@exav/fonts` nor anything under `assetBase`.
+    // Neither the font packages nor anything under `assetBase`.
     expect(names(urls)).toEqual(PACKAGED);
-    expect(urls.filter((u) => u.includes("/assets/manifest") || u.includes("cjk"))).toEqual([]);
+    expect(urls.filter((u) => /\/assets\/manifest|\/more\/|\/cjk\//.test(u))).toEqual([]);
     expect(fetched).not.toHaveBeenCalled();
   });
 

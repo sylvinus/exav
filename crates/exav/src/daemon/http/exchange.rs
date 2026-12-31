@@ -95,6 +95,7 @@ impl Response {
             405 => "Method Not Allowed",
             406 => "Not Acceptable",
             408 => "Request Timeout",
+            415 => "Unsupported Media Type",
             417 => "Expectation Failed",
             422 => "Unprocessable Content",
             500 => "Internal Server Error",
@@ -667,8 +668,8 @@ fn status_code(status: &str) -> u16 {
     }
 }
 
-/// The answer of `/v1/thumbnail`: the PNG, or `422` with the reason there is
-/// none.
+/// The answer of `/v1/thumbnail`: the PNG, or the reason there is none, with
+/// `415` for what is not drawn and `422` for a file that could not be.
 fn picture_response(picture: Picture) -> Response {
     match picture {
         Ok(drawn) => Response {
@@ -677,7 +678,10 @@ fn picture_response(picture: Picture) -> Response {
             content_type: "image/png",
             body: drawn.png,
         },
-        Err(reason) => Response::json(422, versioned(&json!({"thumbnail": {"reason": reason}}))),
+        Err(reason) => {
+            let code = if reason == "unsupported" { 415 } else { 422 };
+            Response::json(code, versioned(&json!({"thumbnail": {"reason": reason}})))
+        }
     }
 }
 

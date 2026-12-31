@@ -107,10 +107,7 @@ a caller need not read the words of the reason. `Budget::set_rasters(true)`
 has a PDF's images described as pixels in `MemberMeta::raster` (width, height,
 bits, color space, `/Decode`, predictor, or the CCITT or JBIG2 codec still on
 the bytes): data only, for a consumer that reads them, such as exav-render's
-QR search. With the `text-pdf` feature, `text::extract_pdf` also hands each
-page to the caller's own drawing device, from the interpretation that makes the
-text: `PdfPages` is told the file is open, `PdfDraw` gives a device for a page
-and is told what of it was not read (`PageLacks`). `Budget::set_inline_images_read(true)`
+QR search. `Budget::set_inline_images_read(true)`
 says that the consumer reads those pictures, so that the walk does not report
 a content stream that holds one as holding a picture that is not read.
 
@@ -153,7 +150,7 @@ Every format is a Cargo feature, so you build only what you use:
 
 ```toml
 # a ZIP-only extractor
-exav-unpack = { version = "0.0.4", default-features = false, features = ["zip"] }
+exav-unpack = { version = "0.0.5", default-features = false, features = ["zip"] }
 ```
 
 The defaults are `all-formats`, `decrypt` and `cli`.
@@ -179,10 +176,8 @@ javaclass · aimodel · screnc · base64scan · dxf · dwg · pictures · dicom 
 
 Not formats, and not in `all-formats`: `text` (the `exav_unpack::text` module,
 the text a reader sees in HTML and in the XML parts of Office and OpenDocument
-files: html5gum's tokenizer and quick-xml), `text-pdf` (PDF's, through
-hayro, see [exav-render](/subprojects/exav-render/#text), and the
-`exav_unpack::pdf` module, which reads a PDF's links, outline, layers, notes,
-form fields and structure as data), `brotli` (the `br` coding of
+files: html5gum's tokenizer and quick-xml; a PDF's text is
+[exav-render](/subprojects/exav-render/#text)'s), `brotli` (the `br` coding of
 `exav_unpack::content_coding`; `pdf` turns it on) and `woff2` (a reader of WOFF2
 fonts).
 
@@ -195,8 +190,9 @@ Others are parts that the features above and exav's other crates build on:
 | `jpeg` | The JPEG decoder of a PDF's pictures and of exav-render |
 | `offcrypto` | The `offcrypto` module: Excel workbooks saved with a password. `decrypt` turns it on |
 | `zip-write` | The `zip_write` module, which writes ZIP files |
-| `pdf-cmaps` | The predefined character maps of Chinese, Japanese and Korean fonts, to draw a PDF |
-| `pdf-fonts-handed` | The substitutes of the 14 standard PDF fonts are given at run time instead of built in |
+| `pdf-pages` | The PDF reader's part for exav-render: the operators of a page and its pictures decoded |
+| `ccitt` | The rows of CCITT fax data, of a PDF and of a TIFF, for exav-render too. `pdf-pages` turns it on |
+| `jbig2` | A PDF's JBIG2 streams as rows of bits, for exav-render too. `pdf-pages` turns it on |
 
 A ZIP member compressed with bzip2, LZMA, zstd or XZ also needs that codec's
 feature (`bzip2`, `lzip`, `zstd`, `xz`); PPMd needs only `zip`. `diskimage`

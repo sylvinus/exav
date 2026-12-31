@@ -20,16 +20,16 @@ flate2 = "1"
 # `yara` feature is the native in-tree engine (no wasmtime), and the targets
 # that scan with `fuzz/db/` and that load signature files reach it. Without it
 # a `.yar` file is stored and never matched.
-# `unstable-internals` re-exposes the engine internals (engine/bytecode/pe/
+# `_unstable-internals` re-exposes the engine internals (engine/bytecode/pe/
 # patterns/hashes/...) that several targets fuzz directly: those modules are
 # crate-private in the default build. `all-formats` fuzzes every extractor
 # (the `unpack`/`analyze`/`full_pipeline` targets rely on it).
 # `decrypt` is enabled so the decryption code paths (ZipCrypto/WinZip-AES, 7z
 # AES, PDF/DMG crypto) are compiled in and fuzzed, not skipped.
 # `checksums` verifies the archives' own CRCs, a path the default scan skips.
-# `image-hash` is `fuzzy_img#` subsignatures. `visible-text` (and `-pdf`) is a
+# `image-hash` is `fuzzy_img#` subsignatures. `text` (and `-pdf`) is a
 # document's text view.
-exav-core = { path = "../crates/exav-core", default-features = false, features = ["unstable-internals", "all-formats", "decrypt", "dlp", "phishing", "yara", "image-hash", "visible-text", "visible-text-pdf", "visible-text-office", "checksums"] }
+exav-core = { path = "../crates/exav-core", default-features = false, features = ["_unstable-internals", "all-formats", "decrypt", "dlp", "phishing", "yara", "image-hash", "text", "text-pdf", "text-office", "checksums"] }
 exav-unpack = { path = "../crates/exav-unpack", default-features = false, features = ["all-formats", "decrypt", "checksums", "zip-write"] }
 # The reader the scanner takes a PDF's text from, run against exav-unpack's own
 # (the `pdf_readers` target). The version the scanner builds.
@@ -49,20 +49,22 @@ exav-x86 = { path = "../crates/exav-x86" }
 # scan reaches them only when a database has such a signature.
 exav-imagehash = { path = "../crates/exav-imagehash", default-features = false, features = ["webp", "ico", "pnm", "qoi", "dds", "ff", "hdr", "jp2", "jbig2"] }
 # DWG and DXF, which @exav/viewer draws from whatever a user opens and the
-# scanner reads for their text and codes. The decoders of `pdf_image` too (the
-# `imagehash` target), which read a TIFF's strips as well.
+# scanner reads for their text and codes. The pictures of a PDF too, as `qr`
+# reads them (the `imagehash` target).
 #
 # The office converters too (`office`): XLS, ODS and Numbers to XLSX, PPT, ODP
 # and Keynote to PPTX, DOC, ODT, RTF, Word 2003 XML and Pages to DOCX, which
 # @exav/viewer converts in the browser from whatever a user opens; the
-# scanner does not read them this way. `office-test-util` is the compound file
+# scanner does not read them this way. `_office-test-util` is the compound file
 # writer the PPT and DOC targets store their input with. `qr` is the reading of
 # the codes a PDF's pages draw (`qr_drawn`), which `--qr` runs. `pdf` draws a
 # PDF's pages (`pdf_draw`), with the reader of web fonts (`woff2`).
-exav-render = { path = "../crates/exav-render", default-features = false, features = ["dwg", "image", "raw", "jp2", "jbig2", "ccitt", "jxl", "ifc", "step", "invoice", "dicom", "stl","obj", "ply", "gltf", "threemf", "markdown", "text-pdf", "text-office", "office", "office-test-util", "qr", "pdf"] }
+exav-render = { path = "../crates/exav-render", default-features = false, features = ["dwg", "image", "raw", "jp2", "jbig2", "ccitt", "jxl", "ifc", "step", "invoice", "dicom", "stl","obj", "ply", "gltf", "threemf", "markdown", "text-pdf", "text-office", "office", "_office-test-util", "qr", "pdf"] }
 # The Office drawing (`office_*`), and its stand-ins (`office_shims`).
-exav-office = { path = "../crates/exav-office" }
-exav-office-base = { path = "../crates/exav-office-base" }
+exav-render-docx = { path = "../crates/exav-render-docx" }
+exav-render-ooxml = { path = "../crates/exav-render-ooxml" }
+exav-render-pptx = { path = "../crates/exav-render-pptx" }
+exav-render-xlsx = { path = "../crates/exav-render-xlsx" }
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
 
 # Keep fuzz binaries debuggable while optimized.

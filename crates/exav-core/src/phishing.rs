@@ -259,7 +259,7 @@ pub(crate) fn scan_complete_source(
 /// [`scan_complete`] over links already read: `(display, href)` pairs, from a
 /// document that is not HTML (Markdown, a PDF) and has its own way of saying
 /// where a link goes. Judged as an anchor is, allow-list included.
-#[cfg(any(feature = "visible-text", feature = "qr"))]
+#[cfg(any(feature = "text", feature = "qr"))]
 pub(crate) fn scan_links(
     links: &[(String, String)],
     db: &PhishingDb,

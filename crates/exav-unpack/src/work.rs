@@ -1,7 +1,7 @@
 //! Counts of the work some readers do, kept for the thread, for the tests that
 //! bound it: a test resets the counts, reads a crafted input and compares a
 //! count with the input's size, so that a step that grows with the square of
-//! it shows as a count, whatever the machine. Feature `test-util` keeps them;
+//! it shows as a count, whatever the machine. Feature `_test-util` keeps them;
 //! without it a count is not made.
 
 /// What is counted.
@@ -32,7 +32,7 @@ pub enum Work {
 /// The number of kinds of work.
 const KINDS: usize = 10;
 
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 thread_local! {
     static COUNTS: [std::cell::Cell<u64>; KINDS] = const { [const { std::cell::Cell::new(0) }; KINDS] };
 }
@@ -40,58 +40,52 @@ thread_local! {
 /// Notes `n` of `what` done on this thread.
 #[inline]
 pub fn note(what: Work, n: usize) {
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     COUNTS.with(|c| {
         let at = &c[what as usize];
         at.set(at.get().saturating_add(n as u64));
     });
-    #[cfg(not(feature = "test-util"))]
+    #[cfg(not(feature = "_test-util"))]
     let _ = (what, n);
 }
 
 /// What this thread has done of `what` since [`reset`].
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 pub fn count(what: Work) -> u64 {
     COUNTS.with(|c| c[what as usize].get())
 }
 
 /// Starts every count of this thread over.
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 pub fn reset() {
     COUNTS.with(|c| c.iter().for_each(|x| x.set(0)));
 }
 
 /// A value that lookups compare, whose equality counts each comparison as
-/// [`Work::KeyComparisons`] (with `test-util`). A lookup that is a hash map has
+/// [`Work::KeyComparisons`] (with `_test-util`). A lookup that is a hash map has
 /// no step of ours to count, so the thing looked for is a key, and a scan that
 /// compares keys, over whatever it scans, shows as a count that grows with the
-/// square. Without `test-util` the equality and the hash are the derived ones
+/// square. Without `_test-util` the equality and the hash are the derived ones
 /// of the value, and the key is laid out as the value is. The value is private
 /// so that a lookup cannot compare around the key: a reader that needs it back
 /// adds an accessor, and a comparison made on what that returns is not counted.
 #[derive(Clone, Copy, Debug, Eq)]
-#[cfg_attr(not(feature = "test-util"), derive(Hash, PartialEq))]
+#[cfg_attr(not(feature = "_test-util"), derive(Hash, PartialEq))]
 #[repr(transparent)]
-// Its readers are `html` and `biff` (`ole`, `offcrypto`).
-#[cfg_attr(
-    not(any(feature = "html", feature = "ole", feature = "offcrypto")),
-    allow(dead_code)
-)]
+// Its readers are `html` and `biff::book` (`ole`).
+#[cfg_attr(not(any(feature = "html", feature = "ole")), allow(dead_code))]
 pub(crate) struct Key<K>(K);
 
-#[cfg_attr(
-    not(any(feature = "html", feature = "ole", feature = "offcrypto")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "html", feature = "ole")), allow(dead_code))]
 impl<K> Key<K> {
     pub(crate) fn new(value: K) -> Self {
         Key(value)
     }
 }
 
-/// [`Key`]'s hash, written out with its equality below: with `test-util` the
+/// [`Key`]'s hash, written out with its equality below: with `_test-util` the
 /// two are by hand, and the hash is the value's, as the derived one is.
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 impl<K: std::hash::Hash> std::hash::Hash for Key<K> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
@@ -99,7 +93,7 @@ impl<K: std::hash::Hash> std::hash::Hash for Key<K> {
 }
 
 /// [`Key`]'s equality, counting each comparison.
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 impl<K: PartialEq> PartialEq for Key<K> {
     fn eq(&self, other: &Key<K>) -> bool {
         note(Work::KeyComparisons, 1);
@@ -107,7 +101,7 @@ impl<K: PartialEq> PartialEq for Key<K> {
     }
 }
 
-#[cfg(all(test, feature = "test-util"))]
+#[cfg(all(test, feature = "_test-util"))]
 mod tests {
     use super::*;
     use std::borrow::Cow;

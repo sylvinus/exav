@@ -18,7 +18,7 @@
 import { MATCHERS } from "../core/formats.js";
 import type { ArrowKeys } from "../core/keys.js";
 import type { CanvasWheel } from "../core/wheel.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export interface ModelOptions {
   /**
@@ -108,13 +108,17 @@ export interface ModelOptions {
   rasterSupersample?: number;
 }
 
-export function stl(options: ModelOptions = {}): FormatPlugin<ModelOptions> {
+/** Of the models that `models.ts` loads. */
+const prefetch = () => import("./models.js").then((m) => m.prefetch());
+
+export function stl(options: ModelOptions = {}): BuiltinPlugin<ModelOptions> {
   return {
     id: "stl",
     match: MATCHERS.stl,
     capabilities: ["info", "pictures", "viewport"],
     options,
     load: () => import("./models.js").then((m) => m.rendererFor("stl")),
+    prefetch,
   };
 }
 
@@ -127,24 +131,26 @@ export function stl(options: ModelOptions = {}): FormatPlugin<ModelOptions> {
  * image that is not there, the `model_textures_unreadable` one. Both sides of
  * the faces are drawn.
  */
-export function obj(options: ModelOptions = {}): FormatPlugin<ModelOptions> {
+export function obj(options: ModelOptions = {}): BuiltinPlugin<ModelOptions> {
   return {
     id: "obj",
     match: MATCHERS.obj,
     capabilities: ["info", "pictures", "viewport"],
     options,
     load: () => import("./models.js").then((m) => m.rendererFor("obj")),
+    prefetch,
   };
 }
 
 /** Stanford PLY: a mesh, or a point cloud (no faces) drawn as points, up to `maxPoints`. */
-export function ply(options: ModelOptions = {}): FormatPlugin<ModelOptions> {
+export function ply(options: ModelOptions = {}): BuiltinPlugin<ModelOptions> {
   return {
     id: "ply",
     match: MATCHERS.ply,
     capabilities: ["info", "pictures", "viewport"],
     options,
     load: () => import("./models.js").then((m) => m.rendererFor("ply")),
+    prefetch,
   };
 }
 
@@ -160,13 +166,14 @@ export function ply(options: ModelOptions = {}): FormatPlugin<ModelOptions> {
  * together, to `ViewerConfig.maxExtractedBytes`: a part left out for that is a
  * model read in part. Both sides of the triangles are drawn.
  */
-export function threemf(options: ModelOptions = {}): FormatPlugin<ModelOptions> {
+export function threemf(options: ModelOptions = {}): BuiltinPlugin<ModelOptions> {
   return {
     id: "3mf",
     match: MATCHERS["3mf"],
     capabilities: ["info", "pictures", "viewport"],
     options,
     load: () => import("./threemf.js").then((m) => m.rendererFor("3mf")),
+    prefetch: () => import("./threemf.js").then((m) => m.prefetch()),
   };
 }
 
@@ -181,12 +188,13 @@ export function threemf(options: ModelOptions = {}): FormatPlugin<ModelOptions> 
  * image file that is not there is a map left out. The images are held to
  * `maxTextureBytes`, `maxTextureSize` and `maxTextures`.
  */
-export function gltf(options: ModelOptions = {}): FormatPlugin<ModelOptions> {
+export function gltf(options: ModelOptions = {}): BuiltinPlugin<ModelOptions> {
   return {
     id: "gltf",
     match: MATCHERS.gltf,
     capabilities: ["info", "pictures", "viewport"],
     options,
     load: () => import("./models.js").then((m) => m.rendererFor("gltf")),
+    prefetch,
   };
 }

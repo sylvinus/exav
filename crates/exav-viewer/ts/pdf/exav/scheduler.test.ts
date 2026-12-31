@@ -90,13 +90,14 @@ describe("the worker's queue", () => {
   it("counts an outline's entries itself, the module's limit counting more than entries", async () => {
     const asked: number[] = [];
     const t = setup({
-      outline: (_depth, entries) => (asked.push(entries), JSON.stringify({ entries: [1, 2, 3].map((n) => ({ level: 0, title: `${n}`, dest: "d0" })) })),
+      outline: (_depth, entries) => (asked.push(entries), JSON.stringify({ entries: [1, 2, 3].map((n) => ({ level: 0, title: `${n}`, dest: "d0" })), gaps: "cut" })),
       destination: () => '{"page":0,"fit":"Fit"}',
     });
     t.scheduler.add({ type: "outline", id: 1, page: -1, rank: 1, maxDepth: 3, maxEntries: 2 });
     await t.run();
     expect(asked).toEqual([Infinity]);
-    expect((t.sent[0] as { value: unknown[] }).value).toHaveLength(2);
+    expect(t.sent[0]).toMatchObject({ value: { entries: [{ title: "1" }, { title: "2" }], gaps: "cut" } });
+    expect((t.sent[0] as { value: { entries: unknown[] } }).value.entries).toHaveLength(2);
   });
 
   it("keeps the links that lead somewhere: an address, a place or a named action", async () => {

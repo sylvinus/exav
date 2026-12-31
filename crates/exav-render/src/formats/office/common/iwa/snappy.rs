@@ -110,7 +110,7 @@ pub fn decompress(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Option<()> {
 }
 
 /// Compresses `src` as literals only: a valid block, for tests.
-#[cfg(any(test, feature = "office-test-util"))]
+#[cfg(any(test, feature = "_office-test-util"))]
 pub fn literal_block(src: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     let mut n = src.len() as u64;

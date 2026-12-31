@@ -18,7 +18,7 @@ use std::fmt;
 use encoding_rs::Encoding as Charset;
 use exav_unpack::dicom as part10;
 
-use crate::formats::text_view::string;
+use crate::formats::json_string::string;
 use parse::{Element, Encoding, Parser, Set};
 pub use pixels::{Frame, Rendered};
 

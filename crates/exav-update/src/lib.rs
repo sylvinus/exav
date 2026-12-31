@@ -176,7 +176,7 @@ fn body_failed(e: io::Error, limits: &FetchLimits) -> io::Error {
 /// Mirrored from `exav-core::database` so this crate needs no `exav-core` dependency.
 const EXAV_DB_MAGIC: &[u8; 8] = b"EXAVDB\x00\x01";
 /// The format version `exav-core` reads and writes (its `database::VERSION`).
-const EXAV_DB_VERSION: u32 = 5;
+const EXAV_DB_VERSION: u32 = 6;
 const EXAV_DB_HEADER_LEN: usize = 12; // 8-byte magic + 4-byte LE version
 const EXAV_DB_DIGEST_LEN: usize = 4; // trailing CRC-32 of the payload, LE
 
@@ -629,7 +629,8 @@ fn verify_exav_db(body: &[u8]) -> Result<(), String> {
     if version != EXAV_DB_VERSION {
         return Err(format!(
             "unsupported database version {version} (this build expects {EXAV_DB_VERSION}): \
-             rebuild it with a matching exav"
+             build it again with an exav that writes version {EXAV_DB_VERSION} \
+             (`exav -d <signatures> --build-db <file.exavdb>`)"
         ));
     }
     let (head_payload, trailer) = body.split_at(body.len() - EXAV_DB_DIGEST_LEN);

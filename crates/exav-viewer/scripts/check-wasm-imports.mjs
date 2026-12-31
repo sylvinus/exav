@@ -52,6 +52,9 @@ export const LISTS = {
       "glue.__wbg___wbindgen_string_get",
       "glue.__wbg___wbindgen_debug_string",
       "glue.__wbindgen_generic",
+      // Checking the limits the caller passes: an object, and its names.
+      "glue.__wbg_keys",
+      "glue.__wbg___wbindgen_is_object",
     ],
     why: "@exav/unpack-wasm: archives read from a Blob or a reader function, members returned as JS values",
   },

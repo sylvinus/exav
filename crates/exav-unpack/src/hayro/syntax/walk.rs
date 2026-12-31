@@ -160,7 +160,7 @@ fn header_number(data: &[u8], p: usize) -> Option<(i64, usize)> {
 
 /// A search for headers. One is to be kept for a pass over a file: it holds
 /// the runs of comments last passed, which any number of headers may start in.
-pub(crate) struct Headers<'a> {
+pub struct Headers<'a> {
     data: &'a [u8],
     /// From a `%` to the first byte that is neither blank nor in a comment.
     /// Two, for the two gaps of a header.
@@ -168,7 +168,8 @@ pub(crate) struct Headers<'a> {
 }
 
 impl<'a> Headers<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
+    /// A search of `data`.
+    pub fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             passed: [(0, 0); 2],
@@ -214,7 +215,7 @@ impl<'a> Headers<'a> {
     }
 
     /// The first header at or after `from`.
-    pub(crate) fn find(&mut self, from: usize) -> Option<Header> {
+    pub fn find(&mut self, from: usize) -> Option<Header> {
         let data = self.data;
         let mut pos = from;
         while pos < data.len() {
@@ -311,7 +312,7 @@ const AGAIN_AT: u64 = 1 << 30;
 /// The bytes a walk of the objects of a file reads again. Objects can lie
 /// inside one another, each value going on to the end of the file, and to read
 /// each for its own sake takes quadratic time. A sound file has no such object.
-pub(crate) struct Again {
+pub struct Again {
     read: u64,
     most: u64,
     refused: bool,
@@ -319,23 +320,28 @@ pub(crate) struct Again {
 
 impl Again {
     /// For a file of `len` bytes: a share of `max_extracted_bytes`.
-    pub(crate) fn new(len: usize, max_extracted_bytes: u64) -> Self {
-        let most = u128::from((len as u64).max(AGAIN_FLOOR) * AGAIN_PER_BYTE)
-            * u128::from(max_extracted_bytes)
-            / u128::from(AGAIN_AT);
+    pub fn new(len: usize, max_extracted_bytes: u64) -> Self {
         Self {
             read: 0,
-            most: match max_extracted_bytes {
-                u64::MAX => u64::MAX,
-                _ => u64::try_from(most).unwrap_or(u64::MAX),
-            },
+            most: Self::most(len, max_extracted_bytes),
             refused: false,
         }
     }
 
+    /// The most bytes of a file of `len` bytes that may be read again.
+    pub(crate) fn most(len: usize, max_extracted_bytes: u64) -> u64 {
+        if max_extracted_bytes == u64::MAX {
+            return u64::MAX;
+        }
+        let most = u128::from((len as u64).max(AGAIN_FLOOR) * AGAIN_PER_BYTE)
+            * u128::from(max_extracted_bytes)
+            / u128::from(AGAIN_AT);
+        u64::try_from(most).unwrap_or(u64::MAX)
+    }
+
     /// Counts `n` bytes to be read again. False, and nothing is counted, when
     /// they are more than is left.
-    pub(crate) fn take(&mut self, n: usize) -> bool {
+    pub fn take(&mut self, n: usize) -> bool {
         let read = self.read.saturating_add(n as u64);
         if read > self.most {
             self.refused = true;
@@ -346,7 +352,7 @@ impl Again {
     }
 
     /// Why a part of the file was not read again, if one was not.
-    pub(crate) fn refusal(&self) -> Option<alloc::string::String> {
+    pub fn refusal(&self) -> Option<alloc::string::String> {
         self.refused.then(|| {
             alloc::format!(
                 "PDF values inside one another: more than {} bytes to read again, \
@@ -357,12 +363,12 @@ impl Again {
     }
 }
 
-/// [`resume_after`] for `object`, the one of `header`: parsing resumes at the
+/// `resume_after` for `object`, the one of `header`: parsing resumes at the
 /// first header inside its value, if there is one. A string or a comment can
 /// hold a whole object, which a reader that goes by the cross-reference table
 /// finds. The data of a stream is no part of the value. What is then read again
 /// is counted in `again`, and parsing resumes at `end` when it is too much.
-pub(crate) fn resume_after_object(
+pub fn resume_after_object(
     data: &[u8],
     header: &Header,
     object: &Object<'_>,

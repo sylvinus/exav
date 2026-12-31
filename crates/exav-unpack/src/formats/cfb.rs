@@ -31,7 +31,7 @@ const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
 /// The most a [`StreamReader`] reads from the file at once, over sectors
 /// that follow each other.
 const RUN_BYTES: usize = 64 * 1024;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 const NOSTREAM: u32 = 0xFFFF_FFFF;
 /// Streams under this size live in the mini stream ([MS-CFB] 2.2: the header
 /// field MUST be 4096; damaged files have anything there).
@@ -758,7 +758,7 @@ pub fn compound_kinds(data: &[u8]) -> Vec<Kind> {
 /// A version 3 compound file holding `streams` at its root, each in the FAT
 /// (padded to 4096 bytes so) or the mini stream when shorter: for the tests of
 /// what reads compound files.
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 pub fn build(streams: &[(&str, &[u8])]) -> Vec<u8> {
     let ss = 512usize;
     let mut sectors: Vec<Vec<u8>> = vec![];

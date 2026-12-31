@@ -1,9 +1,9 @@
-//! The office formats' text through the command line (`visible-text-office`):
+//! The office formats' text through the command line (`text-office`):
 //! a DOC, an XLS and an RTF are matched as the words a reader sees, a link is
 //! judged with `--detect phishing`, and a document whose text cannot be taken
 //! out is `PARTIAL` (exit 3), never `OK`.
 
-#![cfg(feature = "visible-text-office")]
+#![cfg(feature = "text-office")]
 
 use std::path::Path;
 use std::process::Command;

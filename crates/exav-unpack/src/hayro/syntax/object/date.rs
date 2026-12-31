@@ -23,7 +23,8 @@ pub struct DateTime {
 }
 
 impl DateTime {
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Reads a date string (`D:20240131120000+01'00'`).
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader::new(bytes);
 
         reader.forward_tag(b"D:")?;

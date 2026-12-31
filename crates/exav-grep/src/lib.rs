@@ -1330,10 +1330,11 @@ impl Visitor<()> for Grep<'_, '_> {
         if let Some(src) = node.source() {
             let name = node.path.name().raw;
             let mut pdf = PdfRead::default();
-            // What a container draws (the pages of a PDF) has codes of its own,
-            // besides the pictures that are its members.
+            // What a container draws (the pages of a PDF) or is (a JPEG or a
+            // TIFF) has codes of its own, besides the pictures that are its
+            // members.
             #[cfg(feature = "qr")]
-            if self.s.opts.qr && exav_render::qr::draws_pages(name, src) {
+            if self.s.opts.qr && exav_render::qr::wants(name, src, None) {
                 self.with(|s, sink| s.search_qr(&label, name, None, src, sink, &mut pdf));
             }
             if !self.s.opts.qr_only {

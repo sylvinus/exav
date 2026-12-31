@@ -1,14 +1,14 @@
+//! CCITT fax pictures, as a stream's parameters describe them.
+
+use crate::ccitt::{CancelHandle, DecodeSettings, EncodingMode};
 use crate::hayro::syntax::object::Dict;
 use crate::hayro::syntax::object::dict::keys::{
     BLACK_IS_1, COLUMNS, ENCODED_BYTE_ALIGN, END_OF_BLOCK, END_OF_LINE, K,
 };
 use crate::hayro::syntax::object::stream::StopCheck;
-use alloc::vec;
-use alloc::vec::Vec;
-use hayro_ccitt::{CancelHandle, DecodeSettings, Decoder, EncodingMode};
 
 /// The width a stream's parameters give its rows.
-pub(crate) fn columns(params: &Dict<'_>) -> u32 {
+pub fn columns(params: &Dict<'_>) -> u32 {
     params.get::<usize>(COLUMNS).unwrap_or(1728) as u32
 }
 
@@ -41,98 +41,16 @@ fn settings(params: &Dict<'_>, rows: u32, stop: Option<StopCheck>) -> (DecodeSet
 
 /// Decodes to rows of one bit a pixel, handing each to `emit`. Returns the
 /// rows decoded and whether the data is damaged.
-pub(crate) fn packed_rows(
+pub fn packed_rows(
     data: &[u8],
     params: &Dict<'_>,
     rows: u32,
     stop: Option<StopCheck>,
     emit: &mut dyn FnMut(&[u8]),
 ) -> (u32, bool) {
-    struct Packed<'a> {
-        row: Vec<u8>,
-        columns: u32,
-        white: u8,
-        last_byte_mask: u8,
-        decoded_rows: u32,
-        emit: &'a mut dyn FnMut(&[u8]),
-    }
-
-    impl Decoder for Packed<'_> {
-        fn push_row(&mut self, changes: &[u32]) {
-            let row = &mut self.row[..];
-            row.fill(self.white);
-
-            // Rows are prefilled with white, so flipping a span makes it black.
-            for (start, end) in black_spans(changes, self.columns) {
-                let (first, last) = (start / 8, (end - 1) / 8);
-                let first_mask = 0xFF_u8 >> (start % 8);
-                let last_mask = 0xFF_u8 << (7 - (end - 1) % 8);
-
-                if first == last {
-                    row[first] ^= first_mask & last_mask;
-                } else {
-                    row[first] ^= first_mask;
-                    fill_short(&mut row[first + 1..last], !self.white);
-                    row[last] ^= last_mask;
-                }
-            }
-
-            if let Some(last) = row.last_mut() {
-                *last &= self.last_byte_mask;
-            }
-
-            self.decoded_rows += 1;
-            (self.emit)(&self.row);
-        }
-    }
-
     let (settings, white) = settings(params, rows, stop);
-    let columns = settings.columns;
-    let mut decoder = Packed {
-        row: vec![white; (columns as usize).div_ceil(8)],
-        columns,
-        white,
-        last_byte_mask: 0xFF_u8 << ((8 - columns % 8) % 8),
-        decoded_rows: 0,
-        emit,
-    };
-    let result = hayro_ccitt::decode(data, &mut decoder, &settings);
-    (decoder.decoded_rows, result.is_err())
-}
-
-fn black_spans(changes: &[u32], columns: u32) -> impl Iterator<Item = (usize, usize)> + '_ {
-    changes.chunks(2).map(move |span| {
-        let end = span.get(1).copied().unwrap_or(columns);
-        (span[0] as usize, end as usize)
-    })
-}
-
-#[inline(always)]
-fn fill_short<T: Copy>(slice: &mut [T], value: T) {
-    let len = slice.len();
-
-    // Overlapping fixed-size stores beat `memset` for spans up to 32.
-    match len {
-        0 => {}
-        1..4 => {
-            slice[0] = value;
-            slice[len / 2] = value;
-            slice[len - 1] = value;
-        }
-        4..8 => {
-            slice[..4].copy_from_slice(&[value; 4]);
-            slice[len - 4..].copy_from_slice(&[value; 4]);
-        }
-        8..16 => {
-            slice[..8].copy_from_slice(&[value; 8]);
-            slice[len - 8..].copy_from_slice(&[value; 8]);
-        }
-        16..=32 => {
-            slice[..16].copy_from_slice(&[value; 16]);
-            slice[len - 16..].copy_from_slice(&[value; 16]);
-        }
-        _ => slice.fill(value),
-    }
+    let (decoded, end) = crate::ccitt::packed_rows(data, &settings, white, emit);
+    (decoded, end.is_err())
 }
 
 #[cfg(test)]

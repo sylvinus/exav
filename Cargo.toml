@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/exav", "crates/exav-core", "crates/exav-grep", "crates/exav-unpack", "crates/exav-pe-emu", "crates/exav-x86", "crates/exav-update", "crates/exav-imagehash", "crates/exav-render", "crates/exav-qr", "crates/exav-office", "crates/exav-office-base", "crates/exav-office-word"]
+members = ["crates/exav", "crates/exav-core", "crates/exav-grep", "crates/exav-unpack", "crates/exav-pe-emu", "crates/exav-x86", "crates/exav-update", "crates/exav-imagehash", "crates/exav-render", "crates/exav-render-shared", "crates/exav-render-pdf", "crates/exav-render-cad", "crates/exav-qr", "crates/exav-render-docx", "crates/exav-render-ooxml", "crates/exav-render-pptx", "crates/exav-render-xlsx"]
 exclude = ["fuzz", "crates/exav-unpack-wasm", "crates/exav-viewer"]
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sylvinus/exav"

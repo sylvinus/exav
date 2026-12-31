@@ -35,13 +35,15 @@ export interface TailReader {
 /** A directory is read in moments; a worker that has not answered in this time is not waited for. */
 const TIMEOUT_MS = 30_000;
 
+export const zipWorker = (): Worker => new Worker(new URL("./zip.worker.js", import.meta.url), { type: "module" });
+
 /**
  * exav-unpack's ZIP reader, in a worker of its own for this one file,
  * terminated when it is done: a wasm instance's memory never shrinks, and one
  * that trapped is unusable, so no file reuses another's.
  */
 export function openTailReader(): TailReader {
-  const host = createWorkerHost<ZipRequest, ZipTailRead | string>(() => new Worker(new URL("./zip.worker.js", import.meta.url), { type: "module" }));
+  const host = createWorkerHost<ZipRequest, ZipTailRead | string>(zipWorker);
   return {
     read(tail, size) {
       // A copy: the caller keeps its bytes.

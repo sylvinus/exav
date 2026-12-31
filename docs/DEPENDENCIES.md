@@ -30,21 +30,20 @@ So we are deliberate about what we pull in.
    - **YARA** (`yara`, on by default): see the outlier note below.
    - **HTTP(S) range scanning** (`http`, off by default): the only feature that
      links a TLS stack (`ureq → rustls → ring`).
-   - **Visible text** (`visible-text` in `exav-core` and `exav`, `text` in
-     `exav-grep`, on by default): the text a reader sees in Markdown
+   - **Visible text** (`text`, on by default): the text a reader sees in Markdown
      (pulldown-cmark, `forbid(unsafe_code)` as built), HTML (html5gum's
      tokenizer alone: `forbid(unsafe_code)`, no dependency), XML parts (quick-xml, already
      in) and drawings (exav-render's model, already in). No C.
    - **Office formats** (exav-render's `office-sheets`, `office-slides`,
-     `office-docs`, off by default; `visible-text-office` and `text-office` add
-     their text): exav-unpack's readers and ZIP writer, `quick-xml`,
+     `office-docs`, off by default; `text-office` adds their text): exav-unpack's readers and ZIP writer, `quick-xml`,
      `encoding_rs`, and `md-5` and `sha1` (an XLS with Excel's default password),
      and what they pull in (`cargo tree -p exav-render --features office`). The
      viewer builds them for the browser; the scanner reads them
-     only when `visible-text-office` is on.
-   - **Office pages** (`exav-office`, `exav-office-word`, `exav-office-base`):
+     only when `text-office` is on.
+   - **Office pages** (`exav-render-docx`, `exav-render-xlsx`,
+     `exav-render-pptx` over `exav-render-ooxml`):
      DOCX, XLSX and PPTX drawn by a changed copy of BetterOffice, a vendored
-     tree (`crates/exav-office/UPSTREAM.md`, imported by
+     tree (`crates/exav-render-ooxml/UPSTREAM.md`, imported by
      `scripts/office-import.py`). The outside crates upstream called are
      replaced by stand-in modules over crates exav already has, so that the
      copy brings few new ones: `harfrust` (shaping), `unicode-linebreak`,
@@ -55,12 +54,12 @@ So we are deliberate about what we pull in.
      of the scanner): a copy of hayro-syntax in exav-unpack
      (`crates/exav-unpack/src/hayro/syntax`), exav's own code, with no `unsafe`
      feature (the Flate reader is `miniz_oxide`, shared with `flate2`, so one
-     inflater is compiled). **PDF text** (`visible-text-pdf`, `text-pdf`, off by
-     default) adds copies of hayro-font and hayro-interpret
-     (`src/hayro/font`, `src/hayro/interpret`) and the crates they use (fonts,
-     curves, colour management, the image decoders). They are built without the
-     predefined CJK CMaps so that `brotli` stays out. Each copy has a
-     `README.md` that lists what differs from upstream.
+     inflater is compiled). **PDF text** (`text-pdf`, off by
+     default) adds exav-render-pdf's copies of hayro-cmap, hayro-font and
+     hayro-interpret (`crates/exav-render-pdf/src/hayro`) and the crates they use
+     (fonts, curves, colour management, the image decoders). The predefined CJK
+     CMaps come with drawing only (`pdf-cmaps`). Each copy has a `README.md`
+     that lists what differs from upstream.
 
 4. **Prefer pure-Rust, and keep the tree pruned.** The default build links no C
    and no native JIT. Concretely:

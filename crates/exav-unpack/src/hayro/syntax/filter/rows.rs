@@ -90,7 +90,7 @@ impl Rows<'_> {
 /// `data` decodes to through `last`. Returns whether the data is damaged before
 /// the last row, or `None` when `last` is no filter that decodes by rows, or
 /// its predictor cannot be read or has rows over `max_held` bytes.
-pub(crate) fn rows(
+pub fn rows(
     data: &[u8],
     last: Option<(Filter, &Dict<'_>)>,
     row_len: usize,

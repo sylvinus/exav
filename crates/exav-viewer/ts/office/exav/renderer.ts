@@ -1,12 +1,18 @@
 /** `docx()`, `xlsx()`, `pptx()` and `csv()` drawn by exav's engine. */
+import { fontUrls } from "../../cad/renderer/fonts.js";
+import { fetchNeeds } from "../../core/prefetch.js";
 import type { Renderer } from "../../core/types.js";
+import { indexUrls } from "../../pdf/exav/fonts.js";
 import { pagesRenderer } from "../../pdf/renderer.js";
+import { tableWorker } from "../table-engine.js";
+import { zipWorker } from "../zip-engine.js";
 import { isZip, zipDirectory } from "../zip.js";
 import { documentBytes } from "./document-size.js";
-import { createOfficeEngine, createWordWorker } from "./engine.js";
+import { createDeckWorker, createOfficeEngine, createWordWorker } from "./engine.js";
 import type { OfficeViewOptions } from "./options.js";
 import { sheetRenderer } from "./sheet-renderer.js";
 import { slidesRenderer } from "./slides-renderer.js";
+import { createSheetWorker } from "./workbook.js";
 
 /** A Word file of at least this many bytes of `word/document.xml` shows its first pages first. */
 export const EARLY_DOCUMENT_BYTES = 64 << 10;
@@ -43,6 +49,19 @@ export const sayingDamaged = (inner: Renderer<OfficeViewOptions>): Renderer<Offi
     }
   },
 });
+
+/** A CSV is made an XLSX by a worker of its own; the others are asked for their ZIP directory. */
+const WORKERS = {
+  docx: [zipWorker, createWordWorker],
+  xlsx: [zipWorker, createSheetWorker],
+  pptx: [zipWorker, createDeckWorker],
+  csv: [tableWorker, createSheetWorker],
+};
+
+/** Of the font packages (`fonts.url`) the indexes alone, which are read for every file: each needs other fonts of them. */
+export function prefetch(kind: keyof typeof WORKERS, { fonts }: OfficeViewOptions) {
+  return fetchNeeds({ workers: WORKERS[kind], urls: [...fontUrls(fonts?.latinUrl), ...indexUrls(fonts)] });
+}
 
 export function rendererFor(kind: "docx" | "xlsx" | "pptx" | "csv"): Renderer<OfficeViewOptions> {
   if (kind === "csv") return sheetRenderer(true);

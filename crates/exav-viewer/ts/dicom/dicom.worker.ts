@@ -5,12 +5,9 @@ import init, { openDicom, type DicomFile } from "../../wasm/exav_viewer_dicom.js
 import { serve } from "../core/worker-host.js";
 import { CLOSED, type Reply, type Request } from "./engine.js";
 
-let ready: Promise<unknown> | null = null;
 let file: DicomFile | null = null;
 
-serve<Request, Reply>(async (request) => {
-  ready ??= init();
-  await ready;
+serve<Request, Reply>(init, async (request) => {
   if (request.op === "open") {
     file?.free();
     file = null;

@@ -1,4 +1,4 @@
-#[cfg(feature = "text-pdf")]
+#[cfg(feature = "pdf-pages")]
 use crate::hayro::syntax::crypto::Decryptor;
 use crate::hayro::syntax::object::Object;
 use crate::hayro::syntax::page::Pages;
@@ -124,8 +124,8 @@ impl<'d> Pdf<'d> {
     /// Reads the file as the key of a reader that already opened it says:
     /// `None` is a plain file, whatever its trailer names. A stream decodes to
     /// at most `max_decoded` bytes.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn with_decryptor(
+    #[cfg(feature = "pdf-pages")]
+    pub fn with_decryptor(
         data: impl Into<PdfData<'d>>,
         decryptor: Option<Decryptor>,
         max_decoded: u64,
@@ -169,7 +169,7 @@ impl<'d> Pdf<'d> {
     /// Whether the cross-reference table was rebuilt without reading all of the
     /// file, or object streams or objects were left unread: objects, and pages,
     /// may be missing.
-    #[cfg(feature = "text-pdf")]
+    #[cfg(feature = "pdf-pages")]
     pub fn read_in_part(&self) -> bool {
         let counters = self.xref.counters();
         counters.rebuild_was_cut() || counters.unread()

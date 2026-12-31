@@ -29,22 +29,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use exav_render::draw::{DrawLimits, Drawn, Gap, Layer, LayerId, Scene, View, draw};
+use exav_render::hayro::cmap;
+use exav_render::hayro::font::handed;
 use exav_render::pdf::{
     Character, Document, FindOptions, FontSet, Mask, OpenError, PageRun, PageText, Use, load,
 };
-use exav_unpack::hayro::cmap;
-use exav_unpack::hayro::font::handed;
-use exav_unpack::hayro::syntax::object::Dict;
-use exav_unpack::hayro::syntax::{DecryptionError, LoadPdfError, Pdf, Sparse, SparseOpen};
-use exav_unpack::pdf::{
+use exav_render::pdf_model::{
     Action, Bounds, CellScope, DateTime, Destination, Element, Fit, Membership, Model,
     ObjectIdentifier, OrderItem, Read, Structure,
 };
+use exav_unpack::hayro::syntax::object::Dict;
+use exav_unpack::hayro::syntax::{DecryptionError, LoadPdfError, Pdf, Sparse, SparseOpen};
 
 use crate::json::{number, string};
 use lacked::Lacked;
 
-/// The file of the predefined CMaps (`exav-unpack`, `hayro/cmap/assets`).
+/// The file of the predefined CMaps (`exav-render`, `hayro/cmap/assets`).
 const CMAPS: &str = "cmaps.brotli";
 
 /// Why a call is refused.

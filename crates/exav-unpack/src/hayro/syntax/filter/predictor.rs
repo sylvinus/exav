@@ -51,7 +51,7 @@ impl Predictor {
     }
 
     /// The bytes of one encoded row: a PNG row starts with its filter.
-    #[cfg(feature = "text-pdf")]
+    #[cfg(feature = "pdf-pages")]
     pub(crate) fn encoded_len(&self) -> usize {
         self.row_len.saturating_add(usize::from(self.png))
     }
@@ -61,7 +61,7 @@ impl Predictor {
     }
 
     /// Undoes one encoded row, giving its bytes after the row `previous`.
-    #[cfg(feature = "text-pdf")]
+    #[cfg(feature = "pdf-pages")]
     pub(crate) fn row<'r>(&self, row: &'r mut [u8], previous: &[u8]) -> &'r [u8] {
         if !self.png {
             self.tiff_row(row);

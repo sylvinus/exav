@@ -1,0 +1,8 @@
+ProcessSocketNotifications
+SocketNotificationRetrieveEvents
+WSAAsyncSelect
+WSACleanup
+WSAStartup
+getsockopt
+setsockopt
+shutdown

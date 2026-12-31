@@ -27,12 +27,12 @@ function fake(answer: (job: ToWorker) => FromWorker[]) {
 const open = (answer: (job: ToWorker) => FromWorker[]) => createPdfEngine({ createWorker: fake(answer) }).open({ data: new Uint8Array(1) });
 
 describe("exav's engine", () => {
-  it("tells its worker to draw no note icons when notes are turned off", async () => {
-    for (const [notes, told] of [[undefined, undefined], [false, false]] as const) {
+  it("tells its worker to draw no icons of sticky notes when comments are turned off", async () => {
+    for (const [comments, told] of [[undefined, undefined], [false, false]] as const) {
       const sent: ToWorker[] = [];
       const start = fake(() => []);
       const doc = await createPdfEngine({
-        ...(notes !== undefined && { notes }),
+        ...(comments !== undefined && { comments }),
         createWorker: () => {
           const w = start();
           const post = w.postMessage.bind(w);
@@ -42,17 +42,17 @@ describe("exav's engine", () => {
       }).open({ data: new Uint8Array(1) });
       const opening = sent.filter((m) => m.type === "open");
       expect(opening).toHaveLength(1);
-      expect((opening[0] as { notes?: false }).notes).toBe(told);
+      expect((opening[0] as { comments?: false }).comments).toBe(told);
       doc.destroy();
     }
   });
 
-  it("puts a page's notes in fractions of the page, asked of the worker once", async () => {
+  it("puts a page's comments in fractions of the page, asked of the worker once", async () => {
     let asked = 0;
-    const doc = await open((job) => (job.type === "notes" ? (asked++, [{ type: "done", id: job.id, value: [{ type: "Text", area: [20, 10, 20, 10], contents: "hello" }] }]) : []));
-    const [note] = await doc.notes!(1);
-    expect(note).toMatchObject({ id: "1.0", page: 1, text: "hello", area: { x: 0.1, y: 0.1 } });
-    await doc.notes!(1);
+    const doc = await open((job) => (job.type === "comments" ? (asked++, [{ type: "done", id: job.id, value: [{ type: "Text", area: [20, 10, 20, 10], contents: "hello" }] }]) : []));
+    const [comment] = await doc.comments!(1);
+    expect(comment).toMatchObject({ id: "1.0", page: 1, text: "hello", area: { x: 0.1, y: 0.1 } });
+    await doc.comments!(1);
     expect(asked).toBe(1);
     doc.destroy();
   });

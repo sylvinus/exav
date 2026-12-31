@@ -1,7 +1,7 @@
 //! End to end over HTTP: a real `exav --listen http://…` on a real socket, in
 //! both worker models.
 //!
-//! The tests that need a worker to stay busy are built with `testing-faults`: a
+//! The tests that need a worker to stay busy are built with `_testing-faults`: a
 //! scan whose `name` holds `__exav_hold_<secs>__` takes that long in a pool
 //! worker.
 
@@ -180,15 +180,24 @@ fn an_address_that_is_not_loopback_starts_with_a_warning() {
 }
 
 #[test]
-fn ping_asks_the_scan_listener_for_its_version() {
-    let server = Server::start("threads", "127.0.0.1:0", &[]);
-    let port = server_support::port_of(&server.announced("serving HTTP on tcp:"));
-    let out = Command::new(env!("CARGO_BIN_EXE_exav"))
-        .arg("--ping")
-        .env("EXAV_LISTEN", format!("http://127.0.0.1:{port}"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+fn ping_finds_the_scan_listener_and_the_health_listener() {
+    let health = ["--listen-health", "http://127.0.0.1:0"];
+    let server = Server::start("threads", "127.0.0.1:0", &health);
+    let scan = server.announced("serving HTTP on tcp:");
+    let health = server.announced("health listener on http://");
+    let address = |line: &str| format!("http://127.0.0.1:{}", server_support::port_of(line));
+    for (var, address) in [
+        ("EXAV_LISTEN", address(&scan)),
+        ("EXAV_CONNECT", address(&scan)),
+        ("EXAV_CONNECT", address(&health)),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_exav"))
+            .arg("--ping")
+            .env(var, &address)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{var}={address}: {out:?}");
+    }
 }
 
 /// A refusal that comes before the body is read still reaches a client that
@@ -275,7 +284,7 @@ fn a_stop_finishes_the_request_or_answers_503() {
 }
 
 /// What needs a worker that stays busy.
-#[cfg(feature = "testing-faults")]
+#[cfg(feature = "_testing-faults")]
 mod busy {
     use super::*;
     use std::net::Shutdown;
@@ -540,37 +549,102 @@ mod thumbnails {
         (at(16), at(20))
     }
 
-    #[test]
-    fn http_answers_with_the_picture() {
-        let server = server();
+    /// The office examples of the viewer's demo (CC0).
+    const OFFICE: [(&str, &[u8]); 3] = [
+        (
+            "docx",
+            include_bytes!("../../exav-viewer/demo/examples/files/office/handbook.docx"),
+        ),
+        (
+            "xlsx",
+            include_bytes!("../../exav-viewer/demo/examples/files/office/workbook.xlsx"),
+        ),
+        (
+            "pptx",
+            include_bytes!("../../exav-viewer/demo/examples/files/office/deck.pptx"),
+        ),
+    ];
+
+    /// `data` posted to `/v1/thumbnail`: the answer is a PNG of 32 pixels.
+    fn assert_http_picture(server: &Server, name: &str, data: &[u8]) {
         let mut s = server.connect();
         let mut request = format!(
             "POST /v1/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
              Content-Length: {}\r\n\r\n",
-            PICTURE.len()
+            data.len()
         )
         .into_bytes();
-        request.extend_from_slice(PICTURE);
+        request.extend_from_slice(data);
         s.write_all(&request).unwrap();
         let mut got = Vec::new();
         s.read_to_end(&mut got).expect("read the answer");
 
         let text = String::from_utf8_lossy(&got);
-        assert!(got.starts_with(b"HTTP/1.1 200 "), "{text}");
+        assert!(got.starts_with(b"HTTP/1.1 200 "), "{name}: {text}");
         let body = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         let png = &got[body..];
-        assert!(png.starts_with(PNG_MAGIC), "{text}");
+        assert!(png.starts_with(PNG_MAGIC), "{name}: {text}");
         let (width, height) = size(png);
-        assert_eq!(width.max(height), 32, "{width}x{height}");
+        assert_eq!(width.max(height), 32, "{name}: {width}x{height}");
     }
 
     #[test]
-    fn a_scan_answer_holds_the_picture_beside_the_verdict() {
+    fn http_answers_with_the_picture() {
+        assert_http_picture(&server(), "png", PICTURE);
+    }
+
+    #[test]
+    fn a_format_not_drawn_is_415_and_a_damaged_file_422() {
         let server = server();
+        for (data, line, reason) in [
+            (&b"hello"[..], "415 Unsupported Media Type", "unsupported"),
+            (&PICTURE[..40], "422 Unprocessable Content", "failed"),
+        ] {
+            let mut request = format!(
+                "POST /v1/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n",
+                data.len()
+            )
+            .into_bytes();
+            request.extend_from_slice(data);
+            let mut s = server.connect();
+            s.write_all(&request).unwrap();
+            let got = answer(s);
+            assert!(got.starts_with(&format!("HTTP/1.1 {line}\r\n")), "{got}");
+            assert!(got.contains(&format!("\"reason\":\"{reason}\"")), "{got}");
+        }
+    }
+
+    #[test]
+    fn http_answers_with_the_picture_of_an_office_file() {
+        let server = server();
+        for (name, data) in OFFICE {
+            assert_http_picture(&server, name, data);
+        }
+    }
+
+    fn assert_scan_with_picture(server: &Server) {
         let got = server.exchange(&scan("?thumbnail=32", "Connection: close\r\n", PICTURE));
         assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
         assert!(got.contains("\"status\":\"OK\""), "{got}");
         assert!(got.contains("\"type\":\"image/png\""), "{got}");
+    }
+
+    #[test]
+    fn a_scan_answer_holds_the_picture_beside_the_verdict() {
+        assert_scan_with_picture(&server());
+    }
+
+    /// The grace added to `--thumbnail-secs` does not overflow.
+    #[test]
+    fn the_longest_time_a_drawing_may_be_given_is_taken() {
+        let secs = u64::MAX.to_string();
+        let server = Server::start(
+            "1",
+            "127.0.0.1:0",
+            &["--thumbnail", "--thumbnail-secs", &secs],
+        );
+        assert_scan_with_picture(&server);
     }
 
     #[test]
@@ -587,14 +661,14 @@ mod thumbnails {
     }
 
     /// The scan and the drawing are each held for the seconds in the name.
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     fn held(secs: u32) -> Vec<u8> {
         let query = format!("?thumbnail=32&name=__exav_hold_{secs}__");
         scan(&query, "Connection: close\r\n", PICTURE)
     }
 
     /// The verdict without a picture, and a worker for the next request.
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     fn assert_verdict_alone(server: &Server, got: &str, reason: &str) {
         assert!(got.starts_with("HTTP/1.1 200 "), "{got}\n{}", server.log());
         assert!(got.contains("\"status\":\"OK\""), "{got}");
@@ -604,7 +678,7 @@ mod thumbnails {
         assert!(next.contains("\"type\":\"image/png\""), "{next}");
     }
 
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     #[test]
     fn a_drawing_out_of_time_leaves_the_verdict() {
         let server = Server::start(
@@ -616,7 +690,7 @@ mod thumbnails {
         assert_verdict_alone(&server, &got, "timeout");
     }
 
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     #[test]
     fn a_worker_that_dies_drawing_leaves_the_verdict() {
         let server = server();
@@ -639,15 +713,13 @@ mod thumbnails {
         assert!(log.contains("--thumbnail needs the worker pool"), "{log}");
     }
 
-    #[test]
-    fn exinstream_answers_with_the_picture() {
-        let server = server();
-        let port = server_support::port_of(&server.announced("daemon listening on tcp:"));
+    /// `data` sent to the clamd port: the reply holds a PNG.
+    fn assert_exinstream_picture(port: u16, name: &str, data: &[u8]) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         s.write_all(b"zEXINSTREAM THUMBNAIL=32\0").unwrap();
-        s.write_all(&(PICTURE.len() as u32).to_be_bytes()).unwrap();
-        s.write_all(PICTURE).unwrap();
+        s.write_all(&(data.len() as u32).to_be_bytes()).unwrap();
+        s.write_all(data).unwrap();
         s.write_all(&0u32.to_be_bytes()).unwrap();
 
         let mut got = Vec::new();
@@ -656,10 +728,26 @@ mod thumbnails {
             got.push(byte[0]);
         }
         let reply: serde_json::Value = serde_json::from_slice(&got).expect("a JSON reply");
-        assert_eq!(reply["status"], "OK", "{reply}");
-        assert_eq!(reply["thumbnail"]["type"], "image/png", "{reply}");
+        assert_eq!(reply["status"], "OK", "{name}: {reply}");
+        assert_eq!(reply["thumbnail"]["type"], "image/png", "{name}: {reply}");
         // Base64 of the PNG magic.
         let data = reply["thumbnail"]["data"].as_str().unwrap_or_default();
-        assert!(data.starts_with("iVBORw0KGgo"), "{reply}");
+        assert!(data.starts_with("iVBORw0KGgo"), "{name}: {reply}");
+    }
+
+    #[test]
+    fn exinstream_answers_with_the_picture() {
+        let server = server();
+        let port = server_support::port_of(&server.announced("daemon listening on tcp:"));
+        assert_exinstream_picture(port, "png", PICTURE);
+    }
+
+    #[test]
+    fn exinstream_answers_with_the_picture_of_an_office_file() {
+        let server = server();
+        let port = server_support::port_of(&server.announced("daemon listening on tcp:"));
+        for (name, data) in OFFICE {
+            assert_exinstream_picture(port, name, data);
+        }
     }
 }

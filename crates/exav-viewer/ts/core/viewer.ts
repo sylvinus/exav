@@ -1,5 +1,6 @@
 import { checkPackageLimits, checkSniffBytes, checksDirectory, createDetector, HEAD_BYTES, readsHead } from "./detect.js";
 import { FormatMismatch } from "./mismatch.js";
+import { prefetchFormats, type Prefetched } from "./prefetch.js";
 import { createInspector, createOfficer, createSniffer } from "./sniff-engine.js";
 import { createSourceReader, type FilePart, type OwnedSourceReader } from "./source.js";
 import { writable } from "./store.js";
@@ -72,34 +73,6 @@ function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof DOMException && error.name === "AbortError");
 }
 
-/** Assets fetched per format by `prefetch`, a few at a time. */
-const PREFETCH_BATCH = 6;
-
-/**
- * Loads a format's code and fetches what its plugin lists, for `prefetch`.
- * False: something of it could not be had.
- */
-export async function fetchFormat(plugin: FormatPlugin<unknown>, load: () => Promise<unknown>, assetBase: string): Promise<boolean> {
-  try {
-    await load();
-    const urls = (await plugin.prefetch?.(assetBase)) ?? [];
-    let failed = false;
-    for (let i = 0; i < urls.length; i += PREFETCH_BATCH) {
-      await Promise.all(
-        urls.slice(i, i + PREFETCH_BATCH).map((u) =>
-          fetch(u)
-            .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-            .catch(() => (failed = true)),
-        ),
-      );
-    }
-    return !failed;
-  } catch {
-    // Offline or blocked.
-    return false;
-  }
-}
-
 /** One document of a session: its bytes' reader, and what stops its reads. */
 interface Document {
   file: ViewerFile;
@@ -121,7 +94,7 @@ export function createViewer(config: ViewerConfig): Viewer {
   // A load that failed is forgotten, so that one lost connection does not
   // break every later file of that format in the tab.
   const loads = new Map<FormatId, Promise<Renderer<unknown>>>();
-  const prefetched = new Set<FormatId>();
+  const prefetched: Prefetched = new Set();
 
   const load = (plugin: FormatPlugin<unknown>) => {
     let p = loads.get(plugin.id);
@@ -411,13 +384,7 @@ export function createViewer(config: ViewerConfig): Viewer {
 
   const prefetch = async (formats: readonly FormatId[]) => {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    for (const id of formats) {
-      const plugin = plugins.find((p) => p.id === id);
-      if (!plugin || prefetched.has(id)) continue;
-      prefetched.add(id);
-      // What failed is tried again by the next call.
-      if (!(await fetchFormat(plugin, () => load(plugin), assetBase))) prefetched.delete(id);
-    }
+    await prefetchFormats(plugins, formats, load, assetBase, prefetched);
   };
 
   return { ...detector, plugins, assetBase, mount, prefetch };

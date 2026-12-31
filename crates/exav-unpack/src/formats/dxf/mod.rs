@@ -65,7 +65,9 @@ pub struct Limits {
     /// Warnings kept.
     pub max_warnings: usize,
     /// Bytes the compressed sections of a DWG file (R2004 on) may
-    /// decompress to, all together.
+    /// decompress to, all together. Also what the lists and names of a DWG,
+    /// and the vertices of a DXF's proxy graphics, may take in memory, and
+    /// what the objects of a DWG may be read again for.
     pub max_decompressed_bytes: u64,
 }
 

@@ -1,23 +1,25 @@
-//! Word, Excel and PowerPoint files drawn by exav-office, one document a
+//! Word, Excel and PowerPoint files drawn by exav-render-docx, -xlsx and -pptx, one document a
 //! module instance. Pages and sheets are counted from 0. A limit of 0 is off.
 
 use wasm_bindgen::prelude::*;
 
 use crate::json::string;
 
-use exav_office::device::{self, Lacking};
-use exav_office::{Fallback, Limits};
 use exav_unpack::{PackageRefused, decrypt_package};
 
+// The crate of the format the module draws.
+#[cfg(feature = "office-docx")]
+use exav_render_docx::{self as office, Document};
 #[cfg(all(feature = "office-pptx", not(feature = "office-docx")))]
-use exav_office::PptxDocument as Document;
+use exav_render_pptx::{self as office, PptxDocument as Document};
 #[cfg(all(
     feature = "office-xlsx",
     not(any(feature = "office-docx", feature = "office-pptx"))
 ))]
-use exav_office::XlsxWorkbook as Document;
-#[cfg(feature = "office-docx")]
-use exav_office::docx::Document;
+use exav_render_xlsx::{self as office, XlsxWorkbook as Document};
+
+use office::device::{self, Lacking};
+use office::{Fallback, Limits};
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -34,7 +36,7 @@ fn error(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
-fn with<T>(f: impl FnOnce(&mut Document) -> Result<T, exav_office::Error>) -> Result<T, JsError> {
+fn with<T>(f: impl FnOnce(&mut Document) -> Result<T, office::Error>) -> Result<T, JsError> {
     OPEN.with(|open| {
         let mut open = open.borrow_mut();
         let document = open
@@ -49,6 +51,7 @@ fn limit(n: f64) -> u64 {
 }
 
 #[wasm_bindgen(js_name = setLimits)]
+#[allow(clippy::too_many_arguments)]
 pub fn set_limits(
     expanded_bytes: f64,
     archive_entries: f64,
@@ -56,6 +59,8 @@ pub fn set_limits(
     pages: f64,
     sheet_cells: f64,
     picture_pixels: f64,
+    comments: f64,
+    comment_bytes: f64,
 ) {
     LIMITS.set(Limits {
         max_expanded_bytes: limit(expanded_bytes),
@@ -64,6 +69,8 @@ pub fn set_limits(
         max_pages: limit(pages),
         max_sheet_cells: limit(sheet_cells),
         max_picture_pixels: limit(picture_pixels),
+        max_comments: limit(comments),
+        max_comment_bytes: limit(comment_bytes),
     });
 }
 
@@ -76,7 +83,7 @@ pub fn set_fallback(
     bold_italic: Vec<u8>,
     sheet: Vec<u8>,
 ) -> Result<(), JsError> {
-    exav_office::set_fallback(Fallback {
+    office::set_fallback(Fallback {
         regular,
         italic,
         bold,
@@ -241,21 +248,30 @@ mod pages {
             OPEN.set(Some(document));
             needs.pop();
             let cut = match cut {
-                exav_office::docx::Cut::Exact => "exact",
-                exav_office::docx::Cut::Near => "near",
+                office::Cut::Exact => "exact",
+                office::Cut::Near => "near",
             };
             needs.push_str(&format!(",\"early\":\"{cut}\"}}"));
             needs
         }))
     }
 
-    /// `{"pages":n,"gaps":[..],"notes"?:[..]}`, `notes` a slide's or "".
+    /// `{"pages":n,"gaps":[..],"notes"?:[..],"comments"?:"all"|"cut"}`, `notes`
+    /// a slide's or "", `comments` of a Word file that has some.
     #[wasm_bindgen]
     pub fn layout() -> Result<String, JsError> {
         with(|d| {
             let pages = d.layout()?;
+            #[cfg(feature = "office-docx")]
+            let comments = d.comment_count()?;
             let mut out = format!("{{\"pages\":{pages},\"gaps\":");
             list(&mut out, &d.gaps(), |out, g| string(out, g));
+            #[cfg(feature = "office-docx")]
+            out.push_str(match comments {
+                (0, false) => "",
+                (_, false) => ",\"comments\":\"all\"",
+                (_, true) => ",\"comments\":\"cut\"",
+            });
             #[cfg(not(feature = "office-docx"))]
             {
                 out.push_str(",\"notes\":");
@@ -293,7 +309,7 @@ mod pages {
 
     #[wasm_bindgen]
     pub struct Text {
-        data: exav_office::TextData,
+        data: office::TextData,
         gaps: String,
     }
 
@@ -352,11 +368,11 @@ mod pages {
                     out.push_str(&format!("[{},{},{},{}]", a[0], a[1], a[2], a[3]));
                 });
                 match &link.to {
-                    exav_office::Target::Url(url) => {
+                    office::Target::Url(url) => {
                         out.push_str(",\"url\":");
                         string(out, url);
                     }
-                    exav_office::Target::Place { page, y } => {
+                    office::Target::Place { page, y } => {
                         out.push_str(&format!(",\"dest\":\"{page}:{y}\""));
                     }
                 }
@@ -367,12 +383,52 @@ mod pages {
         })
     }
 
-    /// `{"entries":[{"level","title","dest"}]}`.
+    /// `{"notes":[{"author","date","text","resolved"?,"area"?:[x,y,w,h],
+    /// "replies":[{"author","date","text"}]}]}`, in points.
+    #[cfg(feature = "office-docx")]
+    #[wasm_bindgen]
+    pub fn comments(page: u32) -> Result<String, JsError> {
+        let said = |out: &mut String, s: &office::Said| {
+            for (key, value) in [
+                ("{\"author\":", &s.author),
+                (",\"date\":", &s.date),
+                (",\"text\":", &s.text),
+            ] {
+                out.push_str(key);
+                string(out, value);
+            }
+        };
+        with(|d| {
+            let comments = d.comments(page as usize)?;
+            let mut out = String::from("{\"notes\":");
+            list(&mut out, &comments, |out, c| {
+                said(out, &c.said);
+                if c.resolved {
+                    out.push_str(",\"resolved\":true");
+                }
+                if let Some([x, y, w, h]) = c.area {
+                    out.push_str(&format!(",\"area\":[{x},{y},{w},{h}]"));
+                }
+                out.push_str(",\"replies\":");
+                list(out, &c.replies, |out, reply| {
+                    said(out, reply);
+                    out.push('}');
+                });
+                out.push('}');
+            });
+            out.push('}');
+            Ok(out)
+        })
+    }
+
+    /// `{"entries":[{"level","title","dest"}],"gaps":".."}`.
     #[wasm_bindgen]
     pub fn outline(max_depth: u32, max_entries: f64) -> Result<String, JsError> {
         with(|d| {
-            let entries = d.outline(max_depth, limit(max_entries.min(1e9)) as usize)?;
-            let mut out = String::from("{\"entries\":");
+            let (entries, gaps) = d.outline(max_depth, limit(max_entries.min(1e9)) as usize)?;
+            let mut out = String::from("{\"gaps\":");
+            string(&mut out, &gaps.join("\n"));
+            out.push_str(",\"entries\":");
             list(&mut out, &entries, |out, e| {
                 out.push_str(&format!("{{\"level\":{},\"title\":", e.level));
                 string(out, &e.title);

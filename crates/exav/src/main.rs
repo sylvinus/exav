@@ -35,8 +35,8 @@ mod coded;
 mod daemon;
 mod endpoint;
 // Compiled only by `fuzz/exav-cli`, which builds this file as a library for
-// the fuzz targets (the `fuzzing` feature is that crate's).
-#[cfg(feature = "fuzzing")]
+// the fuzz targets (the `_fuzzing` feature is that crate's).
+#[cfg(feature = "_fuzzing")]
 pub mod fuzzing;
 mod health;
 mod http_request;
@@ -1041,7 +1041,7 @@ struct Cli {
 
     /// Entries of one list of an office document read for its text (the cells
     /// of a table row, the comments of a sheet, the drawings of a slide), in a
-    /// build with `visible-text-office`. `off` or `0` means no limit.
+    /// build with `text-office`. `off` or `0` means no limit.
     /// [default: 1048576, growing with --max-object-bytes]
     ///
     /// Further entries are left out and the file is LIMITS-EXCEEDED unless
@@ -1518,15 +1518,17 @@ struct Cli {
     /// and documents too, the images of PDFs, every frame of an animation and
     /// every picture a file stores: a thumbnail, a preview, a page): each
     /// payload is matched as text, and a link in one is judged by `--detect
-    /// phishing`. A build that also has the `visible-text-pdf` feature reads
-    /// the codes the pages of a PDF draw (shapes, glyphs, inline pictures),
-    /// and those of a DWG or DXF drawing, each layout counting as a page;
-    /// what it cannot examine (an encrypted PDF that does not open with the
-    /// empty password, a page past a limit, a soft mask or a shading over what
-    /// may be a code, an inline picture whose filter is not decoded) makes
-    /// the scan PARTIAL. So do the frames of a JPEG XL animation and the pages
-    /// of a JBIG2 file past the first, and an inline image of a PDF in a build
-    /// without that feature. Off by default and under --clamav-compat. A build
+    /// phishing`. A build that also has the `text-pdf` feature reads the
+    /// codes the pages of a PDF draw (shapes, glyphs, inline pictures), and
+    /// those of a DWG or DXF drawing, each layout counting as a page; one
+    /// with the `office-draw` feature, those that the pages, sheets and
+    /// slides of Office files draw. A default build has neither. What it
+    /// cannot examine (an encrypted PDF that does not open with the empty
+    /// password, a page past a limit, a soft mask or a shading over what may
+    /// be a code, an inline picture whose filter is not decoded) makes the
+    /// scan PARTIAL. So do the frames of a JPEG XL animation and the pages of
+    /// a JBIG2 file past the first, and an inline image of a PDF in a build
+    /// without `text-pdf`. Off by default and under --clamav-compat. A build
     /// made without the `qr` feature refuses it.
     #[arg(long = "qr", env = "EXAV_QR", value_parser = env_switch())]
     qr_codes: bool,
@@ -5074,8 +5076,17 @@ fn run_ping(cli: &Cli) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let scans = listeners(cli).is_ok_and(|l| l.contains(&target));
-    match ping_once(&target, scans) {
+    // An http address given to `--connect` may be either kind of listener.
+    let either = cli.connect.is_some() && target.proto == endpoint::Proto::Http;
+    let scans = either || listeners(cli).is_ok_and(|l| l.contains(&target));
+    let asked = ping_once(&target, scans).or_else(|e| {
+        if either {
+            ping_once(&target, false)
+        } else {
+            Err(e)
+        }
+    });
+    match asked {
         Ok(reply) => {
             println!("{target}: {reply}");
             ExitCode::SUCCESS

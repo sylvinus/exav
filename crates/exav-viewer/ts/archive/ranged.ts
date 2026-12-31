@@ -27,6 +27,8 @@ interface Live {
   stop(reason: string): void;
 }
 
+export const rangesWorker = (): Worker => new Worker(new URL("./ranges.worker.js", import.meta.url), { type: "module" });
+
 /**
  * Opens a ZIP read by ranges in a worker of its own, which asks for the
  * bytes it needs. `signal` stops the reads and the worker.
@@ -44,7 +46,7 @@ export async function openRanged(ranges: ByteRanges, limits: Record<string, numb
   let failed: Error | null = null;
 
   const start = (): Live => {
-    const worker = new Worker(new URL("./ranges.worker.js", import.meta.url), { type: "module" });
+    const worker = rangesWorker();
     let next = 1;
     const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
     const own: Live = {

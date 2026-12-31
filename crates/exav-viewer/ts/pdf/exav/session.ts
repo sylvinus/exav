@@ -35,6 +35,7 @@ export interface Opened {
   complete?: boolean;
   early?: "exact" | "near";
   speakerNotes?: string[];
+  comments?: "all" | "cut";
 }
 
 /** How an Office file's worker differs from a PDF's. */
@@ -94,11 +95,11 @@ export function createSession(
   onWhole: () => void = () => {},
   fonts?: FontStore,
   askPassword?: AskPassword,
-  notes = true,
+  comments = true,
   keepPictures?: number,
   office?: OfficeHooks,
 ): Session {
-  const told = { ...(!notes && { notes: false as const }), ...(keepPictures !== undefined && { keepPictures }) };
+  const told = { ...(!comments && { comments: false as const }), ...(keepPictures !== undefined && { keepPictures }) };
   /** The document asked for a password, which a new worker would not have. */
   let locked = false;
   const lost = "the document needs its password again";

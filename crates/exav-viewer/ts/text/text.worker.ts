@@ -7,11 +7,7 @@ import { serve } from "../core/worker-host.js";
 import type { Reply, Request } from "./engine.js";
 import { readText } from "./read.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<Request, Reply>(async (request) => {
-  ready ??= init();
-  await ready;
+serve<Request, Reply>(init, async (request) => {
   if (request.op === "markdown") return { value: { op: "markdown", json: parseMarkdown(request.source) } };
   if (request.op === "format") {
     const { kind, text, maxLines } = request;

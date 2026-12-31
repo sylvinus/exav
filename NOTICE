@@ -373,7 +373,7 @@ Copyright (c) the zip2 contributors.
 -------------------------------------------------------------------------------
 
 crates/exav-core/src/fancy_regex/ is vendored from fancy-regex 0.22.0, with
-changes of exav's own. crates/exav-render/src/image_codecs/ holds
+changes of exav's own. crates/exav-render-shared/src/image_codecs/ holds
 image 0.25.9's JPEG and TIFF decoders (image is MIT OR Apache-2.0, used under
 the MIT License) and the decoder of tiff 0.10.3, and
 crates/exav-imagehash/src/pillow.rs ports Pillow 12.3.0's resampler and its
@@ -679,9 +679,9 @@ Licensed under the Apache License, Version 2.0 (text in section 4).
 These reach only exav-render's `dwg` and `cli` features and the @exav/viewer npm
 package; the exav binary contains none of them.
 
-crates/exav-render/fonts/newstroke.bene is the NewStroke stroke font, in the
+crates/exav-render-cad/fonts/newstroke.bene is the NewStroke stroke font, in the
 FontoBene text format, dedicated to the public domain under CC0-1.0
-(crates/exav-render/fonts/LICENSE-CC0-1.0.txt).
+(crates/exav-render-cad/fonts/LICENSE-CC0-1.0.txt).
 
 Upstream: http://vovanium.ru/sledy/newstroke/en
 
@@ -693,10 +693,11 @@ version, and OFL-1.1.txt the licence. The `exav-render` command holds them too
 The `exav-render` command also holds Exav Sans C (a renamed, compressed copy of
 Carlito, by The Carlito Project Authors) and Caladea (packages/fonts/), under
 the SIL Open Font License 1.1; crates/exav-render/NOTICE gives their
-copyright. The other fonts of the `@exav/fonts` npm package are not in this
-repository; packages/fonts/LICENSE gives their copyright and the licence.
+copyright. The other fonts of the `@exav/fonts` npm package and those of
+`@exav/fonts-cjk` are not in this repository; packages/fonts/LICENSE and
+packages/fonts-cjk/LICENSE give their copyright and the licence.
 
-crates/exav-render/src/formats/dwg/shape_widths.rs holds the advance widths
+crates/exav-render-cad/src/formats/dwg/shape_widths.rs holds the advance widths
 of four Hershey fonts (roman simplex, duplex, triplex and complex). The
 Hershey Fonts were originally created by Dr. A. V. Hershey while working at
 the U. S. National Bureau of Standards. The format of the font data they were
@@ -740,7 +741,7 @@ read.
 1o. Camera RAW previews (exav-render `raw`): specifications and sample files
 -------------------------------------------------------------------------------
 
-crates/exav-render/src/formats/image/raw.rs and raw/ read the previews of
+crates/exav-render-shared/src/formats/image/raw.rs and raw/ read the previews of
 camera RAW files. No code was taken from another implementation. They were
 written from these public specifications, which are not redistributed here:
 
@@ -904,19 +905,19 @@ layout, and carry no third-party material. No sample of malware is among them.
 1t. hayro-syntax, hayro-font, hayro-interpret, Apache-2.0 OR MIT (source copies)
 -------------------------------------------------------------------------------
 
-exav's PDF reader is a copy of three crates of the hayro project, kept in
-crates/exav-unpack/src/hayro/ and edited as exav's own code (each directory has
-a README.md that lists what differs from upstream):
+exav's PDF reader is a copy of three crates of the hayro project, kept in the
+src/hayro/ of crates/exav-unpack and crates/exav-render-pdf and edited as exav's
+own code (each directory has a README.md that lists what differs from upstream):
 
-  hayro-syntax 0.10.0     `syntax/`: the parser, filters and encryption (the
-                          `pdf` feature)
-  hayro-font 0.6.0        `font/`: the fonts of the PDF text reader (the
-                          `text-pdf` feature)
-  hayro-interpret 0.10.0  `interpret/`: the content interpreter (the `text-pdf`
-                          feature)
+  hayro-syntax 0.10.0     `syntax/` in exav-unpack: the parser, filters and
+                          encryption (the `pdf` feature)
+  hayro-font 0.6.0        `font/` in exav-render-pdf: the fonts of a PDF's
+                          pages (exav-render's `text-pdf` and `pdf` features)
+  hayro-interpret 0.10.0  `interpret/` in exav-render-pdf: the content
+                          interpreter (the same features)
 
-crates/exav-render/src/draw/raster.rs takes stroke adjustment and the layout of
-tiling cells from the render crate of hayro 0.10.0.
+crates/exav-render-shared/src/draw/raster.rs takes stroke adjustment and the
+layout of tiling cells from the render crate of hayro 0.10.0.
 
 Upstream: https://github.com/LaurenzV/hayro
 Copyright (c) The Hayro Authors.
@@ -954,11 +955,11 @@ The copies also carry code and tables that hayro took from other projects:
 
 hayro-cmap 0.1.2 of the same project (upstream commit
 3edadef18b22fa36c9e836306beac99282fa1ff7) is copied to
-crates/exav-unpack/src/hayro/cmap/, with its licences. hayro-postscript,
+crates/exav-render-pdf/src/hayro/cmap/, with its licences. hayro-postscript,
 hayro-jpeg2000, hayro-jbig2 and hayro-ccitt are not copied: they are
 dependencies (section 3).
 
-exav-unpack's `pdf-cmaps` feature embeds in a native build, and @exav/viewer
+exav-render's `pdf-cmaps` feature embeds in a native build, and @exav/viewer
 ships as wasm/cmaps.brotli, the predefined CMaps of the Adobe CMap Resources
 (https://github.com/adobe-type-tools/cmap-resources), as hayro-cmap packs them:
 BSD-3-Clause, Copyright 1990-2023 Adobe. The three conditions and the disclaimer
@@ -969,8 +970,8 @@ are those reproduced in section 1; the name in the third is Adobe.
 1u. Microsoft API documentation, CC BY 4.0 (export name lists)
 -------------------------------------------------------------------------------
 
-crates/exav-pe-emu/src/exports/{kernel32,ntdll,user32,advapi32}.txt list the
-export names the synthetic system DLLs of the packer emulator advertise, and are
+The files in crates/exav-pe-emu/src/exports/, one per DLL, list the export
+names the synthetic system DLLs of the packer emulator advertise, and are
 compiled into the binaries that have it.
 crates/exav-pe-emu/scripts/gen-exports.py extracts them from the metadata of
 Microsoft's API reference pages: for each page marked as a DLL export, the
@@ -1023,9 +1024,10 @@ Howard); the README.md there gives the terms. They are not in any package.
 -------------------------------------------------------------------------------
 
 The Word, Excel and PowerPoint pages that exav-render draws are laid out by a
-modified copy of BetterOffice, in crates/exav-office, crates/exav-office-base and
-crates/exav-office-word. Every copied Rust file was changed;
-crates/exav-office/UPSTREAM.md lists how. The copy stays under the Apache License
+modified copy of BetterOffice, in crates/exav-render-docx,
+crates/exav-render-xlsx, crates/exav-render-pptx and crates/exav-render-ooxml.
+Every copied Rust file was changed;
+crates/exav-render-ooxml/UPSTREAM.md lists how. The copy stays under the Apache License
 2.0 (section 4). Fonts that upstream bundles are not included.
 
 Upstream: https://github.com/openooxml/betteroffice
@@ -1127,7 +1129,7 @@ the distributor's choice. Notable examples:
   html5gum                               HTML text in exav-unpack (`text`
                                            feature): the tokenizer; MIT,
                                            2021 Markus Unterwaditzer
-  hayro-postscript                       PDF text in exav-unpack (`text-pdf`
+  hayro-postscript                       PDF text in exav-render (`text-pdf`
                                            feature, off by default):
                                            Apache-2.0 OR MIT, Laurenz Stampfl
                                            (hayro-syntax, hayro-cmap, hayro-font

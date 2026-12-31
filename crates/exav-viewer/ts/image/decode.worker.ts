@@ -4,11 +4,7 @@ import init, { decodeImage } from "../../wasm/exav_viewer_image.js";
 import { serve } from "../core/worker-host.js";
 import type { DecodeRequest, DecodeResult } from "./decode.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<DecodeRequest, DecodeResult>(async ({ bytes, maxBytes }) => {
-  ready ??= init();
-  await ready;
+serve<DecodeRequest, DecodeResult>(init, async ({ bytes, maxBytes }) => {
   const image = decodeImage(new Uint8Array(bytes), maxBytes);
   try {
     const rgba = image.takeRgba();

@@ -56,7 +56,7 @@ done
 
 # Publish order. Each crate needs the ones before it already on crates.io, so
 # this list is a dependency topological sort, not an alphabetical one.
-CRATES=(exav-x86 exav-update exav-qr exav-pe-emu exav-unpack exav-office-base exav-office-word exav-office exav-render exav-imagehash exav-core exav-grep exav)
+CRATES=(exav-x86 exav-update exav-qr exav-pe-emu exav-unpack exav-render-shared exav-render-pdf exav-render-cad exav-render-ooxml exav-render-docx exav-render-xlsx exav-render-pptx exav-render exav-imagehash exav-core exav-grep exav)
 
 # The packages with a binary, which `cargo install` builds with their own
 # `[profile]`: the workspace's is not packaged, so its two are copied into these
@@ -198,11 +198,11 @@ scripts/check-locked.sh Cargo.toml crates/exav-unpack-wasm/Cargo.toml crates/exa
 step "Format and lint"
 $CARGO fmt --all --check || fail "cargo fmt"
 $CARGO clippy --all-targets --features exav-core/http -- -D warnings || fail "clippy"
-$CARGO clippy -p exav-core --all-targets --features unstable-internals -- -D warnings || fail "clippy (unstable-internals)"
+$CARGO clippy -p exav-core --all-targets --features _unstable-internals -- -D warnings || fail "clippy (_unstable-internals)"
 # exav-render's drawing and model readers sit behind features no other crate turns on.
 $CARGO clippy -p exav-render --all-targets --features dwg -- -D warnings || fail "clippy (exav-render dwg)"
 $CARGO clippy -p exav-render --all-targets --no-default-features --features ifc,step,invoice,dicom,stl,obj,ply,gltf -- -D warnings || fail "clippy (exav-render ifc,step,invoice,stl,obj,ply,gltf)"
-$CARGO clippy -p exav-render --all-targets --no-default-features --features office,office-test-util -- -D warnings || fail "clippy (exav-render office)"
+$CARGO clippy -p exav-render --all-targets --no-default-features --features office,_office-test-util -- -D warnings || fail "clippy (exav-render office)"
 
 step "Tests"
 # The native matrix; `make test` additionally needs wasmtime and node.
@@ -290,9 +290,13 @@ resolver = "2"
 exav-x86 = { path = "exav-x86-$VERSION" }
 exav-pe-emu = { path = "exav-pe-emu-$VERSION" }
 exav-unpack = { path = "exav-unpack-$VERSION" }
-exav-office-base = { path = "exav-office-base-$VERSION" }
-exav-office-word = { path = "exav-office-word-$VERSION" }
-exav-office = { path = "exav-office-$VERSION" }
+exav-render-shared = { path = "exav-render-shared-$VERSION" }
+exav-render-pdf = { path = "exav-render-pdf-$VERSION" }
+exav-render-cad = { path = "exav-render-cad-$VERSION" }
+exav-render-ooxml = { path = "exav-render-ooxml-$VERSION" }
+exav-render-docx = { path = "exav-render-docx-$VERSION" }
+exav-render-xlsx = { path = "exav-render-xlsx-$VERSION" }
+exav-render-pptx = { path = "exav-render-pptx-$VERSION" }
 exav-render = { path = "exav-render-$VERSION" }
 exav-imagehash = { path = "exav-imagehash-$VERSION" }
 exav-core = { path = "exav-core-$VERSION" }
@@ -430,12 +434,29 @@ fi
 
 # ─── Publish ───────────────────────────────────────────────────────────────
 
+# crates.io takes five new crate names, then one every ten minutes: a refusal
+# for that is waited out, any other is a failure.
+publish_one() {
+  local log try
+  log="$(mktemp)"
+  for try in 1 2 3 4; do
+    if $CARGO publish --locked -p "$1" --allow-dirty 2>&1 | tee "$log"; then
+      rm -f "$log"
+      return 0
+    fi
+    grep -q "too many new crates" "$log" || break
+    [ "$try" = 4 ] || { echo "crates.io limits new crates: trying again in 5 minutes"; sleep 300; }
+  done
+  rm -f "$log"
+  return 1
+}
+
 # Checked again: the pause above is time for an edit to land in the tree.
 only_profiles_added
 for c in "${CRATES[@]}"; do
   ! is_published "$c" || continue
   step "Publishing $c $VERSION"
-  $CARGO publish --locked -p "$c" --allow-dirty || fail "publish of $c: the crates before it are already live. If the tree needs no change, tag this commit v$VERSION (do not push it yet) and run with --resume; otherwise bump the version"
+  publish_one "$c" || fail "publish of $c: the crates before it are already live. If the tree needs no change, tag this commit v$VERSION (do not push it yet) and run with --resume; otherwise bump the version"
   # crates.io indexes asynchronously; the next crate's dependency resolution
   # fails if it runs before this one is queryable.
   echo "waiting for the index to catch up..."

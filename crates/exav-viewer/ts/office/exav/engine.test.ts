@@ -65,6 +65,54 @@ describe("an Office document's engine", () => {
     expect(w.ended).toBe(true);
   });
 
+  it("says what the whole file, a page and the outline leave out", async () => {
+    const { all, start } = workers();
+    const opening = createOfficeEngine(start, {}, false, start).open({ data: FILE });
+    const w = await asked(all, 0, "open");
+    w.say({ type: "loaded" });
+    w.say({ type: "wants", needs: "" });
+    await asked(all, 0, "office-fonts");
+    w.say(opened(2, { warnings: ["the memory limit was reached: the rest is left out"] }));
+    const doc = await opening;
+    expect(doc.warnings!.get()).toEqual([{ key: "pdf_content_missing", count: 1 }]);
+    const outline = doc.outline();
+    await asked(all, 0, "outline");
+    const { id } = got(w, "outline") as { id: number };
+    w.say({ type: "done", id, value: { entries: [{ title: "One", level: 1, to: { page: 0, y: 0 } }], gaps: "a picture did not decode" } });
+    expect(await outline).toMatchObject([{ title: "One" }]);
+    expect(doc.warnings!.get()).toContainEqual({ key: "pdf_picture_unreadable", count: 1 });
+    doc.destroy();
+  });
+
+  it("gives the comments of a document that says it has some, each page read once", async () => {
+    const { all, start } = workers();
+    const open = async (more: object) => {
+      const n = all.length;
+      const opening = createOfficeEngine(start, { maxComments: 5, maxCommentBytes: 6 }, false, start).open({ data: FILE });
+      const w = await asked(all, n, "open");
+      w.say({ type: "loaded" });
+      w.say({ type: "wants", needs: "" });
+      await asked(all, n, "office-fonts");
+      w.say(opened(2, more));
+      return { w, doc: await opening };
+    };
+    const without = await open({});
+    expect(without.doc).not.toHaveProperty("comments");
+    expect(without.doc.commentsKnown).toBeUndefined();
+    without.doc.destroy();
+
+    const { w, doc } = await open({ comments: "cut" });
+    expect((got(w, "open") as Extract<ToWorker, { type: "open" }>).office!.limits.slice(6)).toEqual([5, 6]);
+    expect(doc.commentsKnown).toBe("cut");
+    const comments = doc.comments!(2);
+    await vi.waitFor(() => expect(got(w, "comments")).toMatchObject({ page: 1 }));
+    w.say({ type: "done", id: (got(w, "comments") as { id: number }).id, value: [{ author: "A", date: "", text: "t", area: [1, 1, 5, 5], replies: [] }] } as unknown as FromWorker);
+    expect(await comments).toMatchObject([{ id: "2.0", page: 2, type: "Comment", area: { x: 0.1, y: 0.1 } }]);
+    await doc.comments!(2);
+    expect(w.got.filter((m) => m.type === "comments")).toHaveLength(1);
+    doc.destroy();
+  });
+
   it("shows the first pages of a long document, then all of them from a second worker", async () => {
     const { all, start } = workers();
     const opening = createOfficeEngine(start, {}, true, start).open({ data: FILE });
@@ -123,6 +171,27 @@ describe("an Office document's engine", () => {
     expect(got(second, "password")).toMatchObject({ password: "secret" });
     expect(password).toHaveBeenCalledTimes(1);
     doc.destroy();
+  });
+
+  it("says once that an open document is lost, and not when it is closed", async () => {
+    const { all, start } = workers();
+    const onLost = vi.fn();
+    const open = async () => {
+      const n = all.length;
+      const opening = createOfficeEngine(start, { timeoutMs: 1000 }, false, start, onLost).open({ data: FILE });
+      const w = await asked(all, n, "open");
+      w.say({ type: "loaded" });
+      w.say({ type: "wants", needs: "" });
+      await asked(all, n, "office-fonts");
+      w.say(opened(2));
+      return opening;
+    };
+    (await open()).destroy();
+    expect(onLost).not.toHaveBeenCalled();
+    const doc = await open();
+    await doc.links(1).catch(() => {});
+    await doc.links(2).catch(() => {});
+    expect(onLost.mock.calls).toEqual([[new Error("no answer within 1000 ms")]]);
   });
 
   it("ends a worker that does not answer in time, but not while a password is waited for", async () => {

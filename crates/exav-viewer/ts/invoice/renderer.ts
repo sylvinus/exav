@@ -1,10 +1,12 @@
 import { languageDirection } from "../core/languages.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import { saveFile } from "../core/save.js";
 import { createSourceReader } from "../core/source.js";
 import { writable } from "../core/store.js";
 import type { ArchiveController, ArchiveMember, Controllers, RenderContext, Renderer, RendererHandle, Session, ViewerFile, Warning } from "../core/types.js";
+import { textWorker } from "../text/engine.js";
 import { renderer as textRenderer } from "../text/renderer.js";
-import { readInvoice } from "./engine.js";
+import { invoiceWorker, readInvoice } from "./engine.js";
 import type { InvoiceOptions } from "./index.js";
 import { drawPage, packedSize } from "./page.js";
 import type { Invoice, PackedFile, Section } from "./types.js";
@@ -31,6 +33,9 @@ function element(className: string, tag = "div"): HTMLElement {
   e.className = `exav-viewer-invoice-${className}`;
   return e;
 }
+
+/** The reader, and the text viewer's for the XML. */
+export const prefetch = () => fetchNeeds({ workers: [invoiceWorker, textWorker] });
 
 export const renderer: Renderer<InvoiceOptions> = {
   async mount(host, ctx) {

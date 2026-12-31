@@ -1,0 +1,10 @@
+{
+  "name": "exav-pdf-compare",
+  "private": true,
+  "description": "What pdfjs.mjs and hayro-wasm.mjs run with. Not part of any package exav publishes.",
+  "type": "module",
+  "dependencies": {
+    "pdfjs-dist": "6.4.299",
+    "playwright": "1.65.1"
+  }
+}

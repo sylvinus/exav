@@ -1,19 +1,21 @@
+//! The filters that decode the streams of a PDF.
+
 mod ascii_85;
 pub(crate) mod ascii_hex;
 mod brotli;
-#[cfg(feature = "text-pdf")]
-pub(crate) mod ccitt;
-#[cfg(feature = "text-pdf")]
-pub(crate) mod dct;
-#[cfg(feature = "text-pdf")]
-pub(crate) mod jbig2;
-#[cfg(feature = "text-pdf")]
-pub(crate) mod jpx;
+#[cfg(feature = "pdf-pages")]
+pub mod ccitt;
+#[cfg(feature = "pdf-pages")]
+pub mod dct;
+#[cfg(feature = "pdf-pages")]
+pub mod jbig2;
+#[cfg(feature = "pdf-pages")]
+pub mod jpx;
 mod lzw_flate;
 mod png;
 mod predictor;
-#[cfg(feature = "text-pdf")]
-pub(crate) mod rows;
+#[cfg(feature = "pdf-pages")]
+pub mod rows;
 mod run_length;
 
 use crate::hayro::syntax::object::Dict;
@@ -49,7 +51,7 @@ impl<'a> Output<'a> {
         }
     }
 
-    #[cfg(feature = "text-pdf")]
+    #[cfg(feature = "pdf-pages")]
     pub(crate) fn streamed(consumer: Consumer<'a>) -> Self {
         Self {
             data: Vec::new(),
@@ -83,7 +85,7 @@ impl<'a> Output<'a> {
     }
 
     /// Gives the consumer what is left.
-    #[cfg(feature = "text-pdf")]
+    #[cfg(feature = "pdf-pages")]
     pub(crate) fn finish(mut self) {
         if let Some(consumer) = &mut self.consumer
             && !self.data.is_empty()

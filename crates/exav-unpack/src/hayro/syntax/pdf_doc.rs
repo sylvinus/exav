@@ -12,7 +12,7 @@ const AT_0X80: [char; 31] = [
 
 /// The character of a byte, a control character for those below 0x18 and
 /// U+FFFD for the bytes that have none.
-pub(crate) fn char_of(b: u8) -> char {
+pub fn char_of(b: u8) -> char {
     match b {
         0x18..=0x1f => AT_0X18[usize::from(b - 0x18)],
         0x80..=0x9e => AT_0X80[usize::from(b - 0x80)],

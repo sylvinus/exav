@@ -12,7 +12,7 @@
  * Files packed in the invoice can be opened and saved.
  */
 import { MATCHERS } from "../core/formats.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export interface InvoiceOptions {
   /**
@@ -28,10 +28,11 @@ export interface InvoiceOptions {
   save?: boolean;
 }
 
-export const invoice = (options: InvoiceOptions = {}): FormatPlugin<InvoiceOptions> => ({
+export const invoice = (options: InvoiceOptions = {}): BuiltinPlugin<InvoiceOptions> => ({
   id: "invoice",
   match: MATCHERS.invoice,
   capabilities: [],
   options,
   load: () => import("./renderer.js").then((m) => m.renderer),
+  prefetch: () => import("./renderer.js").then((m) => m.prefetch()),
 });

@@ -112,7 +112,7 @@ is on exav.org.
     code modelled as raised modules (a printed tag) is read in the view that
     faces it. A code in a texture is a picture.
   - **The rasterizer**: vello_cpu, in `exav-render`, the viewer, and a scanner
-    built with `visible-text-pdf` and `qr` (ten more crates, some with
+    built with `text-pdf` and `qr` (ten more crates, some with
     `unsafe`). The default build of `exav` has none of it.
   - **The command line, drawings**: `exav-render` draws DWG and DXF. Left: the
     external references of a drawing, right-to-left and shaped scripts, and
@@ -128,9 +128,10 @@ is on exav.org.
     smaller and selectable, but a glyph with no known letter copies wrong.
     Knockout groups are approximate, and bitmap glyphs need a picture a run.
 - **One PDF parser: the hayro copies, what is left** (0.0.5): exav reads PDF
-  through one parser, copies of hayro-syntax 0.10.0, hayro-font 0.6.0 and
-  hayro-interpret 0.10.0 in `crates/exav-unpack/src/hayro/`, edited as exav's
-  own code (not a `[patch]`, which would not reach `cargo install` or a program
+  through one parser, a copy of hayro-syntax 0.10.0 in
+  `crates/exav-unpack/src/hayro/`, with those of hayro-cmap 0.1.2, hayro-font
+  0.6.0 and hayro-interpret 0.10.0 in `crates/exav-render-pdf/src/hayro/`, edited as
+  exav's own code (not a `[patch]`, which would not reach `cargo install` or a program
   that takes exav-core from crates.io). The README of each module lists what
   differs from upstream. Left:
   - each hayro release read and merged by hand into the copies;
@@ -149,15 +150,15 @@ is on exav.org.
 - **Visible-text layer for the scanner**: let signatures match a document's
   extracted text (the `--text` extractors), not only its bytes. Done for
   Markdown, HTML, the XML parts of Office and OpenDocument files, drawings,
-  (opt-in) PDF and (opt-in, `visible-text-office`) the legacy and flat office
-  formats: `visible-text` in exav-core, `exav-grep --text`, through
+  (opt-in) PDF and (opt-in, `text-office`) the legacy and flat office
+  formats: `text` in exav-core, `exav-grep --text`, through
   `exav_render::text::visible_text`, matched as a text view; a link's label and
   target are in that text, and `--detect phishing` judges them. An office
   document whose text cannot be taken out (encrypted, past a limit, damaged)
   marks the scan incomplete. To do: the text of animations (the converters
   leave it out); PDF text
   as a default (`text-pdf`, off for the crates it adds); making
-  `visible-text-office` a default (the readers are the largest of the scan).
+  `text-office` a default (the readers are the largest of the scan).
   Markdown is known by its extension, and a Markdown file with another name is
   not read; a compound file is read as an office document by its extension
   (`.doc`, `.xls`, `.ppt` and their templates), so as not to read an installer
@@ -448,8 +449,7 @@ scanner's, and are not part of this aim.
   `memory_limit`, which exav sets, and the 243-byte case (a sample's symbol
   count changed in two bytes) ends on its own in 0.33 s with a peak of
   308 MB under a 512 MiB limit, a count over 1,048,576 at once. The pre-pass
-  (`too_many_symbols` in `exav-render`'s `pdf_image/jbig2.rs`) can be
-  dropped.
+  (`too_many_symbols` in `exav-unpack`'s `jbig2.rs`) can be dropped.
 - **Image decode time**, measured on a build with optimisations: JBIG2
   regions decode at about 230 Mpx a second when the data is empty (a few times
   slower on real data), JPEG 2000 at about 50 Mpx a second, and the decode,
@@ -592,12 +592,16 @@ scanner's, and are not part of this aim.
   count starts where ClamAV counts ends; an ignored `.imp` match hides an
   `imphash:` one; a PCRE with `g` on the linear engine can take time in the
   square of the object's size.
-- **PE emulator**: TELock (11 samples: its integrity check shows a message
-  box and exits; needs a trace on real Windows, see the Windows VM item);
-  Yoda's Protector (12: a loop that writes nothing new); RLPack (whole
-  images, but the start of the program is not recognised); the start of
-  WinUpack (2 of 12), Neolite and JDPack (1 each) is missed, and JDPack's
-  image too; 3 WinUpack samples (Cacheset, Contig, DarkNamer) report a start
+- **PE emulator**: the start of the program is reached, or found in memory, in
+  256 of the 276 programs of the packer test set. Left: Yoda's Protector (12:
+  its exception handlers expect registers that Windows clears before calling
+  them, then come anti-debug checks through calls not provided); Eronana (3) and
+  TELock (1), which exit early; JDPack (1), which returns to the loader; Amber
+  (1, a read fault); RLPack (1: it looks up GDI+ functions by the hash of their
+  names, and no list of them under a licence exav can take is known, nor of
+  msvcrt's); WinUpack (1: the image is whole, but the jump to the program
+  starts from a page the stub wrote, which is read as the program running
+  already); 3 WinUpack samples (Cacheset, Contig, DarkNamer) report a start
   at a second-stage stub address, so their member is not the program (the
   corpus test's code comparison shows it; WinUpack is not held to it); the
   corpus test measures one level, so a program packed twice counts as still
@@ -607,19 +611,15 @@ scanner's, and are not part of this aim.
   archive (`scan_sfx_stub`; one walk wants the UPX reader to hand over the
   archive after the image, as the other packers' reader now does); ELF UPX
   files are typed without an image end to bound the search for an appended
-  archive, as PE ones were; Eronana (a write fault at `0xfffffffc`: 6 whole images, no
-  start); Amber runs its program from memory it allocated, so the image comes
-  back as an allocation member and its start is not recognised; `wsprintfA`
-  formats nothing; FSG is not named by the packer table on the corpus's
-  samples (their members are `runtime-`). Order: RLPack's start, then
-  Eronana, then samples of tElock, Obsidium, DxPack, PESpin and WWPack32 from
-  a MalwareBazaar hash list labelled by Detect It Easy (files never committed).
+  archive, as PE ones were; `wsprintfA` formats nothing; FSG is not named by the
+  packer table on the corpus's samples (their members are `runtime-`). Next:
+  samples of tElock, Obsidium, DxPack, PESpin and WWPack32 from a MalwareBazaar
+  hash list labelled by Detect It Easy (files never committed).
 - **A whole unpacked image the idle window calls unfinished**: an image is
   complete when the stub wrote every page of the sections it was filling, so
   one whose stub never writes some pages (uninitialised data, a relocation
-  section it drops) reads unfinished: most of the whole RLPack images
-  of the packer corpus. None of them ends on the idle window today (they end
-  on a read fault), so no verdict moves; a second signal that calls them whole
+  section it drops) reads unfinished. No whole image of the packer test set ends
+  that way today, so no verdict moves; a second signal that calls them whole
   without calling a stalled stub whole is to be found.
 - **PE, from the research of November 2026**: loaders that write the program
   into a second process (a prototype routed by imports, behind a setting,
@@ -665,6 +665,12 @@ scanner's, and are not part of this aim.
 ## Viewer
 
 - **Sheet tabs**: they take no arrow keys, which their role promises.
+- **The last rows of a very long sheet**: browsers limit an element's height, so
+  scrolling should stop short of the end from about 890,000 rows in Firefox
+  (calculated, not measured). Scale the scroll position.
+- **Zoom on slides**: they are always fitted to the view.
+- **Chinese, Japanese and Korean fonts in Office files**: fetch only the parts of
+  a font that the file needs.
 - **Limits of the viewer that are constants**: the size of a split archive put
   together (1 GiB), and the cells, shapes and paragraphs a converted Office
   file may have.
@@ -692,8 +698,8 @@ scanner's, and are not part of this aim.
     4.5:1 of WCAG AA.
   - Show the tiles of a page as they arrive; the old picture stays until the
     whole new one is there.
-  - `prefetch` in the sandboxed frame is tested offline in Chromium only; WebKit
-    seems not to answer such a frame from its cache.
+  - `prefetch` in the sandboxed frame does nothing of use in WebKit, which seems
+    not to answer such a frame from its cache.
   - The module's drawing limits as options of `pdf()`, and those of a file read
     by ranges: the objects and levels followed for a page (50,000 and 64), the
     size under which a file is read whole (256 KB), the characters a page may
@@ -723,9 +729,6 @@ scanner's, and are not part of this aim.
   PDF with one indexed Flate picture of some 9,000 x 10,000 pixels and a few
   hundred thousand path operations, drawn in WebKit at an iPad's viewport with
   the web process held under a bound.
-- **The JPEG 2000 part of exav-render's `pdf_image` has no user left** but its
-  tests and a fuzz target: it gave pdf.js its pixels. To remove, with the
-  fixtures only it reads; the QR scan uses the CCITT and JBIG2 parts.
 - **The host and its frame, from a review before 0.0.3**:
   - `maxHighlights` bounds the wire only: the frame's highlight engine keeps
     its own 1,000.
@@ -902,7 +905,7 @@ scanner's, and are not part of this aim.
   exav and 74 s against 93 s on exav-unpack.
 - **Tests that time the work, what is left**: the cost tests count the work
   and bound the count by the input's size (under `cfg(test)`, or in
-  exav-unpack through the `work` counts of `test-util`); where the guard is a
+  exav-unpack through the `work` counts of `_test-util`); where the guard is a
   hash map or a position, the thing looked for is a `Key` whose equality is
   counted in tests. The HTML raw text elements test keeps a wall bound, at 60
   times what it takes, as the work is html5gum's; the other clock assertions
@@ -966,8 +969,31 @@ scanner's, and are not part of this aim.
   binary at publish time, so those are published with `--allow-dirty` and
   their `.cargo_vcs_info.json` says `"dirty": true`.
 
+- **`scripts/release.sh` builds the packaged crates with default features only**:
+  build `exav-render --features cli` and `exav --features thumbnail` from them too,
+  or a file missing from a package shows only after the publish.
+
 ## Robustness
 
+- **HTTP refusals (`503 busy`) are not counted in `/metrics`**, as ICAP's and
+  clamd's are.
+- **An ICO file is not seen as a picture by the scanner**, so it gets no
+  `fuzzy_img#` hash: exav-core's engine hands `Format::detect` 16 bytes, and an
+  icon's directory needs 22. clamscan does not hash icons either.
+- **Thumbnails and `--qr` of very large progressive JPEGs**: decode them at a
+  reduced size, as PDF pages do, so that one over about 40 megapixels opens
+  under the default limits.
+- **Office thumbnails**: look at the deadline inside the reading and the layout
+  too, not only between them and each page.
+- **Office files, small**: name the fonts asked for in UTF-16 parts and single
+  quotes too, say when the links, search or outline of a file are cut, and hold
+  the unused parts of a file once instead of twice.
+- **JPEGs inside TIFF files** are read by the crate zune-jpeg 0.4, which has no
+  time limit: read them with exav's own decoder.
+- **Time limits of the drawing engines**: one hatch of a DWG or DXF is not cut by
+  `--max-page-secs`. In the viewer, STEP and IFC scenes with repeated records and
+  RAW strips that name the same bytes stop only at the worker's time limit, and a
+  long `/RoleMap` chain of a PDF is followed again for each element.
 - **The last byte of a damaged RAR5 block can differ from unrar's.** In one
   fuzz mutant exav and unrar write the same 38,009 bytes of a member but the
   last: that symbol straddles the end of its block and is decoded partly from
@@ -1278,6 +1304,13 @@ Open:
 - **Held by the late pass of 0.0.5**, for the next early pass: block-buffer
   0.12.2, sha2 0.11.3, image-webp 0.2.5, anstyle-query 1.1.6 and
   anstyle-wincon 3.0.12 (the reasons are in `dependencies.toml`).
+- **An `exav-fonts` crate, if `exav-render` comes close to crates.io's limit**
+  (10 MiB for the compressed crate): its built-in fonts, 2.7 MB, would move
+  there.
+- **The readers of older and open Office formats** (`formats::office`, 73,000
+  lines) could leave `exav-render` for a crate of their own
+  (`exav-render-convert`): they use almost nothing else of it. Kept there in
+  0.0.5.
 - **Two faults of the drawing crates**:
   - vello_cpu can lose or add a row of a shape whose steep edge lies within
     rounding of a 4-pixel column boundary (linebender/vello issue 2100). Moving
@@ -1437,7 +1470,7 @@ Open:
     clients that cannot take `PARTIAL`, and not recommended otherwise.
   - The README's promise on files not fully read stays as it is: a file that
     breaks it is a bug.
-  - `@exav/fonts`, to do: `fonts.json` could say which
+  - `@exav/fonts-cjk`, to do: `fonts.json` could say which
     characters each file has. A Japanese font whose text has a character only
     the Chinese file holds would then find it, and the file of common
     characters would not be fetched for a rare one.

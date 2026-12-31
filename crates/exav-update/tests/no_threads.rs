@@ -44,7 +44,7 @@ fn serve(body: Vec<u8>) -> String {
 fn a_fetch_starts_no_thread() {
     let payload = b"exav test database payload";
     let mut body = b"EXAVDB\x00\x01".to_vec();
-    body.extend_from_slice(&5u32.to_le_bytes());
+    body.extend_from_slice(&6u32.to_le_bytes());
     body.extend_from_slice(payload);
     body.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
     let url = serve(body);

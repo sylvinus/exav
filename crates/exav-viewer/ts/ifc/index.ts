@@ -19,7 +19,7 @@
 import { MATCHERS } from "../core/formats.js";
 import type { ArrowKeys } from "../core/keys.js";
 import type { CanvasWheel } from "../core/wheel.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export interface IfcOptions {
   /**
@@ -80,12 +80,13 @@ export interface IfcOptions {
   rasterSupersample?: number;
 }
 
-export function ifc(options: IfcOptions = {}): FormatPlugin<IfcOptions> {
+export function ifc(options: IfcOptions = {}): BuiltinPlugin<IfcOptions> {
   return {
     id: "ifc",
     match: MATCHERS.ifc,
     capabilities: ["layers", "storeys", "ground", "selection", "pictures", "viewport"],
     options,
     load: () => import("./renderer.js").then((m) => m.renderer),
+    prefetch: () => import("./renderer.js").then((m) => m.prefetch()),
   };
 }

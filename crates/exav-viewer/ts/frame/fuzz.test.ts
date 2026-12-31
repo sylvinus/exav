@@ -221,7 +221,7 @@ const snapshots: { [K in (typeof CONTROLLER_KEYS)[number]]: fc.Arbitrary<unknown
     ),
   ),
   info: fc.dictionary(fc.stringMatching(/^[a-zA-Z]{1,12}$/).filter((k) => !(k in Object.prototype)), real(-1e9, 1e9), { maxKeys: 6 }),
-  notes: fc.oneof(
+  comments: fc.oneof(
     fc.constant(null),
     fc.record({
       items: fc.array(
@@ -232,7 +232,7 @@ const snapshots: { [K in (typeof CONTROLLER_KEYS)[number]]: fc.Arbitrary<unknown
             type: fc.constantFrom("Text", "Highlight"),
             author: text(),
             date: text(),
-            // As the frame says a note's text: with no space at its ends.
+            // As the frame says a comment's text: with no space at its ends.
             text: text().map((s) => s.trim()),
             file: text(),
             area: fc.constant(null),
@@ -304,7 +304,7 @@ const snapshots: { [K in (typeof CONTROLLER_KEYS)[number]]: fc.Arbitrary<unknown
 
 const snapshot = fc.constantFrom(...CONTROLLER_KEYS).chain((key) => snapshots[key].map((value) => ({ key, value })));
 const controllerValues = fc.record(Object.fromEntries(CONTROLLER_KEYS.map((k) => [k, snapshots[k]])), { requiredKeys: [] });
-const statics = fc.record({ pages: fc.record({ goTo: fc.boolean(), label: fc.boolean(), step: fc.boolean() }), ground: fc.record({ light: color, dark: color }) }, { requiredKeys: [] });
+const statics = fc.record({ pages: fc.record({ goTo: fc.boolean(), label: fc.boolean(), step: fc.boolean() }), ground: fc.record({ light: color, dark: color }), comments: fc.record({ known: fc.boolean() }) }, { requiredKeys: [] });
 const policyList = fc.array(fc.constantFrom("'self'", "https://a.test", "blob:", "data:"), { maxLength: 4 });
 const formats = fc.subarray([...BUILTIN_ORDER]);
 

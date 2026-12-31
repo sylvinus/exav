@@ -64,15 +64,15 @@ export async function sniffSlides(bytes: Uint8Array, signal?: AbortSignal): Prom
   return (await officeFormat("slides", bytes, signal)) as SlideFormat | "pptx" | null;
 }
 
+export const slidesWorker = (): Worker => new Worker(new URL("./slides.worker.js", import.meta.url), { type: "module" });
+
 /** Converts in a worker; `signal` (the session's) stops it at once. */
 export async function convertSlides(
   bytes: Uint8Array,
   format: SlideFormat,
   options: { signal?: AbortSignal; timeoutMs?: number; maxMemory?: number } = {},
 ): Promise<SlideResult> {
-  const host: WorkerHost<SlideRequest, SlideResult> = createWorkerHost(
-    () => new Worker(new URL("./slides.worker.js", import.meta.url), { type: "module" }),
-  );
+  const host: WorkerHost<SlideRequest, SlideResult> = createWorkerHost(slidesWorker);
   const stop = () => host.destroy();
   options.signal?.addEventListener("abort", stop, { once: true });
   try {

@@ -1,7 +1,8 @@
 // exav's PDF engine and the fonts a file names and does not hold: Japanese from
-// the `@exav/fonts` package (here small test fonts served at /test-fonts/),
-// Russian and Polish from the viewer's Latin fonts, the device's own glyphs
-// when the package is not there, and boxes where those are not asked for.
+// the `@exav/fonts-cjk` package (here small test fonts served at /test-fonts/),
+// alone or in a list with another package (at /other-fonts/), Russian and
+// Polish from the viewer's Latin fonts, the device's own glyphs when the
+// package is not there, and boxes where those are not asked for.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -87,8 +88,8 @@ async function fontServer(context: BrowserContext, present: boolean) {
   return asked;
 }
 
-async function open(page: Page, params: Record<string, string>, buffer: Buffer) {
-  await page.goto(`./?${new URLSearchParams({ lang: "en", ...params })}`);
+async function open(page: Page, params: Record<string, string> | string[][], buffer: Buffer) {
+  await page.goto(`./?lang=en&${new URLSearchParams(params)}`);
   await page.getByTestId("file-input").setInputFiles([{ name: "fonts.pdf", mimeType: "", buffer }]);
   await expect(page.locator(".demo-frame .exav-viewer-body")).toHaveAttribute("data-phase", "ready");
 }
@@ -143,6 +144,39 @@ for (const mode of ["page", "sandbox"] as const) {
     expect(asked.filter((n) => n === "sans-jp.ttf")).toHaveLength(1);
   });
 }
+
+/** Serves a package that has one font of Thai, and says what was asked. */
+async function otherFonts(context: BrowserContext) {
+  const asked: string[] = [];
+  const index = { fonts: [{ file: "thai.ttf", family: "Noto Sans Thai", style: "normal", weight: 400, ranges: [[0xe00, 0xe7f]] }] };
+  await context.route("**/other-fonts/**", (route) => {
+    const name = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    asked.push(name);
+    const headers = { "access-control-allow-origin": "*" };
+    return name === "fonts.json" ? route.fulfill({ headers, body: JSON.stringify(index) }) : route.fulfill({ status: 404, headers, body: "" });
+  });
+  return asked;
+}
+
+for (const mode of ["page", "sandbox"] as const) {
+  test(`${mode}: of two packages, the Japanese file is asked of the one that has it`, async ({ page, context }) => {
+    const [asked, other] = [await fontServer(context, true), await otherFonts(context)];
+    await open(page, [["pdfFonts", "/other-fonts/"], ["pdfFonts", "/test-fonts/"], ...(mode === "page" ? [["mode", mode]] : [])], fontPdf());
+    await expect.poll(() => dark(page, mode === "sandbox", ...GLYPH), { timeout: 30_000 }).toBe(true);
+    await expect(missing(page)).toHaveCount(0);
+    expect(other).toEqual(["fonts.json"]);
+    expect(asked.filter((n) => n === "fonts.json")).toHaveLength(1);
+    expect(asked.filter((n) => n === "sans-jp.ttf")).toHaveLength(1);
+  });
+}
+
+test("with a package that has no Japanese, its index is asked once and the characters are the device's", async ({ page, context }) => {
+  const other = await otherFonts(context);
+  await open(page, { mode: "page", pdfFonts: "/other-fonts/" }, fontPdf());
+  await expect.poll(() => inkInside(page, false), { timeout: 30_000 }).toBeGreaterThan(20);
+  await expect(missing(page)).toHaveCount(0);
+  expect(other).toEqual(["fonts.json"]);
+});
 
 for (const [name, params, present] of [
   ["without the package", {}, false],

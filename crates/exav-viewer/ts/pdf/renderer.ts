@@ -10,7 +10,7 @@ import { createFind, union, type Find } from "./find.js";
 import type { PdfOptions } from "./index.js";
 import { createLayers } from "./layers.js";
 import { loadEngine } from "./load.js";
-import { createNotes, type Notes } from "./notes.js";
+import { createComments, DEFAULT_MAX_COMMENTS, type Comments } from "../comments/comments.js";
 import { createReader, READER_DEFAULTS } from "./reader.js";
 
 /** The pages a quote is looked for on: `page` first, then the nearest ones; from the first without one. */
@@ -26,8 +26,6 @@ export function searchOrder(page: number | undefined, total: number): number[] {
 
 /** `maxFindHits` when the plugin gives none, as for drawings. */
 const DEFAULT_MAX_FIND_HITS = 10_000;
-/** `maxNotes` when the plugin gives none. */
-const DEFAULT_MAX_NOTES = 10_000;
 
 /**
  * The view of a document of pages: PDFs, and Word files through `engineFor`.
@@ -106,16 +104,17 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
     }
     // What the engine could not show of the current document, for an engine that says.
     const warnings = current.doc.warnings && writable<readonly Warning[]>([]);
-    // Where the engine reports notes and they are not turned off.
-    const withNotes = o.notes !== false && !!current.doc.notes;
-    let notes: Notes | undefined;
+    // Where the engine reports comments and they are not turned off. Of an Office
+    // file it does only when it has some, which another shown in its place may.
+    const withComments = o.comments !== false && (errorCode === "office" || !!current.doc.comments);
+    let comments: Comments | undefined;
     let unfollow: (() => void)[] = [];
     const follow = () => {
       for (const stop of unfollow.splice(0)) stop();
       const said = current.doc.warnings;
       const inParts = current.doc.inParts;
       if (said) unfollow.push(said.subscribe((list) => warnings?.set(list)));
-      if (inParts) unfollow.push(inParts.subscribe(() => notes?.update()));
+      if (inParts) unfollow.push(inParts.subscribe(() => comments?.update()));
       warnings?.set(said?.get() ?? []);
     };
     follow();
@@ -153,7 +152,7 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
         ...(o.prerenderMargin !== undefined && { prerenderMargin: o.prerenderMargin }),
         ...(o.pageMaxPixels !== undefined && { pageMaxPixels: o.pageMaxPixels }),
         ...(o.detailMaxPixels !== undefined && { detailMaxPixels: o.detailMaxPixels }),
-        ...(withNotes && { notes: { opened: (id: string | null) => notes?.opened(id), max: o.maxNotes ?? DEFAULT_MAX_NOTES } }),
+        ...(withComments && { comments: { opened: (id: string | null) => comments?.opened(id), max: o.maxComments ?? DEFAULT_MAX_COMMENTS, hidden: errorCode === "office" } }),
       },
       (error) => {
         console.warn("pdf: could not render a page", error);
@@ -203,15 +202,17 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
           o.maxFindHits ?? DEFAULT_MAX_FIND_HITS,
         )
       : undefined;
-    if (withNotes) {
-      notes = createNotes(
+    if (withComments) {
+      comments = createComments(
         {
           pages: () => current.doc.numPages,
           inParts: () => current.doc.inParts?.get() ?? false,
-          notes: (page, signal) => current.doc.notes!(page, signal),
-          show: (note) => reader.showNote(note),
+          comments: (page, signal) => current.doc.comments?.(page, signal) ?? Promise.resolve([]),
+          cut: () => current.doc.commentsKnown === "cut",
+          show: (comment) => reader.showComment(comment),
+          followed: (on) => reader.revealComments(on),
         },
-        o.maxNotes ?? DEFAULT_MAX_NOTES,
+        o.maxComments ?? DEFAULT_MAX_COMMENTS,
         (t, locale) => reader.localize(t, locale),
       );
     }
@@ -219,7 +220,7 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
       reader.redraw();
       highlights.relocate();
       find?.restart(true);
-      notes?.restart(true);
+      comments?.restart(true);
     };
     loadLayers();
     let unfollowMore = () => {};
@@ -243,12 +244,16 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
           if (of !== current) return next.destroy();
           current = { doc: next, sizes, shown: { ...next, outline: () => next.outline(limits) } };
           follow();
+          // The box is of a comment of the first pages' own list.
+          reader.showComment(null);
           reader.grow(current.shown, sizes);
           const papers = paper();
           count.set({ count: next.numPages, space: "page", ...(papers && { paper: papers }) });
           of.doc.destroy();
           highlights.relocate();
           find?.restart(true);
+          if (withComments) publishComments();
+          comments?.restart(true);
         } catch (error) {
           next.destroy();
           console.warn("pdf: the whole document could not be shown", error);
@@ -280,8 +285,18 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
       ctx.file.highlights,
       ctx.file.focusHighlight,
     );
-    // `page`: the language of the links' labels, where notes are not there to bring it.
-    const controllers: Controllers = { page: { localize: (t, locale) => reader.localize(t, locale) }, pages: reader.pages, zoom: reader.zoom, drag: reader.drag, outline: reader.outline, pictures, viewport: reader.viewport, highlights: highlights.controller, ...(find && { find: find.controller }), ...(notes && { notes: notes.controller }), ...(layers && { layers: layers.controller }), ...(warnings && { warnings }) };
+    /** The controller of the current document's comments, if it has any to show. */
+    const commentsOf = (): Pick<Controllers, "comments"> =>
+      comments && current.doc.comments ? { comments: current.doc.commentsKnown ? { ...comments.controller, known: true } : comments.controller } : {};
+    /** After another document came: its comments may be there where the last one's were not. */
+    const publishComments = () => {
+      if (!!current.doc.comments === !!controllers.comments) return;
+      delete controllers.comments;
+      Object.assign(controllers, commentsOf());
+      ctx.controllers({ ...controllers });
+    };
+    // `page`: the language of the links' labels, where comments are not there to bring it.
+    const controllers: Controllers = { page: { localize: (t, locale) => reader.localize(t, locale) }, pages: reader.pages, zoom: reader.zoom, drag: reader.drag, outline: reader.outline, pictures, viewport: reader.viewport, highlights: highlights.controller, ...(find && { find: find.controller }), ...commentsOf(), ...(layers && { layers: layers.controller }), ...(warnings && { warnings }) };
     if (o.attachments !== false && current.doc.files) {
       attachments = createAttachments({
         host,
@@ -319,12 +334,13 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
         if (next.file.highlights) highlights.controller.set(next.file.highlights);
         else highlights.relocate();
         find?.restart(true);
-        notes?.restart();
+        if (errorCode === "office" && withComments) publishComments();
+        comments?.restart();
       },
       destroy() {
         unfollowMore();
         for (const stop of unfollow.splice(0)) stop();
-        notes?.destroy();
+        comments?.destroy();
         attachments?.destroy();
         find?.destroy();
         highlights.destroy();
@@ -337,6 +353,6 @@ export function pagesRenderer<O extends PdfOptions>(engineFor: (ctx: RenderConte
 }
 
 export const renderer: Renderer<PdfOptions> = pagesRenderer(
-  async (ctx) => (await loadEngine()).createPdfEngine({ assetBase: ctx.assetBase, fonts: ctx.options.fonts, notes: ctx.options.notes, maxKeptPictureBytes: ctx.options.maxKeptPictureBytes }),
+  async (ctx) => (await loadEngine()).createPdfEngine({ assetBase: ctx.assetBase, fonts: ctx.options.fonts, comments: ctx.options.comments, maxKeptPictureBytes: ctx.options.maxKeptPictureBytes }),
   "pdf",
 );

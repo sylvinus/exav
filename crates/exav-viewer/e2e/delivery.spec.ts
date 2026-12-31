@@ -352,9 +352,9 @@ test.describe("archives", () => {
     expect(rounds).toBeLessThanOrEqual(7);
   });
 
-  // The demo must be built on an @exav/unpack-wasm with `testing-faults`.
+  // The demo must be built on an @exav/unpack-wasm with `_testing-faults`.
   test("by ranges: a member that traps the decoder leaves the others to open", async ({ page }) => {
-    test.skip(!process.env.EXAV_TESTING_FAULTS, "needs @exav/unpack-wasm built with testing-faults");
+    test.skip(!process.env.EXAV_TESTING_FAULTS, "needs @exav/unpack-wasm built with _testing-faults");
     const warned: string[] = [];
     page.on("console", (m) => m.type() === "warning" && warned.push(m.text()));
     const seen = record(page, "/e2e/trap.zip");

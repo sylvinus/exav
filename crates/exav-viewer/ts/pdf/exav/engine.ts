@@ -4,9 +4,9 @@ import { clipRect } from "../../core/highlights.js";
 import { throwIfAborted } from "../../core/pictures.js";
 import { bitmapOf, createCanvas, release } from "../../core/raster.js";
 import { writable, type Store } from "../../core/store.js";
-import type { DocumentNote, Warning } from "../../core/types.js";
+import type { DocumentComment, Warning } from "../../core/types.js";
 import { createFileList, PdfFileTooBig, type FileList } from "../files.js";
-import { pageNotes } from "../notes.js";
+import { pageComments } from "../comments.js";
 import {
   MAX_LINK_AREAS,
   pageAction,
@@ -17,26 +17,11 @@ import {
   type PdfLayers,
   type PdfLink,
 } from "../engine.js";
-import { RANKS, type FilesData, type LinkData,type MatchData, type NoteData, type OutlineData, type Place, type TextData } from "./protocol.js";
+import { RANKS, type FilesData, type LinkData,type MatchData, type NoteData, type OutlineData, type Place, type TextData, warningsOf } from "./protocol.js";
 import type { Result, Session, Tile } from "./session.js";
 import { allAreas, buildTextLayer, indexRuns, quoteAreas, type TextIndex } from "./text.js";
 
 const WHITE = 0xffffffff;
-
-/** The module's gaps (`Gap`'s messages), as the warnings that say them. */
-const GAPS: Record<string, string> = {
-  "the time limit of the page ran out": "pdf_page_time",
-  "the page is larger than the scene limit, and is cut": "pdf_page_cut",
-  "more pixels were asked for than the limit allows": "pdf_page_cut",
-  "a stream is over the object size limit, and is cut": "pdf_page_cut",
-  "a picture is over the pixel limit": "pdf_picture_too_large",
-  "a picture did not decode": "pdf_picture_unreadable",
-  "a font is missing: its text is not drawn as written": "pdf_font_missing",
-  "an annotation did not load": "pdf_annotation",
-  "the file is damaged and was read in part: pages may be missing": "pdf_damaged",
-  // Its page is blank; the warning names it.
-  "the page is lost: the file is damaged": "pdf_page_lost",
-};
 
 /** Warnings that name their pages, and the most they name. */
 const NAMES_PAGES = new Set(["pdf_page_lost"]);
@@ -118,8 +103,9 @@ export function wrap(
   const unsubscribe = notInParts.subscribe(saidWhole);
   if (opened.warnings.includes(XFA)) warn("pdf_form", 0);
   const warnGaps = (gaps: string, page: number) => {
-    for (const gap of gaps.split("\n")) if (gap) warn(GAPS[gap] ?? "pdf_content_missing", page);
+    for (const key of warningsOf(gaps)) warn(key, page);
   };
+  if (office) warnGaps(opened.warnings.join("\n"), 0);
 
   // ── drawing ──
   const generation = new Map<HTMLCanvasElement, number>();
@@ -148,7 +134,7 @@ export function wrap(
   };
 
   /** A missing font that fonts may yet give is not said. */
-  const withoutFont = (gaps: string) => gaps.split("\n").filter((gap) => GAPS[gap] !== "pdf_font_missing").join("\n");
+  const withoutFont = (gaps: string) => gaps.split("\n").filter((gap) => !warningsOf(gap).includes("pdf_font_missing")).join("\n");
 
   /** Says what a drawing leaves out. */
   const note = (result: Result, page: number) => {
@@ -220,7 +206,7 @@ export function wrap(
     };
   };
   const indexes = new Map<number, Promise<TextIndex>>();
-  const notesOf = new Map<number, Promise<DocumentNote[]>>();
+  const commentsOf = new Map<number, Promise<DocumentComment[]>>();
 
   // ── links ──
   const destinations = new Map<string, PdfDestination>();
@@ -368,7 +354,9 @@ export function wrap(
         const r = session.request({ type: "outline", page: -1, rank: RANKS.data, maxDepth: limits?.maxDepth ?? 3, maxEntries: limits?.maxEntries ?? 200 });
         const result = await r.done;
         if (result.dead) return [];
-        return (result.value as OutlineData[]).flatMap((e) => {
+        const { entries, gaps } = result.value as OutlineData;
+        warnGaps(withoutFont(gaps), 0);
+        return entries.flatMap((e) => {
           const to = destinationOf(e.to);
           return to ? [{ title: e.title, depth: e.level, ...to }] : [];
         });
@@ -445,20 +433,20 @@ export function wrap(
     async destination(id) {
       return destinations.get(id) ?? null;
     },
-    async notes(page, signal) {
+    async comments(page, signal) {
       throwIfAborted(signal);
-      let read = notesOf.get(page);
+      let read = commentsOf.get(page);
       if (!read) {
         const size = sizeOf(page);
         // With a signal it is the list reading ahead, behind what is drawn for the view.
-        const r = session.request({ type: "notes", page: page - 1, rank: signal ? RANKS.thumbnail : RANKS.data });
-        read = r.done.then((result) => (result.dead ? [] : pageNotes(page, result.value as NoteData[], size)));
-        notesOf.set(page, read);
-        read.catch(() => notesOf.delete(page));
+        const r = session.request({ type: "comments", page: page - 1, rank: signal ? RANKS.thumbnail : RANKS.data });
+        read = r.done.then((result) => (result.dead ? [] : pageComments(page, result.value as NoteData[], size)));
+        commentsOf.set(page, read);
+        read.catch(() => commentsOf.delete(page));
       }
-      const notes = await read;
+      const comments = await read;
       throwIfAborted(signal);
-      return notes;
+      return comments;
     },
     async findText(page, quote) {
       const size = sizeOf(page);
@@ -523,7 +511,7 @@ export function wrap(
       session.setLayers(off.join(","));
       // What was read said what was hidden then.
       indexes.clear();
-      notesOf.clear();
+      commentsOf.clear();
       destinations.clear();
     },
     async labels() {
@@ -539,7 +527,7 @@ export function wrap(
       generation.clear();
       shownOn.clear();
       indexes.clear();
-      notesOf.clear();
+      commentsOf.clear();
       destinations.clear();
       unsubscribe();
       session.destroy();

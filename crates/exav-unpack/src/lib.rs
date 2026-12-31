@@ -49,14 +49,20 @@ use std::io::Read;
 
 pub use source::ByteSource;
 
-/// The PDF reader, under the `pdf` and `text-pdf` features: parser, fonts and
-/// interpreter. Not a stable interface.
+/// The PDF reader, under the `pdf` feature. With `pdf-pages`, what exav-render
+/// needs of it to work out a page. Not a stable interface.
 #[cfg(feature = "pdf")]
 #[doc(hidden)]
 pub mod hayro;
 
-#[cfg(feature = "text-pdf")]
-pub mod pdf;
+/// What exav-render's reading of a PDF's text shares with the walk and with the
+/// other readers of `text`. Not a stable interface.
+#[cfg(all(feature = "pdf-pages", feature = "text"))]
+#[doc(hidden)]
+pub mod page_text {
+    pub use crate::formats::pdf::{Cipher, Doc};
+    pub use crate::text::{Out, stopped};
+}
 
 /// The JPEG decoder, for the PDF reader and exav-render. Feature `jpeg`. Not a
 /// stable interface.
@@ -77,11 +83,21 @@ use formats::*;
 
 /// The bounds-checked little-endian cursor of the record readers.
 pub mod bytes;
+/// The CCITT fax reader, for the PDF reader and exav-render. Feature `ccitt`.
+/// Not a stable interface.
+#[cfg(feature = "ccitt")]
+#[doc(hidden)]
+pub mod ccitt;
 /// The content codings of HTTP, over the gzip, deflate and zstd readers.
 pub mod content_coding;
 /// The ASN.1 reader, also of exav-core's Authenticode check.
 #[doc(hidden)]
 pub mod der;
+/// The JBIG2 reader of PDF streams, for the PDF reader and exav-render. Feature
+/// `jbig2`. Not a stable interface.
+#[cfg(feature = "jbig2")]
+#[doc(hidden)]
+pub mod jbig2;
 /// DICOM files: the file meta group, the data element headers and the deflated
 /// transfer syntax. Feature `dicom` for the walk and the inflating.
 pub use formats::dicom;
@@ -134,12 +150,12 @@ mod kdf;
 /// The values of the limit options, read one way by every exav command.
 pub mod limit_args;
 /// Counts of the work some readers do, for the tests that bound it. Feature
-/// `test-util`.
-#[cfg(feature = "test-util")]
+/// `_test-util`.
+#[cfg(feature = "_test-util")]
 pub mod work;
 // Each kind of work is noted by a different format, and not kept at all
-// without `test-util`.
-#[cfg(not(feature = "test-util"))]
+// without `_test-util`.
+#[cfg(not(feature = "_test-util"))]
 #[allow(dead_code)]
 mod work;
 /// XML on quick-xml: the tokenizer configured one way, the text of its events
@@ -174,7 +190,7 @@ mod zip_dir;
 mod zip_end;
 #[cfg(any(
     all(feature = "zip", feature = "decrypt"),
-    all(feature = "zip-write", feature = "test-util")
+    all(feature = "zip-write", feature = "_test-util")
 ))]
 mod zip_keys;
 /// A ZIP writer: Stored and Deflated members, ZIP64 when needed. Feature
@@ -218,8 +234,8 @@ pub use formats::dwg;
 #[cfg(feature = "dxf")]
 pub use formats::dxf;
 /// The streams of an encrypted Office package, for the tests of what reads
-/// them. Features `ole`, `decrypt` and `test-util`.
-#[cfg(all(feature = "ole", feature = "decrypt", feature = "test-util"))]
+/// them. Features `ole`, `decrypt` and `_test-util`.
+#[cfg(all(feature = "ole", feature = "decrypt", feature = "_test-util"))]
 pub use formats::encrypt_ooxml;
 /// The file information block of a Word 97 to 2003 document. Feature `ole`.
 #[cfg(feature = "ole")]
@@ -1138,6 +1154,16 @@ impl Budget {
         self.limits
             .max_extracted_bytes
             .saturating_sub(self.total_out)
+    }
+
+    /// The total a scan may extract cannot hold what was found.
+    #[cfg_attr(not(feature = "pe-emu"), allow(dead_code))]
+    pub(crate) fn extracted_exhausted(&self) -> LimitHit {
+        LimitHit::new(format!(
+            "extracted bytes > {}, the total a scan may hold (exav's \
+             --max-extracted-bytes sets it)",
+            self.limits.max_extracted_bytes
+        ))
     }
 
     /// Maximum bytes the next member may decompress to: the smaller of the
@@ -3886,11 +3912,11 @@ pub(crate) fn end_after_report(
 /// else, so the other two end the process, which is exactly why they are worth
 /// firing: what a caller can observe then is the process's exit status, and a
 /// crash that looks like a clean scan is the worst outcome exav has.
-#[cfg(feature = "testing-faults")]
+#[cfg(feature = "_testing-faults")]
 pub(crate) fn provoke(data: &[u8]) {
     let has = |m: &[u8]| data.windows(m.len()).any(|w| w == m);
     if has(b"__exav_panic__") {
-        panic!("deliberate panic from the testing-faults feature");
+        panic!("deliberate panic from the _testing-faults feature");
     }
     if has(b"__exav_abort__") {
         // `abort` rather than a real allocation failure. The outcome is the one

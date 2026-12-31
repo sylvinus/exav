@@ -1,0 +1,94 @@
+exav-render-ooxml: third-party notices
+======================================
+
+The code of exav-render-ooxml that is its own is licensed under the MIT License
+(see LICENSE). Most of its source is a modified copy of BetterOffice, licensed
+under the Apache License, Version 2.0 (see LICENSE-APACHE), and parts of its
+`shim` module follow tiny-skia, under the BSD 3-Clause License (see
+LICENSE-TINY-SKIA). This file gives the notices for the third-party code in this
+crate's source. The notices for the components the exav binaries link are in the
+NOTICE file at the root of the exav repository:
+https://github.com/sylvinus/exav/blob/main/NOTICE
+
+
+BetterOffice 0.7.1, Apache-2.0 (modified source copy)
+-----------------------------------------------------
+
+The directories of src/ named fonts and ooxml_* are copies of the crates of the
+same names of BetterOffice 0.7.1, changed as UPSTREAM.md lists
+(https://github.com/sylvinus/exav/blob/main/crates/exav-render-ooxml/UPSTREAM.md):
+every one of their Rust files was rewritten by scripts/office-import.py, and
+parts that drawing does not need were left out. The fonts upstream bundles are
+not included.
+
+Upstream: https://github.com/openooxml/betteroffice
+
+Upstream's NOTICE file reads:
+
+  BetterOffice
+  Copyright 2026 Elia Hilse, The OpenOOXML Project
+
+Upstream's THIRD-PARTY-NOTICES.md says that portions of its TypeScript packages
+derive from the EigenPal docx editor
+(https://github.com/eigenpal/docx-editor), Apache License 2.0, Copyright 2026
+EigenPal Inc. Parts of the Rust code correspond to those packages.
+
+
+Preset shapes
+-------------
+
+src/ooxml_drawingml/geometry.rs and geometry/presets.rs implement the preset
+shape definitions of ECMA-376: Copyright Ecma International. Upstream also
+refers to Apache POI (https://poi.apache.org, Apache License 2.0, Copyright the
+Apache Software Foundation) for these definitions and the angle of an arc.
+
+
+Font measurements
+-----------------
+
+src/ooxml_text/family_metrics.rs and word_fonts.rs hold advance widths and line
+metrics, as numbers, of fonts that ship with Microsoft Office and macOS. No font
+and no glyph outline is included. The font names are trademarks of their owners.
+
+
+Adobe Symbol Encoding to Unicode table
+--------------------------------------
+
+src/ooxml_drawingml/adobe-symbol.txt is the unmodified mapping table from
+https://www.unicode.org/Public/MAPPINGS/VENDORS/ADOBE/symbol.txt (table version
+1.0, 2011 July 12), Copyright (c) 1991-2011 Unicode, Inc. Its notice stays in
+the file, as its terms require.
+
+
+yrs 0.27.4, MIT (source derivative)
+-----------------------------------
+
+shim/yrs/ offers part of the API of yrs. any.rs is taken from it, and other
+parts are adapted.
+
+Upstream: https://github.com/y-crdt/y-crdt
+Copyright (c) 2020 Bartosz Sypytkowski, Kevin Jahns. The MIT terms are those of
+LICENSE.
+
+
+tiny-skia and tiny-skia-path 0.12.0, BSD-3-Clause (source derivative)
+---------------------------------------------------------------------
+
+Parts of shim/tiny_skia/ (color.rs, geom.rs, path.rs, pixmap.rs, shader.rs)
+follow tiny-skia, a port of Skia. The licence is in LICENSE-TINY-SKIA.
+
+Upstream: https://github.com/linebender/tiny-skia
+Copyright (c) 2006 The Android Open Source Project
+Copyright (c) 2011 Google Inc. All rights reserved.
+Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+
+
+resvg 0.48.1, Apache-2.0 OR MIT (source derivative)
+---------------------------------------------------
+
+shim/resvg/render.rs follows resvg in how a tree is drawn. Used under the MIT
+License, whose terms are those of LICENSE.
+
+Upstream: https://github.com/linebender/resvg
+Copyright 2017 the Resvg Authors
+Copyright 2018 the Resvg Authors

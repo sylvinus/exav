@@ -281,7 +281,7 @@ impl Layout {
     }
 
     pub(super) fn json(&self, d: &Dicom, out: &mut String) {
-        use crate::formats::text_view::string;
+        use crate::formats::json_string::string;
         let colour = !matches!(
             self.photometric,
             Photometric::Monochrome1 | Photometric::Monochrome2

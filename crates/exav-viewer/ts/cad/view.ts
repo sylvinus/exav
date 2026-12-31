@@ -18,6 +18,7 @@ import { RasterError, throwIfAborted } from "../core/pictures.js";
 import { createPictures } from "../core/raster.js";
 import { MAX_FIND_QUERY } from "../core/highlights.js";
 import { leavesToPage } from "../core/keys.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import { createSourceReader } from "../core/source.js";
 import { writable } from "../core/store.js";
 import { isColor } from "../core/theme.js";
@@ -42,7 +43,7 @@ import {
   viewportRegion,
 } from "./raster.js";
 import { bindReferences, type Attached } from "./references.js";
-import { familiesFor, loadFamilies, setFontsUrl } from "./renderer/fonts.js";
+import { familiesFor, fontUrls, loadFamilies, setFontsUrl } from "./renderer/fonts.js";
 import { Renderer } from "./renderer/renderer.js";
 import { facesUsed } from "./renderer/text-layout.js";
 import { advanceKey, aimAt, facesAndChars, findText, folded, type Hit } from "./search.js";
@@ -102,6 +103,10 @@ export function layerColor(packed: number): string {
   return `rgb(${packed & 0xff} ${(packed >>> 8) & 0xff} ${(packed >>> 16) & 0xff})`;
 }
 
+const cadWorker = (): Worker => new Worker(new URL("./cad.worker.js", import.meta.url), { type: "module" });
+
+export const prefetch = (o: CadOptions) => fetchNeeds({ workers: [cadWorker], urls: fontUrls(o.fontsUrl) });
+
 export const renderer: PluginRenderer<CadOptions> = {
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
@@ -133,9 +138,7 @@ export const renderer: PluginRenderer<CadOptions> = {
     wire(gl);
     gl.lineweights = ctx.options.lineweights ?? "drawing";
     gl.monochrome = ctx.options.monochrome ?? false;
-    const engine = createWorkerHost<CadRequest, CadAnswer>(
-      () => new Worker(new URL("./cad.worker.js", import.meta.url), { type: "module" }),
-    );
+    const engine = createWorkerHost<CadRequest, CadAnswer>(cadWorker);
     let ground: "light" | "dark" = ctx.options.ground ?? "light";
     const timeoutMs = ctx.options.timeoutMs ?? 120_000;
     const maxPrimitives = ctx.options.maxPrimitives ?? DEFAULT_MAX_PRIMITIVES;

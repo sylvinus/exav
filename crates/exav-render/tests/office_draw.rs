@@ -238,6 +238,36 @@ fn a_slide_takes_a_character_from_another_face() {
     });
 }
 
+/// The office examples of the viewer's demo (CC0).
+const PACKAGES: [(&str, &[u8]); 3] = [
+    (
+        "in.docx",
+        include_bytes!("../../exav-viewer/demo/examples/files/office/handbook.docx"),
+    ),
+    (
+        "in.xlsx",
+        include_bytes!("../../exav-viewer/demo/examples/files/office/workbook.xlsx"),
+    ),
+    (
+        "in.pptx",
+        include_bytes!("../../exav-viewer/demo/examples/files/office/deck.pptx"),
+    ),
+];
+
+#[test]
+fn each_package_format_is_drawn() {
+    for (name, file) in PACKAGES {
+        let dir = scratch(name, name, file);
+        // Whole: nothing of these is left out.
+        let out = run(&dir, &[name, "-o", "out.png"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let (.., pixels) = picture(dir.join("out.png"));
+        assert!(pixels.iter().any(|&v| v < 128), "{name} is blank");
+        draws(&dir, &[name, "--thumbnail", "128", "-o", "small.png"]);
+        assert!(dir.join("small.png").exists(), "{name}");
+    }
+}
+
 #[test]
 fn a_sheet_and_a_slide_are_drawn() {
     const SHEET: &str = r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="A"><Table><Row><Cell><Data ss:Type="String">Hello</Data></Cell></Row></Table></Worksheet></Workbook>"#;

@@ -25,6 +25,9 @@ pub(crate) struct CompiledRule {
     pub name: String,
     pub private: bool,
     pub global: bool,
+    /// Which source it was compiled from: what a `global` rule applies to.
+    /// The rules of one source follow each other.
+    pub source: u32,
     pub pattern_ids: Vec<usize>,
     pub meta: Vec<(String, String)>,
     pub cond: Cond,
@@ -403,46 +406,45 @@ impl<'r> Scanner<'r> {
         let mut results: Vec<bool> = Vec::with_capacity(rules.rules.len());
         // The rule whose evaluation took the budget to zero.
         let mut spent_by: Option<usize> = None;
-        for (i, rule) in rules.rules.iter().enumerate() {
-            let ctx = EvalCtx {
-                data,
-                matches: &matches,
-                rule_results: &results,
-                modules: &modules,
-                externals: &self.externals,
-                env: std::cell::RefCell::new(Vec::new()),
-                steps: &steps,
-                cut: &cut,
-            };
-            let r = rule.cond.eval_bool(&ctx);
-            results.push(r && !cut.get());
-            if spent_by.is_none() && steps.get() == 0 {
-                spent_by = Some(i);
+        for source in rules.rules.chunk_by(|a, b| a.source == b.source) {
+            let first = results.len();
+            for rule in source {
+                let ctx = EvalCtx {
+                    data,
+                    matches: &matches,
+                    rule_results: &results,
+                    modules: &modules,
+                    externals: &self.externals,
+                    env: std::cell::RefCell::new(Vec::new()),
+                    steps: &steps,
+                    cut: &cut,
+                };
+                let r = rule.cond.eval_bool(&ctx);
+                if spent_by.is_none() && steps.get() == 0 {
+                    spent_by = Some(results.len());
+                }
+                results.push(r && !cut.get());
+            }
+            // A `global` rule that is false leaves no rule of its source
+            // matching, for the rules of later sources that name one too.
+            if source
+                .iter()
+                .zip(&results[first..])
+                .any(|(r, &res)| r.global && !res)
+            {
+                results[first..].fill(false);
             }
         }
         let steps_exhausted = steps.get() == 0;
 
-        // 4. Global rules gate the whole set: if any global rule is false, no
-        //    rule matches.
-        let global_pass = rules
+        let matching: Vec<usize> = rules
             .rules
             .iter()
             .zip(&results)
-            .filter(|(r, _)| r.global)
-            .all(|(_, &res)| res);
-
-        let matching: Vec<usize> = if global_pass {
-            rules
-                .rules
-                .iter()
-                .zip(&results)
-                .enumerate()
-                .filter(|&(_, (r, &res))| res && !r.private)
-                .map(|(i, _)| i)
-                .collect()
-        } else {
-            Vec::new()
-        };
+            .enumerate()
+            .filter(|&(_, (r, &res))| res && !r.private)
+            .map(|(i, _)| i)
+            .collect();
 
         Evaluated {
             matches,
@@ -703,6 +705,24 @@ mod budget_tests {
             .collect();
         let exhausted = res.budget_exhausted();
         (ids, exhausted)
+    }
+
+    /// As in yara-x, `0 of` is true only when nothing of the set is, however
+    /// the zero is written.
+    #[test]
+    fn zero_of_means_none_of() {
+        let src = r#"
+            rule plain { strings: $a = "aa" $b = "bb" condition: 0 of them }
+            rule set { strings: $a = "aa" $b = "bb" condition: 0 of ($b, $a) }
+            rule sum { strings: $a = "aa" condition: (1 - 1) of them }
+            rule var { strings: $a = "aa" condition: for all i in (0..0) : (i of them) }
+            rule percent { strings: $a = "aa" condition: 0% of them }
+            rule anchored { strings: $a = "aa" condition: 0 of them at 0 }
+            rule exprs { condition: 0 of (filesize > 1, false) }
+        "#;
+        let all = ["plain", "set", "sum", "var", "percent", "anchored", "exprs"];
+        assert_eq!(scan(src, b"x").0, all);
+        assert!(scan(src, b"aa").0.is_empty());
     }
 
     /// A rule cut short does not match, also where `not` or `none` turns the

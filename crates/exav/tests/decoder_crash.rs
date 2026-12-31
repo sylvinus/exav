@@ -12,7 +12,7 @@
 //! and treating the second as the first is exactly the outcome an archive built
 //! this way is buying.
 //!
-//! Needs `--features testing-faults`, which is what lets a scanned file ask a
+//! Needs `--features _testing-faults`, which is what lets a scanned file ask a
 //! decoder to fail. Without it these skip rather than passing for free.
 
 use std::process::Command;
@@ -97,7 +97,7 @@ fn scan_with(marker: &[u8]) -> (Option<i32>, String) {
 
 /// Whether the BINARY under test can be made to fail on demand.
 ///
-/// Not `cfg!(feature = "testing-faults")`: that asks whether this test crate was
+/// Not `cfg!(feature = "_testing-faults")`: that asks whether this test crate was
 /// compiled with the flag, and the thing being tested is a separate process. The
 /// two can disagree: the feature has to travel `exav → exav-core →
 /// exav-unpack` to reach a decoder, and if it does not arrive, the flag is on
@@ -120,9 +120,9 @@ fn faults_available_or_skip() -> bool {
     if faults_available() {
         return true;
     }
-    if cfg!(feature = "testing-faults") {
+    if cfg!(feature = "_testing-faults") {
         panic!(
-            "built with testing-faults, yet the binary scanned the abort probe \
+            "built with _testing-faults, yet the binary scanned the abort probe \
              clean: the fault hook is not reachable from the scan path"
         );
     }

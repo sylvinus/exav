@@ -6,7 +6,7 @@
  */
 import { archive, type ArchiveOptions } from "./archive/index.js";
 import { dwg, dxf, type CadOptions } from "./cad/plugin.js";
-import type { FormatPlugin } from "./core/types.js";
+import type { BuiltinPlugin } from "./core/types.js";
 import { ifc, type IfcOptions } from "./ifc/index.js";
 import { step, type StepOptions } from "./step/index.js";
 import { dicom, type DicomOptions } from "./dicom/index.js";
@@ -32,7 +32,7 @@ export interface AllOptions {
   archive?: ArchiveOptions;
 }
 
-export function allPlugins(o: AllOptions = {}): FormatPlugin<any>[] {
+export function allPlugins(o: AllOptions = {}): BuiltinPlugin<any>[] {
   return [
     pdf(o.pdf),
     image({ wasmDecoders: true, ...o.image }),

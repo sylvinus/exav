@@ -5,8 +5,9 @@ A copy of hayro-syntax 0.10.0 (upstream commit
 `c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e`), exav's own code since the copy. It is the
 one PDF parser of exav: the scanner's members (streams, scripts, links,
 embedded files, XFA, the image screen) and the visible text and drawn path
-(through the `font` and `interpret` copies) read through it. It is built with
-the `pdf` feature. The licences of upstream (`LICENSE-APACHE`, `LICENSE-MIT`)
+(through the `font` and `interpret` copies in exav-render) read through it. It
+is built with the `pdf` feature; `pdf-pages` adds the operators of a page's
+content and the decoding of its pictures. The licences of upstream (`LICENSE-APACHE`, `LICENSE-MIT`)
 and its `CHANGELOG.md` are kept here.
 
 Upstream is followed by hand. Its behaviour fixes up to commit
@@ -109,11 +110,13 @@ Limits (settings of the scanner, not constants)
   at the bound (`--max-object-bytes`) and say how they ended (`Step`: cut,
   damaged, failed, predictor unreadable). Flate inflates with `miniz_oxide`
   0.9, the version `flate2` resolves to. What a decoder gives before a failure
-  is kept. The image filters (DCT, JPX, JBIG2, CCITT) are as upstream's.
+  is kept. The image filters are under "Pictures" below.
 - The bound on what a stream decodes to is given when the file is opened, and
   holds for the cross-reference streams too.
 - What is decoded and interpreted, repeats included, is counted
   (`Counters::add_work`) against `set_max_work`.
+- Before the scan of a walked file the bytes read to follow references are
+  held to a share of `--max-extracted-bytes` (`Counters::set_max_followed`).
 - Objects read one to read the other are followed 64 deep (`xref.rs`,
   `MAX_READS`).
 - Streams are decoded `decode_bounded`, which reports why it stopped; the
@@ -168,6 +171,9 @@ Pictures
   predictor undone row by row (`filter/rows.rs`, `ccitt::packed_rows`), through
   the same decoders as a whole decode. The frame size of a JPEG, JPEG 2000 or
   JBIG2 image can be read before it is decoded.
+- The JBIG2 and CCITT decoders are called by `crate::jbig2` and `crate::ccitt`,
+  which exav-render's image readers use too. A JBIG2 stream is read strictly
+  first, then for what it still gives and is said to be damaged.
 - A JPEG drawn small is decoded at a half, a quarter or an eighth of its size
   (`dct::reduced`). The decoder is `crate::jpeg`, not the zune-jpeg crate.
 

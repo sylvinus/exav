@@ -3,7 +3,7 @@
  * pages: PDFs' is in `exav/`, Word's and PowerPoint's in `../office/exav/`.
  */
 import type { Store } from "../core/store.js";
-import type { ByteRanges, DocumentNote, RasterRect, Warning } from "../core/types.js";
+import type { ByteRanges, DocumentComment, RasterRect, Warning } from "../core/types.js";
 import type { PdfFiles } from "./files.js";
 
 /** The engine cannot run here: it did not load, or the browser lacks what it needs. */
@@ -172,11 +172,17 @@ export interface LoadedPdf {
    */
   findOnPage?(page: number, query: string, signal?: AbortSignal): Promise<PageArea[][]>;
   /**
-   * The notes of `page` (1-based), in the file's order. Rejects when `signal`
+   * The comments of `page` (1-based), in the file's order. Rejects when `signal`
    * aborts or the page's annotations cannot be read. Absent where the engine
    * reports none.
    */
-  notes?(page: number, signal?: AbortSignal): Promise<DocumentNote[]>;
+  comments?(page: number, signal?: AbortSignal): Promise<DocumentComment[]>;
+  /**
+   * The document says at once that it has comments, as a Word file does:
+   * `comments` gives all of them, or leaves some out. Absent where only the
+   * pages tell.
+   */
+  commentsKnown?: "all" | "cut";
   /**
    * The document's layers, or null where it has none or they cannot be read.
    * Absent where the engine cannot switch them.

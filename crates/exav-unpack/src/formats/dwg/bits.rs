@@ -11,6 +11,9 @@ pub enum BitError {
     /// A code the specification leaves unused (BL or BD `11`), a negative
     /// length, or a handle of more than 8 bytes.
     Invalid,
+    /// The objects were read more than the limits allow
+    /// ([`Dwg::is_spent`](super::Dwg::is_spent)).
+    Spent,
 }
 
 impl std::fmt::Display for BitError {
@@ -18,6 +21,7 @@ impl std::fmt::Display for BitError {
         f.write_str(match self {
             BitError::End => "a value runs past the end of its stream",
             BitError::Invalid => "a value uses a code the format does not define",
+            BitError::Spent => "the objects of the drawing were read too many times",
         })
     }
 }

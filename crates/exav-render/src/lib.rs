@@ -5,9 +5,6 @@
 //!   does. Feature `image` (default).
 //!   JPEG 2000 and JBIG2 files too, with features `jp2` and `jbig2` (default),
 //!   which libclamav does not decode.
-//! - [`pdf_image`]: the JPXDecode, JBIG2Decode and CCITTFaxDecode images of
-//!   PDF streams, in the layouts of pdf.js's decoders. Features `jp2`,
-//!   `jbig2`, `ccitt`.
 //! - [`dwg`]: DWG and DXF drawings into GPU-ready buffers, from the drawing
 //!   model. Feature `dwg`.
 //! - [`cad`]: DXF drawings into a drawing model, read from the pairs
@@ -41,6 +38,8 @@
 //! - [`qr`]: the payloads of the QR codes in an image. Feature `qr`.
 //! - [`pdf`] and [`draw`]: a PDF's pages as scenes, and a scene as pixels.
 //!   Features `pdf` and `draw`.
+//! - [`pdf_model`]: a PDF's annotations, outline, form, layers and attached
+//!   files, as data. Features `pdf` and `text-pdf`.
 //! - [`thumbnail`]: a small PNG of a picture, a PDF's first page or a DWG or
 //!   DXF drawing. Feature `thumbnail`; its module `fonts` holds the built-in
 //!   fonts of feature `builtin-fonts`.
@@ -54,15 +53,25 @@
 
 pub mod formats;
 
+/// What works out the pages of a PDF: fonts, character maps and interpreter,
+/// over exav-unpack's parser. Not a stable interface.
+#[cfg(feature = "_pdf")]
+#[doc(hidden)]
+pub use exav_render_pdf::hayro;
+#[cfg(feature = "_pdf")]
+#[doc(inline)]
+pub use exav_render_pdf::pdf_model;
+
 #[cfg(feature = "cli")]
 #[doc(hidden)]
 pub mod view;
 
 #[cfg(feature = "draw")]
-pub mod draw;
-#[cfg(any(feature = "thumbnail", feature = "office-draw"))]
+#[doc(inline)]
+pub use exav_render_shared::draw;
+#[cfg(any(feature = "thumbnail", feature = "_office-draw"))]
 pub mod fonts;
-#[cfg(feature = "office-draw")]
+#[cfg(feature = "_office-draw")]
 pub mod office_draw;
 #[cfg(feature = "thumbnail")]
 pub mod thumbnail;
@@ -103,8 +112,6 @@ pub use formats::office::docs;
 pub use formats::office::sheets;
 #[cfg(feature = "office-slides")]
 pub use formats::office::slides;
-#[cfg(any(feature = "jp2", feature = "jbig2", feature = "ccitt"))]
-pub use formats::pdf_image;
 #[cfg(feature = "ply")]
 pub use formats::ply;
 #[cfg(feature = "qr")]
@@ -120,5 +127,5 @@ pub use formats::text_view;
 #[cfg(feature = "threemf")]
 pub use formats::threemf;
 
-#[cfg(feature = "image")]
-mod image_codecs;
+#[cfg(feature = "_office-draw")]
+use exav_render_shared::image_codecs;

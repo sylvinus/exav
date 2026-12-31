@@ -407,7 +407,7 @@ fn pdf_with_plain_image(dict: &str, data: &[u8]) -> Vec<u8> {
 /// An image whose dictionary lacks the size, the depth or the color space is
 /// one no reader can build: said, not silent. (These PDFs have no pages: where
 /// the pages are read, the scan says first that it cannot open them.)
-#[cfg(not(feature = "visible-text-pdf"))]
+#[cfg(not(feature = "text-pdf"))]
 #[test]
 fn a_pdf_image_whose_dictionary_does_not_describe_it_is_not_reported_clean() {
     let db = scanner("never present");
@@ -444,7 +444,7 @@ fn a_pdf_image_whose_dictionary_does_not_describe_it_is_not_reported_clean() {
 /// The pixel limit bounds the regions a JBIG2 stream declares as well as the
 /// size of the image: the stream of `qr_jbig2.pdf` has a 132 by 132 region,
 /// and its dictionary is changed here to say 8 by 8. (No pages: see above.)
-#[cfg(not(feature = "visible-text-pdf"))]
+#[cfg(not(feature = "text-pdf"))]
 #[test]
 fn the_regions_of_a_jbig2_image_are_held_to_the_pixel_limit() {
     let mut pdf = include_bytes!("../testdata/qr_jbig2.pdf").to_vec();
@@ -475,7 +475,7 @@ fn the_regions_of_a_jbig2_image_are_held_to_the_pixel_limit() {
 /// to the pixel limit too, whatever size the image dictionary gives: the
 /// stream here is that segment alone, for a page of 1000 by 1000, in an image
 /// the dictionary says is 8 by 8. (No pages: see above.)
-#[cfg(not(feature = "visible-text-pdf"))]
+#[cfg(not(feature = "text-pdf"))]
 #[test]
 fn the_page_of_a_jbig2_stream_is_held_to_the_pixel_limit() {
     let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /XObject /Subtype /Image /Width 8 /Height 8 \
@@ -517,7 +517,7 @@ fn pdf_with_content(content: &str) -> Vec<u8> {
 /// A picture drawn inline in a content stream is no member of the file: in a
 /// build that does not read the pages of a PDF, the scan says it did not read
 /// it, with `--qr`.
-#[cfg(not(feature = "visible-text-pdf"))]
+#[cfg(not(feature = "text-pdf"))]
 #[test]
 fn an_inline_image_of_a_pdf_is_not_reported_clean() {
     let db = scanner("never present");
@@ -645,7 +645,7 @@ fn the_frames_of_an_animation_are_read_up_to_the_limit() {
 }
 
 /// What the pages of a PDF draw, read in a build that has the PDF text reader.
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 mod drawn {
     use super::*;
 

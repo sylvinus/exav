@@ -41,10 +41,16 @@ READER = re.compile(
     r"|exav_unpack::stream::[A-Za-z0-9_:]+)$"
 )
 
+UPSTREAM = (
+    "copied from BetterOffice and kept as it is written there, so that later "
+    "versions can be merged (crates/exav-render-ooxml/UPSTREAM.md)"
+)
+
 # Code that is compiled for several types on purpose, by a part of its name
 # without the generics, each with the reason. Keep this short: an entry is here
 # because one copy per type is faster in a loop that runs per byte, per symbol
-# or per instruction, or because the compiler wrote it, not because it was left.
+# or per instruction, because the compiler wrote it, or because the code is a
+# copy that follows its upstream, not because it was left.
 ALLOWED = {
     "<exav_unpack::formats::ppmd7::model::Ppmd7>::": (
         "the model runs once per decoded symbol, and the range decoder of 7z "
@@ -82,7 +88,7 @@ ALLOWED = {
         "a TCP stream, a descriptor passed); no loop over bytes"
     ),
     "exav_imagehash::dct::": "the transform in f32 and in f64, which are different code",
-    "exav_render::formats::cad::dwg::entities::push": (
+    "exav_render_cad::formats::cad::dwg::entities::push": (
         "one per entity struct, each filling a different type"
     ),
     "<exav_unpack::hayro::syntax::object::dict::Dict>::get": (
@@ -91,6 +97,14 @@ ALLOWED = {
     ),
     "<exav_core::yara::parser::parser::Alt>::alt": (
         "one per alternative of the YARA grammar, with its rule inlined into it"
+    ),
+    "exav_render_ooxml::ooxml_drawingml::chart::": UPSTREAM,
+    "exav_render_docx::docx_edit::": UPSTREAM,
+    "exav_render_docx::docx_layout::": UPSTREAM,
+    "exav_render_pptx::pptx_edit::": UPSTREAM,
+    "exav_render_xlsx::xlsx_calc::functions::": UPSTREAM,
+    "<exav_render_ooxml::shim::yrs::shared::MapRef as": (
+        "stands in for yrs, whose `insert` is generic over the value"
     ),
 }
 

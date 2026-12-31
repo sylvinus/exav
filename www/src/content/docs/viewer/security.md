@@ -117,7 +117,7 @@ The protocol is versioned: the frame says which in `ready` (`PROTOCOL`, now 10),
 and a host that does not speak it refuses the frame, so the page and the frame
 must come from the same release. Version 10 added the `password` status, the
 `goToLabel` command of `pages`, the `findkey` message (sent after the host's
-`takeKey`), `prefetch` and `prefetched`, and the `notes` controller, whose
+`takeKey`), `prefetch` and `prefetched`, and the `comments` controller, whose
 value the frame sends only while the host watches it. Version 9 put the limits on the fields in the
 `hello` that carries the port (above). Version 8 added `ping` and `pong`
 (`frameTimeoutMs`). Version 7 added the file's highlights to
@@ -451,7 +451,7 @@ dependencies (below).
   | exav_viewer_image, exav_viewer_dwg, exav_viewer_model, exav_viewer_threemf, exav_viewer_dicom, exav_viewer_invoice, exav_viewer_text, exav_viewer_sheets, exav_viewer_slides, exav_viewer_docs, exav_viewer_table, exav_viewer_sniff | wasm-bindgen's plumbing (errors, its tables, an array of strings for exav_viewer_model and exav_viewer_sniff): no global, clock, randomness or I/O | capped: 1 GiB, 2 GiB, 3 GiB, 3 GiB, 2 GiB, 1 GiB, 256 MiB, 2 GiB, 2 GiB, 2 GiB, 256 MiB, 256 MiB |
   | exav_viewer_pdf | plumbing, and `performance.now`, for the time limit of a page | 2 GiB |
   | @exav/unpack-wasm | plumbing, `FileReaderSync` on the archive's `Blob`, a reader function the caller passes, arrays of members | 4 GiB |
-  | the Office engine's modules (DOCX, XLSX, PPTX) | plumbing: no global, clock, randomness or I/O | capped |
+  | the Office engine's modules (DOCX, XLSX, PPTX) | plumbing: no global, clock, randomness or I/O | 2 GiB each |
 
   A new import name, or one of this package's modules without its cap,
   fails the build.

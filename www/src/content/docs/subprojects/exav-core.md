@@ -39,11 +39,11 @@ scan.
 - **The native [YARA engine](/scanner/guides/yara/)** and a step-capped
   [bytecode interpreter](/scanner/concepts/bytecode-sandbox/) for `.cbc` programs, both
   without runtime code generation.
-- **A text view of documents** (`visible-text`): a document's words as a
+- **A text view of documents** (`text`): a document's words as a
   reader sees them, with each link followed by where it goes, are matched
   beside its bytes, through [exav-render](/subprojects/exav-render/#text). A
   text cut short, a drawing past a limit, and an office document whose text
-  cannot be taken out (`visible-text-office`) mark the scan incomplete.
+  cannot be taken out (`text-office`) mark the scan incomplete.
 - **Content-based file typing**, PE parsing, fuzzy and similarity scoring, the
   prebuilt-`.exavdb` builder, and an HTTP range-reader backend (`http`
   feature) that scans a large remote file through the block cache instead of
@@ -218,7 +218,7 @@ spill flags are not engine fields (see
 | `--detect pua` | PUA databases loaded, `PUA.*` kept | off |
 | `--dlp-credit-cards` / `--dlp-ssns` | `structured_cc_count` / `structured_ssn_count` | off |
 | `--passwords` / `--passwords-from` | `passwords` | none |
-| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` / `--max-qr-frames` / `--max-qr-draw-ops` / `--max-qr-pages` / `--max-qr-grid-cells` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` / `max_qr_frames` / `max_qr_draw_ops` / `max_qr_pages` / `max_qr_grid_cells` (feature `qr`; the last three bound the reading of the pages of a PDF, which a build with `visible-text-pdf` adds, and of the layouts of a DWG or DXF) | off / 50000000 / 5000 / 64 / 1000 / 256 / 64 / 2000000 / 32 / 4000000 |
+| `--qr` / `--max-qr-pixels` / `--max-qr-millis` / `--max-qr-codes` / `--max-qr-finders` / `--max-qr-grids` / `--max-qr-frames` / `--max-qr-draw-ops` / `--max-qr-pages` / `--max-qr-grid-cells` | `qr_codes` / `max_qr_pixels` / `max_qr_millis` / `max_qr_codes` / `max_qr_finders` / `max_qr_grids` / `max_qr_frames` / `max_qr_draw_ops` / `max_qr_pages` / `max_qr_grid_cells` (feature `qr`; the last three bound the reading of the pages of a PDF, which a build with `text-pdf` adds, and of the layouts of a DWG or DXF) | off / 50000000 / 5000 / 64 / 1000 / 256 / 64 / 2000000 / 32 / 4000000 |
 | `--partial-as …=found` | `alert_encrypted` / `alert_exceeds_max` | partial |
 | `--clamav-compat` | `restrict_extractors` + `unofficial_suffix` + `clamav_compat`, plus the limits and decoders listed under [ClamAV compatibility](/scanner/reference/cli/#clamav-compatibility) | off (full reach) |
 | none (always on) | `clamav_heuristics` (imphash + PDF obfuscation) | on |
@@ -235,14 +235,16 @@ names.
 
 | Feature | What it does |
 |---|---|
-| default | `yara`, `all-formats`, `decrypt`, `dlp`, `phishing`, `image-hash`, `visible-text`: the `exav` binary's defaults minus its `icap`, `http-listen` and `qr` |
-| `visible-text` | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of a document is matched as a text view |
-| `visible-text-pdf` | And PDF's, through hayro, an encrypted one included when the empty password or one of the scan's opens it (with `decrypt`); not a default (see [feature flags](/scanner/reference/feature-flags/)) |
-| `visible-text-office` | And the legacy and flat office formats, through exav-render's office converters; not a default |
+| default | `yara`, `all-formats`, `decrypt`, `dlp`, `phishing`, `image-hash`, `text`: the `exav` binary's defaults minus its `icap`, `http-listen` and `qr` |
+| `text` | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of a document is matched as a text view |
+| `text-pdf` | And PDF's, through hayro, an encrypted one included when the empty password or one of the scan's opens it (with `decrypt`); not a default (see [feature flags](/scanner/reference/feature-flags/)) |
+| `text-office` | And the legacy and flat office formats, through exav-render's office converters; not a default |
 | `qr` | The payloads of the [QR codes](/scanner/reference/formats/#qr-codes) in images, read by rqrr when `ScanOptions::qr_codes` asks; not a default |
+| `docx`, `xlsx`, `pptx` | The pages of documents, the sheets of workbooks and the slides of presentations, drawn by exav-render: with `qr`, the codes they draw are read too; not defaults |
+| `office-draw` | `docx`, `xlsx` and `pptx` |
 | `http` | The HTTP range-request reader (`dep:ureq` and `dep:rustls`, for its `ring` provider) |
 | `checksums` | Lets `ScanOptions::verify_checksums` make a container checksum mismatch an error |
-| `unstable-internals` | Makes the engine internals (`engine`, `bytecode`, `pe`, …) public, for tools; no stability promise |
+| `_unstable-internals` | Makes the engine internals (`engine`, `bytecode`, `pe`, …) public, for tools; no stability promise |
 | `wasi-bin` | The `exav-wasm` WASI command-line binary (see [WASM sandbox](/scanner/guides/wasm-sandbox/)) |
 
 The format features and `decrypt` are forwarded to `exav-unpack`: every name in
@@ -256,6 +258,6 @@ exav is `0.0.x`: any release may break any API. Cargo treats every `0.0.x` as
 incompatible with the last, so a dependency on one is pinned exactly whatever you
 write.
 
-Modules behind the `unstable-internals` feature (such as `engine`, `bytecode`,
+Modules behind the `_unstable-internals` feature (such as `engine`, `bytecode`,
 `patterns` and `pe`) exist so the tests and diagnostic examples can reach inside.
 They are not an API and will change without a note.

@@ -76,19 +76,19 @@ pub const LOWERCASE_COPY_MAX: u64 = engine::LOWER_COPY_MAX as u64;
 // ---- Engine internals (NOT a stable API) ---------------------------------
 // The signature IR/matcher, bytecode interpreter, and parsing primitives. They
 // are crate-private by default and only exposed as `pub` under the
-// `unstable-internals` feature (for tooling / the in-crate examples); no semver
+// `_unstable-internals` feature (for tooling / the in-crate examples); no semver
 // guarantee applies to them. See the feature docs in Cargo.toml.
 macro_rules! engine_internals {
     ($($m:ident),+ $(,)?) => {
         $(
-            #[cfg(feature = "unstable-internals")]
+            #[cfg(feature = "_unstable-internals")]
             pub mod $m;
             // Without the feature these modules are crate-private. Many of their
-            // `pub` items exist for the unstable-internals surface / examples and
+            // `pub` items exist for the _unstable-internals surface / examples and
             // so are unused within the lean build; don't warn on that (they are
             // exercised again once the feature re-exposes them). Scoped to the
             // engine internals only, so real dead code elsewhere still warns.
-            #[cfg(not(feature = "unstable-internals"))]
+            #[cfg(not(feature = "_unstable-internals"))]
             #[allow(dead_code, unused_imports, clippy::wrong_self_convention)]
             mod $m;
         )+
@@ -1512,9 +1512,9 @@ pub struct Scanner {
 }
 
 /// Low-level access to the internal signature engine. Gated behind
-/// `unstable-internals` (used by the diagnostic examples/tooling); the returned
+/// `_unstable-internals` (used by the diagnostic examples/tooling); the returned
 /// [`engine::SigEngine`] is not part of the stable API.
-#[cfg(feature = "unstable-internals")]
+#[cfg(feature = "_unstable-internals")]
 impl Scanner {
     pub fn engine(&self) -> &engine::SigEngine {
         &self.engine
@@ -1688,7 +1688,7 @@ impl Scanner {
     /// testing/differential validation. Returns `(detection, program_index)`
     /// for each program that detects with no unsupported op. Not part of the
     /// stable API.
-    #[cfg(feature = "unstable-internals")]
+    #[cfg(feature = "_unstable-internals")]
     pub fn run_bytecodes_forced(&self, data: &[u8]) -> Vec<(String, usize)> {
         self.bytecode.run_all_forced(data)
     }
@@ -3992,13 +3992,13 @@ fn clean_memo_key(
         .to_ascii_lowercase();
     // The text view reads a part by its whole name (`word/document.xml` has
     // text, `a.xml` none), so a member it reads is remembered by its name.
-    #[cfg(feature = "visible-text")]
+    #[cfg(feature = "text")]
     let part = if !cx.opts.clamav_compat && exav_render::text::wants(name, data) {
         name
     } else {
         ""
     };
-    #[cfg(not(feature = "visible-text"))]
+    #[cfg(not(feature = "text"))]
     let part = "";
     // A JBIG2 image's globals go in as bytes, not in the raster's Debug text,
     // which is four times as long and made again for each image naming them.
@@ -4162,7 +4162,7 @@ struct Obj<'a> {
     /// The name the object has where it sits (the input's, or a member's), for
     /// what only a name says, like which text format a plain file is. Unlike
     /// `filename`, a member has one; what is carved or decoded does not.
-    #[cfg_attr(not(feature = "visible-text"), allow(dead_code))]
+    #[cfg_attr(not(feature = "text"), allow(dead_code))]
     name: Option<&'a str>,
     /// How its container says to read its bytes as pixels, for a member that
     /// is raw samples (a PDF image); nothing carved or decoded out of an
@@ -6356,9 +6356,9 @@ fn views_of(
 /// which no real document comes to, and a PDF past the extraction limits, mark
 /// the scan incomplete too; what was made is still scanned. So do links past
 /// `max_page_links`, with a reason that names the flag. So does an
-/// office document (with `visible-text-office`) whose text cannot be taken
+/// office document (with `text-office`) whose text cannot be taken
 /// out: encrypted, past a limit, damaged.
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 fn visible_text_view(
     name: &str,
     data: &dyn ByteSource,
@@ -6406,7 +6406,7 @@ fn visible_text_view(
 
 /// Whether the text made of a document reached `cap` bytes: a character that
 /// does not fit ends it, within three bytes of it.
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 fn reached_cap(visible: &exav_render::text::Visible, cap: usize) -> bool {
     visible.text.len() + 4 > cap
 }
@@ -6414,7 +6414,7 @@ fn reached_cap(visible: &exav_render::text::Visible, cap: usize) -> bool {
 /// Why the text of a document is cut short when its reader gave no reason of
 /// its own: it reached the cap. A text cut short and not at the cap, with no
 /// reason, is one whose reader does not say why; none known does.
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 fn text_cut(visible: &exav_render::text::Visible, cap: usize, opts: &ScanOptions) -> String {
     if !reached_cap(visible, cap) {
         return "the text of a document was cut short, and its reader did not say why".into();
@@ -6431,7 +6431,7 @@ fn text_cut(visible: &exav_render::text::Visible, cap: usize, opts: &ScanOptions
 }
 
 /// Why a document with more links than are kept is not fully scanned.
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 fn links_capped(opts: &ScanOptions) -> String {
     format!(
         "more than {} links in a document's text: the rest were not checked \
@@ -6443,7 +6443,7 @@ fn links_capped(opts: &ScanOptions) -> String {
 /// How far the text of an object of `bytes` is made: four times the object
 /// and a share of the object limit (64 KiB at the default), within what a
 /// buffer holds.
-#[cfg(any(feature = "visible-text", feature = "qr"))]
+#[cfg(feature = "text")]
 fn text_cap(bytes: &[u8], opts: &ScanOptions) -> usize {
     unpack::text_cap(bytes.len(), &opts.limits)
 }
@@ -6468,24 +6468,24 @@ fn qr_settings(opts: &ScanOptions) -> exav_render::qr::Settings {
 /// A PDF read once for its words and for the codes its pages draw: whichever
 /// of the two views is made first reads it (with `--qr`, the codes' view), the
 /// other takes its part.
-#[cfg(any(feature = "visible-text", feature = "qr"))]
+#[cfg(any(feature = "text", feature = "qr"))]
 struct PdfRead<'a> {
     db: &'a Scanner,
     opts: &'a ScanOptions,
     /// Made for the first document only: most objects are none.
     passwords: std::cell::OnceCell<Vec<String>>,
-    #[cfg(all(feature = "qr", feature = "visible-text"))]
+    #[cfg(all(feature = "qr", feature = "text"))]
     document: Option<exav_render::text::Document>,
 }
 
-#[cfg(any(feature = "visible-text", feature = "qr"))]
+#[cfg(any(feature = "text", feature = "qr"))]
 impl<'a> PdfRead<'a> {
     fn new(db: &'a Scanner, opts: &'a ScanOptions) -> Self {
         Self {
             db,
             opts,
             passwords: std::cell::OnceCell::new(),
-            #[cfg(all(feature = "qr", feature = "visible-text"))]
+            #[cfg(all(feature = "qr", feature = "text"))]
             document: None,
         }
     }
@@ -6508,7 +6508,7 @@ impl<'a> PdfRead<'a> {
         bytes: &[u8],
         raster: Option<&unpack::Raster>,
     ) -> Option<exav_render::qr::Found> {
-        #[cfg(feature = "visible-text")]
+        #[cfg(feature = "text")]
         if raster.is_none() {
             if self.document.is_none() {
                 let cap = text_cap(bytes, self.opts);
@@ -6523,7 +6523,7 @@ impl<'a> PdfRead<'a> {
     }
 
     /// The text of the PDF the codes' view read, once.
-    #[cfg(feature = "visible-text")]
+    #[cfg(feature = "text")]
     fn take_visible(&mut self) -> Option<exav_render::text::Visible> {
         #[cfg(feature = "qr")]
         return self.document.take().map(|d| d.visible);
@@ -6533,7 +6533,7 @@ impl<'a> PdfRead<'a> {
 }
 
 /// A document's visible text as a text view, and its links.
-#[cfg(any(feature = "visible-text", feature = "qr"))]
+#[cfg(any(feature = "text", feature = "qr"))]
 struct VisibleView {
     text: Vec<u8>,
     /// Each link whose label is not its target, as `(label, target)`.
@@ -7094,7 +7094,7 @@ fn core_matches(
     }
     // The payloads of the QR codes in an image, a link among them judged as a
     // link of a document is (reported below, once the views are matched).
-    #[cfg(any(feature = "visible-text", feature = "qr"))]
+    #[cfg(any(feature = "text", feature = "qr"))]
     let mut pdf = PdfRead::new(db, opts);
     #[cfg(all(feature = "qr", feature = "phishing"))]
     let mut qr_phish = None;
@@ -7121,7 +7121,7 @@ fn core_matches(
     // which the bytes above do not give (a label naming one site over a target
     // on another, markup, an entity, a compressed stream or an escape in the
     // middle of a signature's text).
-    #[cfg(feature = "visible-text")]
+    #[cfg(feature = "text")]
     if !opts.clamav_compat
         && !db.engine.is_empty()
         && let Some(view) = profile::timed("visible-text", data.len() as u64, || {

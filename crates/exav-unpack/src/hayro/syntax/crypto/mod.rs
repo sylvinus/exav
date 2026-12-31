@@ -42,8 +42,9 @@ impl core::fmt::Display for DecryptionError {
 
 impl core::error::Error for DecryptionError {}
 
+/// The key of an encrypted file, and what it opens.
 #[derive(Debug, Clone)]
-pub(crate) struct Decryptor {
+pub struct Decryptor {
     key: Vec<u8>,
     strings: Cipher,
     streams: Cipher,

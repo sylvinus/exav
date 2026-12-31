@@ -142,8 +142,16 @@
             "description": "The picture.",
             "content": { "image/png": {} }
           },
+          "415": {
+            "description": "No picture is drawn of this kind of file: `thumbnail.reason` is `unsupported`.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NoThumbnail" }
+              }
+            }
+          },
           "422": {
-            "description": "No picture: `thumbnail.reason` says why.",
+            "description": "No picture of this file: `thumbnail.reason` says why.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/NoThumbnail" }

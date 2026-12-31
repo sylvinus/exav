@@ -24,7 +24,7 @@ use exav_unpack::xml::{self, Node};
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 
-use crate::formats::text_view::string;
+use crate::formats::json_string::string;
 use crate::formats::xmlenc::xml_utf8;
 
 /// What a read may take. `0` is no limit.

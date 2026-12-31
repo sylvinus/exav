@@ -1,5 +1,5 @@
 #![no_main]
-//! The stand-ins of exav-office that have logic of their own, called as the
+//! The stand-ins of exav-render-ooxml that have logic of their own, called as the
 //! copied code calls them: the ZIP reader, the picture decoders, shaping,
 //! path filling and stroking, and the text of the `yrs` document. The first
 //! byte picks one. Each runs under a budget smaller than the default, so that
@@ -10,15 +10,15 @@ use std::sync::{Arc, LazyLock};
 use libfuzzer_sys::fuzz_target;
 
 use exav_fuzz_support::alloc::bounded;
-use exav_office_base::shim::guard::{self, Limits};
-use exav_office_base::shim::image::{DynamicImage, ImageDecoder, ImageReader};
-use exav_office_base::shim::rustybuzz::ttf_parser::Tag;
-use exav_office_base::shim::rustybuzz::{Face, Feature, UnicodeBuffer, shape};
-use exav_office_base::shim::tiny_skia::{
+use exav_render_ooxml::shim::guard::{self, Limits};
+use exav_render_ooxml::shim::image::{DynamicImage, ImageDecoder, ImageReader};
+use exav_render_ooxml::shim::rustybuzz::ttf_parser::Tag;
+use exav_render_ooxml::shim::rustybuzz::{Face, Feature, UnicodeBuffer, shape};
+use exav_render_ooxml::shim::tiny_skia::{
     FillRule, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
-use exav_office_base::shim::yrs::{Any, Doc, Text, Transact};
-use exav_office_base::shim::zip::ZipArchive;
+use exav_render_ooxml::shim::yrs::{Any, Doc, Text, Transact};
+use exav_render_ooxml::shim::zip::ZipArchive;
 
 static FONT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let woff2 = include_bytes!("../../packages/fonts/ExavSansC-Regular.woff2");

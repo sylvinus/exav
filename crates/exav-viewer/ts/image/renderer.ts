@@ -1,9 +1,10 @@
 import { mismatchOf } from "../core/mismatch.js";
 import { planRect, type RectPlan } from "../core/pictures.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import { bitmapOf, createCanvas, createPictures, release } from "../core/raster.js";
 import { derived, writable } from "../core/store.js";
 import type { DetailSource, Detector, RasterRect, Renderer, SourceReader, Viewport, ViewportController, ViewerFile, Warning } from "../core/types.js";
-import { decodeInWorker, toCanvas } from "./decode.js";
+import { decodeInWorker, decodeWorker, toCanvas } from "./decode.js";
 import type { ImageOptions } from "./index.js";
 import { createSurface, SURFACE_DEFAULTS, type SurfaceOptions } from "./surface.js";
 import { isSvg, svgDetail, svgSize } from "./svg.js";
@@ -152,6 +153,9 @@ async function pictureOf(
   if (!natural.width || !natural.height) throw new Error("the image has no size");
   return { picture, natural, vector, smallPreview, uncorrected };
 }
+
+/** The decoders, where they are on: the browser draws the other images. */
+export const prefetch = (o: Pick<ImageOptions, "wasmDecoders">) => fetchNeeds({ workers: o.wasmDecoders ? [decodeWorker] : [] });
 
 export const renderer: Renderer<ImageOptions<unknown>> = {
   async mount(host, ctx) {

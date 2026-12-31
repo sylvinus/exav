@@ -22,12 +22,12 @@
 //! DWG or DXF are searched in the same way. The same limits apply, with three
 //! of their own for the drawing.
 //!
-//! With feature `office-draw`, the pages, sheets and slides of an Office file
-//! are drawn whole and searched as images are: see `office`.
+//! With feature `docx`, `xlsx` or `pptx`, the pages, sheets or slides of an
+//! Office file are drawn whole and searched as images are: see `office`.
 
 #[cfg(feature = "text-pdf")]
 mod draw;
-#[cfg(feature = "office-draw")]
+#[cfg(feature = "_office-draw")]
 mod office;
 
 use std::cell::Cell;
@@ -126,7 +126,7 @@ pub struct Found {
 
 /// Adds what was found in one part of a file: a payload once, and the first
 /// reason of each kind.
-#[cfg(any(feature = "text-pdf", feature = "office-draw"))]
+#[cfg(any(feature = "text-pdf", feature = "_office-draw"))]
 fn merge(into: &mut Found, part: Found) {
     for p in part.payloads {
         if !into.payloads.contains(&p) {
@@ -436,11 +436,11 @@ pub fn wants(name: &str, src: &dyn ByteSource, raster: Option<&Raster>) -> bool 
 
 /// Whether the object `src` called `name` is a PDF, a DWG or a DXF and this
 /// build reads the codes its pages or layouts draw ([`READS_DRAWN_PAGES`]), or
-/// an Office file and this build draws those (feature `office-draw`). Such a
-/// file is a container whose pictures are its members: what it draws is read
-/// besides them.
+/// an Office file and this build draws those of its format (features `docx`,
+/// `xlsx`, `pptx`). Such a file is a container whose pictures are its members:
+/// what it draws is read besides them.
 pub fn draws_pages(name: &str, src: &dyn ByteSource) -> bool {
-    #[cfg(feature = "office-draw")]
+    #[cfg(feature = "_office-draw")]
     if office::draws(src) {
         return true;
     }
@@ -506,12 +506,13 @@ fn lists_previews(_: &[u8]) -> bool {
 /// than `limits` allow. The decoder works per pixel of each region, wherever
 /// it lies on the page, so the page's size does not bound it.
 fn over_region_limit(raster: &Raster, data: &[u8], limits: &Limits) -> Option<String> {
+    use exav_unpack::jbig2::{declared_page_pixels, declared_pixels};
+
     let Some(RasterCodec::Jbig2 { globals, .. }) = &raster.codec else {
         return None;
     };
     let globals = globals.as_deref();
-    let pixels = crate::pdf_image::declared_pixels(data, globals)
-        .max(crate::pdf_image::declared_page_pixels(data, globals));
+    let pixels = declared_pixels(data, globals).max(declared_page_pixels(data, globals));
     let max = limits.max_pixels.filter(|&max| pixels > max)?;
     Some(format!(
         "QR codes: the page or regions of a JBIG2 image are over the {max}-pixel limit"
@@ -550,7 +551,7 @@ fn search_object(
     if !wants(name, &data, raster) {
         return None;
     }
-    #[cfg(feature = "office-draw")]
+    #[cfg(feature = "_office-draw")]
     if raster.is_none()
         && let Some(found) = office::read(data, settings, unpack)
     {

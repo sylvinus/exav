@@ -4,11 +4,7 @@ import init, { convertDocs } from "../../wasm/exav_viewer_docs.js";
 import { serve } from "../core/worker-host.js";
 import type { DocRequest, DocResult } from "./docs.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<DocRequest, DocResult>(async ({ bytes, format, maxParagraphs, maxMemory }) => {
-  ready ??= init();
-  await ready;
+serve<DocRequest, DocResult>(init, async ({ bytes, format, maxParagraphs, maxMemory }) => {
   const converted = convertDocs(new Uint8Array(bytes), format, maxParagraphs, maxMemory);
   try {
     const docx = converted.takeDocx();

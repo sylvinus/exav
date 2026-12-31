@@ -5,7 +5,7 @@ export const FIT_MARGIN = 0.04
  * Orthographic 2D camera.
  *
  * Coordinates are "local": world coordinates minus the drawing origin. See
- * crates/exav-render/src/formats/dwg/DESIGN.md, 4.4, for why.
+ * crates/exav-render-cad/src/formats/dwg/DESIGN.md, 4.4, for why.
  */
 export class Camera {
   /** Centre of the view, in local coordinates. */

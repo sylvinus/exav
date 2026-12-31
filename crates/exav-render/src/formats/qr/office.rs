@@ -23,7 +23,7 @@ pub(super) fn draws(src: &dyn ByteSource) -> bool {
 }
 
 fn kind(src: &dyn ByteSource) -> Option<Kind> {
-    office_draw::kind_in(src).filter(|&kind| kind != Kind::Encrypted)
+    office_draw::kind_in(src).filter(|&kind| kind != Kind::Encrypted && office_draw::draws(kind))
 }
 
 /// The codes the pages of `data` draw, or `None` when [`draws`] says no.

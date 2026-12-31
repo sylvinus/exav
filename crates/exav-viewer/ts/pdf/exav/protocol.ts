@@ -50,7 +50,7 @@ export interface DrawJob {
 }
 
 export interface DataJob {
-  type: "text" | "links" | "outline" | "labels" | "find" | "notes" | "layers" | "files" | "file";
+  type: "text" | "links" | "outline" | "labels" | "find" | "comments" | "layers" | "files" | "file";
   id: number;
   /** -1 for the outline, the labels, the layers and a `file`; `files` also takes -2 (`pdf.rs`, `attachments`). */
   page: number;
@@ -69,12 +69,12 @@ export interface DataJob {
 export type Job = DrawJob | DataJob;
 
 export type ToWorker =
-  /** `notes: false`: the sticky notes are drawn without their icon. `keepPictures`: `PdfOptions.maxKeptPictureBytes`. */
-  | { type: "open"; data: ArrayBuffer; notes?: false; keepPictures?: number; office?: OfficeOpen }
+  /** `comments: false`: the sticky notes are drawn without their icon. `keepPictures`: `PdfOptions.maxKeptPictureBytes`. */
+  | { type: "open"; data: ArrayBuffer; comments?: false; keepPictures?: number; office?: OfficeOpen }
   /** The answer to the worker's `wants`. */
   | { type: "office-fonts"; fonts: OfficeFont[] }
   /** A file of `size` bytes that comes by parts: `feed`, then `ready`. */
-  | { type: "open-ranged"; size: number; notes?: false; keepPictures?: number }
+  | { type: "open-ranged"; size: number; comments?: false; keepPictures?: number }
   | { type: "feed"; offset: number; data: ArrayBuffer }
   /** What job `id` was missing has been fed; `null`: what opening was. */
   | { type: "ready"; id: number | null }
@@ -145,11 +145,39 @@ export interface LinkData {
   named?: string;
 }
 
-export interface OutlineData {
+export interface OutlineEntryData {
   title: string;
   level: number;
   to: Place;
 }
+
+export interface OutlineData {
+  entries: OutlineEntryData[];
+  /** What an Office file's leaves out, as a tile's. */
+  gaps: string;
+}
+
+/** The module's gaps (`Gap`'s messages), as the warnings that say them. */
+const GAPS: Record<string, string> = {
+  "the time limit of the page ran out": "pdf_page_time",
+  "the page is larger than the scene limit, and is cut": "pdf_page_cut",
+  "more pixels were asked for than the limit allows": "pdf_page_cut",
+  "a stream is over the object size limit, and is cut": "pdf_page_cut",
+  "a picture is over the pixel limit": "pdf_picture_too_large",
+  "a picture did not decode": "pdf_picture_unreadable",
+  "a font is missing: its text is not drawn as written": "pdf_font_missing",
+  "an annotation did not load": "pdf_annotation",
+  "the file is damaged and was read in part: pages may be missing": "pdf_damaged",
+  // Its page is blank; the warning names it.
+  "the page is lost: the file is damaged": "pdf_page_lost",
+};
+
+/** The warnings that say `gaps`, a line each. */
+export const warningsOf = (gaps: string): string[] =>
+  gaps
+    .split("\n")
+    .filter(Boolean)
+    .map((gap) => GAPS[gap] ?? "pdf_content_missing");
 
 /** A page's matches: each the quads it covers, 8 numbers a quad, in points of the page. */
 export type MatchData = number[][][];
@@ -179,13 +207,13 @@ export interface FilesData {
   cut?: boolean;
 }
 
-export type Answer = TextData | LinkData[] | OutlineData[] | MatchData | NoteData[] | PdfLayers | FilesData | Uint8Array | string[] | null;
+export type Answer = TextData | LinkData[] | OutlineData | MatchData | NoteData[] | PdfLayers | FilesData | Uint8Array | string[] | null;
 
 export type FromWorker =
   /** The module is loaded: a failure from here on is the document's. */
   | { type: "loaded" }
   | { type: "unavailable"; message: string }
-  | { type: "opened"; pages: number; /** Width and height of each page. */ sizes: Float64Array; warnings: string[]; /** False: the first pages of more. */ complete?: boolean; early?: "exact" | "near"; /** Of each slide. */ speakerNotes?: string[] }
+  | { type: "opened"; pages: number; /** Width and height of each page. */ sizes: Float64Array; warnings: string[]; /** False: the first pages of more. */ complete?: boolean; early?: "exact" | "near"; /** Of each slide. */ speakerNotes?: string[]; /** A Word file has comments: all of them are given, or not. */ comments?: "all" | "cut" }
   /** The fonts an Office file asks for, as the module's `open` says them. */
   | { type: "wants"; needs: string }
   | { type: "open-failed"; message: string }

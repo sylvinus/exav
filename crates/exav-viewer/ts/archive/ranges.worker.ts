@@ -14,6 +14,7 @@ import init, { Archive, type MemberInfo } from "@exav/unpack-wasm";
 // fail this worker at load. Without it, the rounds find the headers.
 import * as unpack from "@exav/unpack-wasm";
 
+import { announce } from "../core/worker-host.js";
 import { END_TAIL, readFromTail } from "../core/zip-tail.js";
 import { RANGED_ARCHIVE, type RangedReply, type RangedRequest } from "./ranged-protocol.js";
 
@@ -278,6 +279,8 @@ async function run(r: Extract<RangedRequest, { id: number }>): Promise<{ value: 
       return { value: null };
   }
 }
+
+announce(init());
 
 /** One operation at a time: each may restart the archive. */
 let queue: Promise<unknown> = Promise.resolve();

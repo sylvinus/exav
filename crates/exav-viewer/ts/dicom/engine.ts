@@ -19,6 +19,8 @@ export interface DicomEngine {
   destroy(): void;
 }
 
+export const dicomWorker = (): Worker => new Worker(new URL("./dicom.worker.js", import.meta.url), { type: "module" });
+
 /**
  * The DICOM reader (`exav_viewer_dicom.wasm`) in a worker of its own for one
  * file, which keeps the file read. A worker that traps or runs out of time is
@@ -26,7 +28,7 @@ export interface DicomEngine {
  * deadline.
  */
 export async function openDicom(blob: Blob, limits: DicomLimits, timeoutMs: number, signal: AbortSignal): Promise<DicomEngine> {
-  const host = createWorkerHost<Request, Reply>(() => new Worker(new URL("./dicom.worker.js", import.meta.url), { type: "module" }));
+  const host = createWorkerHost<Request, Reply>(dicomWorker);
   const stop = () => host.destroy();
   signal.addEventListener("abort", stop, { once: true });
   const readFile = async () => {

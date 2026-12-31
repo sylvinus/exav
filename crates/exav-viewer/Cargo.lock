@@ -352,24 +352,56 @@ dependencies = [
 ]
 
 [[package]]
-name = "exav-office"
-version = "0.0.4"
+name = "exav-pe-emu"
+version = "0.0.5"
+
+[[package]]
+name = "exav-render"
+version = "0.0.5"
 dependencies = [
- "base64",
- "exav-office-base",
- "exav-office-word",
- "hashbrown",
- "memchr",
- "serde",
- "serde_json",
- "thiserror",
- "unicode-properties",
- "unicode-segmentation",
+ "encoding_rs",
+ "exav-render-cad",
+ "exav-render-pdf",
+ "exav-render-shared",
+ "exav-unpack",
+ "flate2",
+ "hayro-jpeg2000",
+ "image",
+ "kurbo",
+ "png",
+ "pulldown-cmark",
+ "quick-xml",
 ]
 
 [[package]]
-name = "exav-office-base"
-version = "0.0.4"
+name = "exav-render-cad"
+version = "0.0.5"
+dependencies = [
+ "exav-render-shared",
+ "exav-unpack",
+ "quick-xml",
+]
+
+[[package]]
+name = "exav-render-docx"
+version = "0.0.5"
+dependencies = [
+ "base64",
+ "exav-render-ooxml",
+ "foldhash",
+ "indexmap",
+ "memchr",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "unicode-segmentation",
+ "zmij",
+]
+
+[[package]]
+name = "exav-render-ooxml"
+version = "0.0.5"
 dependencies = [
  "base64",
  "bytemuck",
@@ -396,29 +428,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "exav-office-word"
-version = "0.0.4"
+name = "exav-render-pdf"
+version = "0.0.5"
 dependencies = [
- "base64",
- "exav-office-base",
- "foldhash",
- "indexmap",
+ "bitflags",
+ "brotli-decompressor",
+ "exav-render-shared",
+ "exav-unpack",
+ "hayro-postscript",
+ "kurbo",
  "memchr",
- "quick-xml",
- "serde",
- "serde_json",
- "thiserror",
- "unicode-segmentation",
- "zmij",
+ "moxcms 0.8.1",
+ "phf",
+ "rustc-hash",
+ "siphasher",
+ "skrifa 0.50.0",
+ "unicode-normalization",
 ]
 
 [[package]]
-name = "exav-pe-emu"
-version = "0.0.4"
+name = "exav-render-pptx"
+version = "0.0.5"
+dependencies = [
+ "base64",
+ "exav-render-ooxml",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "unicode-properties",
+ "unicode-segmentation",
+]
 
 [[package]]
-name = "exav-render"
-version = "0.0.4"
+name = "exav-render-shared"
+version = "0.0.5"
 dependencies = [
  "bcdec_rs",
  "bytemuck",
@@ -427,17 +470,12 @@ dependencies = [
  "fax",
  "flate2",
  "gif",
- "hayro-ccitt",
- "hayro-jbig2",
  "hayro-jpeg2000",
  "image",
  "kurbo",
  "lzma-rust2",
  "png",
- "pulldown-cmark",
- "quick-xml",
  "ruzstd",
- "unicode-normalization",
  "vello_cpu",
  "weezl",
  "zenjxl-decoder",
@@ -445,12 +483,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "exav-render-xlsx"
+version = "0.0.5"
+dependencies = [
+ "exav-render-ooxml",
+ "hashbrown",
+ "memchr",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "exav-unpack"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "aes",
  "base64",
- "bitflags",
  "brotli-decompressor",
  "cbc",
  "deflate64",
@@ -463,21 +512,16 @@ dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
  "hayro-jpeg2000",
- "hayro-postscript",
  "html5gum",
- "kurbo",
  "lzxd",
  "md-5",
  "memchr",
  "miniz_oxide 0.9.1",
  "moxcms 0.8.1",
- "phf",
  "quick-xml",
  "rustc-hash",
  "sha1",
  "sha2",
- "siphasher",
- "skrifa 0.50.0",
  "stringprep",
  "thiserror",
  "zune-core 0.5.6",
@@ -485,10 +529,12 @@ dependencies = [
 
 [[package]]
 name = "exav-viewer"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
- "exav-office",
  "exav-render",
+ "exav-render-docx",
+ "exav-render-pptx",
+ "exav-render-xlsx",
  "exav-unpack",
  "wasm-bindgen",
 ]

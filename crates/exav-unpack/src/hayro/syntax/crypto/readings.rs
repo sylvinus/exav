@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 /// How the strings and streams of a file are encrypted, as far as this reader
 /// can tell.
-pub(crate) enum Cipher {
+pub enum Cipher {
     /// No encryption dictionary.
     Plain,
     /// Opens with the empty password or one of the passwords given, or needs
@@ -35,7 +35,7 @@ pub(crate) enum Cipher {
 
 impl Cipher {
     /// The key a reader decrypts with: none for a plain file.
-    pub(crate) fn decryptor(&self) -> Option<Decryptor> {
+    pub fn decryptor(&self) -> Option<Decryptor> {
         match self {
             Self::Keyed(decryptor) => Some(decryptor.clone()),
             Self::Plain | Self::Locked => None,
@@ -52,12 +52,27 @@ impl Cipher {
 /// A [`Cipher`], and whether the file is read as a plain one too. That is so
 /// when only the walk by headers finds its encryption dictionary and a password
 /// opens it; when none does, the file is a plain one only.
-pub(crate) struct Opening {
-    pub(crate) cipher: Cipher,
+pub struct Opening {
+    /// How the file is encrypted.
+    pub cipher: Cipher,
     pub(crate) plain_too: bool,
     /// Why a search that could have changed `cipher` was given up, if one was:
     /// the file is not read as its encryption asks, whatever `cipher` is.
     pub(crate) cut: Option<String>,
+    /// A trailer held a value nested too deep to read. The trailer is no
+    /// object of the scan, which would say so.
+    pub(crate) trailer_cut: bool,
+}
+
+impl Opening {
+    fn new(cipher: Cipher, plain_too: bool, cut: Option<String>) -> Self {
+        Self {
+            cipher,
+            plain_too,
+            cut,
+            trailer_cut: false,
+        }
+    }
 }
 
 /// One pass over the values of a file for a search, held to what [`Again`]
@@ -105,8 +120,8 @@ struct Named<'a> {
 struct Walked<'a> {
     named: Named<'a>,
     /// Objects that have the keys of an encryption dictionary, and the end of
-    /// the bytes each was read from.
-    keyed: Vec<(Header, usize)>,
+    /// the bytes each was read from, by number.
+    keyed: crate::hayro::syntax::sync::FxHashMap<u32, Vec<(Header, usize)>>,
     /// The old search's answer, see [`detect`], and whether an `/Encrypt`
     /// entry holds it.
     searched: Option<(Dict<'a>, bool)>,
@@ -297,7 +312,7 @@ fn walk<'a>(
 ) -> Walked<'a> {
     let data = xref.bytes();
     let mut named = Named::new(trailers);
-    let mut keyed = Vec::new();
+    let mut keyed = crate::hayro::syntax::sync::FxHashMap::<_, Vec<_>>::default();
     let mut searched: Option<(Dict<'a>, bool)> = None;
     let mut dictionaries = crate::hayro::syntax::sync::FxHashMap::default();
     let mut between = 0;
@@ -345,7 +360,10 @@ fn walk<'a>(
         }
         let keys = is_encrypt_dict(&dict);
         if keys {
-            keyed.push((header, limit));
+            keyed
+                .entry(header.id.obj_number)
+                .or_default()
+                .push((header, limit));
         }
         if searched.is_none() {
             searched = direct_encrypt(&dict)
@@ -392,9 +410,10 @@ fn names_of<'a>(xref: &'a XRef, walked: Option<&Walked<'a>>, entry: &Entry<'a>) 
             };
             let read = walked
                 .keyed
-                .iter()
+                .get(number)
+                .into_iter()
+                .flatten()
                 .rev()
-                .filter(|(h, _)| h.id.obj_number == *number)
                 .find_map(|(h, limit)| {
                     let (dict, ..) = dict_at(xref, h.body, *limit, h.id)?;
                     reads(&dict).then_some(dict)
@@ -527,7 +546,14 @@ fn detect_walking<'a>(
     }
     if walked.named.readable {
         let mut unreadable = false;
+        // A number named again finds nothing new.
+        let mut looked_up = crate::hayro::syntax::sync::FxHashSet::default();
         for (entry, id) in &walked.named.entries {
+            if let Entry::Ref(number) = entry
+                && !looked_up.insert(*number)
+            {
+                continue;
+            }
             match names_of(xref, Some(&walked), entry) {
                 Names::Dict(dict) => return (Detected::Dict(dict, id.clone()), true),
                 Names::Unreadable => unreadable = true,
@@ -591,7 +617,7 @@ fn the_search_for_the_id_is_bounded() {
             .collect();
         pdf.push_str("9999 0 obj << /ID [(abc) (abc)] >> endobj\n");
         let headers = index(pdf.as_bytes(), None, usize::MAX).headers;
-        let xref = Doc::new(pdf.as_bytes(), 100_000).reading(&Cipher::Plain);
+        let xref = Doc::new(pdf.as_bytes(), &crate::Limits::default()).reading(&Cipher::Plain);
         let mut pass = Pass::new(&xref, crate::Limits::default().max_extracted_bytes);
         let id = find_doc_id(&xref, &headers, &mut pass);
         assert_eq!(id.is_some(), found, "{n}");
@@ -618,7 +644,8 @@ fn a_file_is_not_encrypted_because_the_search_for_the_id_is_given_up() {
         for i in 2..n {
             pdf.push_str(&alloc::format!("{i} 0 obj (\nendobj\n"));
         }
-        let opening = Doc::new(pdf.as_bytes(), 100_000).open(&[], &crate::Limits::default());
+        let limits = crate::Limits::default();
+        let opening = Doc::new(pdf.as_bytes(), &limits).open(&[], &limits);
         let is_locked = matches!(opening.cipher, Cipher::Locked);
         assert_eq!(
             (is_locked, opening.cut.is_some()),
@@ -714,11 +741,7 @@ pub(crate) fn open(
             Ok(false) => (Cipher::Plain, None),
             Err(why) => (Cipher::Plain, Some(why)),
         };
-        Opening {
-            cipher,
-            plain_too: false,
-            cut,
-        }
+        Opening::new(cipher, false, cut)
     }
     #[cfg(feature = "decrypt")]
     {
@@ -727,20 +750,8 @@ pub(crate) fn open(
         // `both`: the file is read plain too. `own`: the file is encrypted if
         // the dictionary does not open.
         let (dict, id, both, own) = match detect(xref, headers, max_extracted_bytes, &mut cut) {
-            Detected::Plain => {
-                return Opening {
-                    cipher: Cipher::Plain,
-                    plain_too: false,
-                    cut,
-                };
-            }
-            Detected::Unreadable => {
-                return Opening {
-                    cipher: Cipher::Locked,
-                    plain_too: false,
-                    cut: None,
-                };
-            }
+            Detected::Plain => return Opening::new(Cipher::Plain, false, cut),
+            Detected::Unreadable => return Opening::new(Cipher::Locked, false, None),
             Detected::Dict(dict, id) => (dict, id, false, true),
             Detected::Alike(dict) => {
                 let id = find_doc_id(xref, headers, &mut pass);
@@ -759,22 +770,13 @@ pub(crate) fn open(
             .chain(passwords.iter().map(|pw| pw.as_bytes()))
             .find_map(|pw| Decryptor::new(&dict, &doc_id, pw).ok());
         match opened {
-            Some(decryptor) => Opening {
-                cipher: Cipher::Keyed(decryptor),
-                plain_too: both,
-                // It opens with what was found.
-                cut: None,
-            },
-            None if !own => Opening {
-                cipher: Cipher::Plain,
-                plain_too: false,
-                cut,
-            },
-            None => Opening {
-                cipher: Decryptor::keyless(&dict).map_or(Cipher::Locked, Cipher::Keyed),
-                plain_too: false,
-                cut,
-            },
+            // It opens with what was found: nothing was cut.
+            Some(decryptor) => Opening::new(Cipher::Keyed(decryptor), both, None),
+            None if !own => Opening::new(Cipher::Plain, false, cut),
+            None => {
+                let cipher = Decryptor::keyless(&dict).map_or(Cipher::Locked, Cipher::Keyed);
+                Opening::new(cipher, false, cut)
+            }
         }
     }
 }

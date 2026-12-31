@@ -181,6 +181,17 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(counted, {"std": 1, "std,fast": 3})
 
 
+class ReleaseBuildsTests(unittest.TestCase):
+    def test_each_binary_of_the_workflow_is_built_once_with_its_features(self):
+        bins, wasi, out = stats.release_builds()
+        names = [name for name, _ in bins]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(dict(bins)["exav"], "")
+        self.assertEqual(dict(bins)["exav-render"], "cli")
+        self.assertEqual(wasi[:2], ["cargo", "build"])
+        self.assertTrue(out.endswith(".wasm"))
+
+
 class VersionsTests(unittest.TestCase):
     def times(self, versions, candidate):
         args = argparse.Namespace(versions=versions, against=None)

@@ -50,11 +50,11 @@ export function servePages(office: PagesModule, init: () => Promise<unknown>, sc
   const layout = () => {
     try {
       deviceGlyphs(office);
-      const laid = JSON.parse(office.layout()) as { pages: number; gaps: string[]; notes?: string[] };
+      const laid = JSON.parse(office.layout()) as { pages: number; gaps: string[]; notes?: string[]; comments?: "all" | "cut" };
       const sizes = new Float64Array(laid.pages * 2);
       for (let page = 0; page < laid.pages; page++) sizes.set(office.pageSize(page), page * 2);
       scheduler = createScheduler(asPdfModule(office), { post: (message, transfer) => scope.postMessage(message, transfer), defer });
-      scope.postMessage({ type: "opened", pages: laid.pages, sizes, warnings: laid.gaps, complete: cut === undefined, ...(cut && { early: cut }), ...(laid.notes && { speakerNotes: laid.notes }) }, [sizes.buffer]);
+      scope.postMessage({ type: "opened", pages: laid.pages, sizes, warnings: laid.gaps, complete: cut === undefined, ...(cut && { early: cut }), ...(laid.notes && { speakerNotes: laid.notes }), ...(laid.comments && { comments: laid.comments }) }, [sizes.buffer]);
     } catch (error) {
       fail(error);
     }
@@ -68,7 +68,7 @@ export function servePages(office: PagesModule, init: () => Promise<unknown>, sc
         if (m.type === "open" && m.office) {
           const [regular, bold, italic, boldItalic, sheet] = m.office.fallback.map((b) => new Uint8Array(b));
           office.setFallback(regular!, bold!, italic!, boldItalic!, sheet!);
-          office.setLimits(...(m.office.limits as [number, number, number, number, number, number]));
+          office.setLimits(...(m.office.limits as Parameters<PagesModule["setLimits"]>));
           data = new Uint8Array(m.data);
           early = m.office.early;
           open();

@@ -240,9 +240,11 @@ reads the pages of a PDF for the codes they draw (shapes, glyphs, pictures
 inline in the content), searched under `file.pdf!qr`, up to `--max-qr-pages`
 pages, `--max-qr-draw-ops` shapes to a page and `--max-qr-grid-cells` cells to
 a grid. A DWG or DXF drawing is read the same way, each layout counting as a
-page. An image that does not decode, a PDF image in a color space that is not
-read, an inline image of a PDF in a build without `text-pdf`, a PDF page that
-is not examined (an encrypted PDF that no password tried opens,
+page, and so are, in a build with the `docx`, `xlsx` or `pptx` feature
+(`office-draw` is all three), the pages, sheets or slides of Office files of
+that kind. None of these features is a default. An image that does not decode,
+a PDF image in a color space that is not read, an inline image of a PDF in a
+build without `text-pdf`, a PDF page that is not examined (an encrypted PDF that no password tried opens,
 a PDF that cannot be opened, page content that cannot be read, a soft mask or a shading over what may be a code,
 Type 3 glyphs or tiling patterns drawn inside each other more than 16 deep, an
 inline picture whose filter is not decoded), and the frames

@@ -8,9 +8,8 @@ that dominates C scanners' CVE history.
 (file typing, signature/CVD parsing, PE parsing, the bytecode interpreter, the
 YARA engine), `exav-unpack` (every archive/document decoder), `exav-x86` (the
 instruction decoder), `exav-pe-emu` (the packer emulator), `exav-grep`,
-`exav-qr`, `exav-imagehash`, `exav-render`, `exav-office` (with
-`exav-office-base` and `exav-office-word`), `exav-viewer`, `exav-unpack-wasm`
-and `exav-update` all carry `#![forbid(unsafe_code)]`, which the compiler
+`exav-qr`, `exav-imagehash`, `exav-render` and the `exav-render-*` crates below
+it, `exav-viewer`, `exav-unpack-wasm` and `exav-update` all carry `#![forbid(unsafe_code)]`, which the compiler
 enforces. Some third-party crates they call do use `unsafe` internally; the
 [dependencies page](https://exav.org/project/dependencies/) counts it per
 crate.

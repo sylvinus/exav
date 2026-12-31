@@ -2,8 +2,9 @@
 //! for every kind of document that has some.
 //!
 //! - Markdown (`.md`, `.markdown`): [`markdown::visible_text`].
-//! - HTML, the XML parts of Office and OpenDocument files, PDF:
-//!   `exav_unpack::text`, over html5gum's tokenizer, quick-xml and hayro.
+//! - HTML and the XML parts of Office and OpenDocument files:
+//!   `exav_unpack::text`, over html5gum's tokenizer and quick-xml.
+//! - PDF (feature `text-pdf`): from the glyphs hayro hands over for each page.
 //! - The hyperlinks of an Office Open XML package, each label with its
 //!   target from the `.rels` parts, and an email's headers:
 //!   `exav_unpack::text` too.
@@ -35,6 +36,12 @@ use super::markdown;
 pub use super::markdown::Visible;
 use exav_unpack::text::Access;
 
+#[cfg(feature = "text-pdf")]
+use exav_render_pdf::formats::text::pdf;
+
+#[cfg(feature = "text-pdf")]
+pub use pdf::{PageLacks, PdfDraw, PdfPages, PdfUnread};
+
 /// A Markdown file is known by its name, and by being text.
 fn is_markdown(name: &str, head: &[u8]) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -48,12 +55,19 @@ pub fn wants(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
     let window = src.window(0, 1024);
     let head = &window[..];
     is_markdown(name, head)
+        || has_pdf_header(head)
         || exav_unpack::text::kind(name, src).is_some()
         || cad::looks_like_dwg(head)
         || is_r2007_dwg(head)
         || cad::looks_like_dxf(head)
         || is_step(head)
         || office_wants(name, head)
+}
+
+/// Whether `head`, the first kilobyte of an object, has a PDF's signature.
+/// Never without the `text-pdf` feature, whose build reads no PDF.
+fn has_pdf_header(head: &[u8]) -> bool {
+    cfg!(feature = "text-pdf") && head.windows(5).any(|w| w == b"%PDF-")
 }
 
 /// An R2007 DWG (`AC1021` and five zero bytes), whose file header ends at
@@ -101,6 +115,11 @@ fn text_of(name: &str, data: &[u8], cap: usize, access: Access<'_>) -> Option<Vi
     if super::office::visible::flat_xml(head) {
         return office(name, data, cap, limits);
     }
+    // Before the others: a PDF can have any name.
+    #[cfg(feature = "text-pdf")]
+    if has_pdf_header(head) {
+        return Some(visible_of(read_pdf(data, cap, access, None)));
+    }
     if let Some(kind) = exav_unpack::text::kind(name, &data) {
         return Some(visible_of(exav_unpack::text::extract(
             kind, data, cap, access,
@@ -130,13 +149,35 @@ fn visible_of(e: exav_unpack::text::Extracted) -> Visible {
     }
 }
 
-/// Whether [`visible_text`] reads the object `src` called `name` as a PDF:
-/// the signature is within its first kilobyte, as `exav_unpack::text::kind`
-/// takes it (which is not asked, for it reads the directory of a ZIP).
+/// The text of a PDF, which also hands what each page paints to `pages`, from
+/// the same interpretation. A `cap` of 0 reads no text.
+#[cfg(feature = "text-pdf")]
+pub fn extract_pdf<'a>(
+    data: &[u8],
+    cap: usize,
+    access: impl Into<Access<'a>>,
+    pages: &mut dyn PdfPages,
+) -> exav_unpack::text::Extracted {
+    read_pdf(data, cap, access.into(), Some(pages))
+}
+
+#[cfg(feature = "text-pdf")]
+fn read_pdf(
+    data: &[u8],
+    cap: usize,
+    access: Access<'_>,
+    pages: Option<&mut dyn PdfPages>,
+) -> exav_unpack::text::Extracted {
+    let mut out = exav_unpack::page_text::Out::new(cap, access.limits.max_page_links);
+    pdf::read(data, access, &mut out, pages);
+    out.finish()
+}
+
+/// Whether [`visible_text`] reads the object `src` called `name` as a PDF.
 #[cfg(all(feature = "text-pdf", feature = "qr"))]
 pub(crate) fn is_pdf(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
     let window = src.window(0, 1024);
-    !is_markdown(name, &window) && window.windows(5).any(|w| w == b"%PDF-")
+    !is_markdown(name, &window) && has_pdf_header(&window)
 }
 
 /// Whether [`visible_text`] reads the object `src` called `name` as a DWG or
@@ -328,44 +369,28 @@ fn hyperlink_lines(d: &Drawing, out: &mut Lines) -> Vec<(String, String)> {
 /// The text of an IFC model or another STEP file: the strings of each
 /// instance (names, descriptions, property values, labels), one instance to a
 /// line. An IfcRoot's GlobalId, its first attribute, is left out, and so is
-/// an instance that cannot be read.
+/// an instance with no end.
 fn step(data: &[u8], cap: usize) -> Option<Visible> {
-    use super::ifc::step::{StepFile, Value, decode_string};
-    fn strings(v: &Value<'_>, first: bool, out: &mut Vec<String>) {
-        match v {
-            Value::Str(s) if !(first && is_global_id(s)) => {
-                let s = decode_string(s);
-                if !s.trim().is_empty() {
-                    out.push(s);
-                }
-            }
-            Value::Typed(_, v) => strings(v, false, out),
-            Value::List(l) => l.iter().for_each(|v| strings(v, false, out)),
-            _ => {}
-        }
-    }
-    let file = StepFile::parse(data).ok()?;
+    use super::ifc::step::{decode_string, each_instance, strings};
     let mut lines = Lines {
         text: String::new(),
         cap,
         truncated: false,
     };
-    let mut found = Vec::new();
-    for id in file.ids() {
-        if lines.truncated {
-            break;
+    let mut line = String::new();
+    let read = each_instance(data, &mut |params| {
+        line.clear();
+        for (s, first) in strings(params) {
+            if !(first && is_global_id(s)) {
+                line.push_str(&decode_string(s));
+                line.push(' ');
+            }
         }
-        if !file.raw(id).is_some_and(|r| r.contains(&b'\'')) {
-            continue;
-        }
-        let Some(params) = file.params(id) else {
-            continue;
-        };
-        found.clear();
-        for (i, v) in params.iter().enumerate() {
-            strings(v, i == 0, &mut found);
-        }
-        lines.line(&found.join(" "));
+        lines.line(&line);
+        !lines.truncated
+    });
+    if !read {
+        return None;
     }
     Some(Visible {
         text: lines.text,
@@ -394,16 +419,25 @@ struct Lines {
 impl Lines {
     /// One line: its white space collapsed, empty ones left out.
     fn line(&mut self, s: &str) {
-        let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        if line.is_empty() || self.truncated {
+        if self.truncated {
             return;
         }
-        if self.text.len() + line.len() + 1 > self.cap {
-            self.truncated = true;
-            return;
+        let start = self.text.len();
+        for word in s.split_whitespace() {
+            let space = usize::from(self.text.len() > start);
+            if self.text.len() + space + word.len() + 1 > self.cap {
+                self.text.truncate(start);
+                self.truncated = true;
+                return;
+            }
+            if space == 1 {
+                self.text.push(' ');
+            }
+            self.text.push_str(word);
         }
-        self.text.push_str(&line);
-        self.text.push('\n');
+        if self.text.len() > start {
+            self.text.push('\n');
+        }
     }
 
     fn mtext(&mut self, raw: &str) {

@@ -8,7 +8,6 @@ import type { SheetAnswers, SheetRequest } from "./sheet-protocol.js";
 /** The one Excel encrypts with on its own, tried without asking. */
 const EXCEL_DEFAULT = "VelvetSweatshop";
 
-let loading: Promise<unknown> | undefined;
 let data: Uint8Array | null = null;
 
 function open(password: string | undefined): SheetAnswers["open"] {
@@ -25,13 +24,12 @@ function open(password: string | undefined): SheetAnswers["open"] {
 }
 
 async function handle(r: SheetRequest): Promise<{ value: SheetAnswers[SheetRequest["op"]]; transfer?: Transferable[] }> {
-  await (loading ??= init());
   switch (r.op) {
     case "open": {
       if (r.data) {
         const [regular, bold, italic, boldItalic, sheet] = r.office.fallback.map((b) => new Uint8Array(b));
         office.setFallback(regular!, bold!, italic!, boldItalic!, sheet!);
-        office.setLimits(...(r.office.limits as [number, number, number, number, number, number]));
+        office.setLimits(...(r.office.limits as Parameters<typeof office.setLimits>));
         data = new Uint8Array(r.data);
       }
       return { value: open(r.password) };
@@ -75,4 +73,4 @@ async function handle(r: SheetRequest): Promise<{ value: SheetAnswers[SheetReque
   }
 }
 
-serve<SheetRequest, SheetAnswers[SheetRequest["op"]]>(handle);
+serve<SheetRequest, SheetAnswers[SheetRequest["op"]]>(init, handle);

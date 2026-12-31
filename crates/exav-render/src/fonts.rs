@@ -160,18 +160,11 @@ pub fn pdf(dirs: &[PathBuf], max_files: Option<u64>, max_bytes: u64) -> io::Resu
     Ok(set)
 }
 
-/// A face for Office files, by the family name a file asks for it with.
-#[cfg(feature = "office-draw")]
-#[derive(Clone)]
-pub struct OfficeFace {
-    pub family: String,
-    pub bold: bool,
-    pub italic: bool,
-    pub data: std::sync::Arc<[u8]>,
-}
+#[cfg(feature = "_office-draw")]
+pub use crate::office_draw::OfficeFace;
 
 /// The Office families a built-in one has the widths of.
-#[cfg(feature = "office-draw")]
+#[cfg(feature = "_office-draw")]
 fn stands_for(family: &str) -> &'static [&'static str] {
     match family {
         "Exav Sans C" => &["Calibri", "Calibri Light", "Carlito"],
@@ -184,7 +177,7 @@ fn stands_for(family: &str) -> &'static [&'static str] {
 }
 
 /// The built-in fonts for Office files, decoded once for the process.
-#[cfg(feature = "office-draw")]
+#[cfg(feature = "_office-draw")]
 pub fn office_built_in() -> &'static [OfficeFace] {
     static FACES: std::sync::OnceLock<Vec<OfficeFace>> = std::sync::OnceLock::new();
     FACES.get_or_init(|| {
@@ -198,7 +191,7 @@ pub fn office_built_in() -> &'static [OfficeFace] {
             } else {
                 face.data.to_vec()
             };
-            let made = exav_office::bold(&bytes);
+            let made = exav_render_ooxml::bold(&bytes);
             for (data, bold) in [(Some(bytes), face.weight == "700"), (made, true)] {
                 let Some(data) = data else { continue };
                 let data: std::sync::Arc<[u8]> = data.into();
@@ -221,7 +214,7 @@ pub fn office_built_in() -> &'static [OfficeFace] {
 /// are kept: each may cover other characters. The files are held to `max_bytes`
 /// one by one and in all; one that is not a single font (a TTC) is passed over.
 /// A family whose only file is variable gets a bold made from it.
-#[cfg(feature = "office-draw")]
+#[cfg(feature = "_office-draw")]
 pub fn office(
     dirs: &[PathBuf],
     max_files: Option<u64>,
@@ -276,7 +269,7 @@ pub fn office(
         let look = font.attributes();
         let (bold, italic) = (look.weight.value() >= 600.0, look.style != Style::Normal);
         left = left.saturating_sub(bytes.len() as u64);
-        if let Some(data) = exav_office::bold(&bytes) {
+        if let Some(data) = exav_render_ooxml::bold(&bytes) {
             made.push(OfficeFace {
                 family: family.clone(),
                 bold: true,

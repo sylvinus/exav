@@ -248,7 +248,6 @@ members went unexamined.
 |---|---|---|
 | ACE | No support: 200 members of a real ACE went unextracted | `UNSCANNABLE` |
 | StuffIt / StuffIt X | No support: real `.sit` and `.sitx` unextracted | `UNSCANNABLE` |
-| Inno Setup | No support: stops at "Recognized MS-EXE/DLL", 71 members unreached | Decoded from 5.1.5 to 7.1.0; other versions `UNSCANNABLE` |
 | ZIP method 10 (DCL Implode) | Enumerates the entry, then `unsupported method (10)` | `UNSCANNABLE` |
 | ZIP methods 94 / 96 / 97 (MP3, JPEG, WavPack) | No support | `UNSCANNABLE` |
 | PKWARE Strong Encryption | No support | `PASSWORD-PROTECTED` |
@@ -284,6 +283,7 @@ reached, and the scan can come back clean.
 
 | Format | ClamAV | exav |
 |---|---|---|
+| Inno Setup | No support: stops at "Recognized MS-EXE/DLL", 71 members unreached | Decoded from 5.1.5 to 7.1.0; other versions `UNSCANNABLE` |
 | InstallShield `.z` archive | No support | Decoded |
 | ext2/3/4, exFAT, SquashFS, cramfs, romfs, EROFS | No support | Decoded |
 | ZOO | No support | Decoded |

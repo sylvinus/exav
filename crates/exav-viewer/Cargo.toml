@@ -2,7 +2,7 @@
 # target directory), so values are explicit.
 [package]
 name = "exav-viewer"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sylvinus/exav"
@@ -50,11 +50,11 @@ docs = ["exav-render/office-docs"]
 # module: it is handed `cmaps.brotli` when a page names one, and the substitute
 # of a standard font the same way.
 pdf = ["exav-render/pdf-fonts-handed", "dep:exav-unpack"]
-# DOCX, PPTX and XLSX files drawn into pixels by exav-office, with their text
-# and links; an encrypted one is opened by exav-unpack. A module each.
-office-docx = ["exav-office/docx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
-office-pptx = ["exav-office/pptx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
-office-xlsx = ["exav-office/xlsx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
+# DOCX, PPTX and XLSX files drawn into pixels by exav-render-docx, -pptx and -xlsx,
+# with their text and links; an encrypted one is opened by exav-unpack. A module each.
+office-docx = ["dep:exav-render-docx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
+office-pptx = ["dep:exav-render-pptx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
+office-xlsx = ["dep:exav-render-xlsx", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/decrypt"]
 # What a file is, from its first bytes, by exav's own detection (exav-unpack's
 # for containers, PDF, RTF, DXF and DWG, exav-render's for images and for the
 # PLY, GLB and IFC models; only the detectors are reached, the readers and
@@ -75,14 +75,16 @@ sniff = [
 ]
 
 [dependencies]
-exav-office = { path = "../exav-office", version = "0.0.4", default-features = false, optional = true }
-exav-render = { path = "../exav-render", version = "0.0.4", default-features = false, optional = true }
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, optional = true }
+exav-render = { path = "../exav-render", version = "0.0.5", default-features = false, optional = true }
+exav-render-docx = { path = "../exav-render-docx", version = "0.0.5", optional = true }
+exav-render-pptx = { path = "../exav-render-pptx", version = "0.0.5", optional = true }
+exav-render-xlsx = { path = "../exav-render-xlsx", version = "0.0.5", optional = true }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, optional = true }
 wasm-bindgen = "=0.2.129"
 
 # The compound files of the sniff module's tests.
 [dev-dependencies]
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, features = ["test-util"] }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, features = ["_test-util"] }
 
 # zenjxl-decoder reads `std::time::Instant` for every frame, which panics on
 # this target: the copy here reads a clock that says zero there, and is the

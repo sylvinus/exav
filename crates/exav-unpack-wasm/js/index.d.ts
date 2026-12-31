@@ -1,4 +1,9 @@
-/** Bounds on what an archive may cost to open and extract. */
+/**
+ * Bounds on what an archive may cost to open and extract. A key left out (or
+ * `undefined` or `null`) keeps the browser default, and `Infinity` lifts the
+ * limit. A negative number, a fraction, `NaN`, a value of another type or a key
+ * not listed here makes the call fail with an error that names it.
+ */
 export interface Limits {
   /** Total decompressed bytes across the whole archive. */
   maxExtractedBytes?: number;
@@ -14,7 +19,7 @@ export interface Limits {
   maxHoleBytes?: number;
   /** Number of members. */
   maxMembers?: number;
-  /** How deep an archive inside an archive may nest. */
+  /** How deep an archive inside an archive may nest. Not `Infinity`: depth costs stack. */
   maxRecursion?: number;
   /**
    * Formats that may be opened, named as `detectFormat` reports them. Anything

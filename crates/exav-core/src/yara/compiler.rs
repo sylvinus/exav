@@ -118,6 +118,8 @@ pub struct Compiler {
     externals: HashMap<String, ExternalType>,
     /// The rules [`add_source_lenient`](Self::add_source_lenient) left out.
     left_out: HashSet<String>,
+    /// The number of the source being compiled.
+    source: u32,
 }
 
 /// A pattern local to the rule being compiled.
@@ -150,9 +152,12 @@ impl Compiler {
     }
 
     /// Compiles the rules in `src` and appends them to this compiler. Later
-    /// sources may reference rules defined in earlier ones. Returns an error on
-    /// the first parse error or unsupported construct.
+    /// sources may reference rules defined in earlier ones. A `global` rule
+    /// applies to the rules of its own source only, unlike yara-x, where it
+    /// applies to its namespace. Returns an error on the first parse error or
+    /// unsupported construct.
     pub fn add_source(&mut self, src: &str) -> Result<&mut Self> {
+        self.source += 1;
         check_op_chains(src)?;
         let ast = AST::from(src);
         if let Some(err) = ast.errors().first() {
@@ -192,6 +197,7 @@ impl Compiler {
     /// error, or the rule with the error is `global`, whose condition gates the
     /// others.
     pub fn add_source_lenient(&mut self, src: &str) -> Vec<(String, Error)> {
+        self.source += 1;
         let whole = |e| vec![(String::new(), e)];
         if let Err(e) = check_op_chains(src) {
             return whole(e);
@@ -385,6 +391,7 @@ impl Compiler {
             name: name.clone(),
             private,
             global,
+            source: self.source,
             pattern_ids,
             meta,
             cond,

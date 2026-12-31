@@ -1,0 +1,63 @@
+[package]
+name = "exav-render-cad"
+description = "DWG and DXF drawings and IFC, STEP, STL, OBJ, PLY, glTF and 3MF models into GPU-ready geometry, in safe Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["cad", "dwg", "dxf", "ifc", "3d"]
+categories = ["rendering::data-formats", "parser-implementations"]
+readme = "README.md"
+# The stroke font the build script compiles in, and the licences and notices.
+include = ["src/**/*", "fonts/**/*", "build.rs", "README.md", "LICENSE", "NOTICE"]
+
+[dependencies]
+exav-render-shared = { path = "../exav-render-shared", version = "0.0.5", default-features = false }
+# DXF's pairs, records and code pages and DWG's bit codes, sections and objects,
+# which the drawing model (`cad`) is read from; 3MF's ZIP package and XML.
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, optional = true }
+# 3MF's XML events.
+quick-xml = { version = "0.42", optional = true }
+# Glyph outlines, advances and kerning of the fonts a drawing's text is drawn
+# with (`cad-draw`), and the curves of its scene.
+skrifa = { version = "0.50", default-features = false, features = ["std", "type1"], optional = true }
+kurbo = { version = "0.13", optional = true }
+
+# Each feature is the one of exav-render with the same name.
+[features]
+default = ["dwg", "ifc", "step", "stl", "obj", "ply", "gltf", "threemf"]
+# DXF (R12 to 2018) and DWG (R13 to 2018) into the drawing model
+# (`cad`), tessellated for a GPU.
+dwg = ["dep:exav-unpack", "exav-unpack/dxf", "exav-unpack/dwg"]
+# IFC (IFC2X3, IFC4, IFC4X3) models into triangle meshes (`ifc`, `mesh`).
+ifc = []
+# STEP parts and assemblies (AP203, AP214, AP242) into the same meshes
+# (`step`, `mesh`), with the reader and faces IFC has.
+step = []
+# Binary and ASCII STL into the same meshes (`stl`, `mesh`).
+stl = []
+# Wavefront OBJ (`obj`), Stanford PLY (`ply`) and glTF 2.0 with GLB (`gltf`,
+# with an in-tree JSON reader) into the same meshes.
+obj = ["exav-render-shared/_textures"]
+ply = []
+gltf = ["exav-render-shared/_textures", "exav-render-shared/_json"]
+# 3MF (`threemf`): the ZIP package and the model's XML through exav-unpack's
+# readers; quick-xml for the types of the XML events.
+threemf = ["dep:exav-unpack", "exav-unpack/zip", "exav-unpack/xml", "dep:quick-xml", "exav-render-shared/_textures"]
+# A layout of a DWG or DXF as a scene (`cad::draw`), its text drawn from
+# outline fonts read by skrifa (WOFF2 ones too), and `draw` to turn it into
+# pixels.
+cad-draw = ["dwg", "exav-render-shared/draw", "dep:skrifa", "dep:kurbo", "exav-unpack/woff2"]
+# With `text-pdf`, a drawing's layouts are drawn to be searched for QR codes.
+qr = ["exav-render-shared/qr"]
+text-pdf = ["exav-render-shared/text-pdf"]
+
+[dev-dependencies]
+serde_json = "1"
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["_test-util"] }
+flate2 = "1.1.10"
+
+[package.metadata.docs.rs]
+all-features = true

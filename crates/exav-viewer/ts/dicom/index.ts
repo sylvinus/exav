@@ -9,7 +9,7 @@
  * are folded.
  */
 import { MATCHERS } from "../core/formats.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export interface DicomOptions {
   /** Largest file read, in bytes. 0: no limit. Default 512 MiB. */
@@ -26,10 +26,11 @@ export interface DicomOptions {
   timeoutMs?: number;
 }
 
-export const dicom = (options: DicomOptions = {}): FormatPlugin<DicomOptions> => ({
+export const dicom = (options: DicomOptions = {}): BuiltinPlugin<DicomOptions> => ({
   id: "dicom",
   match: MATCHERS.dicom,
   capabilities: ["zoom"],
   options,
   load: () => import("./renderer.js").then((m) => m.renderer),
+  prefetch: () => import("./renderer.js").then((m) => m.prefetch()),
 });

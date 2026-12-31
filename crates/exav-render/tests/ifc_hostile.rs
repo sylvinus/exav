@@ -612,6 +612,58 @@ fn a_composite_curve_of_a_great_many_segments_is_refused() {
     assert!(s.warnings.invalid >= 1);
 }
 
+/// A sphere of triangles around `(x, 0, 0)`, which a boolean has a lot of
+/// work with.
+fn faceted_sphere(f: &mut File, x: f64) -> String {
+    let (rings, turn) = (24, 24);
+    let mut points = vec![format!("({x:.4},0.,1.)"), format!("({x:.4},0.,-1.)")];
+    for r in 1..rings {
+        for s in 0..turn {
+            let theta = std::f64::consts::PI * f64::from(r) / f64::from(rings);
+            let phi = std::f64::consts::TAU * (f64::from(s) + 0.37 * f64::from(r)) / 24.0;
+            let (y, z) = (theta.sin() * phi.sin(), theta.cos());
+            let x = x + theta.sin() * phi.cos();
+            points.push(format!("({x:.4},{y:.4},{z:.4})"));
+        }
+    }
+    let at = |r: i32, s: i32| 3 + r * turn + s % turn;
+    let mut faces = Vec::new();
+    for s in 0..turn {
+        faces.push(format!("(1,{},{})", at(0, s), at(0, s + 1)));
+        let last = rings - 2;
+        faces.push(format!("(2,{},{})", at(last, s + 1), at(last, s)));
+        for r in 0..last {
+            let (a, b, c, d) = (at(r, s), at(r + 1, s), at(r + 1, s + 1), at(r, s + 1));
+            faces.push(format!("({a},{b},{c}),({a},{c},{d})"));
+        }
+    }
+    let list = f.add(format!("IFCCARTESIANPOINTLIST3D(({}))", points.join(",")));
+    f.add(format!(
+        "IFCTRIANGULATEDFACESET({list},$,.T.,({}),$)",
+        faces.join(",")
+    ))
+}
+
+#[test]
+fn the_booleans_of_a_file_share_a_bound() {
+    let skipped = |count: usize| {
+        let mut f = File::new();
+        let (a, b) = (faceted_sphere(&mut f, 0.0), faceted_sphere(&mut f, 0.3));
+        for _ in 0..count {
+            let cut = f.add(format!("IFCBOOLEANRESULT(.DIFFERENCE.,{a},{b})"));
+            f.product(&cut, "#5");
+        }
+        let limits = Limits {
+            max_triangles: 1_000,
+        };
+        let s = read(&f.bytes(), &limits).unwrap();
+        s.warnings.booleans_skipped as usize
+    };
+    assert_eq!(skipped(1), 0);
+    let of_many = skipped(40);
+    assert!(of_many > 0 && of_many < 40, "{of_many}");
+}
+
 #[test]
 fn a_gradient_curve_that_runs_backwards_is_refused() {
     let mut f = File::new();

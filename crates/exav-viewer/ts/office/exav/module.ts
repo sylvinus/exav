@@ -6,7 +6,7 @@
 import type { PdfModule } from "../../pdf/exav/scheduler.js";
 
 export interface OfficeCommon {
-  setLimits(expandedBytes: number, entries: number, partBytes: number, pages: number, sheetCells: number, picturePixels: number): void;
+  setLimits(expandedBytes: number, entries: number, partBytes: number, pages: number, sheetCells: number, picturePixels: number, comments: number, commentBytes: number): void;
   setFallback(regular: Uint8Array, bold: Uint8Array, italic: Uint8Array, boldItalic: Uint8Array, sheet: Uint8Array): void;
   /** `{"families":[..],"chars":[[first,last],..]}`. Throws `password` or `wrong-password`. */
   open(data: Uint8Array, password?: string): string;
@@ -22,8 +22,10 @@ export interface OfficeCommon {
 export interface PagesModule extends OfficeCommon {
   /** Word alone: as `open`, with `"early"`; undefined: nothing is open. */
   openEarly?(data: Uint8Array, password: string | undefined, pages: number): string | undefined;
-  /** `{"pages":n,"gaps":[..]}`. */
+  /** `{"pages":n,"gaps":[..]}`, with `"comments"` for a Word file that has some. */
   layout(): string;
+  /** Word alone: `{"notes":[..]}`, a `CommentData` each. */
+  comments?(page: number): string;
   pageSize(page: number): Float64Array;
   tile(page: number, scale: number, x: number, y: number, width: number, height: number, background: number): ReturnType<PdfModule["tile"]>;
   text(page: number): ReturnType<PdfModule["text"]>;
@@ -53,7 +55,7 @@ export function asPdfModule(office: PagesModule): PdfModule {
     tile: (page, scale, x, y, width, height, background) => office.tile(page, scale, x, y, width, height, background),
     text: (page) => office.text(page),
     links: (page) => office.links(page),
-    notes: () => '{"notes":[]}',
+    notes: (page) => office.comments?.(page) ?? '{"notes":[]}',
     attachments: () => '{"files":[]}',
     attachment: () => new Uint8Array(0),
     layers: () => '{"layers":[]}',

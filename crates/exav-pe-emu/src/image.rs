@@ -177,10 +177,10 @@ impl PeImage {
             // must *not* be rounded to 4 KiB. An image whose file alignment is
             // below 512 is mapped exactly as it lies.
             let start = self.raw_start(s);
-            let end = start.saturating_add(s.raw_size as usize).min(data.len());
+            let end = start.saturating_add(self.raw_len(s)).min(data.len());
             if start < end {
                 let bytes = &data[start..end];
-                let take = bytes.len().min(vlen as usize);
+                let take = bytes.len().min(align_up(vlen, 0x1000) as usize);
                 mem.write_bytes(addr, &bytes[..take])
                     .map_err(|_| MapFailed)?;
             }
@@ -201,6 +201,20 @@ impl PeImage {
         }
     }
 
+    /// How many bytes the loader reads for `s` from [`Self::raw_start`]: up to
+    /// the end of its raw data rounded up to the file alignment, so a
+    /// `SizeOfRawData` that is no multiple of it reads the rest of the block.
+    /// A packed file can keep its import descriptor there.
+    fn raw_len(&self, s: &Section) -> usize {
+        let size = s.raw_size as usize;
+        let align = self.file_align;
+        if size == 0 || !(0x200..=0x1_0000).contains(&align) || !align.is_power_of_two() {
+            return size;
+        }
+        let end = (s.raw_ptr as usize).saturating_add(size);
+        end.next_multiple_of(align as usize) - self.raw_start(s)
+    }
+
     /// The four bytes at `rva` as [`Self::map_into`] loads them, before the
     /// stub runs: from the section's raw data, zero where it has none.
     pub(crate) fn loaded_bytes(&self, file: &[u8], rva: u32) -> [u8; 4] {
@@ -215,7 +229,7 @@ impl PeImage {
                 let Some(off) = at.checked_sub(s.vaddr).filter(|&o| o < vlen) else {
                     continue;
                 };
-                if off < s.raw_size {
+                if (off as usize) < self.raw_len(s) {
                     let from = self.raw_start(s).saturating_add(off as usize);
                     *byte = file.get(from).copied().unwrap_or(0);
                 }

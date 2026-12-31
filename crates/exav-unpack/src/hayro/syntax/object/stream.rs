@@ -27,8 +27,8 @@ struct FiltersAndParams<'a> {
 }
 
 /// Data with all but the last filter applied, and that filter.
-#[cfg(feature = "text-pdf")]
-pub(crate) type BeforeLast<'a> = (Cow<'a, [u8]>, Option<(Filter, Dict<'a>)>);
+#[cfg(feature = "pdf-pages")]
+pub type BeforeLast<'a> = (Cow<'a, [u8]>, Option<(Filter, Dict<'a>)>);
 
 /// A stream of arbitrary data.
 #[derive(Clone)]
@@ -45,13 +45,13 @@ impl PartialEq for Stream<'_> {
 
 /// What decoding a stream within a bound produced.
 #[derive(Default)]
-pub(crate) struct Decoded {
+pub struct Decoded {
     /// The data of the stream before its filters, decrypted: how many bytes.
     pub(crate) raw_len: u64,
     /// The data decoded, up to a failure or an unknown filter.
-    pub(crate) data: Vec<u8>,
+    pub data: Vec<u8>,
     /// The output was cut at the bound.
-    pub(crate) truncated: bool,
+    pub truncated: bool,
     /// A filter was given data it could do nothing with: nothing came out of
     /// it. Distinct from a stream that decodes to nothing, which is legal.
     pub(crate) failed: bool,
@@ -69,7 +69,7 @@ pub(crate) struct Decoded {
 pub type StopCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Additional parameters for decoding images.
-#[cfg(feature = "text-pdf")]
+#[cfg(feature = "pdf-pages")]
 #[derive(Clone, Default)]
 pub struct ImageDecodeParams {
     /// Whether the color space of the image is an indexed color space.
@@ -84,19 +84,20 @@ pub struct ImageDecodeParams {
     pub height: u32,
     /// What a codec that bounds its own memory may hold; `None` is no bound.
     pub memory_limit: Option<usize>,
-    /// Stops the JBIG2 and JPEG 2000 decoders, whose time the size of the
-    /// picture does not bound.
+    /// Stops the decoders whose time the size of the picture does not bound:
+    /// JPEG, JPEG 2000, JBIG2 and fax.
     pub stop: Option<StopCheck>,
 }
 
 impl<'a> Stream<'a> {
-    pub(crate) fn new(data: &'a [u8], dict: Dict<'a>) -> Self {
+    /// A stream of `data`, as `dict` says it is encoded.
+    pub fn new(data: &'a [u8], dict: Dict<'a>) -> Self {
         Self { dict, data }
     }
 
     /// The filters of the stream in order, with the parameters of each; a name
     /// that is no filter this reader knows is `None`.
-    pub(crate) fn chain(&self) -> SmallVec<[(Option<Filter>, Dict<'a>); 2]> {
+    pub fn chain(&self) -> SmallVec<[(Option<Filter>, Dict<'a>); 2]> {
         let mut chain = SmallVec::new();
 
         // A name that is no filter at all (a number, a string) is not one, but
@@ -167,7 +168,7 @@ impl<'a> Stream<'a> {
     /// chain with the bytes it was given, and the predictor of an image is not
     /// undone: both are for the decoder of the image. A filter this reader
     /// does not know ends the chain too, and is said.
-    pub(crate) fn decode_bounded(&self, cap: u64, inline_image: bool) -> Decoded {
+    pub fn decode_bounded(&self, cap: u64, inline_image: bool) -> Decoded {
         let raw = self.raw_data();
         let chain = self.chain();
         let image = inline_image
@@ -306,8 +307,8 @@ impl<'a> Stream<'a> {
 
     /// The data of the stream with every filter but the last applied, and the
     /// last one with its parameters.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn before_last_filter(&self) -> Result<BeforeLast<'a>, DecodeFailure> {
+    #[cfg(feature = "pdf-pages")]
+    pub fn before_last_filter(&self) -> Result<BeforeLast<'a>, DecodeFailure> {
         // Past a filter that is not known, the data is not what it should be.
         if self.chain().iter().any(|(filter, _)| filter.is_none()) {
             return Err(DecodeFailure::StreamDecode);
@@ -434,7 +435,7 @@ pub enum DecodeFailure {
 }
 
 /// An image color space.
-#[cfg(feature = "text-pdf")]
+#[cfg(feature = "pdf-pages")]
 #[derive(Debug, Copy, Clone)]
 pub enum ImageColorSpace {
     /// Grayscale color space.
@@ -448,7 +449,7 @@ pub enum ImageColorSpace {
 }
 
 /// What an image codec gave.
-#[cfg(feature = "text-pdf")]
+#[cfg(feature = "pdf-pages")]
 pub struct ImageData {
     /// The rows of samples, each a whole number of bytes.
     pub data: Vec<u8>,

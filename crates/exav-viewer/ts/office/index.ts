@@ -1,6 +1,6 @@
 /**
  * `@exav/viewer/office`: Word, Excel, PowerPoint and CSV, laid out and drawn
- * by exav-office in WebAssembly. A module per format: opening a spreadsheet
+ * by the exav-render Office crates in WebAssembly. A module per format: opening a spreadsheet
  * does not download the presentation engine.
  *
  * And the formats no browser engine reads (RTF, the 1997 Office formats,
@@ -22,9 +22,9 @@
  * and sheets count).
  */
 import { MATCHERS } from "../core/formats.js";
-import type { Capability, FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin, Capability } from "../core/types.js";
 import type { OfficeViewOptions } from "./exav/options.js";
-import { docsFirst, slidesFirst } from "./route.js";
+import { docsFirst, shownAs, slidesFirst } from "./route.js";
 
 export type { OfficeLimits } from "./exav/options.js";
 /** For `docx()`, `xlsx()`, `pptx()` and `csv()`. */
@@ -112,15 +112,16 @@ const CAPABILITIES: Record<Kind, readonly Capability[]> = {
 /** What a converted file is shown with: the capabilities of `pdf()` and `xlsx()`. */
 const AS_PDF: readonly Capability[] = ["pages", "zoom", "drag", "outline", "pictures", "viewport"];
 
-const plugin = (kind: Kind, options: OfficeOptions): FormatPlugin<OfficeOptions> => ({
+const plugin = (kind: Kind, options: OfficeOptions): BuiltinPlugin<OfficeOptions> => ({
   id: kind,
   match: MATCHERS[kind],
-  capabilities: CAPABILITIES[kind],
+  capabilities: kind === "docx" && options.comments !== false ? [...CAPABILITIES.docx, "comments"] : CAPABILITIES[kind],
   options,
   load: () => import("./exav/renderer.js").then((m) => m.rendererFor(kind)),
+  prefetch: () => import("./exav/renderer.js").then((m) => m.prefetch(kind, options)),
 });
 
-const converted = (kind: ConvertedFormat, options: ConversionOptions): FormatPlugin<ConversionOptions> => ({
+const converted = (kind: ConvertedFormat, options: ConversionOptions): BuiltinPlugin<ConversionOptions> => ({
   id: kind,
   match: MATCHERS[kind],
   capabilities:
@@ -129,11 +130,12 @@ const converted = (kind: ConvertedFormat, options: ConversionOptions): FormatPlu
       : slidesFirst(kind, options)
         ? CAPABILITIES.pptx
         : docsFirst(kind, options)
-          ? CAPABILITIES.docx
+          ? [...CAPABILITIES.docx, "comments"]
           : AS_PDF,
   options,
   load: () => import("./convert.js").then((m) => m.rendererFor(kind)),
-  prefetch: (assetBase) => import("./convert.js").then((m) => m.prefetchUrls(kind, assetBase, options)),
+  prefetch: (assetBase) => import("./convert.js").then((m) => m.prefetch(kind, assetBase, options)),
+  shownAs: shownAs(kind, options),
 });
 
 export const docx = (options: OfficeOptions = {}) => plugin("docx", options);

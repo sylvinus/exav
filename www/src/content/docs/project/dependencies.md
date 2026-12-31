@@ -83,9 +83,9 @@ code, not a dependency.
 | [`zenjxl-decoder`](https://crates.io/crates/zenjxl-decoder) with `zenjxl-decoder-simd` and `zenjxl-decoder-macros` | JPEG XL decoding in `@exav/viewer`'s image module (exav-render's `jxl` feature, not a default): a fork of the libjxl team's jxl-rs with limits on pixels and memory, built without its SIMD and without `threads`; the viewer only | BSD-3-Clause | **none** (`forbid`; the 7 uses are its `allow-unsafe` feature, off) / **none** (`forbid`) / **none** (`forbid`) |
 | [`fax`](https://crates.io/crates/fax) / [`weezl`](https://crates.io/crates/weezl) / [`bytemuck`](https://crates.io/crates/bytemuck) | The vendored TIFF decoder's: CCITT fax, LZW, byte casts | MIT / MIT OR Apache-2.0 / Zlib OR Apache-2.0 OR MIT | **none** / **none** (`forbid`) / 332 |
 | [`bcdec_rs`](https://crates.io/crates/bcdec_rs) | BC1 to BC7 blocks of a DDS texture, in exav-render's viewer reader (`decode_any`), never in what is hashed; no dependencies | MIT | **none** |
-| [`pulldown-cmark`](https://crates.io/crates/pulldown-cmark) | Markdown (CommonMark, tables, strikethrough) read as events, into a tree of data in `@exav/viewer`'s text module and into the text a reader sees for the scanner's `visible-text` feature (on by default) and `exav-grep --text` (exav-render's `markdown` feature); without its `html` and `simd` features, so no markup is made and the crate is `forbid(unsafe_code)`. It was measured linear on 35 hostile 1 MB inputs (worst 8 ms) and without advisories | MIT | **none** (`forbid`; the 4 uses are its SIMD feature, off) |
-| [`html5gum`](https://crates.io/crates/html5gum) | HTML visible text (`visible-text`, on by default; `exav-grep --text`) and the HTML pages the office converters read (`exav_unpack::html`): a spec-compliant tokenizer alone (it passes the html5lib tokenizer tests), pulled token by token, keeping the words and where each link leads. No tree is built. Without its default `jetscii` feature it has no dependency | MIT | **none** (`forbid`) |
-| `hayro-syntax` / `hayro-font` / `hayro-interpret` (copies in exav-unpack, see below) | The PDF reader: `hayro-syntax` (the parser, the filters, the encryption) is the one PDF parser of the scanner (`pdf`, a default); with `visible-text-pdf` / `text-pdf` (**not a default**) `hayro-font` and `hayro-interpret` interpret each page and hand over its glyphs with their Unicode (`ToUnicode`, else glyph names). The decoded size of every stream is bounded by `--max-object-bytes`; a panic in the reader is contained. Built without the predefined CJK CMaps (`pdf-cmaps`). **Why `text-pdf` is off by default:** it adds the crates for fonts, curves, colours and the image decoders | Apache-2.0 OR MIT | **none** (`forbid`) |
+| [`pulldown-cmark`](https://crates.io/crates/pulldown-cmark) | Markdown (CommonMark, tables, strikethrough) read as events, into a tree of data in `@exav/viewer`'s text module and into the text a reader sees for the scanner's `text` feature (on by default) and `exav-grep --text` (exav-render's `markdown` feature); without its `html` and `simd` features, so no markup is made and the crate is `forbid(unsafe_code)`. It was measured linear on 35 hostile 1 MB inputs (worst 8 ms) and without advisories | MIT | **none** (`forbid`; the 4 uses are its SIMD feature, off) |
+| [`html5gum`](https://crates.io/crates/html5gum) | HTML visible text (`text`, on by default; `exav-grep --text`) and the HTML pages the office converters read (`exav_unpack::html`): a spec-compliant tokenizer alone (it passes the html5lib tokenizer tests), pulled token by token, keeping the words and where each link leads. No tree is built. Without its default `jetscii` feature it has no dependency | MIT | **none** (`forbid`) |
+| `hayro-syntax` / `hayro-font` / `hayro-interpret` (copies in exav-unpack and exav-render, see below) | The PDF reader: `hayro-syntax` (the parser, the filters, the encryption) is the one PDF parser of the scanner (`pdf`, a default); with `text-pdf` (**not a default**) `hayro-font` and `hayro-interpret` interpret each page and hand over its glyphs with their Unicode (`ToUnicode`, else glyph names). The decoded size of every stream is bounded by `--max-object-bytes`; a panic in the reader is contained. Built without the predefined CJK CMaps (`pdf-cmaps`). **Why `text-pdf` is off by default:** it adds the crates for fonts, curves, colours and the image decoders | Apache-2.0 OR MIT | **none** (`forbid`) |
 | [`exav-qr`](/subprojects/exav-qr/) (rqrr 0.11.0, vendored) | QR codes in images (`qr` / `--qr`: the feature is a default of `exav` and `exav-grep`, the flag is off unless given), read from the pixels exav-render decodes; rqrr, a port of quirc, vendored as a crate of its own, its `lru` cache and `g2p` fields written in the crate, so neither is a dependency. rqrr was chosen over `bardecoder` (it pulls the `image` crate with every decoder, some 140 crates) and `quircs` (`unsafe` pixel reads) | (MIT OR Apache-2.0) AND ISC | **none** (`forbid`) |
 | [`rmp-serde`](https://crates.io/crates/rmp-serde) / [`rmp`](https://crates.io/crates/rmp) / [`serde`](https://crates.io/crates/serde) | MessagePack encoding of the prebuilt `.exavdb` | MIT / MIT / MIT OR Apache-2.0 | **none** (`forbid`) / 1 / 2 |
 | [`rustc-hash`](https://crates.io/crates/rustc-hash) | Fast hashing for internal maps (also in `exav-pe-emu`) | Apache-2.0 OR MIT | **none** |
@@ -100,14 +100,17 @@ Some of exav is vendored source instead of dependencies, under its crates'
 - exav-core's `src/yara/parser/`: the tokenizer, parser and AST of
   yara-x-parser 1.25.0 (BSD-3-Clause), without the syntax tree and the crates
   it needs, and without `unsafe`.
-- [exav-render](/subprojects/exav-render/)'s `src/image_codecs/`, which
+- exav-render-shared's `src/image_codecs/`, the image decoders of
+  [exav-render](/subprojects/exav-render/), which
   exav-imagehash decodes through: `image` 0.25.9's JPEG and TIFF decoders and
   the decoder of `tiff` 0.10.3 (MIT), so that zune-jpeg is built without its
   SIMD code, which `image` and `tiff` cannot turn off. It holds 16-bit float
   samples as their bits, which keeps `half` and `zerocopy` out.
-- exav-unpack's `src/hayro/`: hayro-syntax 0.10.0, hayro-cmap 0.1.2,
-  hayro-font 0.6.0 and hayro-interpret 0.10.0 (Apache-2.0 OR MIT), the PDF reader, edited as exav's
-  own code; each directory has a README that lists what differs from upstream.
+- exav-unpack's `src/hayro/`: hayro-syntax 0.10.0, the PDF parser, and
+  exav-render-pdf's `src/hayro/`: hayro-cmap 0.1.2, hayro-font 0.6.0 and
+  hayro-interpret 0.10.0, what works out a page (all Apache-2.0 OR MIT), edited
+  as exav's own code; each directory has a README that lists what differs from
+  upstream.
 - exav-unpack's `src/zune_jpeg/`: zune-jpeg 0.5.19 (MIT OR Apache-2.0 OR Zlib),
   the JPEG decoder of PDFs, pictures, DICOM and picture hashes, without its SIMD
   code, and with two roundings: libjpeg's for what is shown, and for a hash the
@@ -143,18 +146,19 @@ Counted as above, `cargo tree -p exav-render -e no-dev --prefix none | sed
 `--features office` on Linux (62 for `wasm32-unknown-unknown`), the crate
 itself included. The scanner
 links every one of them already, through exav-unpack, so its
-`visible-text-office` feature adds code and no crate.
+`text-office` feature adds code and no crate.
 
-### The Office engine (`exav-office`)
+### The Office engine (`exav-render-docx`, `-xlsx`, `-pptx`)
 
-`exav-office`, `exav-office-word` and `exav-office-base` draw DOCX, XLSX and
-PPTX files. They are exav's own crates: a changed, render-only copy of
+`exav-render-docx`, `exav-render-xlsx` and `exav-render-pptx` draw the files
+they are named after, over `exav-render-ooxml`, which holds what they share.
+They are exav's own crates: a changed, render-only copy of
 BetterOffice (Apache-2.0), `#![forbid(unsafe_code)]`, with no C, no build script
 and no assembly. The crates upstream called that exav does not take are
 replaced by modules over what exav already has, so the engine draws with the
 rasterizer, the shaper, the font reader and the ZIP reader exav uses elsewhere.
 It is built where Office pages are drawn: `exav-render`, the viewer and a
-daemon that makes thumbnails or reads QR codes in Office files.
+scanner built with the `office-draw` feature.
 
 ## Extraction & decompression (`exav-unpack`)
 
@@ -290,7 +294,7 @@ the totals of each build.
 | [`fnv`](https://crates.io/crates/fnv) | Apache-2.0 / MIT | **none** | `logos` (build time) |
 | [`hashbrown`](https://crates.io/crates/hashbrown) | MIT OR Apache-2.0 | 434 | `mail-parser` |
 | [`hashify`](https://crates.io/crates/hashify) | Apache-2.0 OR MIT | **none** | `mail-parser` |
-| [`hayro-ccitt`](https://crates.io/crates/hayro-ccitt) | Apache-2.0 OR MIT | **none** (`forbid`) | `hayro-jbig2`, and exav-render for fax TIFF and PDF images |
+| [`hayro-ccitt`](https://crates.io/crates/hayro-ccitt) | Apache-2.0 OR MIT | **none** (`forbid`) | `hayro-jbig2`, and exav-unpack for a PDF's fax images and, for exav-render, fax TIFFs |
 | [`heck`](https://crates.io/crates/heck) | MIT OR Apache-2.0 | **none** (`forbid`) | `clap` |
 | [`hybrid-array`](https://crates.io/crates/hybrid-array) | MIT OR Apache-2.0 | 37 | `aes`, `cbc`, `des`, `digest`, `md-5`, `sha1`, `sha2` |
 | [`image-webp`](https://crates.io/crates/image-webp) | MIT OR Apache-2.0 | **none** (`forbid`) | `image` |
@@ -327,17 +331,17 @@ the totals of each build.
 | [`unicode-properties`](https://crates.io/crates/unicode-properties) | MIT/Apache-2.0 | **none** | `stringprep` |
 | [`utf8parse`](https://crates.io/crates/utf8parse) | Apache-2.0 OR MIT | 1 | `clap` |
 | [`zmij`](https://crates.io/crates/zmij) | MIT | 70 | `serde_json` |
-| [`phf`](https://crates.io/crates/phf) / `phf_shared` (two versions of each resolve) | MIT | **none** / **none** | `exav-unpack` (the `hayro-font` and `hayro-interpret` copies) |
+| [`phf`](https://crates.io/crates/phf) / `phf_shared` (two versions of each resolve) | MIT | **none** / **none** | `exav-render` (the `hayro-font` copy) |
 | [`smallvec`](https://crates.io/crates/smallvec) | MIT OR Apache-2.0 | 79 | `kurbo` |
-| [`hayro-postscript`](https://crates.io/crates/hayro-postscript) | Apache-2.0 OR MIT | **none** (`forbid`) | `exav-unpack` (the `hayro-font` and `hayro-interpret` copies) |
+| [`hayro-postscript`](https://crates.io/crates/hayro-postscript) | Apache-2.0 OR MIT | **none** (`forbid`) | `exav-render` (the `hayro-cmap`, `hayro-font` and `hayro-interpret` copies) |
 | [`foldhash`](https://crates.io/crates/foldhash) | Zlib | 10 | `read-fonts` |
-| [`kurbo`](https://crates.io/crates/kurbo) / `polycool` / [`arrayvec`](https://crates.io/crates/arrayvec) | Apache-2.0 OR MIT / MIT OR Apache-2.0 / MIT OR Apache-2.0 | **none** / **none** / 55 | `exav-unpack` (the `hayro-interpret` copy) |
-| [`skrifa`](https://crates.io/crates/skrifa) / `read-fonts` | MIT OR Apache-2.0 | **none** (`forbid`) / **none** (`forbid`) | `exav-unpack` (the `hayro-font` and `hayro-interpret` copies read the PDF's embedded fonts), `exav-render` (`cad-draw`: the letters of a drawing) |
+| [`kurbo`](https://crates.io/crates/kurbo) / `polycool` / [`arrayvec`](https://crates.io/crates/arrayvec) | Apache-2.0 OR MIT / MIT OR Apache-2.0 / MIT OR Apache-2.0 | **none** / **none** / 55 | `exav-render` (the `hayro-font` and `hayro-interpret` copies, and drawing) |
+| [`skrifa`](https://crates.io/crates/skrifa) / `read-fonts` | MIT OR Apache-2.0 | **none** (`forbid`) / **none** (`forbid`) | `exav-render` (the `hayro-font` copy reads the PDF's embedded fonts; `cad-draw`: the letters of a drawing) |
 | [`font-types`](https://crates.io/crates/font-types) / `bytemuck_derive` | MIT OR Apache-2.0 / Zlib OR Apache-2.0 OR MIT | 4 / 7 | `read-fonts` |
 | [`yoke`](https://crates.io/crates/yoke) / `yoke-derive` / `zerofrom` / `zerofrom-derive` / `stable_deref_trait` | Unicode-3.0 (and MIT OR Apache-2.0) | 90 / 11 / **none** / **none** / 25 | `read-fonts`, `skrifa` |
 | [`fastrand`](https://crates.io/crates/fastrand) | Apache-2.0 OR MIT | **none** (`forbid`) | `phf_generator` (build time) |
-| [`siphasher`](https://crates.io/crates/siphasher) | MIT OR Apache-2.0 | 12 | `phf_shared`, `exav-unpack` (the `hayro-font` and `hayro-interpret` copies) |
-| [`vello_cpu`](https://crates.io/crates/vello_cpu) / `vello_common` / [`fearless_simd`](https://crates.io/crates/fearless_simd) / [`peniko`](https://crates.io/crates/peniko) / `color` | Apache-2.0 OR MIT | **none** (`forbid`) / **none** (`forbid`) / 99 / 28 / 22 | `exav-render` (`draw`: pages and drawings as pixels, in the viewer, exav-render's command line, and a scanner built with `visible-text-pdf` and `qr`) |
+| [`siphasher`](https://crates.io/crates/siphasher) | MIT OR Apache-2.0 | 12 | `phf_shared`, `exav-render` (the `hayro-font` and `hayro-interpret` copies) |
+| [`vello_cpu`](https://crates.io/crates/vello_cpu) / `vello_common` / [`fearless_simd`](https://crates.io/crates/fearless_simd) / [`peniko`](https://crates.io/crates/peniko) / `color` | Apache-2.0 OR MIT | **none** (`forbid`) / **none** (`forbid`) / 99 / 28 / 22 | `exav-render` (`draw`: pages and drawings as pixels, in the viewer, exav-render's command line, and a scanner built with `text-pdf` and `qr`) |
 
 ## Verifying this yourself
 

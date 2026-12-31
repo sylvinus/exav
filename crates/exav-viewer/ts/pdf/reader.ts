@@ -15,14 +15,14 @@
  *
  * Over each page near the viewport lie its text, transparent, to select and
  * copy (the engine's text layer), its links and, where the engine reports them,
- * its notes. A link to another place in the document scrolls there; one to an
+ * its comments. A link to another place in the document scrolls there; one to an
  * address calls `window.open`, which the sandboxed frame turns into the host's
  * question.
  */
 import { builtinTranslate, type Translate } from "../core/messages.js";
 import { onDemand, writable } from "../core/store.js";
-import { createNoteLayer } from "./note-box.js";
-import type { DocumentNote, DragController,OutlineEntry, PagesController, PlacedHighlight, RasterRect, Viewport, ViewportController, ZoomController, OutlineController } from "../core/types.js";
+import { createCommentLayer } from "../comments/comment-box.js";
+import type { DocumentComment, DragController,OutlineEntry, PagesController, PlacedHighlight, RasterRect, Viewport, ViewportController, ZoomController, OutlineController } from "../core/types.js";
 import type { FindMark, FindMatches } from "./find.js";
 import { createTextEnds } from "./text-end.js";
 import { renderDpr, type LoadedPdf, type PageRegion, type PdfLink, type PdfPriority } from "./engine.js";
@@ -37,8 +37,8 @@ export interface ReaderOptions {
   detailMaxPixels: number;
   detailMargin: number;
   detailDelayMs: number;
-  /** Notes are shown, where the engine reports them; told what the box is open on. */
-  notes?: { opened(id: string | null): void; max: number };
+  /** Comments are shown, where the engine reports them; told what the box is open on. `hidden`: once revealed. */
+  comments?: { opened(id: string | null): void; max: number; hidden?: boolean };
   /** The file's name, which names the scrolled area for a screen reader. */
   name?: string;
 }
@@ -109,9 +109,11 @@ export interface Reader {
   reveal(page: number, area: RasterRect | null, smooth: boolean): void;
   /** The find's matches, marked on the pages near the view; `current` is outlined. */
   mark(matches: FindMatches, current: FindMark | null): void;
-  /** Goes to `note` and opens its box; null closes the box. */
-  showNote(note: DocumentNote | null): void;
-  /** The language of the links' and notes' labels, and of the notes' box. */
+  /** Goes to `comment` and opens its box; null closes the box. */
+  showComment(comment: DocumentComment | null): void;
+  /** Of `hidden` comments: whether the pages show where they are. */
+  revealComments(on: boolean): void;
+  /** The language of the links' and comments' labels, and of the comments' box. */
   localize(t: Translate, locale?: string): void;
   resize(): void;
   destroy(): void;
@@ -237,23 +239,24 @@ export function createReader(
       // What the text layer is sized by.
       box.style.setProperty("--scale-factor", String(w / (sizes[i]?.width || 1)));
     });
-    noteLayer?.place();
+    commentLayer?.place();
     updateViewport();
   };
 
-  const noteLayer = options.notes
-    ? createNoteLayer({
+  const commentLayer = options.comments
+    ? createCommentLayer({
         content,
         root,
         scroller,
         page: (page) => boxes[page - 1],
-        notes: (page) => doc.notes?.(page) ?? Promise.resolve([]),
-        opened: options.notes.opened,
-        max: options.notes.max,
+        comments: (page) => doc.comments?.(page) ?? Promise.resolve([]),
+        opened: options.comments.opened,
+        max: options.comments.max,
+        hidden: options.comments.hidden,
       })
     : null;
 
-  // ── text, links and notes ──
+  // ── text, links and comments ──
   const overlays = new Map<number, () => void>();
   /** Reads the links of a page with overlays again. */
   const linkReaders = new Map<number, () => void>();
@@ -372,14 +375,14 @@ export function createReader(
       });
     };
     readLinks();
-    const removeNotes = noteLayer?.addPage(page + 1, box);
+    const removeComments = commentLayer?.addPage(page + 1, box);
     linkReaders.set(page, readLinks);
     overlays.set(page, () => {
       live = false;
       task.cancel();
       text.remove();
       links.remove();
-      removeNotes?.();
+      removeComments?.();
       linkReaders.delete(page);
     });
   };
@@ -897,7 +900,7 @@ export function createReader(
     nameArea(name);
     // A pinch in flight ends where it is: its transform is on the old pages.
     if (pinch) end();
-    noteLayer?.show(null);
+    commentLayer?.show(null);
     const left = scroller.scrollLeft;
     const top = scroller.scrollTop;
     io.disconnect();
@@ -1012,7 +1015,7 @@ export function createReader(
     replace,
     redraw() {
       if (destroyed) return;
-      noteLayer?.show(null);
+      commentLayer?.show(null);
       for (const remove of overlays.values()) remove();
       overlays.clear();
       // The picture on screen stays until the new one is drawn.
@@ -1026,16 +1029,17 @@ export function createReader(
       drawHighlights();
     },
     reveal,
-    showNote(note) {
+    revealComments: (on) => commentLayer?.reveal(on),
+    showComment(comment) {
       if (destroyed) return;
-      if (note) reveal(note.page, note.area, true);
-      noteLayer?.show(note);
+      if (comment) reveal(comment.page, comment.area, true);
+      commentLayer?.show(comment);
     },
     localize(t, locale) {
       words = t;
       for (const { sign } of fontSigns.values()) if (sign.textContent) sign.textContent = t("pdf_font_loading");
       for (const a of content.querySelectorAll<HTMLElement>(".exav-viewer-pdf-link[data-page]")) nameLink(a);
-      noteLayer?.localize(t, locale);
+      commentLayer?.localize(t, locale);
     },
     mark(matches, current) {
       if (destroyed) return;
@@ -1045,7 +1049,7 @@ export function createReader(
     resize: measure,
     destroy() {
       destroyed = true;
-      noteLayer?.destroy();
+      commentLayer?.destroy();
       clearTimeout(detailTimer);
       clearTimeout(wheelTimer);
       unfollowFonts();

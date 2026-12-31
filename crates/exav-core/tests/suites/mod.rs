@@ -11,7 +11,7 @@ mod authenticode;
 #[cfg(feature = "base64scan")]
 mod base64_scan;
 mod broken_executable;
-#[cfg(feature = "unstable-internals")]
+#[cfg(feature = "_unstable-internals")]
 mod bytecode_gating;
 // NB: gate container suites on `all-formats`, never on exav-core's own per-format
 // features (`zip`, `ole`, …). Those are NOT implied by `all-formats` (it
@@ -117,9 +117,9 @@ mod tdb_attributes;
 #[cfg(feature = "all-formats")]
 mod text_keeps_type;
 mod untyped_container_dispatch;
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 mod visible_text;
-#[cfg(feature = "visible-text-office")]
+#[cfg(feature = "text-office")]
 mod visible_text_office;
 #[cfg(feature = "all-formats")]
 mod walk_edges;

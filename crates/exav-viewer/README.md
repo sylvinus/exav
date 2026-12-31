@@ -80,8 +80,9 @@ What each format costs to load, wasm modules and frame included, in bytes
 
 A PDF whose fonts are not in the file is
 drawn with the package's Latin, Greek, Cyrillic and Hebrew fonts, and with the
-`@exav/fonts` package (0.1) you serve (`fonts: { url }`) for Calibri, Cambria,
-Chinese, Japanese, Korean, other scripts, symbols, mathematics and emoji;
+packages you serve (`fonts: { url }`, one address or a list): `@exav/fonts`
+(0.1, about 3 MB) for Calibri, Cambria, other scripts, symbols, mathematics and
+emoji, and `@exav/fonts-cjk` (0.1, about 41 MB) for Chinese, Japanese and Korean;
 a character none of these has is drawn with the device's own font, and is an
 empty box where the device has none either. See
 [Fonts a PDF does not hold](https://exav.org/viewer/api/#fonts-a-pdf-does-not-hold).
@@ -100,8 +101,8 @@ panes, sheet tabs, zoom, find, a column that can be dragged wider, cell
 comments, and a selection that copies as tab-separated rows.
 
 Fonts a file does not hold come from the package and, for Calibri, Cambria and
-other scripts, from the `@exav/fonts` package you serve, with the same `fonts`
-option as `pdf()`.
+other scripts, from the `@exav/fonts` and `@exav/fonts-cjk` packages you serve,
+with the same `fonts` option as `pdf()`.
 
 IFC models (IFC2X3, IFC4, IFC4X3) are read and meshed by exav's own engine
 (exav-render), and three.js draws them. Categories and building storeys
@@ -236,11 +237,14 @@ a sandboxed frame needs). See
 [`ViewerDialog`](https://exav.org/viewer/react/#viewerdialog).
 
 Ctrl+F (Cmd+F on a Mac) with the focus in the viewer opens the find of a PDF
-or a drawing; `findKey={false}` leaves it to the browser. A PDF's notes open
-on its pages and are listed in the side
-panel (`controllers.notes`; `notes: false` in `pdf()` leaves them out). The
-files inside a PDF are listed there too, to be opened or saved
-(`controllers.attachments`; `attachments: false` leaves them out).
+or a drawing; `findKey={false}` leaves it to the browser. A PDF's comments
+(sticky notes, and the text of highlights and other markups) open on its pages
+and are listed in the side panel (`controllers.comments`; `comments: false` in
+`pdf()` leaves them out). The files inside a PDF are listed there too, to be
+opened or saved (`controllers.attachments`; `attachments: false` leaves them
+out). A Word file is shown as it prints; when it has comments, a button lists
+them in the side panel, says which are resolved, and marks their text
+(`comments: false` in `docx()` leaves them out).
 
 The models and drawings leave their input to the host when asked, in the
 plugin's options and in `sandbox.options` (`cad`, `ifc`, `model`):
@@ -251,8 +255,8 @@ and `"pan"` moves the view with it (images take the same `wheel`, in
 [Keyboard](https://exav.org/viewer/api/#keyboard) and
 [Wheel](https://exav.org/viewer/api/#wheel).
 
-Passages can be shown highlighted, in a PDF and in text, Markdown, JSON or
-XML: boxes on a page, or a quote the viewer finds in the text (case, accents,
+Passages can be shown highlighted, in a PDF, a Word file, a presentation and in
+text, Markdown, JSON or XML: boxes on a page, or a quote the viewer finds in the text (case, accents,
 spaces, punctuation and words cut at the end of a line do not matter). The
 view goes to `focusHighlight`, or the first, on open; the `ref` goes to
 another from the host. See

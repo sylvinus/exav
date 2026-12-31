@@ -55,6 +55,9 @@ bitwise, float, comparisons, string operators, `matches`); `for … in`,
 `entrypoint`; rule references; global and private rules; and the `pe`, `math`,
 `hash`, `string`, `time`, `elf` and `dotnet` modules.
 
+A `global` rule applies to the rules of its own file only. In `yara` and
+`yara-x` it applies to the whole namespace, which may hold several files.
+
 External variables: `filepath`, `filename` and `extension` (lowercased, with its
 leading dot) are set from the scanned file's path, and undefined when there is
 none. `filetype` and `owner` are declared, so rules using them compile, but they

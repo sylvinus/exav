@@ -663,7 +663,7 @@ unsupported=${JSON.stringify(result.unsupported)}`).toBe(false);
   });
 
   // Each of these fires a failure Rust cannot catch on this target, through a
-  // member name the `testing-faults` build reserves. They need `npm run
+  // member name the `_testing-faults` build reserves. They need `npm run
   // build:e2e`; against a shipped build the member extracts normally and the
   // test reports that rather than passing vacuously.
   for (const [kind, member] of [
@@ -702,7 +702,7 @@ unsupported=${JSON.stringify(result.unsupported)}`).toBe(false);
       `);
       if (result.skipped) {
         throw new Error(
-          'built without the testing-faults feature: run `npm run build:e2e`',
+          'built without the _testing-faults feature: run `npm run build:e2e`',
         );
       }
       // Reported as a failure of this archive, not returned as an empty result.

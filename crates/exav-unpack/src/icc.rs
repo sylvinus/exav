@@ -59,7 +59,7 @@ fn colour_tags(profile: &[u8]) -> Option<Cow<'_, [u8]>> {
 
 /// A profile's colour tags. `None` when it is damaged, or larger than moxcms
 /// reads.
-pub(crate) fn parse(profile: &[u8]) -> Option<ColorProfile> {
+pub fn parse(profile: &[u8]) -> Option<ColorProfile> {
     if profile.len() >= ParsingOptions::default().max_profile_size {
         return None;
     }

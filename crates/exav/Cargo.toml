@@ -25,13 +25,13 @@ description = "A fast, memory-safe malware scanner: a scanning CLI and a clamd-,
 name = "exav"
 path = "src/main.rs"
 
-# `fuzzing` is a feature of `fuzz/exav-cli`, which compiles `src/main.rs` as a
+# `_fuzzing` is a feature of `fuzz/exav-cli`, which compiles `src/main.rs` as a
 # library for the fuzz targets; it is not one of this package's.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("fuzzing"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("_fuzzing"))'] }
 
 [features]
-default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "http-listen", "image-hash", "visible-text", "qr"]
+default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "http-listen", "image-hash", "text", "qr"]
 # ICAP (RFC 3507) server, so exav can stand in for a `c-icap` container at a
 # proxy's adaptation hook. On by default (pure Rust, std-only, no extra crates)
 # because the published image has to be able to serve it. It still binds
@@ -51,7 +51,7 @@ yara = ["exav-core/yara"]
 # tests can check what the CLI reports when one does. A crash that a caller
 # cannot tell from a clean scan is the worst outcome exav has, and that is only
 # observable from outside the process. Never enabled by a shipped build.
-testing-faults = ["exav-core/testing-faults"]
+_testing-faults = ["exav-core/_testing-faults"]
 # HTTP(S) support. Off by default so the standard build is pure Rust and links
 # no TLS stack (`ureq -> rustls -> ring` is the only C/asm in the tree).
 # Split into two halves so a deployment can take the signature updater without
@@ -81,14 +81,19 @@ image-hash = ["exav-core/image-hash"]
 # bytes, through exav-render's `text`: Markdown, HTML, Office and OpenDocument
 # XML parts, mail headers, IFC models and drawings, and where the links of a PDF
 # lead. `-pdf` adds the text of a PDF, `-office` the older office formats.
-visible-text = ["exav-core/visible-text"]
-visible-text-pdf = ["exav-core/visible-text-pdf"]
-visible-text-office = ["exav-core/visible-text-office"]
+text = ["exav-core/text"]
+text-pdf = ["exav-core/text-pdf"]
+text-office = ["exav-core/text-office"]
 # `--qr`: the QR codes in images, read by exav-qr. A default; `--qr` itself is
 # off unless given.
 qr = ["exav-core/qr"]
-# And the codes that Office files draw. Not a default.
-qr-office = ["qr", "exav-core/qr-office"]
+# The pages of Office files, drawn for `--qr` to read their codes: of documents
+# (`docx`), of workbooks (`xlsx`), of presentations (`pptx`). Not defaults.
+# `office-draw` is all three.
+docx = ["exav-core/docx"]
+xlsx = ["exav-core/xlsx"]
+pptx = ["exav-core/pptx"]
+office-draw = ["docx", "xlsx", "pptx"]
 decrypt = ["exav-core/decrypt"]
 
 # Archive/container formats, forwarded to exav-core, then exav-unpack. `all-formats`
@@ -176,10 +181,10 @@ dwg = ["exav-core/dwg"]
 pe-emu = ["exav-core/pe-emu"]
 
 [dependencies]
-exav-core = { path = "../exav-core", version = "0.0.4", default-features = false }
+exav-core = { path = "../exav-core", version = "0.0.5", default-features = false }
 # Standalone signature updater (its own TLS stack), enabled by the `http`
 # feature so the default pure-Rust build never links it.
-exav-update = { path = "../exav-update", version = "0.0.4", optional = true }
+exav-update = { path = "../exav-update", version = "0.0.5", optional = true }
 clap.workspace = true
 walkdir.workspace = true
 libc = "0.2.191"
@@ -187,7 +192,7 @@ regex = "1.13.1"
 # Machine-readable `--json` output.
 serde_json = "1"
 sha2 = { version = "0.11", optional = true }
-exav-render = { path = "../exav-render", version = "0.0.4", default-features = false, optional = true }
+exav-render = { path = "../exav-render", version = "0.0.5", default-features = false, optional = true }
 # Spilling large INSTREAM/EXINSTREAM payloads to a temp file is `src/tmpfile.rs`,
 # deliberately not a dependency: the ready-made crates reach it through `rustix`
 # + `linux-raw-sys`, thousands of unsafe blocks for a feature that never touches
@@ -228,7 +233,7 @@ assets = [
 
 
 # docs.rs builds with every feature on, so the parts gated behind a feature
-# (in particular exav-core's `unstable-internals`) appear on the rendered page
+# (in particular exav-core's `_unstable-internals`) appear on the rendered page
 # instead of silently missing from it.
 [package.metadata.docs.rs]
 all-features = true

@@ -77,14 +77,20 @@ function Layer({ session, depth, rails, bars, findKeyOn, sidePanel }: LayerProps
   const [choice, choose] = sidePanel;
   /** Opened by the find key: for this file only. */
   const [found, setFound] = useState(false);
-  useEffect(() => setFound(false), [session]);
+  /** The comments of a Word file are listed: for this file only. */
+  const [commented, setCommented] = useState(false);
+  useEffect(() => {
+    setFound(false);
+    setCommented(false);
+  }, [session]);
   // A drawing's find is the one that comes with layouts; slides and sheets have theirs without an outline.
   const ofDocument = !!c.outline || (!!c.find && !c.layouts);
   // A document's panel is open by itself only for two sections or more.
-  const panelOpen = found || (choice ?? (wide && (!ofDocument || sections >= 2)));
+  const panelOpen = found || commented || (choice ?? (wide && (!ofDocument || sections >= 2)));
   const setPanelOpen = useCallback(
     (open: boolean) => {
       setFound(false);
+      setCommented(false);
       choose(open);
     },
     [choose],
@@ -116,25 +122,25 @@ function Layer({ session, depth, rails, bars, findKeyOn, sidePanel }: LayerProps
       find.takeKey?.(false);
     };
   }, [find, findKeyOn]);
-  const notes = opened ? undefined : c.notes;
+  const comments = opened ? undefined : c.comments;
   const { t, locale } = useViewerContext();
   useEffect(() => {
-    notes?.localize?.(t, locale);
-  }, [notes, t, locale]);
+    comments?.localize?.(t, locale);
+  }, [comments, t, locale]);
   const page = c.page;
   useEffect(() => {
     page?.localize(t, locale);
   }, [page, t, locale]);
   // A sandboxed frame hears no press outside itself: the host's closes the box.
   useEffect(() => {
-    if (!notes || !rails) return undefined;
+    if (!comments || !rails) return undefined;
     const onPress = (e: PointerEvent) => {
       const at = e.composedPath()[0];
-      if (at instanceof Element && !at.closest(".exav-viewer-surface, .exav-viewer-notes")) notes.open(null);
+      if (at instanceof Element && !at.closest(".exav-viewer-surface, .exav-viewer-comments")) comments.open(null);
     };
     document.addEventListener("pointerdown", onPress, true);
     return () => document.removeEventListener("pointerdown", onPress, true);
-  }, [notes, rails]);
+  }, [comments, rails]);
   if (opened && c.archive) {
     return (
       <>
@@ -171,6 +177,7 @@ function Layer({ session, depth, rails, bars, findKeyOn, sidePanel }: LayerProps
             {c.pictures && <Piece name="PrintButton" props={{ pictures: c.pictures, pages: c.pages }} />}
             {c.pages && c.pictures && <Piece name="PresentToggle" props={{ pages: c.pages, pictures: c.pictures }} />}
             <Piece name="FullscreenToggle" props={{}} />
+            {panel && c.comments?.known && <Piece name="CommentsToggle" props={{ open: commented, toggle: () => setCommented(!commented) }} />}
             {panel && <Piece name="PanelToggle" props={{ ...panel, open: panelOpen, toggle: () => setPanelOpen(!panelOpen) }} />}
           </div>
         </div>
@@ -179,7 +186,7 @@ function Layer({ session, depth, rails, bars, findKeyOn, sidePanel }: LayerProps
       {rails &&
         createPortal(
           <>
-            {ofDocument && <Piece name="OutlineRail" props={{ outline: c.outline, find: c.find, notes: c.notes, layers: c.layers, attachments: c.attachments }} />}
+            {ofDocument && <Piece name="OutlineRail" props={{ outline: c.outline, find: c.find, comments: c.comments?.known && !commented ? undefined : c.comments, layers: c.layers, attachments: c.attachments }} />}
             {drawing && <Piece name="DrawingRail" props={{ layers: drawingLayers, storeys: c.storeys, layouts: c.layouts, ground: c.ground, selection: c.selection, find: drawingFind, info: c.info, format: session.format }} />}
           </>,
           rails,

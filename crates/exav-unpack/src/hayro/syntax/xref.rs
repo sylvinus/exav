@@ -39,10 +39,14 @@ pub(crate) const XREF_ENTRY_LEN: usize = 20;
 /// What the readers of a document count, shared by every clone of its [`XRef`].
 /// The caller of a scan sets the limits and reads the counts.
 #[derive(Debug)]
-pub(crate) struct Counters {
+pub struct Counters {
     /// Bytes read to follow references since the last [`Counters::take_parsed`],
     /// and bytes of object streams decoded.
     parsed: AtomicU64,
+    /// Bytes read to follow references, object streams left out, and the most
+    /// they may come to: no reference is followed past it.
+    followed: AtomicU64,
+    max_followed: AtomicU64,
     /// The most the object streams may decode to in all, until set again: what
     /// the caller has left of its total. A decode takes its bytes out of it.
     room: AtomicU64,
@@ -97,6 +101,8 @@ impl Counters {
             held: OnceLock::new(),
             crowded: AtomicBool::new(false),
             parsed: AtomicU64::new(0),
+            followed: AtomicU64::new(0),
+            max_followed: AtomicU64::new(u64::MAX),
             room: AtomicU64::new(u64::MAX),
             entries: AtomicU64::new(u64::MAX),
             max_decoded: AtomicU64::new(u64::MAX),
@@ -113,20 +119,18 @@ impl Counters {
     }
 
     /// The bytes of the file's `held` count.
-    #[cfg_attr(not(feature = "text-pdf"), allow(dead_code))]
-    pub(crate) fn held(&self) -> &Arc<AtomicU64> {
+    pub fn held(&self) -> &Arc<AtomicU64> {
         self.held.get_or_init(Arc::default)
     }
 
-    #[cfg_attr(not(feature = "text-pdf"), allow(dead_code))]
-    pub(crate) fn set_crowded(&self) {
+    /// Says that a function did not fit.
+    pub fn set_crowded(&self) {
         self.crowded.store(true, Ordering::Relaxed);
     }
 
     /// Whether a function did not fit since the last call: the caches that hold
     /// the others are to be emptied.
-    #[cfg_attr(not(feature = "text-pdf"), allow(dead_code))]
-    pub(crate) fn take_crowded(&self) -> bool {
+    pub fn take_crowded(&self) -> bool {
         self.crowded.swap(false, Ordering::Relaxed)
     }
 
@@ -136,8 +140,8 @@ impl Counters {
 
     /// Whether a rebuild of the table left something unread since the last
     /// call.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn take_rebuild_cut(&self) -> bool {
+    #[cfg(feature = "pdf-pages")]
+    pub fn take_rebuild_cut(&self) -> bool {
         self.rebuild_cut.swap(false, Ordering::Relaxed)
     }
 
@@ -170,8 +174,26 @@ impl Counters {
             .store(parsed.saturating_add(n), Ordering::Relaxed);
     }
 
+    /// [`Self::add_parsed`] for an object read to follow a reference.
+    fn add_followed(&self, n: u64) {
+        self.add_parsed(n);
+        let followed = self.followed.load(Ordering::Relaxed);
+        self.followed
+            .store(followed.saturating_add(n), Ordering::Relaxed);
+    }
+
+    /// Sets the most bytes that may be read to follow references.
+    pub(crate) fn set_max_followed(&self, max: u64) {
+        self.max_followed.store(max, Ordering::Relaxed);
+    }
+
+    /// Whether references are no longer followed.
+    pub(crate) fn is_followed_out(&self) -> bool {
+        self.followed.load(Ordering::Relaxed) > self.max_followed.load(Ordering::Relaxed)
+    }
+
     /// The bytes counted since the last call.
-    pub(crate) fn take_parsed(&self) -> u64 {
+    pub fn take_parsed(&self) -> u64 {
         self.parsed.swap(0, Ordering::Relaxed)
     }
 
@@ -179,7 +201,8 @@ impl Counters {
         self.parsed.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn set_room(&self, room: u64) {
+    /// Sets the most the object streams may decode to in all from here on.
+    pub fn set_room(&self, room: u64) {
         self.room.store(room, Ordering::Relaxed);
     }
 
@@ -192,7 +215,8 @@ impl Counters {
         self.room.store(room.saturating_sub(n), Ordering::Relaxed);
     }
 
-    pub(crate) fn set_entries(&self, entries: u64) {
+    /// Sets the most entries the object streams may hold in all.
+    pub fn set_entries(&self, entries: u64) {
         self.entries.store(entries, Ordering::Relaxed);
     }
 
@@ -200,24 +224,30 @@ impl Counters {
         self.entries.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn set_max_decoded(&self, max: u64) {
+    /// Sets the most one stream may decode to.
+    pub fn set_max_decoded(&self, max: u64) {
         self.max_decoded.store(max, Ordering::Relaxed);
     }
 
     /// The most one stream may decode to.
-    pub(crate) fn max_decoded(&self) -> u64 {
+    pub fn max_decoded(&self) -> u64 {
         self.max_decoded.load(Ordering::Relaxed)
     }
 
     /// Sets the most the decoding and the interpreting may come to.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn set_max_work(&self, max: u64) {
+    #[cfg(feature = "pdf-pages")]
+    pub fn set_max_work(&self, max: u64) {
         self.max_work.store(max, Ordering::Relaxed);
     }
 
     /// Counts one more object being read until the guard is dropped. `None`,
-    /// said by [`Counters::unread`], past [`MAX_READS`].
+    /// said by [`Counters::unread`], past [`MAX_READS`] or when references are
+    /// no longer followed.
     fn enter(&self) -> Option<Reading<'_>> {
+        if self.is_followed_out() {
+            self.set_unread();
+            return None;
+        }
         let reads = self.reads.fetch_add(1, Ordering::Relaxed);
         let reading = Reading(&self.reads);
         if reads >= MAX_READS {
@@ -227,23 +257,31 @@ impl Counters {
         Some(reading)
     }
 
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn work(&self) -> u64 {
+    /// The bytes decoded or interpreted so far.
+    #[cfg(feature = "pdf-pages")]
+    pub fn work(&self) -> u64 {
         self.work.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn add_work(&self, n: u64) {
+    /// Counts `n` more bytes decoded or interpreted.
+    pub fn add_work(&self, n: u64) {
         let work = self.work.load(Ordering::Relaxed);
         self.work.store(work.saturating_add(n), Ordering::Relaxed);
     }
 
     /// Whether the work is past the most it may come to: no more content is
     /// interpreted.
-    pub(crate) fn is_spent(&self) -> bool {
-        self.work.load(Ordering::Relaxed) > self.max_work.load(Ordering::Relaxed)
+    pub fn is_spent(&self) -> bool {
+        /// Bytes of objects parsed that count as one byte of work: an object
+        /// may be read again for each reference to it.
+        const PARSED_SHARE: u64 = 16;
+        let work = self.work.load(Ordering::Relaxed);
+        work.saturating_add(self.parsed() / PARSED_SHARE) > self.max_work.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn unread(&self) -> bool {
+    /// Whether an object stream was not read for lack of room, or an object
+    /// for how deep the reading was.
+    pub fn unread(&self) -> bool {
         self.unread.load(Ordering::Relaxed)
     }
 
@@ -262,12 +300,13 @@ impl Counters {
     }
 
     /// Whether a stream was cut at the bound since the last call.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn take_cut(&self) -> bool {
+    #[cfg(feature = "pdf-pages")]
+    pub fn take_cut(&self) -> bool {
         self.cut.swap(false, Ordering::Relaxed)
     }
 
-    pub(crate) fn set_cut(&self) {
+    /// Says that a stream was cut at the bound.
+    pub fn set_cut(&self) {
         self.cut.store(true, Ordering::Relaxed);
     }
 }
@@ -305,7 +344,7 @@ impl Keying {
         }
     }
 
-    #[cfg(feature = "text-pdf")]
+    #[cfg(feature = "pdf-pages")]
     pub(crate) fn given(decryptor: Option<Decryptor>, max_decoded: u64) -> Self {
         Self {
             password: Vec::new(),
@@ -993,7 +1032,7 @@ impl<'d> XRef<'d> {
     }
 
     /// What the readers of this document count and are limited by.
-    pub(crate) fn counters(&self) -> &Counters {
+    pub fn counters(&self) -> &Counters {
         match &self.0 {
             Inner::Dummy => &DUMMY_COUNTERS,
             Inner::Some(r) => &r.counters,
@@ -1009,7 +1048,7 @@ impl<'d> XRef<'d> {
     }
 
     /// The pieces the file arrives in, when it does.
-    pub(crate) fn sparse(&self) -> Option<&Sparse> {
+    pub fn sparse(&self) -> Option<&Sparse> {
         match &self.0 {
             Inner::Dummy => None,
             Inner::Some(r) => r.data.get().sparse(),
@@ -1017,7 +1056,7 @@ impl<'d> XRef<'d> {
     }
 
     /// The bytes of the file.
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         match &self.0 {
             Inner::Dummy => &[],
             Inner::Some(r) => r.data.get().as_ref(),
@@ -1032,10 +1071,7 @@ impl<'d> XRef<'d> {
     /// two values are whether a value nested past
     /// `MAX_OBJECT_NESTING_DEPTH` was passed over in this object, and how the
     /// end of its stream was found.
-    pub(crate) fn read_at(
-        &self,
-        header: &Header,
-    ) -> (Option<Object<'_>>, usize, bool, StreamEnding) {
+    pub fn read_at(&self, header: &Header) -> (Option<Object<'_>>, usize, bool, StreamEnding) {
         let bytes = self.bytes();
         let mut r = Reader::new(bytes);
         r.jump(header.body);
@@ -1250,8 +1286,8 @@ impl<'d> XRef<'d> {
     /// Whether the file says it is made for print: PDF/X (ISO 15930), by the
     /// version key in its information dictionary or its XMP metadata. An output
     /// intent alone is no such claim.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn is_print_file(&self) -> bool {
+    #[cfg(feature = "pdf-pages")]
+    pub fn is_print_file(&self) -> bool {
         let Inner::Some(r) = &self.0 else {
             return false;
         };
@@ -1524,7 +1560,7 @@ impl<'d> XRef<'d> {
                 }
                 let found = out.fill(&mut r, &ctx, true);
                 repr.counters
-                    .add_parsed(r.offset().saturating_sub(body) as u64);
+                    .add_followed(r.offset().saturating_sub(body) as u64);
                 found
             }
             EntryType::Normal(offset) => {
@@ -1552,7 +1588,10 @@ impl<'d> XRef<'d> {
                     if !ctx.parent_chain_contains(&id) {
                         ctx.parent_chain_push(id);
                         body.skip_white_spaces_and_comments();
+                        let start = body.offset();
                         let found = out.fill(&mut body, &ctx, true);
+                        repr.counters
+                            .add_parsed(body.offset().saturating_sub(start) as u64);
                         // Something the reading asked for is not there: what
                         // it made of the object is not the file's.
                         if misses != sparse.map(Sparse::misses) {
@@ -1573,7 +1612,11 @@ impl<'d> XRef<'d> {
                         }
                     }
                     // A valid object of another type needs no repair.
-                    if r.skip::<IndirectObject<Object<'_>>>(false).is_some() {
+                    let start = r.offset();
+                    let valid = r.skip::<IndirectObject<Object<'_>>>(false).is_some();
+                    repr.counters
+                        .add_parsed(r.offset().saturating_sub(start) as u64);
+                    if valid {
                         return false;
                     }
                 }
@@ -1754,7 +1797,7 @@ struct SomeRepr<'d> {
     /// The offsets of the objects in order, made for a file in pieces.
     starts: Arc<OnceLock<Vec<usize>>>,
     /// See `XRef::is_print_file`, which drawing alone asks.
-    #[cfg_attr(not(feature = "text-pdf"), allow(dead_code))]
+    #[cfg_attr(not(feature = "pdf-pages"), allow(dead_code))]
     print_file: Arc<OnceLock<bool>>,
 }
 
@@ -2300,7 +2343,7 @@ impl ObjectStream {
 
         let found = out.fill(&mut r, &ctx, false);
         // Reading a member is parsing: charged as the file's own objects are.
-        ctx.xref().counters().add_parsed(r.offset() as u64);
+        ctx.xref().counters().add_followed(r.offset() as u64);
         found
     }
 }

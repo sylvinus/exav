@@ -6,8 +6,6 @@ import { serve } from "../core/worker-host.js";
 import type { ElementProperties, ModelAnswer, ModelCall, ModelRequest, ModelStats } from "./engine.js";
 import { takeModel } from "./pack.js";
 
-let ready: Promise<unknown> | null = null;
-
 /** The model a reader made, which keeps what the figures need. */
 type Made = ReturnType<typeof parseIfc>;
 
@@ -74,10 +72,8 @@ function listed(r: ModelRequest, bytes: Uint8Array): string[] {
 // page stops when the model is closed.
 let kept: Made | null = null;
 
-serve<ModelCall, ModelAnswer>(async (r) => {
+serve<ModelCall, ModelAnswer>(init, async (r) => {
   const started = performance.now();
-  ready ??= init();
-  await ready;
   if ("properties" in r) {
     // A worker that was replaced after a trap has no file: nothing to say.
     return { value: { properties: kept ? (JSON.parse(kept.propertiesJson(r.properties, r.maxBytes)) as ElementProperties | null) : null } };

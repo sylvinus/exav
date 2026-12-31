@@ -3,11 +3,8 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { chromium } from "playwright";
 
-const root = process.env.EXAV_VIEWER_DIR ?? path.resolve(import.meta.dirname, "../../crates/exav-viewer");
-const require = createRequire(root + "/package.json");
-const { chromium } = require("playwright");
 // wasm-bindgen's --target web output of hayro-wasm, with hayro_wasm_bg.opt.wasm made by wasm-opt.
 const pkg = process.env.HAYRO_WASM_PKG ?? path.resolve(import.meta.dirname, "hayro-wasm/pkg");
 const [list, maxArg] = process.argv.slice(2);

@@ -1493,7 +1493,7 @@ fn emit_set(s: &Set, out: &mut String) {
 /// What `pattern` does to `hay` in each engine, for the fuzz target that holds
 /// them to the same answer (see `fuzz/fuzz_targets/pcre.rs`). `flags` are the
 /// letters of a subsignature's flag field.
-#[cfg(feature = "unstable-internals")]
+#[cfg(feature = "_unstable-internals")]
 #[doc(hidden)]
 pub struct Compared {
     /// The pattern as the engines read it.
@@ -1506,7 +1506,7 @@ pub struct Compared {
 }
 
 /// `None` when the pattern has no translation (the signature is unsupported).
-#[cfg(feature = "unstable-internals")]
+#[cfg(feature = "_unstable-internals")]
 #[doc(hidden)]
 pub fn compare_engines(pattern: &str, flags: &str, hay: &[u8]) -> Option<Compared> {
     let flags = Flags {

@@ -469,10 +469,10 @@ mod dir {
 }
 
 /// A spill held in memory, for tests.
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 pub use mem::MemSpill;
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 mod mem {
     use super::{Spill, SpillReader, SpillWriter};
     use std::io::Cursor;

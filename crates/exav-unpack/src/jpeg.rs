@@ -48,6 +48,19 @@ impl<'a> Decoder<'a> {
         self.inner.buffers_all_coefficients().unwrap_or(true)
     }
 
+    /// What decoding holds beside the pixels for the coefficients of the whole
+    /// picture; 0 unless [`Decoder::buffers_whole`].
+    pub fn coefficient_bytes(&self) -> u64 {
+        self.inner.coefficient_bytes().unwrap_or(0)
+    }
+
+    /// Asked now and then while decoding, which is given up with
+    /// [`Error::Cancelled`] once it says yes: the size of the picture does not
+    /// bound the time a progressive file takes.
+    pub fn set_stop(&mut self, stop: impl Fn() -> bool + Send + Sync + 'static) {
+        self.inner.set_cancel(stop);
+    }
+
     /// The number of components in the file.
     pub fn components(&self) -> u8 {
         self.inner.info().map_or(0, |info| info.components)

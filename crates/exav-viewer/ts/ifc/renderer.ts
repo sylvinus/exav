@@ -1,11 +1,13 @@
 import type { BufferGeometry, Mesh, Object3D } from "three";
 
+import { fetchNeeds } from "../core/prefetch.js";
 import { writable } from "../core/store.js";
 import type { GroundController, LayersController, Renderer, Selection } from "../core/types.js";
 import { createModelEngine, DEFAULT_MAX_PROPERTY_BYTES, DEFAULT_MAX_TRIANGLES, DEFAULT_TIMEOUT_MS, modelWarnings, type BatchMeta, type ModelRequest, type ParsedModel } from "../model/engine.js";
 import { modelWorker } from "../model/model-worker.js";
 import { createScene } from "../model/scene.js";
 import { createStoreys, storeyShown } from "../model/storeys.js";
+import { loadThree } from "../model/three.js";
 import { batchLook, categoryColor } from "./colours.js";
 import { followDetails } from "./details.js";
 import type { IfcOptions } from "./index.js";
@@ -64,6 +66,9 @@ const IFC: PartsKind = {
   smallest: 0.5,
 };
 
+/** STEP's too. */
+export const prefetch = () => fetchNeeds({ workers: [modelWorker], chunks: [loadThree] });
+
 export const partsRenderer = (parts: PartsKind): Renderer<PartsOptions> => ({
   async mount(host, ctx) {
     ctx.status({ phase: "loading" });
@@ -81,11 +86,7 @@ export const partsRenderer = (parts: PartsKind): Renderer<PartsOptions> => ({
     ctx.signal.addEventListener("abort", destroy, { once: true });
 
     try {
-      const [three, { OrbitControls }, source] = await Promise.all([
-        import("three"),
-        import("three/examples/jsm/controls/OrbitControls.js"),
-        ctx.source.bytes(),
-      ]);
+      const [[three, { OrbitControls }], source] = await Promise.all([loadThree(), ctx.source.bytes()]);
       if (destroyed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
       ctx.status({ phase: "loading", step: "read" });
       const bytes = parts.unpack ? await parts.unpack(source, ctx.detector.limits.maxExtractedBytes) : source.slice();

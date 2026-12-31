@@ -36,14 +36,15 @@ const MAGIC: &[u8; 8] = b"EXAVDB\x00\x01";
 /// YARA engine without recompiling. Version 3 is exav 0.0.1's; version 4
 /// (exav 0.0.2's) replaced the signature automatons with the anchor index and
 /// the pinned bodies, and the trailing SHA-256 with a CRC-32; version 5 keeps
-/// the `imphash:` lines of a `.fdb` file apart from the `.imp` signatures.
+/// the `imphash:` lines of a `.fdb` file apart from the `.imp` signatures;
+/// version 6 is exav 0.0.5's.
 /// Bumped once per release at most.
 ///
 /// Enum variants are stored by index ([`to_vec_indexed`]), so reordering the
 /// variants of a stored enum, or inserting one before others, changes the
 /// format as much as a new field does: bump this then, and exav-update's
 /// `EXAV_DB_VERSION` with it. New variants go at the end instead.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// Fixed header: 8-byte magic + 4-byte little-endian version.
 const HEADER_LEN: u64 = 12;
 /// Trailing CRC-32 of the payload, little-endian. The file is trusted (see the
@@ -572,7 +573,9 @@ fn read_header<R: Read>(r: &mut R, total_len: u64) -> io::Result<u64> {
     let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
     if version != VERSION {
         return Err(bad(format!(
-            "unsupported database version {version} (this build expects {VERSION})"
+            "unsupported database version {version} (this build expects {VERSION}): \
+             build it again from the signature files with \
+             `exav -d <signatures> --build-db <file.exavdb>`"
         )));
     }
     total_len
@@ -898,20 +901,18 @@ mod tests {
         }
     }
 
-    /// A database of version 4, which exav 0.0.2 wrote, is refused and not read
-    /// with the layout of this one: `.imp` signatures and `imphash:` lines
-    /// are kept apart since, so the fuzzy part of its payload is not this
-    /// one's. Same for a version past this one.
+    /// A database of another version (5 is exav 0.0.4's) is refused and not
+    /// read with the layout of this one, with the command that builds it again.
     #[test]
-    fn a_database_of_exav_0_0_2_is_refused() {
+    fn a_database_of_another_version_is_refused() {
         let mut bytes = Vec::new();
         super::write(&crate::loader::Builder::new().build().unwrap(), &mut bytes).unwrap();
         assert_eq!(
             bytes[8..12],
-            5u32.to_le_bytes(),
+            6u32.to_le_bytes(),
             "the version this build writes"
         );
-        for version in [4u32, 6] {
+        for version in [5u32, 7] {
             bytes[8..12].copy_from_slice(&version.to_le_bytes());
             let Err(err) = super::read(&bytes[..]) else {
                 panic!("version {version} was read");
@@ -921,6 +922,7 @@ mod tests {
                     .contains(&format!("unsupported database version {version}")),
                 "{err}"
             );
+            assert!(err.to_string().contains("--build-db"), "{err}");
         }
     }
 

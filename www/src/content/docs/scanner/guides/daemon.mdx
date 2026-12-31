@@ -342,8 +342,8 @@ they bound the whole process: the run ends instead of a worker being replaced.
 
 ## Logging what was answered
 
-`--log FILE` records one line per scan the daemon serves, appended and flushed as
-it goes:
+`--log FILE` records one line per scan served over the clamd protocol, appended
+and flushed as it goes:
 
 ```sh
 exav --listen /run/clamav/clamd.ctl --log /var/log/exav/exav.log -d /var/lib/exav
@@ -358,8 +358,10 @@ with the `--log` flag on `ExecStart`.
 The daemon's results otherwise go only to the client that asked, so this is the
 operator's record. A path scan is logged under its path, a streamed scan as
 `stream:`, a passed descriptor as `fd:`. `PING`, `VERSION` and `STATS` are not
-logged. The file is opened for appending and each line is written in a single
-call, so lines from different workers never interleave.
+logged. Over ICAP and HTTP a clean scan is not logged either: ICAP writes what it
+blocked and what `--partial-as` let through, HTTP every answer but `OK`. The file
+is opened for appending and each line is written in a single call, so lines from
+different workers never interleave.
 
 `SIGHUP` reopens the file, as it does for clamd, so logrotate can move it:
 

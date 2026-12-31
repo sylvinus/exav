@@ -21,6 +21,8 @@ export interface OfficeRequest extends SniffRequest {
   tail: ArrayBuffer;
 }
 
+export const sniffWorker = (): Worker => new Worker(new URL("./sniff.worker.js", import.meta.url), { type: "module" });
+
 /**
  * One request to exav's detection (exav_viewer_sniff.wasm) in a worker of
  * its own, terminated when it is done: a wasm instance's memory never
@@ -32,7 +34,7 @@ export interface OfficeRequest extends SniffRequest {
 async function inWorker<T extends string | Finding | OfficeFinding>(request: SniffRequest | InspectRequest | OfficeRequest, transfer: ArrayBuffer[], timeoutMs: number, signal: AbortSignal | undefined, none: T): Promise<T> {
   if (typeof Worker === "undefined") return none;
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
-  const host = createWorkerHost<SniffRequest | InspectRequest | OfficeRequest, T>(() => new Worker(new URL("./sniff.worker.js", import.meta.url), { type: "module" }));
+  const host = createWorkerHost<SniffRequest | InspectRequest | OfficeRequest, T>(sniffWorker);
   const stop = () => host.destroy();
   signal?.addEventListener("abort", stop, { once: true });
   try {

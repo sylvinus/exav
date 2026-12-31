@@ -10,10 +10,12 @@ generated.
 | Crate | Role | Depends on |
 |---|---|---|
 | `exav-unpack` | Opens containers within bounds: detects a format, walks the members of an archive, a disk image or a document, and holds the readers of the file formats (see below), the PE reader aside. Memory-safe, no C. | `exav-pe-emu`, for the PE reader; with the `pe-emu` feature, for the emulator too |
-| `exav-render` | Turns a file into something to draw: images, PDF pages and DICOM frames into pixels, Word, Excel and PowerPoint files into pages, drawings and models into geometry, older and open office documents into XLSX, PPTX and DOCX, electronic invoices into a page. Also the text a reader sees, for the scanner, the thumbnails, and the `exav-render` command, which draws pages and thumbnails into PNG files. | optionally `exav-unpack`; `exav-office` (Office pages); `exav-qr` (the `qr` feature) |
-| `exav-office` | Draws PPTX and XLSX files to pictures, and gives `exav-office-word`'s API beside its own: a changed, render-only copy of BetterOffice (`crates/exav-office/UPSTREAM.md`). | `exav-office-base`, `exav-office-word` |
-| `exav-office-word` | The DOCX part of the copy. | `exav-office-base` |
-| `exav-office-base` | What the two share: fonts, the OOXML reader and the stand-in modules (below). | `exav-unpack` |
+| `exav-render` | Turns a file into something to draw: images, PDF pages and DICOM frames into pixels, Word, Excel and PowerPoint files into pages, drawings and models into geometry, older and open office documents into XLSX, PPTX and DOCX, electronic invoices into a page. Also the text a reader sees, for the scanner, the thumbnails, and the `exav-render` command, which draws pages and thumbnails into PNG files. | `exav-render-shared`; optionally `exav-unpack`, the other `exav-render-*` crates (a feature each), `exav-qr` (the `qr` feature) |
+| `exav-render-pdf` | The pages of a PDF, its text, links and outline: the fonts, character maps and interpreter over `exav-unpack`'s parser. | `exav-render-shared`, `exav-unpack` |
+| `exav-render-cad` | DWG, DXF, IFC, STEP and the mesh formats into drawings and triangles. | `exav-render-shared`, `exav-unpack` |
+| `exav-render-shared` | Internal: the scene, its rasterizer and the picture formats. | optionally `exav-unpack` |
+| `exav-render-docx`, `exav-render-xlsx`, `exav-render-pptx` | Draw Word, Excel and PowerPoint files to pictures: a changed, render-only copy of BetterOffice (`crates/exav-render-ooxml/UPSTREAM.md`). | `exav-render-ooxml` |
+| `exav-render-ooxml` | Internal: what the three share, that is fonts, the OOXML reader and the stand-in modules (below). | `exav-unpack` |
 | `exav-qr` | The QR code reader of `exav-render`'s `qr` feature. | none |
 | `exav-imagehash` | Perceptual hashes of the pixels `exav-render` decodes, equal to ClamAV's. | `exav-render`, `exav-unpack` |
 | `exav-core` | The scanner: signature databases, pattern and hash matching, YARA, the bytecode interpreter, the scan of every object that comes out of `exav-unpack`. | `exav-unpack`, `exav-pe-emu` (the PE reader only), `exav-x86`; optionally `exav-imagehash` (image hashes) and `exav-render` (text views) |
@@ -30,10 +32,27 @@ or scans sits above them. So the scanner draws through `exav-render` (the codes
 of Office, PDF and drawing pages under `--qr`, and the daemon's thumbnails),
 and never the other way round.
 
+### The `exav-render` family
+
+`exav-render` is the entry point: it re-exports what the crates below it offer,
+under the paths and features it always had. A crate named after a format uses no
+other format's crate. `exav-render-shared` and `exav-render-ooxml` are not meant
+to be used directly, and their interface is not stable.
+
+What stays in `exav-render` is in two layers, which `scripts/check-layers.py`
+holds:
+
+- **The parts**, none of which uses another: the readers of older and open
+  Office formats with the drawing of Office pages (`formats::office`,
+  `office_draw`), DICOM, invoices, Markdown, the text pages.
+- **The top**, which may use all of them: the command, `thumbnail`, `view`,
+  `fonts`, and the text and QR codes of a file of any format (`formats::text`,
+  `formats::qr`).
+
 ### The stand-in modules of the Office engine
 
 Upstream's code calls outside crates that exav does not take. A module under
-`crates/exav-office-base/src/shim/` offers the same names and signatures over
+`crates/exav-render-ooxml/src/shim/` offers the same names and signatures over
 what exav already has, so that upstream's files stay close to unchanged and
 later versions can be merged: `yrs` (a plain in-memory document),
 `tiny_skia` (over vello_cpu and kurbo), `rustybuzz` (over harfrust),
@@ -88,10 +107,16 @@ Readers that exist today:
 | `dxf`, `dwg` | AutoCAD drawings | the scanner (embedded payloads), the drawing model of `exav-render` |
 | `raw` | The pictures a file stores: JPEG streams and the Exif thumbnail and multi-picture index of a JPEG, TIFF directories (each also as a TIFF file of its own) and the camera RAW families (CR3, CRW, RAF, X3F, MRW and the TIFF-based ones), with the previews each carries. The reader lists them lazily and tells what the search costs (`Cost`) to whoever asks, so the scanner counts members and charges bytes, and the viewer keeps its own bounds | the scanner (`Format::Jpeg`, `Tiff` and `Raw`: every picture is a member), the preview of a RAW file in `exav-render` |
 | `elf` | The ELF file header and its two header tables, on the `elf` crate: where the image ends, the anchors of a signature (`EP`, `Sn`), whether the headers hold together, whether the section table was stripped | `exav-core` (the anchors, `--detect broken`, the YARA `elf` module, which decodes the rest of the records with the same crate through this module), the search for an archive after the image |
-| `hayro` | PDF: the objects, filters and encryption, and with `text-pdf` the interpretation of a page (hayro's crates, edited in place; the `README.md` of each module lists what differs) | the scanner (`pdf`), the text and the drawn pages, `exav-render`'s `pdf`, `@exav/viewer` |
-| `pdf` | What a PDF says about itself: links, outline, page labels, layers, notes, form fields, structure | `exav-render`'s `pdf`, `@exav/viewer` |
+| `hayro` | PDF: the objects, filters and encryption, and with `pdf-pages` the operators of a page and its pictures (a copy of hayro-syntax, edited in place; its `README.md` lists what differs) | the scanner (`pdf`), the page code of `exav-render` (below), `@exav/viewer` |
 | `dicom` | The data set of a DICOM file, inflated when it is deflated | the scanner, `exav-render`'s `dicom` |
-| `text` | The text of HTML, the XML parts of office files and PDF | the scanner's text views, `exav-render`'s `text` |
+| `text` | The text of HTML and the XML parts of office files | the scanner's text views, `exav-render`'s `text` |
+
+`exav-unpack` reads what the scanner needs by default. What works out a page and
+paints it is in `exav-render`. For PDF, that is the fonts, the character maps and
+the interpreter (`src/hayro/` of `exav-render-pdf`, copies of hayro's crates over
+the parser above), what a PDF says about itself (`pdf_model`: links, outline, page labels, layers,
+notes, form fields, structure), the text of the pages (`text`, feature
+`text-pdf`) and their drawing (`pdf`).
 
 A ZIP's directory is found the same way by every reader of it: one scan of the
 file's end (`EndScan`, with `EndRecord` for the end record found) gives the end

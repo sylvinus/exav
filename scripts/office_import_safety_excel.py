@@ -23,7 +23,7 @@ PAIRS = {
         ),
         # Only saving reads this second copy of the file.
         (
-            """        workbook.source_container = Some(exav_office_base::ooxml_opc::SourceContainer::new(bytes.to_vec()));
+            """        workbook.source_container = Some(exav_render_ooxml::ooxml_opc::SourceContainer::new(bytes.to_vec()));
 """,
             "",
         ),
@@ -57,7 +57,7 @@ fn keep_drawable(model: &mut WorkbookModel) {
             .charts
             .retain(|chart| validate_charts(std::slice::from_ref(chart)).is_ok());
         if sheet.hyperlinks.len() + sheet.charts.len() != before {
-            exav_office_base::shim::guard::left_out(exav_office_base::shim::guard::Reason::LeftOut);
+            exav_render_ooxml::shim::guard::left_out(exav_render_ooxml::shim::guard::Reason::LeftOut);
         }
     }
 }
@@ -76,7 +76,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
         let display_list = if options.scale == 1.0 {
 """,
             """            |rows, cols| {
-                use exav_office_base::shim::guard;
+                use exav_render_ooxml::shim::guard;
                 let budget = self
                     .conditional_cache
                     .lock()
@@ -131,7 +131,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
             """    viewport.height = capped_extent(viewport.height, options.max_height, options.scale);
     validate_viewport(&viewport)?;
     if options.range.is_none() && !renderable(sheet, geometry, &viewport, options.scale) {
-        exav_office_base::shim::guard::left_out(exav_office_base::shim::guard::Reason::LeftOut);
+        exav_render_ooxml::shim::guard::left_out(exav_render_ooxml::shim::guard::Reason::LeftOut);
         viewport.width = capped_extent(viewport.width, Some(MAX_PIXMAP_DIM), options.scale);
         let width = ((viewport.width * options.scale).ceil() as u64).max(1);
         let rows = (MAX_PIXMAP_PIXELS / width).clamp(1, u64::from(MAX_PIXMAP_DIM)) as u32;
@@ -206,7 +206,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
         (
             "                } else if whole_range && overlapping(&ranges) {\n",
             """                } else if whole_range
-                    && (!exav_office_base::shim::guard::work(
+                    && (!exav_render_ooxml::shim::guard::work(
                         (ranges.len() as u64).pow(2) / 16,
                     ) || overlapping(&ranges))
                 {
@@ -218,7 +218,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
                 scanned += range_tests;
             }
 """,
-            """            if !exav_office_base::shim::guard::work(1 + range_tests / 64) {
+            """            if !exav_render_ooxml::shim::guard::work(1 + range_tests / 64) {
                 pending += 1;
                 break;
             }
@@ -243,7 +243,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
                 .iter()
                 .map(|formula| formula.source.len() as u64)
                 .sum();
-            if !exav_office_base::shim::guard::work(1 + length / 16) {
+            if !exav_render_ooxml::shim::guard::work(1 + length / 16) {
                 return Decision::Later;
             }
             if let Some(limit) = limit
@@ -253,7 +253,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
             """                aggregate.refused = rule.covers_any(sheet, &self.limited);
 """,
             """                aggregate.refused = rule.covers_any(sheet, &self.limited)
-                    || !exav_office_base::shim::guard::work(read);
+                    || !exav_render_ooxml::shim::guard::work(read);
 """,
         ),
         # Each defined name a rule reads is searched for and parsed.
@@ -263,7 +263,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
         }
 """,
             """        if expanded.len() > NAME_DEPTH
-            || !exav_office_base::shim::guard::work(1 + model.defined_names.len() as u64 / 16)
+            || !exav_render_ooxml::shim::guard::work(1 + model.defined_names.len() as u64 / 16)
         {
             return true;
         }
@@ -274,7 +274,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
         let Ok(definition) = parse_definition_for_cell(formula, model, scope) else {
 """,
             """        let scope = defined.local_sheet.unwrap_or(owner);
-        if !exav_office_base::shim::guard::work(formula.len() as u64 / 8) {
+        if !exav_render_ooxml::shim::guard::work(formula.len() as u64 / 8) {
             return true;
         }
         let Ok(definition) = parse_definition_for_cell(formula, model, scope) else {
@@ -295,7 +295,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
         true
 """,
             """        self.remaining_cell_visits.set(remaining - count);
-        if !exav_office_base::shim::guard::work(count) {
+        if !exav_render_ooxml::shim::guard::work(count) {
             self.record_budget_error();
             return false;
         }
@@ -307,7 +307,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
         true
 """,
             """        self.remaining_text_bytes.set(remaining - bytes);
-        if !exav_office_base::shim::guard::work(bytes / 64) {
+        if !exav_render_ooxml::shim::guard::work(bytes / 64) {
             self.record_budget_error();
             return false;
         }
@@ -353,7 +353,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
             """            let (Ok(pattern), Ok(text)) = (to_text(key), to_text(value)) else {
                 continue;
             };
-            if !exav_office_base::shim::guard::work(pattern.len() as u64 * text.len() as u64 / 1_024)
+            if !exav_render_ooxml::shim::guard::work(pattern.len() as u64 * text.len() as u64 / 1_024)
             {
                 return (None, visited + 1);
             }
@@ -365,7 +365,7 @@ fn validate_model(model: &WorkbookModel) -> Result<()> {
         # each cell. A cell with one still says so.
         (
             "use crate::xlsx_parse::formula::SharedFormulas;\n",
-            "use exav_office_base::shim::guard;\n",
+            "use exav_render_ooxml::shim::guard;\n",
         ),
         (
             "    let mut shared_formulas = SharedFormulas::default();\n",
@@ -776,9 +776,9 @@ fn cell_text(mut text: String) -> String {
                 continue;
             };
             let size: u64 = refs.iter().map(|one| 64 + one.formula.len() as u64).sum();
-            if charts.len() >= MAX_CHART_ANCHORS || !exav_office_base::shim::guard::memory(size) {
-                exav_office_base::shim::guard::left_out(
-                    exav_office_base::shim::guard::Reason::LeftOut,
+            if charts.len() >= MAX_CHART_ANCHORS || !exav_render_ooxml::shim::guard::memory(size) {
+                exav_render_ooxml::shim::guard::left_out(
+                    exav_render_ooxml::shim::guard::Reason::LeftOut,
                 );
                 return Ok(charts);
             }
@@ -831,8 +831,8 @@ fn cell_text(mut text: String) -> String {
                     Tok::Width(c) => out.padding(*c),
 """,
             """                    Tok::At if out.text.len() > 32_767 => {
-                        exav_office_base::shim::guard::left_out(
-                            exav_office_base::shim::guard::Reason::LeftOut,
+                        exav_render_ooxml::shim::guard::left_out(
+                            exav_render_ooxml::shim::guard::Reason::LeftOut,
                         );
                         break;
                     }
@@ -884,7 +884,7 @@ fn cell_text(mut text: String) -> String {
             """    pub(crate) fn locate(&self, at: CellRef) -> Option<(usize, u16)> {
 """,
             """    pub(crate) fn locate(&self, at: CellRef) -> Option<(usize, u16)> {
-        if !exav_office_base::shim::guard::work(self.tables.len() as u64 / 16) {
+        if !exav_render_ooxml::shim::guard::work(self.tables.len() as u64 / 16) {
             return None;
         }
 """,
@@ -898,7 +898,7 @@ fn cell_text(mut text: String) -> String {
     let mut paragraphs = text.split('\\n').peekable();
 """,
             """    let mut measure = |text: &str| {
-        if exav_office_base::shim::guard::work(1 + text.len() as u64 / 4) {
+        if exav_render_ooxml::shim::guard::work(1 + text.len() as u64 / 4) {
             measure(text)
         } else {
             0.0
@@ -914,7 +914,7 @@ fn cell_text(mut text: String) -> String {
     let mut paragraphs = body.split('\\n').peekable();
 """,
             """    let mut measure = |span: Range<usize>| {
-        if exav_office_base::shim::guard::work(1 + span.len() as u64 / 4) {
+        if exav_render_ooxml::shim::guard::work(1 + span.len() as u64 / 4) {
             measure(span)
         } else {
             0.0
@@ -982,7 +982,7 @@ fn cell_text(mut text: String) -> String {
             .scanned
             .iter()
             .copied()
-            .take_while(|_| exav_office_base::shim::guard::work(1))
+            .take_while(|_| exav_render_ooxml::shim::guard::work(1))
             .find(|&i| self.merges[i as usize].contains(at));
 """,
         ),
@@ -997,7 +997,7 @@ fn cell_text(mut text: String) -> String {
             .scanned
             .iter()
             .copied()
-            .take_while(|_| exav_office_base::shim::guard::work(1))
+            .take_while(|_| exav_render_ooxml::shim::guard::work(1))
             .find(|&i| self.links[i as usize].range.contains(at));
 """,
         ),
@@ -1010,7 +1010,7 @@ fn cell_text(mut text: String) -> String {
             """    if formatted.text.is_empty() && formatted.layout.is_empty() {
         return None;
     }
-    if !exav_office_base::shim::guard::memory(formatted.text.len() as u64) {
+    if !exav_render_ooxml::shim::guard::memory(formatted.text.len() as u64) {
         return None;
     }
 """,
@@ -1042,7 +1042,7 @@ fn cell_text(mut text: String) -> String {
         &mut |chart, commands| pictures.paint_below(chart, commands),
     ) {
         Err(RenderError::ChartOpBudgetExceeded { .. }) => {
-            exav_office_base::shim::guard::left_out(exav_office_base::shim::guard::Reason::LeftOut);
+            exav_render_ooxml::shim::guard::left_out(exav_render_ooxml::shim::guard::Reason::LeftOut);
         }
         other => other?,
     }

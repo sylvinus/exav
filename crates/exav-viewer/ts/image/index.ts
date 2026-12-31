@@ -9,7 +9,7 @@
  * in WebAssembly.
  */
 import { MATCHERS, WASM_IMAGES } from "../core/formats.js";
-import type { DetailSource, FormatMatcher, FormatPlugin, ImageSurface, OverlayHost, ViewerFile } from "../core/types.js";
+import type { BuiltinPlugin, DetailSource, FormatMatcher, ImageSurface, OverlayHost, ViewerFile } from "../core/types.js";
 import type { CanvasWheel } from "../core/wheel.js";
 
 export interface ImageOptions<Meta = unknown> {
@@ -70,12 +70,13 @@ function merge(...matchers: FormatMatcher[]): FormatMatcher {
   };
 }
 
-export function image<Meta = unknown>(options: ImageOptions<Meta> = {}): FormatPlugin<ImageOptions<Meta>> {
+export function image<Meta = unknown>(options: ImageOptions<Meta> = {}): BuiltinPlugin<ImageOptions<Meta>> {
   return {
     id: "image",
     match: options.wasmDecoders ? merge(MATCHERS.image, WASM_IMAGES) : MATCHERS.image,
     capabilities: ["zoom", "image-surface", "pictures", "viewport"],
     options,
     load: () => import("./renderer.js").then((m) => m.renderer as never),
+    prefetch: () => import("./renderer.js").then((m) => m.prefetch(options)),
   };
 }

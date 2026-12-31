@@ -8,10 +8,11 @@ import { archive } from "../../archive/index.js";
 // The plugins alone: `cad/index.ts` also re-exports the engine.
 import { dwg, dxf } from "../../cad/plugin.js";
 import { BUILTIN_ORDER } from "../../core/formats.js";
+import { prefetchFormats } from "../../core/prefetch.js";
 import { createOfficer, createSniffer } from "../../core/sniff-engine.js";
-import type { BuiltinFormat, Controllers, FormatPlugin, Session, Status } from "../../core/types.js";
+import type { BuiltinFormat, BuiltinPlugin, Controllers, Session, Status } from "../../core/types.js";
 import { setSaver } from "../../core/save.js";
-import { createViewer, fetchFormat } from "../../core/viewer.js";
+import { createViewer } from "../../core/viewer.js";
 import { ifc } from "../../ifc/index.js";
 import { step } from "../../step/index.js";
 import { dicom } from "../../dicom/index.js";
@@ -150,9 +151,9 @@ if (navigator.clipboard) {
   });
 }
 
-function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source?: OpenSource): FormatPlugin<any>[] {
+function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source?: OpenSource): BuiltinPlugin<any>[] {
   const office = { ...o.office, fonts: { ...o.office?.fonts, latinUrl: new URL("./fonts/", base).href } };
-  const make: Record<BuiltinFormat, () => FormatPlugin<any>> = {
+  const make: Record<BuiltinFormat, () => BuiltinPlugin<any>> = {
     pdf: () => pdf({ ...o.pdf, fonts: { ...o.pdf?.fonts, latinUrl: new URL("./fonts/", base).href } }),
     // An image given by URL is shown without CORS: its pixels stay unreadable here.
     image: () => image({ ...o.image, wasmDecoders: true,...(source?.kind === "url" && { crossOrigin: null }) }),
@@ -318,7 +319,7 @@ function start(relay: Relay) {
       watched.set(key, null);
     }
     controllers = c;
-    c.notes?.localize?.(words, locale);
+    c.comments?.localize?.(words, locale);
     c.page?.localize(words, locale);
     // An invoice publishes its packed files only while one is open.
     const member = c.archive ? undefined : members.get(id);
@@ -341,6 +342,7 @@ function start(relay: Relay) {
     const statics: Statics = {
       ...(c.pages && { pages: { goTo: !!c.pages.goTo, label: !!c.pages.goToLabel, step: !!c.pages.next && !!c.pages.prev } }),
       ...(c.ground && { ground: { ...c.ground.colors } }),
+      ...(c.comments?.known && { comments: { known: true } }),
     };
     post({ type: "controllers", session: id, values, statics });
     // The new stores of what the host still watches.
@@ -358,7 +360,7 @@ function start(relay: Relay) {
   let asking: ReturnType<typeof askPassword> = null;
   localizers.set(id, () => {
     asking?.localize();
-    controllers.notes?.localize?.(words, locale);
+    controllers.comments?.localize?.(words, locale);
     controllers.page?.localize(words, locale);
   });
   const stopStatus = session.status.subscribe((s) => {
@@ -436,9 +438,9 @@ const COMMAND_HANDLERS: { [N in CommandName]: (c: Controllers, a: unknown, b: un
   },
   "find.next": (c) => c.find?.next(),
   "find.prev": (c) => c.find?.prev(),
-  "notes.read": (c) => c.notes?.read(),
-  "notes.open": (c, a) => {
-    if (a === null || typeof a === "string") c.notes?.open(a);
+  "comments.read": (c) => c.comments?.read(),
+  "comments.open": (c, a) => {
+    if (a === null || typeof a === "string") c.comments?.open(a);
   },
   "find.takeKey": (c, a, _b, session) => {
     if (a === true && c.find) findKeys.add(session);
@@ -691,13 +693,10 @@ const HOST_HANDLERS: { [T in HostMessageType]: (data: unknown) => void } = {
 async function prefetch(formats: readonly BuiltinFormat[], options: FrameOptions) {
   const wanted = shipped ? formats.filter((f) => shipped.has(f)) : formats;
   const assetBase = new URL("./exav-viewer/", base).href;
-  let ok = true;
-  for (const plugin of plugins(wanted, options)) {
-    // The others are what a converted format is shown with, fetched when asked for.
-    if (!(wanted as readonly string[]).includes(plugin.id)) continue;
-    if (!(await fetchFormat(plugin, () => plugin.load(), assetBase))) ok = false;
-  }
-  post({ type: "prefetched", ok });
+  const ok = await prefetchFormats(plugins(wanted, options), wanted, (plugin) => plugin.load(), assetBase);
+  // The words of what the frame shows itself.
+  const said = await loadLanguage(options.locale ?? navigator.language);
+  post({ type: "prefetched", ok: ok && said });
 }
 
 function watching(data: unknown) {

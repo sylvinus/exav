@@ -71,9 +71,9 @@ impl FromStr for Size {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Reading, drawing, scaling and encoding together. Looked at between
-    /// steps, and inside the JPEG 2000 and JBIG2 decoders, the page and drawing
-    /// renderers, the scaling and the PNG writer; the other readers run to
-    /// their end first.
+    /// steps, and inside the JPEG, JPEG 2000 and JBIG2 decoders, the page and
+    /// drawing renderers, the scaling and the PNG writer; the other readers run
+    /// to their end first.
     pub time: Option<Duration>,
     /// The longest side of the box: a larger box is reduced, with its
     /// proportions.
@@ -123,7 +123,6 @@ pub struct Fonts {
     /// For a drawing's text: without any, the stroke font draws it.
     pub drawing: cad_draw::Fonts,
     /// For Office files: without any, they are not drawn.
-    #[cfg(feature = "office-draw")]
     pub office: Vec<crate::fonts::OfficeFace>,
 }
 
@@ -142,7 +141,6 @@ impl Fonts {
         Ok(Self {
             pdf,
             drawing: crate::fonts::drawing(dirs, limits.max_font_files, max)?,
-            #[cfg(feature = "office-draw")]
             office: crate::fonts::office(dirs, limits.max_font_files, max)?,
         })
     }
@@ -153,7 +151,6 @@ impl Default for Fonts {
         Self {
             pdf: None,
             drawing: cad_draw::Fonts::new(256 << 20),
-            #[cfg(feature = "office-draw")]
             office: Vec::new(),
         }
     }
@@ -344,7 +341,8 @@ fn picture(data: &[u8], size: Size, limits: &Limits, deadline: Deadline) -> Resu
         images::Error::Unsupported | images::Error::NoPreview => Reason::Unsupported,
         images::Error::TooLarge => Reason::TooLarge,
         images::Error::OutOfTime => Reason::Timeout,
-        images::Error::Undecodable | images::Error::Panicked => Reason::Failed,
+        // `Undecodable` and `Panicked`.
+        _ => Reason::Failed,
     })?;
     deadline.check()?;
     within_pixels(pixels.width, pixels.height, limits)?;
@@ -663,7 +661,7 @@ fn drawing(
         .max_primitives
         .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let ground = [255; 3];
-    let model = document.tessellate_within(None, Some(ground), budget);
+    let model = document.tessellate_until(None, Some(ground), budget, deadline.0);
     deadline.check()?;
     let [x, y, w, h] = cad_draw::whole(&model);
     let (width, height) = fit(w, h, size)?;

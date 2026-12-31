@@ -251,6 +251,7 @@ the copyright its license file states, or its authors where it states none:
   bitstream-io           2017 Brian Langenberger
   block-buffer           2018-2025 The RustCrypto Project Developers
   block-padding          2018-2025 The RustCrypto Project Developers
+  brotli-decompressor    2016 Dropbox, Inc.; The Brotli Authors
   bumpalo                2019 Nick Fitzgerald
   cbc                    2018 Artyom Pavlov; 2018-2022 RustCrypto Developers
   cfg-if                 2014 Alex Crichton
@@ -274,6 +275,7 @@ the copyright its license file states, or its authors where it states none:
   hybrid-array           2022-2026 The RustCrypto Project Developers
   indexmap               2016-2017 the indexmap authors
   inout                  2022 Artyom Pavlov; 2022-2025 The RustCrypto Project Developers
+  itoa                   David Tolnay
   js-sys                 2014 Alex Crichton
   lznt1                 Cody Wyatt Neiman
   lzxd                   2020 Lonami
@@ -290,7 +292,9 @@ the copyright its license file states, or its authors where it states none:
   rustc-hash             The Rust Project Developers
   ruzstd                 2019 Moritz Borcherding
   scopeguard             2016-2019 Ulrik Sverdrup and scopeguard developers
-  sha1                  2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation;
+  serde_core, serde_json
+                         Erick Tryzelaar; David Tolnay
+  sha1                 2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation;
                          2016 Artyom Pavlov; 2016-2026 The RustCrypto Project Developers
   sha2                   2006-2009 Graydon Hoare; 2009-2013 Mozilla Foundation;
                          2016 Artyom Pavlov; 2016-2026 The RustCrypto Project Developers
@@ -308,6 +312,13 @@ the copyright its license file states, or its authors where it states none:
   web-sys                2014 Alex Crichton
   xz4rust               2025 Alexander Schütz; 2018 Sam Rijs, Alex Crichton and
                          contributors
+  zmij                   David Tolnay
+
+Under the BSD 3-Clause License, whose conditions and disclaimer are those given
+for Apple lzfse in Part 1:
+
+  alloc-no-stdlib, alloc-stdlib
+                         Copyright (c) 2016 Dropbox, Inc. All rights reserved.
 
 Under the Apache License, Version 2.0 (text below), its only license; it ships
 no NOTICE file:

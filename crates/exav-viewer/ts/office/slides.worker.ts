@@ -4,11 +4,7 @@ import init, { convertSlides } from "../../wasm/exav_viewer_slides.js";
 import { serve } from "../core/worker-host.js";
 import type { SlideRequest, SlideResult } from "./slides.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<SlideRequest, SlideResult>(async ({ bytes, format, maxShapes, maxMemory }) => {
-  ready ??= init();
-  await ready;
+serve<SlideRequest, SlideResult>(init, async ({ bytes, format, maxShapes, maxMemory }) => {
   const converted = convertSlides(new Uint8Array(bytes), format, maxShapes, maxMemory, Infinity);
   try {
     const pptx = converted.takePptx();

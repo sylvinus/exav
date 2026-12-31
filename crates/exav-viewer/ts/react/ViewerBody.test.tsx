@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { writable } from "../core/store.js";
-import type { FormatPlugin, NotesState, SheetsController, Status, Warning } from "../core/types.js";
+import type { FormatPlugin, CommentsState, SheetsController, Status, Warning } from "../core/types.js";
 import { createViewer } from "../core/viewer.js";
 import { loadLanguage } from "../core/messages.js";
 import { ViewerProvider } from "./context.js";
@@ -805,18 +805,92 @@ it("children are drawn in the stage, and a function of them gets the session's s
   host.remove();
 });
 
-it("a list of notes that waits to be asked for has a button, and says when there are none", async () => {
-  const state = writable<NotesState>({ items: [], open: null, reading: false, capped: false, ask: true });
-  let asked = 0;
-  const notes = { ...state, open() {}, read: () => void asked++ };
+it("comments the document says it has are listed by a button of their own, and followed only then", async () => {
+  const state = writable<CommentsState>({ items: [], open: null, reading: false, capped: false });
+  let following = 0;
+  const comments = {
+    get: state.get,
+    subscribe(on: (s: CommentsState) => void) {
+      following++;
+      const stop = state.subscribe(on);
+      return () => {
+        following--;
+        stop();
+      };
+    },
+    open() {},
+    read() {},
+  };
   const outline = { ...writable([1, 2].map((page) => ({ title: `S${page}`, page, depth: 0, offset: null }))), goTo() {} };
-  const noted: FormatPlugin = {
+  const mounted = async (known: boolean) => {
+    const controllers = { outline, comments: known ? { ...comments, known: true as const } : comments };
+    const commented: FormatPlugin = {
+      ...plugin,
+      load: async () => ({
+        mount(_host, c) {
+          c.controllers(controllers);
+          c.status({ phase: "ready" });
+          return { controllers, destroy: () => {} };
+        },
+      }),
+    };
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () =>
+      root.render(
+        <ViewerProvider plugins={[commented]}>
+          <ViewerBody file={file("n")} />
+        </ViewerProvider>,
+      ),
+    );
+    const end = async () => {
+      await act(async () => root.unmount());
+      host.remove();
+    };
+    return { host, end };
+  };
+  const button = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('.exav-viewer-tools button[aria-label="Show comments"]');
+  state.set({ items: [{ id: "1.0", page: 1, type: "Comment", author: "Ada", date: "", text: "why", resolved: true, area: null, replies: [] }], open: null, reading: false, capped: false });
+
+  // A PDF's are in the panel, without a button.
+  const pdf = await mounted(false);
+  expect(button(pdf.host)).toBeNull();
+  expect(pdf.host.querySelector(".exav-viewer-comments")).not.toBeNull();
+  await pdf.end();
+
+  const { host, end } = await mounted(true);
+  expect(button(host)!.getAttribute("aria-pressed")).toBe("false");
+  expect(host.querySelector(".exav-viewer-comments")).toBeNull();
+  expect(following).toBe(0);
+  // Also with the panel folded.
+  await act(async () => host.querySelector<HTMLButtonElement>(".exav-viewer-tools button[aria-expanded]")!.click());
+  expect(host.querySelector(".exav-viewer-rail")).toBeNull();
+  await act(async () => button(host)!.click());
+  expect(button(host)!.getAttribute("aria-pressed")).toBe("true");
+  const entry = host.querySelector<HTMLElement>(".exav-viewer-comments .exav-viewer-comment-entry")!;
+  expect(host.querySelector(".exav-viewer-comments-title")!.textContent).toBe("Comments");
+  expect(entry.textContent).toBe("Ada why Resolved");
+  expect(entry.dataset.resolved).toBe("true");
+  expect(following).toBeGreaterThan(0);
+  await act(async () => button(host)!.click());
+  expect(host.querySelector(".exav-viewer-rail")).toBeNull();
+  expect(following).toBe(0);
+  await end();
+});
+
+it("a list of comments that waits to be asked for has a button, and says when there are none", async () => {
+  const state = writable<CommentsState>({ items: [], open: null, reading: false, capped: false, ask: true });
+  let asked = 0;
+  const comments = { ...state, open() {}, read: () => void asked++ };
+  const outline = { ...writable([1, 2].map((page) => ({ title: `S${page}`, page, depth: 0, offset: null }))), goTo() {} };
+  const commented: FormatPlugin = {
     ...plugin,
     load: async () => ({
       mount(_host, c) {
-        c.controllers({ outline, notes });
+        c.controllers({ outline, comments });
         c.status({ phase: "ready" });
-        return { controllers: { outline, notes }, destroy: () => {} };
+        return { controllers: { outline, comments }, destroy: () => {} };
       },
     }),
   };
@@ -825,21 +899,21 @@ it("a list of notes that waits to be asked for has a button, and says when there
   const root = createRoot(host);
   await act(async () =>
     root.render(
-      <ViewerProvider plugins={[noted]}>
+      <ViewerProvider plugins={[commented]}>
         <ViewerBody file={file("n")} />
       </ViewerProvider>,
     ),
   );
-  const list = () => host.querySelector(".exav-viewer-notes");
+  const list = () => host.querySelector(".exav-viewer-comments");
   const button = list()!.querySelector("button")!;
-  expect(button.textContent).toBe("Show notes");
+  expect(button.textContent).toBe("Show comments");
   await act(async () => button.click());
   expect(asked).toBe(1);
   await act(async () => state.set({ items: [], open: null, reading: true, capped: false, asked: true }));
-  expect(list()?.textContent).toBe("Reading the notes…");
+  expect(list()?.textContent).toBe("Reading the comments…");
   await act(async () => state.set({ items: [], open: null, reading: false, capped: false, asked: true }));
-  expect(list()?.textContent).toBe("This document has no notes.");
-  // A file held whole with no notes shows nothing, as before.
+  expect(list()?.textContent).toBe("This document has no comments.");
+  // A file held whole with no comments shows nothing, as before.
   await act(async () => state.set({ items: [], open: null, reading: false, capped: false }));
   expect(list()).toBeNull();
   await act(async () => root.unmount());

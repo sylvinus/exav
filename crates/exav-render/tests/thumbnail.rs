@@ -222,10 +222,35 @@ fn the_font_files_of_a_folder_are_counted() {
     assert!(at.is_ok(), "{at:?}");
 }
 
-/// An office document is converted within the limits and, until a renderer is
-/// joined, not drawn.
+/// The office examples of the viewer's demo (CC0).
+#[cfg(feature = "builtin-fonts")]
 #[test]
-fn an_office_document_is_converted_and_not_drawn_yet() {
+fn an_office_package_is_drawn() {
+    let mut fonts = Fonts::load(&[], &Limits::default()).unwrap();
+    for (name, data) in [
+        (
+            "docx",
+            &include_bytes!("../../exav-viewer/demo/examples/files/office/handbook.docx")[..],
+        ),
+        (
+            "xlsx",
+            &include_bytes!("../../exav-viewer/demo/examples/files/office/workbook.xlsx")[..],
+        ),
+        (
+            "pptx",
+            &include_bytes!("../../exav-viewer/demo/examples/files/office/deck.pptx")[..],
+        ),
+    ] {
+        let made = render(data, size("128"), &Limits::default(), &mut fonts, &[]);
+        let made = made.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(made.width.max(made.height), 128, "{name}");
+    }
+}
+
+/// An office document is converted within the limits and, with no font, not
+/// drawn.
+#[test]
+fn an_office_document_is_not_drawn_without_a_font() {
     let rtf = br"{\rtf1\ansi Hello\par}";
     let limits = Limits::default();
     assert_eq!(thumb(rtf, "64", &limits), Err(Reason::Unsupported));

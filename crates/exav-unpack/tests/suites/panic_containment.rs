@@ -123,7 +123,7 @@ fn lha_delharc_oom_is_bounded() {
 /// What must come back is an ERROR. A panic swallowed into `Ok(vec![])` would
 /// say the container holds nothing, which for a scanner is the one answer that
 /// must never be wrong.
-#[cfg(feature = "testing-faults")]
+#[cfg(feature = "_testing-faults")]
 #[test]
 fn an_arbitrary_decoder_panic_becomes_a_reported_limit() {
     let mut budget = Budget::new(Limits::default());

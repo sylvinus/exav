@@ -46,8 +46,8 @@ bodies) are read too, as the scanner reads them. A build with the PDF text
 reader (`text-pdf`) reads the pages of a PDF as well, for the codes they draw
 (shapes, glyphs, pictures inline in the content), printed under the path of
 the PDF: `report.pdf:1:https://evil.example/login`. A DWG or DXF drawing is read
-the same way, each layout counting as a page, and so are the pages, sheets and
-slides of Office files.
+the same way, each layout counting as a page. A build with `office-draw` reads
+the pages, sheets and slides of Office files too. Neither feature is a default.
 A payload is text, with invalid UTF-8 replaced. The control characters in it
 (a newline, an escape, a right-to-left override) are written as escapes, `\n`,
 `\r`, `\t` and `\u{1b}`, and the backslash itself as `\\`, so that a code

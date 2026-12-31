@@ -155,6 +155,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_family = "wasm", ignore = "needs a temporary directory")]
     fn a_scratch_file_reads_back_and_leaves_nothing() {
         let dir = Dir::new();
         let (mut file, name) = scratch_file(&dir.0).unwrap();
@@ -183,6 +184,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_family = "wasm", ignore = "needs a temporary directory")]
     fn a_named_file_goes_with_its_name() {
         let dir = Dir::new();
         let (a, a_name) = named_file(&dir.0).unwrap();

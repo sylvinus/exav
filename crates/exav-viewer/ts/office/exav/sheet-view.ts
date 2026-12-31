@@ -55,7 +55,7 @@ export function createSheetView(
   host: HTMLElement,
   book: Workbook,
   options: { name?: string; minZoom: number; maxZoom: number },
-  hooks: { onError(error: unknown): void; onGaps(gaps: string, sheet: number): void; onSheet(index: number): void },
+  hooks: { onError(error: unknown): void; onGaps(gaps: string, sheet: number): void; onSheet(index: number): void; /** The engine has a column's new width. */ onWidth(sheet: number): void },
 ): SheetView {
   const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string) => Object.assign(document.createElement(tag), { className });
   const root = el("div", "exav-viewer-sheet");
@@ -86,7 +86,8 @@ export function createSheetView(
   let marks: { matches: readonly [number, number][]; at: number } = { matches: [], at: -1 };
   /** The selection's text, read ahead: a `copy` event takes it at once. */
   let copied = "";
-  let reading = 0;
+  let reading = false;
+  let readAgain = false;
   let destroyed = false;
 
   const sheets = writable<ReturnType<SheetsController["get"]>>({ items: book.list.sheets.map((s, index) => ({ index, ...s })), current: book.list.active });
@@ -194,6 +195,7 @@ export function createSheetView(
       ctx.restore();
     };
     const box = (row: number, col: number) => ({ x: screenX(col), y: screenY(row), w: g.cols.size(col) * zoom, h: g.rows.size(row) * zoom });
+    const inView = (b: ReturnType<typeof box>) => b.w > 0 && b.h > 0 && b.x < view.width && b.y < view.height && b.x + b.w > f.left && b.y + b.h > f.top;
     const sel = selection();
     const from = box(sel.top, sel.left);
     const to = box(sel.bottom, sel.right);
@@ -207,6 +209,7 @@ export function createSheetView(
     });
     marks.matches.forEach(([row, col], i) => {
       const b = box(row, col);
+      if (!inView(b)) return;
       inPane(row, col, () => {
         ctx.fillStyle = i === marks.at ? "rgba(249, 115, 22, 0.45)" : "rgba(250, 204, 21, 0.4)";
         ctx.fillRect(b.x, b.y, b.w, b.h);
@@ -214,7 +217,7 @@ export function createSheetView(
     });
     for (const c of g.data.comments) {
       const b = box(c.row, c.col);
-      if (!b.w || !b.h) continue;
+      if (!inView(b)) continue;
       inPane(c.row, c.col, () => {
         ctx.fillStyle = "#dc2626";
         ctx.beginPath();
@@ -311,11 +314,13 @@ export function createSheetView(
     }
     selected = sel;
   };
+  /** One reading at a time, the last selection's following it: a drag would keep the engine from drawing. */
   const readSelection = () => {
-    const mine = ++reading;
+    copied = "";
+    if (reading) return void (readAgain = true);
+    reading = true;
     const sheet = current;
     const sel = selected;
-    copied = "";
     const { rows, cols } = whole(sel);
     const first = mergeAt(anchor);
     const from = first ? { row: first[0], col: first[1] } : anchor;
@@ -332,7 +337,7 @@ export function createSheetView(
       book.ask<"content">({ op: "content", sheet, row: from.row, col: from.col }),
     ]).then(
       ([text, content]) => {
-        if (mine !== reading || destroyed) return;
+        if (readAgain || destroyed) return;
         copied = text;
         said.textContent = one ? `${range} ${text}` : range;
         sheets.update((s) => ({ ...s, selected: { range, ...content, copies } }));
@@ -340,7 +345,12 @@ export function createSheetView(
       (error) => {
         if (!destroyed) console.warn("office: the cells could not be read", error);
       },
-    );
+    ).finally(() => {
+      reading = false;
+      if (!readAgain || destroyed) return;
+      readAgain = false;
+      readSelection();
+    });
   };
   const clamp = (c: Cell): Cell => ({ row: Math.max(0, Math.min(grid!.rows.count - 1, c.row)), col: Math.max(0, Math.min(grid!.cols.count - 1, c.col)) });
   const select = (from: Cell, to: Cell = from) => {
@@ -452,6 +462,8 @@ export function createSheetView(
       paintOver();
     } else if (drag) {
       const cell = { row: rowAt(y), col: colAt(x) };
+      const moved = (drag.kind !== "columns" && cell.row !== focus.row) || (drag.kind !== "rows" && cell.col !== focus.col);
+      if (!moved) return;
       if (drag.kind === "select") select(anchor, cell);
       else selectLines(drag.kind, anchor, cell);
     } else {
@@ -475,7 +487,14 @@ export function createSheetView(
     drag = null;
     if (!grid || !was) return;
     if (was.kind === "width") {
-      void book.ask<"width">({ op: "width", sheet: current, col: was.col, width: was.now }).then(layout, hooks.onError);
+      const sheet = current;
+      void book
+        .ask<"width">({ op: "width", sheet, col: was.col, width: was.now })
+        .then(() => {
+          hooks.onWidth(sheet);
+          layout();
+        })
+        .catch(hooks.onError);
       return;
     }
     if (was.kind !== "select") return;
@@ -498,10 +517,15 @@ export function createSheetView(
     if (!to) return;
     const sheet = to.sheet === undefined ? current : book.list.sheets.findIndex((s) => s.name === to.sheet);
     if (sheet < 0) return;
-    void (sheet === current ? Promise.resolve() : show(sheet)).then(() => {
-      select(to);
-      reveal(to);
-    });
+    void go(sheet)
+      .then((shown) => {
+        if (!shown) return;
+        select(to);
+        reveal(to);
+      })
+      .catch((error: unknown) => {
+        if (!destroyed) hooks.onError(error);
+      });
   };
 
   const KEYS: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
@@ -511,10 +535,12 @@ export function createSheetView(
       // Over hidden rows and columns, and the rest of a merged cell.
       let { row, col } = focus;
       const merged = mergeAt(focus);
+      if (merged && step[0]) row = step[0] > 0 ? merged[2] : merged[0];
+      if (merged && step[1]) col = step[1] > 0 ? merged[3] : merged[1];
       do {
         row += step[0];
         col += step[1];
-      } while (row >= 0 && col >= 0 && row < grid.rows.count && col < grid.cols.count && (!grid.rows.size(row) || !grid.cols.size(col) || (merged && mergeAt({ row, col }) === merged)));
+      } while (row >= 0 && col >= 0 && row < grid.rows.count && col < grid.cols.count && (!grid.rows.size(row) || !grid.cols.size(col)));
       const next = clamp({ row, col });
       select(e.shiftKey ? anchor : next, next);
       reveal(next);
@@ -534,9 +560,13 @@ export function createSheetView(
     if (copied) e.clipboardData?.setData("text/plain", copied);
   };
 
-  const show = async (index: number) => {
+  /** Counts the sheets asked for: the last one is shown. */
+  let wanted = 0;
+  /** False when another sheet was asked for meanwhile. */
+  const show = async (index: number): Promise<boolean> => {
+    const mine = ++wanted;
     const data = await book.ask<"sheet">({ op: "sheet", sheet: index });
-    if (destroyed) return;
+    if (destroyed || mine !== wanted) return false;
     current = index;
     grid = gridOf(data);
     anchor = focus = { row: 0, col: 0 };
@@ -548,6 +578,12 @@ export function createSheetView(
     readSelection();
     layout();
     hooks.onSheet(index);
+    return true;
+  };
+  const go = async (index: number): Promise<boolean> => {
+    if (index !== current || !grid) return show(index);
+    wanted++;
+    return true;
   };
 
   /** Where the last zoom scrolled to, and what the browser made of it: WebKit drops the fraction, which would add up over a pinch. */
@@ -629,7 +665,7 @@ export function createSheetView(
   void show(book.list.active).catch(hooks.onError);
 
   return {
-    sheets: { get: sheets.get, subscribe: sheets.subscribe, select: (index) => (index === current && grid ? Promise.resolve() : show(index)) },
+    sheets: { get: sheets.get, subscribe: sheets.subscribe, select: async (index) => void (await go(index)) },
     zoom: { get: zoomState.get, subscribe: zoomState.subscribe, setScale: (scale) => setScale(scale), fit: () => setScale(1) },
     viewport: { get: viewport.get, subscribe: viewport.subscribe },
     current: () => current,

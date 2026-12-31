@@ -53,10 +53,6 @@ its modification time, Unix mode and link target where the format records
 them. A split archive reads as one: `span::ZipSpan` for a `zip -s` set, and
 `join_rar_volumes` for a RAR set.
 
-With the `text-pdf` feature, the `pdf` module reads what a PDF says about
-itself as data: links, outline, page labels, layers, notes, form fields, the
-structure tree and document properties.
-
 The crate also ships the `exav-unpack` command (the `cli` feature, on by
 default): an extractor for every format above, whose command line is a subset
 of `unzip`'s.

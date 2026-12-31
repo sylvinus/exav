@@ -9,7 +9,7 @@
 //!
 //! A build with the PDF text reader (`text-pdf`) also reads the codes the
 //! pages of a PDF draw (shapes, glyphs, inline pictures), printed under the
-//! path of the PDF.
+//! path of the PDF, and one with `office-draw` those of Office files.
 //!
 //! As the scanner does, it also reads a message by its parts, and the images
 //! in the text of a page or of a flat XML Office file (a `data:` URI, a base64

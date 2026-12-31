@@ -14,7 +14,7 @@ function row(n: number): Tile[] {
 const NO_MARGIN = 0
 
 describe('decodeTiles', () => {
-  it('reads the layout crates/exav-render/src/formats/dwg/tiles.rs writes', () => {
+  it('reads the layout crates/exav-render-cad/src/formats/dwg/tiles.rs writes', () => {
     const buf = new ArrayBuffer(TILE_BYTES)
     const v = new DataView(buf)
     v.setUint32(0, 7, true)

@@ -617,7 +617,7 @@ fn open_ooxml_agile(info: &[u8], passwords: &[String]) -> Option<PackageCipher> 
     None
 }
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 fn b64_encode(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -646,7 +646,7 @@ fn b64_encode(data: &[u8]) -> String {
 /// The `EncryptionInfo` and `EncryptedPackage` streams of `package`, opened by
 /// `password`: the AGILE scheme (AES-256, SHA-512, a spin count of 1000) or
 /// the STANDARD one (AES-128). For the tests of what reads them.
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "_test-util"))]
 pub fn encrypt_ooxml(package: &[u8], password: &str, agile: bool) -> (Vec<u8>, Vec<u8>) {
     use aes::cipher::block_padding::NoPadding;
     use aes::cipher::{BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit};

@@ -66,6 +66,7 @@ const MUST_REACH_START: &[&str] = &[
     "MPRESS",
     "Molebox",
     "NSPack",
+    "Neolite",
     "PECompact",
     "PEtite",
     "Packman",
@@ -79,13 +80,13 @@ const MUST_REACH_START: &[&str] = &[
 const MUST_ROUTE: &[&str] = &["ASPack", "Yoda-Crypter"];
 
 /// Fraction of *all* samples that must come back as a complete image: what 276
-/// samples from 23 packers gave (234 of them, 84.8%), rounded down to two
+/// samples from 23 packers gave (247 of them, 89.4%), rounded down to two
 /// digits.
 ///
 /// The per-packer lists above are the sharper check: those packers work on
 /// every sample, so one failure there is a regression, where a percentage point
 /// of the total is drift.
-const FLOOR: f64 = 0.84;
+const FLOOR: f64 = 0.89;
 
 /// The packers whose every sample with an original has the original's code in
 /// its dump: `pe_fidelity::Verdict::Match` for each. The others have a sample

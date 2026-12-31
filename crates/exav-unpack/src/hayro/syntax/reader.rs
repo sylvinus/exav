@@ -217,8 +217,9 @@ impl<'a> ReaderContext<'a> {
         }
     }
 
+    /// The document the context is of.
     #[inline]
-    pub(crate) fn xref(&self) -> &'a XRef<'a> {
+    pub fn xref(&self) -> &'a XRef<'a> {
         match &self.0 {
             ReaderContextInner::Shared(inner) => inner.xref,
             ReaderContextInner::Dummy { .. } => XRef::dummy(),

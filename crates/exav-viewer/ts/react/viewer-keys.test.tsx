@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { writable } from "../core/store.js";
-import type { Controllers, FindController, FormatPlugin, NotesController, NotesState, OutlineEntry, PagesController } from "../core/types.js";
+import type { Controllers, FindController, FormatPlugin, CommentsController, CommentsState, OutlineEntry, PagesController } from "../core/types.js";
 import { ViewerProvider } from "./context.js";
 import { ViewerBody } from "./ViewerBody.js";
 import { ViewerDialog } from "./ViewerDialog.js";
@@ -55,11 +55,11 @@ function finder() {
 
 const entry = (title: string): OutlineEntry => ({ title, page: 1, depth: 0, offset: null });
 
-function noted() {
-  const note = { id: "2.0", page: 2, type: "Text", author: "Ada", date: "", text: "look\nhere", area: null, replies: [] };
-  const store = writable<NotesState>({ items: [note], open: null, reading: false, capped: true });
+function commented() {
+  const comment = { id: "2.0", page: 2, type: "Text", author: "Ada", date: "", text: "look\nhere", area: null, replies: [] };
+  const store = writable<CommentsState>({ items: [comment], open: null, reading: false, capped: true });
   let followers = 0;
-  const notes: NotesController = {
+  const comments: CommentsController = {
     get: store.get,
     subscribe: (listener) => {
       followers++;
@@ -73,7 +73,7 @@ function noted() {
     read: vi.fn(),
     localize: vi.fn(),
   };
-  return { notes, followers: () => followers };
+  return { comments, followers: () => followers };
 }
 
 async function show(controllers: Controllers, props: { findKey?: boolean } = {}, dialog = false) {
@@ -138,31 +138,31 @@ it("slides and sheets have a find and no outline: the same panel, folded at firs
   await ui.done();
 });
 
-describe("a PDF's notes in the panel", () => {
+describe("a PDF's comments in the panel", () => {
   const outline = () => ({ ...writable<readonly OutlineEntry[]>([]), goTo: vi.fn() });
 
   it("are read only while the panel is open, listed by page, and open on the page", async () => {
-    const n = noted();
-    const ui = await show({ outline: outline(), find: finder(), notes: n.notes });
+    const n = commented();
+    const ui = await show({ outline: outline(), find: finder(), comments: n.comments });
     expect(n.followers()).toBe(0);
-    expect(n.notes.localize).toHaveBeenCalled();
+    expect(n.comments.localize).toHaveBeenCalled();
     await act(async () => ui.q<HTMLButtonElement>(".exav-viewer-tool-end button[aria-expanded]")!.click());
     expect(n.followers()).toBeGreaterThan(0);
-    const list = ui.q(".exav-viewer-notes")!;
+    const list = ui.q(".exav-viewer-comments")!;
     expect(list.querySelector('[role="group"]')!.getAttribute("aria-label")).toBe("Page 2");
-    const item = list.querySelector<HTMLButtonElement>(".exav-viewer-note-entry")!;
+    const item = list.querySelector<HTMLButtonElement>(".exav-viewer-comment-entry")!;
     expect(item.textContent).toBe("Ada look here");
-    expect(list.textContent).toContain("Not all notes are listed.");
+    expect(list.textContent).toContain("Not all comments are listed.");
     await act(async () => item.click());
-    expect(n.notes.open).toHaveBeenLastCalledWith("2.0");
+    expect(n.comments.open).toHaveBeenLastCalledWith("2.0");
     // A press outside the pages and the list closes the box; in the list it does not.
     const press = (on: Element) => act(async () => void on.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, composed: true })));
-    vi.mocked(n.notes.open).mockClear();
+    vi.mocked(n.comments.open).mockClear();
     await press(item);
     await press(ui.surface());
-    expect(n.notes.open).not.toHaveBeenCalled();
+    expect(n.comments.open).not.toHaveBeenCalled();
     await press(document.body);
-    expect(n.notes.open).toHaveBeenCalledWith(null);
+    expect(n.comments.open).toHaveBeenCalledWith(null);
     await ui.done();
   });
 });

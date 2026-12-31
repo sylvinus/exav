@@ -33,10 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use exav_unpack::hayro::interpret::{Device, PageMemory};
-use exav_unpack::hayro::syntax::Pdf;
-use exav_unpack::hayro::syntax::page::Page;
-use exav_unpack::text::{Access, PageLacks, PdfDraw, PdfPages, PdfUnread};
+use exav_unpack::text::Access;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Stroke};
 
 use super::{Found, Limits, Settings, find_in_levels, merge, over_pixel_limit};
@@ -46,6 +43,10 @@ use crate::formats::cad;
 use crate::formats::cad::draw::{self, Fonts, Lineweight, Picture};
 use crate::formats::dwg::{Document, Drawing as Tessellated};
 use crate::formats::pdf::record::Recorder;
+use crate::formats::text::{PageLacks, PdfDraw, PdfPages, PdfUnread, extract_pdf};
+use crate::hayro::interpret::{Device, PageMemory};
+use crate::hayro::syntax::Pdf;
+use crate::hayro::syntax::page::Page;
 
 /// Contours that vote for a module size, at least, for it to be one.
 const MIN_SHAPES: u64 = 9;
@@ -124,7 +125,7 @@ pub(super) fn read_pdf(
         left: unpack.limits.max_extracted_bytes,
         found: Found::default(),
     };
-    let text = exav_unpack::text::extract_pdf(data, cap, unpack, &mut search);
+    let text = extract_pdf(data, cap, unpack, &mut search);
     (text, search.found)
 }
 
@@ -204,8 +205,11 @@ pub(super) fn read_drawing(model: Result<cad::Drawing, cad::Error>, settings: &S
             deadline: Deadline::after(limits.max_time),
             until: super::deadline(&limits),
         };
-        let drawing = document.tessellate_within(name.as_deref(), Some([255; 3]), budget);
-        if drawing.warnings.scene_truncated > 0 {
+        let ground = Some([255; 3]);
+        let drawing = document.tessellate_until(name.as_deref(), ground, budget, reading.until);
+        if reading.deadline.passed() {
+            reading.took_too_long(&mut found);
+        } else if drawing.warnings.scene_truncated > 0 {
             found.cut.get_or_insert_with(|| {
                 format!(
                     "QR codes: layout {number} of the drawing has more strokes and fill corners \

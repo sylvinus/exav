@@ -1,10 +1,10 @@
 """Work and memory that follow the size of a file and not its square, as
-exav-office's tests/growth.rs asks.
+the tests/growth.rs of the format crates ask.
 
 PAIRS has the form of SUBSTITUTE in scripts/office-import.py.
 """
 
-GUARD = "exav_office_base::shim::guard"
+GUARD = "exav_render_ooxml::shim::guard"
 
 PAIRS = {
     # A paragraph over it was drawn as one line; the budget bounds the work.

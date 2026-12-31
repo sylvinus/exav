@@ -1,12 +1,9 @@
 //! Word, Excel and PowerPoint files, and the older and open formats converted
-//! to one of them ([`crate::formats::office::open`]). They are drawn with
-//! feature `office-draw`.
+//! to one of them ([`crate::formats::office::open`]), drawn.
 
 pub(super) use crate::formats::office::open::kind;
 
-use super::{Canvas, Deadline, Fonts, Limits, Reason, Size};
-#[cfg(feature = "office-draw")]
-use super::{Channels, Pixels, Samples};
+use super::{Canvas, Channels, Deadline, Fonts, Limits, Pixels, Reason, Samples, Size};
 use crate::formats::office::open::{Kind, OpenError, Opened, open};
 
 /// The first page, sheet or slide of an office document. The decryption and the
@@ -38,21 +35,8 @@ pub(super) fn draw_office(
     draw_package(&opened, size, &left, fonts, deadline)
 }
 
-/// Without the renderer the format is not drawn.
-#[cfg(not(feature = "office-draw"))]
-fn draw_package(
-    _opened: &Opened<'_>,
-    _size: Size,
-    _limits: &Limits,
-    _fonts: &Fonts,
-    _deadline: Deadline,
-) -> Result<Canvas, Reason> {
-    Err(Reason::Unsupported)
-}
-
 /// The first page drawn at 96 pixels an inch and reduced to the box, or drawn
 /// again larger when the box is larger.
-#[cfg(feature = "office-draw")]
 fn draw_package(
     opened: &Opened<'_>,
     size: Size,

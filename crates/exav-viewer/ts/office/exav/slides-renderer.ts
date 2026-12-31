@@ -17,7 +17,12 @@ export const slidesRenderer: Renderer<OfficeViewOptions> = {
   async mount(host: HTMLElement, ctx: RenderContext<OfficeViewOptions>) {
     ctx.status({ phase: "loading" });
     const o = ctx.options;
-    const engine = createOfficeEngine(createDeckWorker, o);
+    let lost = false;
+    const engine = createOfficeEngine(createDeckWorker, o, false, undefined, (cause) => {
+      lost = true;
+      console.warn("office: the presentation engine stopped", cause);
+      ctx.status({ phase: "error", error: { code: "office", cause } });
+    });
     const doc: LoadedPdf = await engine.open({ data: await ctx.source.bytes() }, ctx.signal, askPassword(ctx));
     let sizes: { width: number; height: number }[];
     try {
@@ -54,7 +59,7 @@ export const slidesRenderer: Renderer<OfficeViewOptions> = {
     const pages = writable(at(1));
     const viewport = writable<Viewport | null>(null);
     const fail = (error: unknown) => {
-      if (destroyed) return;
+      if (destroyed || lost) return;
       console.warn("office: a slide could not be drawn", error);
       // The others may still be drawn.
       ctx.status({ phase: "ready", partial: true });
@@ -112,7 +117,8 @@ export const slidesRenderer: Renderer<OfficeViewOptions> = {
         if ((error as Error).name !== "AbortError") console.warn("office: a slide's text could not be read", error);
       });
       void doc.links(page).then((list) => {
-        if (destroyed || page !== current) return;
+        // `task`, not the page: gone from and come back to, it is asked twice.
+        if (destroyed || task !== layer) return;
         for (const link of list) {
           for (const r of link.areas) {
             const a = el("a", "exav-viewer-pdf-link");

@@ -4,7 +4,7 @@ import type { GlyphAtlas } from './glyph-atlas'
 import { GLYPH_BYTES, TEXT_RECORD_BYTES, facesUsed, glyphsNeeded, layoutText } from './text-layout'
 
 /**
- * Build a text record the way `text::encode` in `crates/exav-render/src/formats/dwg/text.rs`
+ * Build a text record the way `text::encode` in `crates/exav-render-cad/src/formats/dwg/text.rs`
  * does, so these tests fail if the wire format changes on either side.
  */
 function record(opts: {

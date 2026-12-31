@@ -29,11 +29,12 @@ primitives and the `webpki-roots` certificate store. Among the rest:
 - exav also contains code ported or derived from permissively licensed projects
   (RAR, AZO, CAB, DMG, PPMd and bzip2 decoders among them, the HWP3 layout, and
   `iced-x86`'s generated decoder tables), each attributed in `NOTICE`.
-- The engine that draws DOCX, XLSX and PPTX files, `exav-office` with
-  `exav-office-base` and `exav-office-word`, is a changed copy of the drawing
-  part of [BetterOffice](https://github.com/openooxml/betteroffice)
+- The engine that draws DOCX, XLSX and PPTX files (`exav-render-docx`,
+  `exav-render-xlsx` and `exav-render-pptx`, over `exav-render-ooxml`) is a
+  changed copy of the drawing part of
+  [BetterOffice](https://github.com/openooxml/betteroffice)
   (Apache-2.0). Each crate has its `NOTICE`, and
-  [`UPSTREAM.md`](https://github.com/sylvinus/exav/blob/main/crates/exav-office/UPSTREAM.md)
+  [`UPSTREAM.md`](https://github.com/sylvinus/exav/blob/main/crates/exav-render-ooxml/UPSTREAM.md)
   lists what differs.
 - exav-render's converters for the other office formats are written from
   published specifications, among them Microsoft's Open Specifications and the

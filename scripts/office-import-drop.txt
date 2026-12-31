@@ -2,6 +2,7 @@
 # file <tab> item: added by scripts/office-prune.py, or by hand.
 # keep <tab> file <tab> item: needed after all, never add it again.
 # back <tab> file <tab> item: taken back once.
+# gone <tab> file <tab> item: names what the copy does not have, never take it back.
 docx/document.rs	const SAVE_SEED_MAX_INFLATED_BYTES
 docx/document.rs	const SAVE_SEED_MAX_PARAGRAPHS
 docx/document.rs	enum Locator
@@ -181,6 +182,7 @@ docx/document/session.rs	use:S13SaveRequest
 docx/document/session.rs	use:SAVE_SEED_MAX_INFLATED_BYTES
 docx/document/session.rs	use:SAVE_SEED_MAX_PARAGRAPHS
 docx/document/session.rs	use:SessionSaveOptions
+docx/document/session.rs	use:UndoSession
 docx/document/session.rs	use:body_part
 docx/document/session.rs	use:collect_paragraphs
 docx/document/session.rs	use:document
@@ -254,7 +256,11 @@ docx/render.rs	impl Document / fn render_png_from_model
 docx/render.rs	impl Document / fn render_png_saved
 docx/render.rs	impl ImageRegistry / fn register
 docx/render.rs	struct PngTarget
+docx/render_layout.rs	impl Document / fn model_display_list
+docx/render_layout.rs	impl Document / fn with_saved_display_list
+docx/render_layout.rs	type RetainedDisplayList
 docx/requirements.rs	impl Document / fn fonts_used
+docx/types.rs	const DEFAULT_SERIALIZATION_TIME
 docx/types.rs	impl Default for SaveOptions
 docx/types.rs	struct DocumentStructure
 docx/types.rs	struct KeptUnchanged
@@ -403,6 +409,7 @@ docx_edit/batch.rs	use:RichRun
 docx_edit/batch.rs	use:Selection
 docx_edit/batch.rs	use:StylePlan
 docx_edit/batch.rs	use:TextRefusal
+docx_edit/batch.rs	use:UndoSession
 docx_edit/batch.rs	use:Views
 docx_edit/batch.rs	use:comment_spans
 docx_edit/batch.rs	use:field_result_blocks
@@ -415,7 +422,15 @@ docx_edit/batch.rs	use:property_patch
 docx_edit/batch.rs	use:seed
 docx_edit/batch.rs	use:target
 docx_edit/batch.rs	use:text
+docx_edit/batch.rs	use:validate_text
 docx_edit/bridge/group_pictures.rs	fn resolve_data_urls
+docx_edit/bridge/local.rs	impl LocalLowering / fn can_patch
+docx_edit/bridge/local.rs	impl LocalLowering / fn can_patch_before_insertion
+docx_edit/bridge/local.rs	impl LocalLowering / fn edit_slot
+docx_edit/bridge/local.rs	impl LocalLowering / fn refresh_coordinates
+docx_edit/bridge/local.rs	impl LocalLowering / fn refresh_seed
+docx_edit/bridge/local.rs	impl LocalLowering / fn seed_matches_after_edit
+docx_edit/bridge/local.rs	impl LocalLowering / fn shift_after
 docx_edit/bridge/mod.rs	fn pm_position
 docx_edit/bridge/mod.rs	fn yrsDocToLayoutBlocks
 docx_edit/bridge/mod.rs	impl LoweringMap / fn paragraph_at
@@ -423,6 +438,10 @@ docx_edit/bridge/mod.rs	impl LoweringMap / fn span_at
 docx_edit/bridge/mod.rs	impl LoweringMap / fn table_at
 docx_edit/bridge/mod.rs	impl RenderEnv / fn with_numeric_id
 docx_edit/bridge/mod.rs	impl RenderEnv / fn with_revision_preview
+docx_edit/bridge/preview.rs	fn relower_body_table
+docx_edit/bridge/preview.rs	fn shift_paragraph_edits
+docx_edit/bridge/preview.rs	impl PreviewUnits / fn has_records
+docx_edit/bridge/preview.rs	struct ReloweredTable
 docx_edit/bridge/reservations.rs	impl Reservations / fn insert
 docx_edit/canonical.rs	const VERSION
 docx_edit/canonical.rs	fn canonical_any
@@ -578,6 +597,7 @@ docx_edit/compare/mod.rs	use:EditHistory
 docx_edit/compare/mod.rs	use:EditSource
 docx_edit/compare/mod.rs	use:EditSuggestion
 docx_edit/compare/mod.rs	use:Exhausted
+docx_edit/compare/mod.rs	use:Formats
 docx_edit/compare/mod.rs	use:Granularity
 docx_edit/compare/mod.rs	use:InspectionBudget
 docx_edit/compare/mod.rs	use:Issue
@@ -589,6 +609,7 @@ docx_edit/compare/mod.rs	use:S13SourceParagraph
 docx_edit/compare/mod.rs	use:S13SourceParagraphs
 docx_edit/compare/mod.rs	use:SessionSaveOptions
 docx_edit/compare/mod.rs	use:SourceParagraph
+docx_edit/compare/mod.rs	use:UndoSession
 docx_edit/compare/mod.rs	use:View
 docx_edit/compare/mod.rs	use:align
 docx_edit/compare/mod.rs	use:is_revision
@@ -680,10 +701,12 @@ docx_edit/compare/verify.rs	fn unreadable_output
 docx_edit/compare/verify.rs	fn verify_saved_comparison
 docx_edit/compare/verify.rs	use:COMPLEX_SCRIPT_BOLD
 docx_edit/compare/verify.rs	use:COMPLEX_SCRIPT_ITALIC
+docx_edit/compare/verify.rs	use:CompareLimits
 docx_edit/compare/verify.rs	use:Namespaces
 docx_edit/compare/verify.rs	use:RunStyles
 docx_edit/compare/verify.rs	use:UnitAttrs
 docx_edit/compare/verify.rs	use:View
+docx_edit/compare/verify.rs	use:capture_pilcrow
 docx_edit/compare/verify.rs	use:location
 docx_edit/compare/verify.rs	use:text
 docx_edit/compare/xml.rs	const MC
@@ -765,6 +788,8 @@ docx_edit/content_controls.rs	use:structured
 docx_edit/control_source.rs	impl ControlSafety / fn safe
 docx_edit/control_values.rs	impl EditingDoc / fn fill_text_control_at
 docx_edit/control_values.rs	impl EditingDoc / fn text_control_at
+docx_edit/ctx.rs	impl EditCtx / fn is_suggesting
+docx_edit/ctx.rs	impl EditCtx / fn revision_author
 docx_edit/ctx.rs	impl EditCtx / fn suggesting
 docx_edit/deterministic.rs	fn encode_diff_v1
 docx_edit/deterministic.rs	fn fork_state_len_v1
@@ -773,30 +798,69 @@ docx_edit/deterministic.rs	impl Write for CountingEncoderV1
 docx_edit/deterministic.rs	struct CountingEncoderV1
 docx_edit/document_properties.rs	impl EditingDoc / fn set_document_property
 docx_edit/empty_cells.rs	fn empty_cell_of_paragraph
+docx_edit/empty_cells.rs	fn refuse_write
 docx_edit/empty_cells.rs	fn unknown_paragraph
+docx_edit/empty_cells.rs	impl EditingDoc / fn refuse_cell_write
+docx_edit/engine.rs	const BULK_USES_REGION_PATH
+docx_edit/engine.rs	const MAX_RETAINED_NOTE_PASS_PAGES
+docx_edit/engine.rs	const MAX_RETAINED_REGION_PLACEMENTS
+docx_edit/engine.rs	const MAX_RETAINED_REGION_UNSHARED_PAGES
+docx_edit/engine.rs	const OPEN_USES_REGION_PATH
+docx_edit/engine.rs	const PREVIEW_PARAGRAPH_EDIT_CAP
+docx_edit/engine.rs	const PREVIEW_USES_REGION_PATH
 docx_edit/engine.rs	enum CaretExtent
 docx_edit/engine.rs	enum RegionResidentPhase
 docx_edit/engine.rs	fn adopt_block_positions
+docx_edit/engine.rs	fn block_holds_paragraph
+docx_edit/engine.rs	fn block_shift_safe
 docx_edit/engine.rs	fn blocks_have_no_negative_zero
 docx_edit/engine.rs	fn body_or_body_cell_story
+docx_edit/engine.rs	fn certify_retained_blocks
+docx_edit/engine.rs	fn compact_region_placements
 docx_edit/engine.rs	fn compare_pages_by_position
+docx_edit/engine.rs	fn floats_objects
 docx_edit/engine.rs	fn full_build_pages
+docx_edit/engine.rs	fn incremental_eligible
+docx_edit/engine.rs	fn incremental_eligible_plain
+docx_edit/engine.rs	fn is_nested_body_story
 docx_edit/engine.rs	fn json_equal
 docx_edit/engine.rs	fn json_option_equal
 docx_edit/engine.rs	fn lowered_caret_position
+docx_edit/engine.rs	fn measure_float_segment_from_change
 docx_edit/engine.rs	fn measure_template_is_resident_safe
+docx_edit/engine.rs	fn measurement_shift_safe
 docx_edit/engine.rs	fn missing_font_chains
+docx_edit/engine.rs	fn normalize_measurement_block
+docx_edit/engine.rs	fn normalize_retained_block
+docx_edit/engine.rs	fn note_page_keys
+docx_edit/engine.rs	fn page_stamps_match
 docx_edit/engine.rs	fn paragraph_offset_position
+docx_edit/engine.rs	fn place_region_pass
+docx_edit/engine.rs	fn placement_block_is_coupled
 docx_edit/engine.rs	fn positions_adoptable
 docx_edit/engine.rs	fn refresh_moved_note_anchors
+docx_edit/engine.rs	fn region_options_match_except_reservations
+docx_edit/engine.rs	fn region_reservation_restart_index
+docx_edit/engine.rs	fn region_shape_offsets_match
 docx_edit/engine.rs	fn region_table_measurement_frames
+docx_edit/engine.rs	fn relative_run_position_fingerprint
+docx_edit/engine.rs	fn resident_block_slots_match
 docx_edit/engine.rs	fn resident_paragraph_position
 docx_edit/engine.rs	fn resident_paragraph_span
 docx_edit/engine.rs	fn resident_walk
 docx_edit/engine.rs	fn resident_walk_plain
+docx_edit/engine.rs	fn restore_moved_measures
+docx_edit/engine.rs	fn retain_shape_measurements
+docx_edit/engine.rs	fn retained_float_flow
+docx_edit/engine.rs	fn retained_grid_pitch
+docx_edit/engine.rs	fn retained_shape_block_matches
+docx_edit/engine.rs	fn section_breaks_match_but_margins
 docx_edit/engine.rs	fn serialize_region_layout
+docx_edit/engine.rs	fn shape_measurement_counts_match
 docx_edit/engine.rs	fn span_position
+docx_edit/engine.rs	fn suppress_retained_spacing
 docx_edit/engine.rs	fn value_block_key
+docx_edit/engine.rs	fn visit_probe_spacing
 docx_edit/engine.rs	fn window_build_pages
 docx_edit/engine.rs	fn windowed_full_build_pages
 docx_edit/engine.rs	fn without_reservations
@@ -811,6 +875,7 @@ docx_edit/engine.rs	impl EngineSession / fn build_display_list_frame
 docx_edit/engine.rs	impl EngineSession / fn build_display_list_frame_observed
 docx_edit/engine.rs	impl EngineSession / fn build_display_list_json
 docx_edit/engine.rs	impl EngineSession / fn build_display_pages_frame
+docx_edit/engine.rs	impl EngineSession / fn can_apply_input
 docx_edit/engine.rs	impl EngineSession / fn clear_measurement_templates
 docx_edit/engine.rs	impl EngineSession / fn display_hit_test_regions_json
 docx_edit/engine.rs	impl EngineSession / fn display_range_rects_batch
@@ -819,6 +884,8 @@ docx_edit/engine.rs	impl EngineSession / fn display_range_rects_on_pages_json
 docx_edit/engine.rs	impl EngineSession / fn display_range_rects_region_json
 docx_edit/engine.rs	impl EngineSession / fn display_vertical_move_json
 docx_edit/engine.rs	impl EngineSession / fn echo_faces_json
+docx_edit/engine.rs	impl EngineSession / fn edit_resident_text
+docx_edit/engine.rs	impl EngineSession / fn edit_resident_text_marked
 docx_edit/engine.rs	impl EngineSession / fn encode_display_pages_frame
 docx_edit/engine.rs	impl EngineSession / fn export_snapshot_with_pages
 docx_edit/engine.rs	impl EngineSession / fn export_snapshot_with_private_fonts
@@ -826,6 +893,7 @@ docx_edit/engine.rs	impl EngineSession / fn export_structured_with_pages
 docx_edit/engine.rs	impl EngineSession / fn export_structured_with_pages_for
 docx_edit/engine.rs	impl EngineSession / fn export_with_pages
 docx_edit/engine.rs	impl EngineSession / fn export_with_retained_pages
+docx_edit/engine.rs	impl EngineSession / fn font_dependency_matches
 docx_edit/engine.rs	impl EngineSession / fn font_set_fingerprint
 docx_edit/engine.rs	impl EngineSession / fn layout_document_json
 docx_edit/engine.rs	impl EngineSession / fn layout_document_value
@@ -840,8 +908,14 @@ docx_edit/engine.rs	impl EngineSession / fn lower_story_json
 docx_edit/engine.rs	impl EngineSession / fn lowering_map
 docx_edit/engine.rs	impl EngineSession / fn measure_paragraph_json
 docx_edit/engine.rs	impl EngineSession / fn measure_plain_worker
+docx_edit/engine.rs	impl EngineSession / fn measurement_envelope_for_block
 docx_edit/engine.rs	impl EngineSession / fn page_text_headings
 docx_edit/engine.rs	impl EngineSession / fn page_texts_json
+docx_edit/engine.rs	impl EngineSession / fn patch_lowered_body
+docx_edit/engine.rs	impl EngineSession / fn patch_lowered_table
+docx_edit/engine.rs	impl EngineSession / fn patch_preview_body
+docx_edit/engine.rs	impl EngineSession / fn prepare_placement_fingerprints
+docx_edit/engine.rs	impl EngineSession / fn preview_changed_paragraphs
 docx_edit/engine.rs	impl EngineSession / fn refresh_plain_worker_positions
 docx_edit/engine.rs	impl EngineSession / fn region_layout_step
 docx_edit/engine.rs	impl EngineSession / fn release_display_pages_frame
@@ -852,6 +926,8 @@ docx_edit/engine.rs	impl EngineSession / fn resident_layout_input
 docx_edit/engine.rs	impl EngineSession / fn resident_layout_input_from_blocks
 docx_edit/engine.rs	impl EngineSession / fn resident_layout_input_observed
 docx_edit/engine.rs	impl EngineSession / fn resident_region_display_extras
+docx_edit/engine.rs	impl EngineSession / fn resident_region_measured
+docx_edit/engine.rs	impl EngineSession / fn resident_region_measured_plain
 docx_edit/engine.rs	impl EngineSession / fn resume_region_layout
 docx_edit/engine.rs	impl EngineSession / fn retained_headers_footers_json
 docx_edit/engine.rs	impl EngineSession / fn retained_kernel_inputs_json
@@ -861,13 +937,23 @@ docx_edit/engine.rs	impl EngineSession / fn set_display_retain_built_pages
 docx_edit/engine.rs	impl EngineSession / fn set_display_window
 docx_edit/engine.rs	impl EngineSession / fn set_local_lowering
 docx_edit/engine.rs	impl EngineSession / fn set_relayout_trigger
+docx_edit/engine.rs	impl EngineSession / fn set_resident_caret_head
 docx_edit/engine.rs	impl EngineSession / fn set_windowed_incremental_builds
+docx_edit/engine.rs	impl EngineSession / fn split_resident_paragraph
+docx_edit/engine.rs	impl EngineSession / fn stabilize_region_flow
 docx_edit/engine.rs	impl EngineSession / fn stats
+docx_edit/engine.rs	impl EngineSession / fn takes_resident_text_edit
+docx_edit/engine.rs	impl EngineSession / fn with_display_list
 docx_edit/engine.rs	impl EngineSession / fn with_lowered_story
+docx_edit/engine.rs	impl LoweredStory / fn shift_preview_positions
+docx_edit/engine.rs	impl MeasurementPatch / fn certifies_block
+docx_edit/engine.rs	impl MeasurementPatch / fn shifted_block
 docx_edit/engine.rs	impl PageTextHeadingsRead / fn holds_for
 docx_edit/engine.rs	impl PaginationState / fn clear_display_damage
 docx_edit/engine.rs	impl PaginationState / fn has_display_damage
 docx_edit/engine.rs	impl PaginationState / fn pending_display_pages
+docx_edit/engine.rs	impl RegionPlacementState / fn restore_fragments
+docx_edit/engine.rs	impl RegionPlacementState / fn restore_metadata
 docx_edit/engine.rs	impl Serializer for RejectNegativeZero
 docx_edit/engine.rs	impl fmt::Display for NegativeZero
 docx_edit/engine.rs	impl ser::Error for NegativeZero
@@ -882,9 +968,11 @@ docx_edit/engine.rs	impl std::error::Error for NegativeZero
 docx_edit/engine.rs	struct EngineApplyProfile
 docx_edit/engine.rs	struct EngineStats
 docx_edit/engine.rs	struct ExactPrefixLayout
+docx_edit/engine.rs	struct MeasuredFloatSegment
 docx_edit/engine.rs	struct NegativeZero
 docx_edit/engine.rs	struct RegionLayoutOutput
 docx_edit/engine.rs	struct RegionLayoutProgress
+docx_edit/engine.rs	struct RegionPlacementPasses
 docx_edit/engine.rs	struct RejectNegativeZero
 docx_edit/engine.rs	struct ResidentCaretRect
 docx_edit/engine.rs	struct ResidentCaretSnapshot
@@ -899,6 +987,8 @@ docx_edit/engine.rs	use:DocxPagedStructuredContent
 docx_edit/engine.rs	use:DocxSnapshotLayoutMap
 docx_edit/engine.rs	use:ExportRead
 docx_edit/engine.rs	use:ExportRefusal
+docx_edit/engine.rs	use:FloatFlowReplay
+docx_edit/engine.rs	use:FloatSegmentFlow
 docx_edit/engine.rs	use:FrameEpochs
 docx_edit/engine.rs	use:PageExportOptions
 docx_edit/engine.rs	use:PageLimits
@@ -906,7 +996,16 @@ docx_edit/engine.rs	use:PageShiftRun
 docx_edit/engine.rs	use:RevisionView
 docx_edit/engine.rs	use:encode_frame_delta
 docx_edit/engine.rs	use:encode_frame_delta_changes
+docx_edit/engine.rs	use:normalization_contexts
+docx_edit/engine.rs	use:stabilize_note_layout
 docx_edit/engine.rs	use:structured
+docx_edit/engine.rs	use:take_block
+docx_edit/engine/retain.rs	fn normalization_contexts
+docx_edit/engine/retain.rs	fn take_block
+docx_edit/engine/retain.rs	impl SharedBlocks / fn restore_revision
+docx_edit/engine/retain.rs	impl SharedBlocks / fn shared_mut
+docx_edit/fingerprint.rs	fn fingerprint_with_positions
+docx_edit/fingerprint.rs	fn fingerprint_without_positions
 docx_edit/format.rs	const FORMATTING_ATTRS
 docx_edit/format.rs	const HIGHLIGHT_HEX_TO_NAME
 docx_edit/format.rs	const HIGHLIGHT_NAMES
@@ -936,12 +1035,15 @@ docx_edit/format.rs	fn is_active
 docx_edit/format.rs	fn mark_attr_keys
 docx_edit/format.rs	fn merge_chunk_format
 docx_edit/format.rs	fn paragraph_delta
+docx_edit/format.rs	fn paragraph_key_at
 docx_edit/format.rs	fn parse_clear_marks
 docx_edit/format.rs	fn parse_inline_format_delta
 docx_edit/format.rs	fn push_format_retain
+docx_edit/format.rs	fn range_len
 docx_edit/format.rs	fn refuses_suggestion
 docx_edit/format.rs	fn reset_to
 docx_edit/format.rs	fn story_chunks
+docx_edit/format.rs	fn story_paragraphs
 docx_edit/format.rs	fn styled_run_base
 docx_edit/format.rs	fn text_has
 docx_edit/format.rs	fn text_marks_overlay
@@ -955,6 +1057,7 @@ docx_edit/format.rs	impl EditingDoc / fn format_for_batch
 docx_edit/format.rs	impl EditingDoc / fn format_range
 docx_edit/format.rs	impl EditingDoc / fn format_range_keeping
 docx_edit/format.rs	impl EditingDoc / fn format_story_paragraphs
+docx_edit/format.rs	impl EditingDoc / fn formatting_keeps_field_paragraph
 docx_edit/format.rs	impl EditingDoc / fn prepare_table_styles
 docx_edit/format.rs	impl EditingDoc / fn set_hyperlink
 docx_edit/format.rs	impl EditingDoc / fn style_reset_pieces
@@ -973,10 +1076,12 @@ docx_edit/format.rs	impl<'a> FontMerge<'a> / fn base
 docx_edit/format.rs	impl<'a> RunDelta<'a>
 docx_edit/format.rs	impl<'a> RunDelta<'a> / fn font_merge
 docx_edit/format.rs	impl<'d> Keeper<'d> / fn keep
+docx_edit/format.rs	impl<'d> Keeper<'d> / fn rewrite_loss
 docx_edit/format.rs	struct FontFamilyPatch
 docx_edit/format.rs	struct InlineFormatDelta
 docx_edit/format.rs	struct LanguagePatch
 docx_edit/format.rs	struct StoryChunk
+docx_edit/format.rs	struct StoryParagraph
 docx_edit/format.rs	struct StrikePatch
 docx_edit/format.rs	struct UnderlinePatch
 docx_edit/frame_delta.rs	const FNV_OFFSET
@@ -1188,6 +1293,8 @@ docx_edit/heading.rs	struct OutlineInputs
 docx_edit/heading.rs	use:HeadingInfo
 docx_edit/heading.rs	use:OutlineSource
 docx_edit/identity.rs	const PRIME_STORY_COST
+docx_edit/identity.rs	const SAVE_SEED_MAX_INFLATED_BYTES
+docx_edit/identity.rs	const SAVE_SEED_MAX_PARAGRAPHS
 docx_edit/identity.rs	enum AnchorResolution
 docx_edit/identity.rs	enum AnchorUnsupported
 docx_edit/identity.rs	enum Holder
@@ -1197,9 +1304,11 @@ docx_edit/identity.rs	enum ParagraphIdRefusal
 docx_edit/identity.rs	enum PrimeSlice
 docx_edit/identity.rs	enum Standing
 docx_edit/identity.rs	fn admit_row_splices
+docx_edit/identity.rs	fn cell_control_spans
 docx_edit/identity.rs	fn claim
 docx_edit/identity.rs	fn claim_standing
 docx_edit/identity.rs	fn collisions
+docx_edit/identity.rs	fn combine_draws
 docx_edit/identity.rs	fn derived_key
 docx_edit/identity.rs	fn ends_with_inline_tail
 docx_edit/identity.rs	fn formatting_alone
@@ -1209,12 +1318,16 @@ docx_edit/identity.rs	fn losers
 docx_edit/identity.rs	fn occurrence_owner
 docx_edit/identity.rs	fn part_stories
 docx_edit/identity.rs	fn pilcrow_standing
+docx_edit/identity.rs	fn promote
+docx_edit/identity.rs	fn promote_at
+docx_edit/identity.rs	fn promote_story
 docx_edit/identity.rs	fn reformatting_loses_fields
 docx_edit/identity.rs	fn rewriting_loses_source_runs
 docx_edit/identity.rs	fn segments_without_formatting
 docx_edit/identity.rs	fn separator_paragraphs
 docx_edit/identity.rs	fn shaped_table_payload
 docx_edit/identity.rs	fn simple_table_payload
+docx_edit/identity.rs	fn source_rewrite_loss
 docx_edit/identity.rs	fn spliced_part
 docx_edit/identity.rs	fn split_tail
 docx_edit/identity.rs	fn story_states_in
@@ -1270,6 +1383,7 @@ docx_edit/identity.rs	impl SourceIndex / fn attach_peer_source
 docx_edit/identity.rs	impl SourceIndex / fn body_part_path
 docx_edit/identity.rs	impl SourceIndex / fn first_views
 docx_edit/identity.rs	impl SourceIndex / fn part
+docx_edit/identity.rs	impl SourceIndex / fn part_xml
 docx_edit/identity.rs	impl SourceIndex / fn patch_table_styles
 docx_edit/identity.rs	impl SourceIndex / fn reference
 docx_edit/identity.rs	impl SourceIndex / fn seeds
@@ -1277,6 +1391,7 @@ docx_edit/identity.rs	impl SourceIndex / fn simple_table
 docx_edit/identity.rs	impl SourceIndex / fn simple_table_paragraphs
 docx_edit/identity.rs	impl SourceIndex / fn story_part_paths
 docx_edit/identity.rs	impl SourceIndex / fn unbacked
+docx_edit/identity.rs	impl SourceParagraphs / fn rewrite_loss
 docx_edit/identity.rs	impl SpliceAnchor / fn position
 docx_edit/identity.rs	impl StoryState / fn same_projection
 docx_edit/identity.rs	impl StoryStateCache / fn has_media
@@ -1330,11 +1445,20 @@ docx_edit/mod.rs	const MAX_UPDATE_BYTES
 docx_edit/mod.rs	const SEED_CLIENT_START
 docx_edit/mod.rs	enum UpdateOrigin
 docx_edit/mod.rs	fn check_peer_update_size
+docx_edit/mod.rs	fn check_position
+docx_edit/mod.rs	fn check_range
 docx_edit/mod.rs	fn decode_peer_update_v1
 docx_edit/mod.rs	fn mark_story_removed
+docx_edit/mod.rs	fn next_pilcrow
 docx_edit/mod.rs	fn resolve_comment_anchor
+docx_edit/mod.rs	fn revision_value
 docx_edit/mod.rs	fn segments_digest
 docx_edit/mod.rs	impl EditingDoc / fn add_comment
+docx_edit/mod.rs	impl EditingDoc / fn advance_indexes_after_formatted_text_insert
+docx_edit/mod.rs	impl EditingDoc / fn advance_indexes_after_replacement
+docx_edit/mod.rs	impl EditingDoc / fn advance_indexes_after_text_delete
+docx_edit/mod.rs	impl EditingDoc / fn advance_indexes_after_text_insert
+docx_edit/mod.rs	impl EditingDoc / fn advance_table_membership
 docx_edit/mod.rs	impl EditingDoc / fn apply_host_update_v1
 docx_edit/mod.rs	impl EditingDoc / fn apply_local_update_v1
 docx_edit/mod.rs	impl EditingDoc / fn apply_update_chunks_v1
@@ -1353,13 +1477,17 @@ docx_edit/mod.rs	impl EditingDoc / fn encode_diff_v1
 docx_edit/mod.rs	impl EditingDoc / fn encode_state_vector_v1
 docx_edit/mod.rs	impl EditingDoc / fn end_shared_reads
 docx_edit/mod.rs	impl EditingDoc / fn fork
+docx_edit/mod.rs	impl EditingDoc / fn formatted_story_indexes_in
 docx_edit/mod.rs	impl EditingDoc / fn has_live_comment_anchor
+docx_edit/mod.rs	impl EditingDoc / fn has_note_separator_state
 docx_edit/mod.rs	impl EditingDoc / fn holds_nothing
 docx_edit/mod.rs	impl EditingDoc / fn holds_only_text
 docx_edit/mod.rs	impl EditingDoc / fn integrate_update
 docx_edit/mod.rs	impl EditingDoc / fn integrate_updates
 docx_edit/mod.rs	impl EditingDoc / fn integrate_updates_inner
+docx_edit/mod.rs	impl EditingDoc / fn invalidate_projections
 docx_edit/mod.rs	impl EditingDoc / fn keep_deleted
+docx_edit/mod.rs	impl EditingDoc / fn keep_table_structure
 docx_edit/mod.rs	impl EditingDoc / fn keeps_deleted
 docx_edit/mod.rs	impl EditingDoc / fn load_state_v1
 docx_edit/mod.rs	impl EditingDoc / fn mark_seeded
@@ -1378,17 +1506,22 @@ docx_edit/mod.rs	impl EditingDoc / fn set_note_separator_state
 docx_edit/mod.rs	impl EditingDoc / fn set_paragraph_attr
 docx_edit/mod.rs	impl EditingDoc / fn stories_marked_since
 docx_edit/mod.rs	impl EditingDoc / fn story_mark
+docx_edit/mod.rs	impl EditingDoc / fn story_segment_units_at
+docx_edit/mod.rs	impl EditingDoc / fn text_insert_index
 docx_edit/mod.rs	impl EditingDoc / fn update_comment_metadata
 docx_edit/mod.rs	impl EditingDoc / fn with_retained_deleted
 docx_edit/mod.rs	impl EditingDoc / fn write_comment_metadata
 docx_edit/mod.rs	impl PendingSegment / fn map_hook
+docx_edit/mod.rs	impl StoryRange
 docx_edit/mod.rs	impl StoryRange / fn len
 docx_edit/mod.rs	impl StoryRange / fn new
+docx_edit/mod.rs	impl StoryRevisions / fn keep_table_structure
 docx_edit/mod.rs	struct ResolvedCommentAnchor
 docx_edit/mod.rs	struct SeedParagraph
 docx_edit/mod.rs	use:AllStories
 docx_edit/mod.rs	use:AnchorResolution
 docx_edit/mod.rs	use:AnchorUnsupported
+docx_edit/mod.rs	use:CellLoc
 docx_edit/mod.rs	use:ChangeTarget
 docx_edit/mod.rs	use:ColorPatch
 docx_edit/mod.rs	use:CommentInfo
@@ -1432,6 +1565,7 @@ docx_edit/mod.rs	use:ParagraphAnchor
 docx_edit/mod.rs	use:ParagraphIdAssignment
 docx_edit/mod.rs	use:ParagraphIdDiagnostic
 docx_edit/mod.rs	use:ParagraphIdRefusal
+docx_edit/mod.rs	use:ParagraphOrigin
 docx_edit/mod.rs	use:ParagraphText
 docx_edit/mod.rs	use:Patch
 docx_edit/mod.rs	use:PeerBootstrap
@@ -1444,12 +1578,15 @@ docx_edit/mod.rs	use:ReadStoriesResponse
 docx_edit/mod.rs	use:RegionLayoutProgress
 docx_edit/mod.rs	use:ResidentFontError
 docx_edit/mod.rs	use:ResolvedControl
+docx_edit/mod.rs	use:ResolvedStyleProjection
 docx_edit/mod.rs	use:RichRun
 docx_edit/mod.rs	use:STYLE_CONTROLLED_MARKS
+docx_edit/mod.rs	use:STYLE_CONTROLLED_PARA_ATTRS
 docx_edit/mod.rs	use:SelectionContextInfo
 docx_edit/mod.rs	use:SelectionInfo
 docx_edit/mod.rs	use:SimpleFormat
 docx_edit/mod.rs	use:SkippedParagraph
+docx_edit/mod.rs	use:SplitReceipt
 docx_edit/mod.rs	use:StoryInfo
 docx_edit/mod.rs	use:StoryInfoKind
 docx_edit/mod.rs	use:StorySelection
@@ -1489,7 +1626,9 @@ docx_edit/mod.rs	use:to_canonical_bytes
 docx_edit/mod.rs	use:undo
 docx_edit/op.rs	fn global_in_bounds
 docx_edit/op.rs	fn global_of_loc
+docx_edit/op.rs	fn loc_in_bounds
 docx_edit/op.rs	fn loc_of_global
+docx_edit/op.rs	fn loc_range_in_txn
 docx_edit/op.rs	impl Loc / fn new
 docx_edit/op.rs	impl LocRange / fn caret
 docx_edit/op.rs	impl LocRange / fn is_caret
@@ -1498,7 +1637,16 @@ docx_edit/op.rs	impl crate::docx_edit::EditingDoc / fn loc_at
 docx_edit/op.rs	impl crate::docx_edit::EditingDoc / fn loc_range_of
 docx_edit/op.rs	impl crate::docx_edit::EditingDoc / fn locate
 docx_edit/op.rs	impl crate::docx_edit::EditingDoc / fn locate_range
+docx_edit/op.rs	struct SplitReceipt
+docx_edit/ops/bookmarks.rs	fn block_embed
+docx_edit/ops/bookmarks.rs	fn leading_blocks
+docx_edit/ops/bookmarks.rs	impl Carry
+docx_edit/ops/bookmarks.rs	impl Carry / fn holder
+docx_edit/ops/bookmarks.rs	impl Carry / fn map_through
 docx_edit/ops/bookmarks.rs	impl Carry / fn removed
+docx_edit/ops/bookmarks.rs	struct Carry
+docx_edit/ops/bookmarks.rs	use:IndexedStory
+docx_edit/ops/bookmarks.rs	use:past_leading_blocks_indexed
 docx_edit/ops/content_control.rs	enum ControlFill
 docx_edit/ops/content_control.rs	enum TextRefusal
 docx_edit/ops/content_control.rs	fn fill_text
@@ -1526,18 +1674,53 @@ docx_edit/ops/embed.rs	impl EditingDoc / fn insert_embed
 docx_edit/ops/embed.rs	impl EditingDoc / fn move_embed
 docx_edit/ops/embed.rs	impl EditingDoc / fn set_embed_attrs
 docx_edit/ops/embed.rs	impl EditingDoc / fn set_embed_attrs_by_id
+docx_edit/ops/mod.rs	fn adjacent_paragraph_change_revision_id
+docx_edit/ops/mod.rs	fn adjacent_revision_id
+docx_edit/ops/mod.rs	fn adopt_pilcrow
+docx_edit/ops/mod.rs	fn block_embed_at
+docx_edit/ops/mod.rs	fn capture_pilcrow
+docx_edit/ops/mod.rs	fn code_point_boundary
+docx_edit/ops/mod.rs	fn code_point_index
 docx_edit/ops/mod.rs	fn code_point_range
 docx_edit/ops/mod.rs	fn inherit_block_revisions
 docx_edit/ops/mod.rs	fn inside_pair
+docx_edit/ops/mod.rs	fn last_pilcrow
+docx_edit/ops/mod.rs	fn paragraph_content_before
+docx_edit/ops/mod.rs	fn past_leading_blocks
+docx_edit/ops/mod.rs	fn past_leading_blocks_indexed
+docx_edit/ops/mod.rs	fn position_chunks
+docx_edit/ops/mod.rs	fn position_chunks_indexed
 docx_edit/ops/mod.rs	fn range_chunks
 docx_edit/ops/mod.rs	fn range_chunks_observed
+docx_edit/ops/mod.rs	fn range_chunks_observed_indexed
+docx_edit/ops/mod.rs	fn remove_units
+docx_edit/ops/mod.rs	fn revision_id_for_author
 docx_edit/ops/mod.rs	fn revision_id_in_range
+docx_edit/ops/mod.rs	fn snapshot_range
+docx_edit/ops/mod.rs	fn snapshot_range_through_embeds
 docx_edit/ops/mod.rs	fn snapshot_ranges
+docx_edit/ops/mod.rs	fn snapshot_window
+docx_edit/ops/mod.rs	fn snapshot_window_indexed
+docx_edit/ops/mod.rs	fn text_boundary
+docx_edit/ops/mod.rs	impl Chunk / fn block_revisions
+docx_edit/ops/mod.rs	impl Chunk / fn is_map_embed
+docx_edit/ops/mod.rs	impl Chunk / fn revision_author
+docx_edit/ops/mod.rs	impl IndexedStory
+docx_edit/ops/mod.rs	impl IndexedStory / fn bounds_at
+docx_edit/ops/mod.rs	impl IndexedStory / fn in_txn
+docx_edit/ops/mod.rs	impl IndexedStory / fn snapshot_window
+docx_edit/ops/mod.rs	impl Surroundings
+docx_edit/ops/mod.rs	struct IndexedStory
+docx_edit/ops/mod.rs	struct Surroundings
+docx_edit/ops/paragraph.rs	const BORDERS
+docx_edit/ops/paragraph.rs	const DEFAULT_TEXT_FORMATTING
 docx_edit/ops/paragraph.rs	const EDITED_NUMBERED_PARAGRAPH
 docx_edit/ops/paragraph.rs	const INDENT_LEFT
 docx_edit/ops/paragraph.rs	const INDENT_STEP_TWIPS
+docx_edit/ops/paragraph.rs	const INHERITED_PARA_ATTRS
 docx_edit/ops/paragraph.rs	const MISSING_RUN_PROVENANCE
 docx_edit/ops/paragraph.rs	const STYLE_CONTROLLED_MARKS
+docx_edit/ops/paragraph.rs	const STYLE_CONTROLLED_PARA_ATTRS
 docx_edit/ops/paragraph.rs	const TABS
 docx_edit/ops/paragraph.rs	enum MergeDirection
 docx_edit/ops/paragraph.rs	enum ParaSelector
@@ -1545,7 +1728,9 @@ docx_edit/ops/paragraph.rs	fn aligned_run_formatting
 docx_edit/ops/paragraph.rs	fn all_targets
 docx_edit/ops/paragraph.rs	fn append_paragraph_property_change
 docx_edit/ops/paragraph.rs	fn apply_para_delta
+docx_edit/ops/paragraph.rs	fn apply_paragraph_attr_projection
 docx_edit/ops/paragraph.rs	fn authored_content_unchanged
+docx_edit/ops/paragraph.rs	fn caret_run_formatting
 docx_edit/ops/paragraph.rs	fn carries_run_formatting
 docx_edit/ops/paragraph.rs	fn cs_matches
 docx_edit/ops/paragraph.rs	fn direct_indent
@@ -1576,6 +1761,8 @@ docx_edit/ops/paragraph.rs	fn resolve_selector
 docx_edit/ops/paragraph.rs	fn restyle_inheritance
 docx_edit/ops/paragraph.rs	fn restyle_run_keys
 docx_edit/ops/paragraph.rs	fn run_signature
+docx_edit/ops/paragraph.rs	fn set_or_remove
+docx_edit/ops/paragraph.rs	fn sync_original_formatting
 docx_edit/ops/paragraph.rs	fn verify_edited_run_marks
 docx_edit/ops/paragraph.rs	impl EditingDoc / fn add_tab_stop
 docx_edit/ops/paragraph.rs	impl EditingDoc / fn apply_paragraph_style
@@ -1592,6 +1779,8 @@ docx_edit/ops/paragraph.rs	impl EditingDoc / fn set_paragraph_attrs
 docx_edit/ops/paragraph.rs	impl EditingDoc / fn set_paragraph_attrs_with_restyle
 docx_edit/ops/paragraph.rs	impl EditingDoc / fn set_paragraph_default_format
 docx_edit/ops/paragraph.rs	impl EditingDoc / fn set_paragraph_language
+docx_edit/ops/paragraph.rs	impl EditingDoc / fn split_paragraph
+docx_edit/ops/paragraph.rs	impl EditingDoc / fn split_paragraph_in_transaction
 docx_edit/ops/paragraph.rs	impl StylePlan
 docx_edit/ops/paragraph.rs	impl StylePlan / fn is_empty
 docx_edit/ops/paragraph.rs	impl TabStop
@@ -1599,13 +1788,30 @@ docx_edit/ops/paragraph.rs	impl TabStop / fn to_any
 docx_edit/ops/paragraph.rs	struct DirectRunFormatting
 docx_edit/ops/paragraph.rs	struct ParaAttrDelta
 docx_edit/ops/paragraph.rs	struct ParagraphRecord
+docx_edit/ops/paragraph.rs	struct ResolvedStyleProjection
 docx_edit/ops/paragraph.rs	struct RestyleInheritance
 docx_edit/ops/paragraph.rs	struct StylePlan
 docx_edit/ops/paragraph.rs	struct TabStop
 docx_edit/ops/paragraph.rs	struct TargetPara
 docx_edit/ops/paragraph.rs	type RestyleInheritanceCache
+docx_edit/ops/paragraph.rs	use:Carry
+docx_edit/ops/paragraph.rs	use:IdAllocator
 docx_edit/ops/paragraph.rs	use:Patch
+docx_edit/ops/paragraph.rs	use:SplitReceipt
+docx_edit/ops/paragraph.rs	use:adjacent_paragraph_change_revision_id
+docx_edit/ops/paragraph.rs	use:adjacent_revision_id
+docx_edit/ops/paragraph.rs	use:adopt_pilcrow
+docx_edit/ops/paragraph.rs	use:block_embed_at
+docx_edit/ops/paragraph.rs	use:bookmarks
+docx_edit/ops/paragraph.rs	use:capture_pilcrow
+docx_edit/ops/paragraph.rs	use:check_position
+docx_edit/ops/paragraph.rs	use:next_pilcrow
+docx_edit/ops/paragraph.rs	use:op
+docx_edit/ops/paragraph.rs	use:paragraph_content_before
+docx_edit/ops/paragraph.rs	use:position_chunks
 docx_edit/ops/paragraph.rs	use:revision_id_in_range
+docx_edit/ops/paragraph.rs	use:revision_value
+docx_edit/ops/paragraph.rs	use:snapshot_range
 docx_edit/ops/paragraph.rs	use:snapshot_ranges
 docx_edit/ops/resolve.rs	enum ChangeTarget
 docx_edit/ops/resolve.rs	enum ResolveMode
@@ -1625,7 +1831,13 @@ docx_edit/ops/resolve.rs	fn restore_paragraph_properties
 docx_edit/ops/resolve.rs	impl EditingDoc / fn accept_change
 docx_edit/ops/resolve.rs	impl EditingDoc / fn reject_change
 docx_edit/ops/resolve.rs	impl EditingDoc / fn resolve_change
+docx_edit/ops/resolve.rs	use:Carry
+docx_edit/ops/resolve.rs	use:bookmarks
+docx_edit/ops/resolve.rs	use:check_range
 docx_edit/ops/resolve.rs	use:inherit_block_revisions
+docx_edit/ops/resolve.rs	use:loc_range_in_txn
+docx_edit/ops/resolve.rs	use:op
+docx_edit/ops/resolve.rs	use:remove_units
 docx_edit/ops/resolve.rs	use:resolve_table_row_revisions
 docx_edit/ops/resolve.rs	use:table
 docx_edit/ops/table.rs	const MAX_FRAGMENT_CELLS
@@ -1669,9 +1881,11 @@ docx_edit/ops/table.rs	fn selected_anchors
 docx_edit/ops/table.rs	fn set_spans
 docx_edit/ops/table.rs	fn snapshot_story
 docx_edit/ops/table.rs	fn story_ids
+docx_edit/ops/table.rs	fn table_at
 docx_edit/ops/table.rs	fn table_base
 docx_edit/ops/table.rs	fn table_removed_in_view
 docx_edit/ops/table.rs	fn table_revision_stamps
+docx_edit/ops/table.rs	fn table_revisions
 docx_edit/ops/table.rs	fn to_any_array
 docx_edit/ops/table.rs	fn to_any_map
 docx_edit/ops/table.rs	fn validate_fragment_cell
@@ -1680,6 +1894,8 @@ docx_edit/ops/table.rs	fn validate_fragment_segment
 docx_edit/ops/table.rs	fn validate_fragment_table
 docx_edit/ops/table.rs	fn validation_anchors
 docx_edit/ops/table.rs	fn write_table
+docx_edit/ops/table.rs	impl CellLoc
+docx_edit/ops/table.rs	impl EditingDoc / fn cell_loc_for_story
 docx_edit/ops/table.rs	impl EditingDoc / fn delete_column
 docx_edit/ops/table.rs	impl EditingDoc / fn delete_row
 docx_edit/ops/table.rs	impl EditingDoc / fn delete_table
@@ -1689,6 +1905,7 @@ docx_edit/ops/table.rs	impl EditingDoc / fn insert_row
 docx_edit/ops/table.rs	impl EditingDoc / fn insert_table
 docx_edit/ops/table.rs	impl EditingDoc / fn insert_table_fragment
 docx_edit/ops/table.rs	impl EditingDoc / fn merge_cells
+docx_edit/ops/table.rs	impl EditingDoc / fn resolve_cell_identity
 docx_edit/ops/table.rs	impl EditingDoc / fn set_cell_borders
 docx_edit/ops/table.rs	impl EditingDoc / fn set_cell_shading
 docx_edit/ops/table.rs	impl EditingDoc / fn set_cell_text_format
@@ -1698,6 +1915,8 @@ docx_edit/ops/table.rs	impl EditingDoc / fn set_table_properties
 docx_edit/ops/table.rs	impl EditingDoc / fn set_table_width
 docx_edit/ops/table.rs	impl EditingDoc / fn split_cell
 docx_edit/ops/table.rs	impl EditingDoc / fn split_cell_grid
+docx_edit/ops/table.rs	impl EditingDoc / fn table_embed_index
+docx_edit/ops/table.rs	impl EditingDoc / fn table_locator_at_index
 docx_edit/ops/table.rs	impl EditingDoc / fn table_payload
 docx_edit/ops/table.rs	impl EditingDoc / fn validate_table_fragment
 docx_edit/ops/table.rs	impl EditingDoc / fn write_fragment_content
@@ -1709,6 +1928,7 @@ docx_edit/ops/table.rs	impl FragmentBuild / fn value
 docx_edit/ops/table.rs	impl TableRange
 docx_edit/ops/table.rs	impl TableRange / fn cell
 docx_edit/ops/table.rs	impl TableRange / fn new
+docx_edit/ops/table.rs	struct CellLoc
 docx_edit/ops/table.rs	struct FragmentBuild
 docx_edit/ops/table.rs	struct FragmentCaret
 docx_edit/ops/table.rs	struct FragmentCell
@@ -1725,26 +1945,87 @@ docx_edit/ops/table.rs	struct StoryChunk
 docx_edit/ops/table.rs	struct TableFragmentReceipt
 docx_edit/ops/table.rs	struct TableRange
 docx_edit/ops/table.rs	struct TableReceipt
+docx_edit/ops/table.rs	use:IdAllocator
+docx_edit/ops/table.rs	use:check_position
+docx_edit/ops/table.rs	use:paragraph_content_before
+docx_edit/ops/table.rs	use:revision_value
+docx_edit/ops/text.rs	const FORBIDDEN_TEXT_CHARS
+docx_edit/ops/text.rs	fn after_struck_text
+docx_edit/ops/text.rs	fn holds_locked_control
+docx_edit/ops/text.rs	fn locked_against_deletion
+docx_edit/ops/text.rs	fn overlaid
+docx_edit/ops/text.rs	fn past_kept_blocks
+docx_edit/ops/text.rs	fn plain_delete
+docx_edit/ops/text.rs	fn plain_delete_span
+docx_edit/ops/text.rs	fn stamped_attrs
+docx_edit/ops/text.rs	fn suggest_delete
+docx_edit/ops/text.rs	fn text_edit_range
+docx_edit/ops/text.rs	fn undeletable_control
+docx_edit/ops/text.rs	fn validate_text
+docx_edit/ops/text.rs	impl EditingDoc / fn caret_marked
 docx_edit/ops/text.rs	impl EditingDoc / fn delete_range
 docx_edit/ops/text.rs	impl EditingDoc / fn delete_range_in
+docx_edit/ops/text.rs	impl EditingDoc / fn delete_range_in_observed
+docx_edit/ops/text.rs	impl EditingDoc / fn delete_range_observed
 docx_edit/ops/text.rs	impl EditingDoc / fn insert_hard_break
 docx_edit/ops/text.rs	impl EditingDoc / fn insert_runs
+docx_edit/ops/text.rs	impl EditingDoc / fn insert_runs_observed_in
 docx_edit/ops/text.rs	impl EditingDoc / fn insert_tab
 docx_edit/ops/text.rs	impl EditingDoc / fn insert_text
+docx_edit/ops/text.rs	impl EditingDoc / fn insert_text_marked_observed
+docx_edit/ops/text.rs	impl EditingDoc / fn insert_text_observed
+docx_edit/ops/text.rs	impl EditingDoc / fn insert_text_observed_in
 docx_edit/ops/text.rs	impl EditingDoc / fn replace_range
+docx_edit/ops/text.rs	impl EditingDoc / fn replace_range_marked_observed
 docx_edit/ops/text.rs	impl EditingDoc / fn replace_range_placed
+docx_edit/ops/text.rs	impl EditingDoc / fn replace_range_placed_observed
+docx_edit/ops/text.rs	impl EditingDoc / fn replace_range_projected
 docx_edit/ops/text.rs	impl EditingDoc / fn replace_range_rich
 docx_edit/ops/text.rs	impl EditingDoc / fn replace_range_rich_placed
 docx_edit/ops/text.rs	impl EditingDoc / fn replace_range_rich_placed_in
 docx_edit/ops/text.rs	impl EditingDoc / fn replace_runs_placed
 docx_edit/ops/text.rs	impl EditingDoc / fn replace_runs_placed_in
+docx_edit/ops/text.rs	impl EditingDoc / fn replace_runs_projected
+docx_edit/ops/text.rs	impl IndexedReplacement
+docx_edit/ops/text.rs	impl IndexedReplacement / fn mark_deleted
 docx_edit/ops/text.rs	impl OverlayRun
 docx_edit/ops/text.rs	impl OverlayRun / fn plain
 docx_edit/ops/text.rs	impl OverlayRun / fn slice
+docx_edit/ops/text.rs	impl<'a> RunSlice<'a>
+docx_edit/ops/text.rs	struct DeleteOutcome
+docx_edit/ops/text.rs	struct IndexedReplacement
+docx_edit/ops/text.rs	struct IndexedSplice
 docx_edit/ops/text.rs	struct OverlayRun
 docx_edit/ops/text.rs	struct RichRun
+docx_edit/ops/text.rs	struct RunSlice
 docx_edit/ops/text.rs	use:BREAK_KIND
+docx_edit/ops/text.rs	use:CaretMarks
+docx_edit/ops/text.rs	use:Carry
+docx_edit/ops/text.rs	use:IndexedStory
+docx_edit/ops/text.rs	use:PendingSplice
+docx_edit/ops/text.rs	use:adjacent_paragraph_change_revision_id
+docx_edit/ops/text.rs	use:adjacent_revision_id
+docx_edit/ops/text.rs	use:adopt_pilcrow
+docx_edit/ops/text.rs	use:block_embed_at
+docx_edit/ops/text.rs	use:bookmarks
+docx_edit/ops/text.rs	use:capture_pilcrow
+docx_edit/ops/text.rs	use:check_position
+docx_edit/ops/text.rs	use:check_range
+docx_edit/ops/text.rs	use:last_pilcrow
+docx_edit/ops/text.rs	use:loc_in_bounds
+docx_edit/ops/text.rs	use:loc_range_in_txn
+docx_edit/ops/text.rs	use:op
+docx_edit/ops/text.rs	use:paragraph_content_before
+docx_edit/ops/text.rs	use:past_leading_blocks
+docx_edit/ops/text.rs	use:past_leading_blocks_indexed
+docx_edit/ops/text.rs	use:position_chunks
+docx_edit/ops/text.rs	use:position_chunks_indexed
 docx_edit/ops/text.rs	use:range_chunks
+docx_edit/ops/text.rs	use:range_chunks_observed_indexed
+docx_edit/ops/text.rs	use:remove_units
+docx_edit/ops/text.rs	use:revision_value
+docx_edit/ops/text.rs	use:snapshot_range
+docx_edit/ops/text.rs	use:snapshot_range_through_embeds
 docx_edit/paragraph_facts.rs	fn any_map
 docx_edit/paragraph_facts.rs	fn any_number
 docx_edit/paragraph_facts.rs	fn any_text
@@ -1802,6 +2083,7 @@ docx_edit/paragraph_patch_plan.rs	fn restyle_key
 docx_edit/paragraph_patch_plan.rs	fn retained_atom
 docx_edit/paragraph_patch_plan.rs	fn run_inheritance
 docx_edit/paragraph_patch_plan.rs	fn run_key
+docx_edit/paragraph_patch_plan.rs	fn same_attrs
 docx_edit/paragraph_patch_plan.rs	fn shifted_marker
 docx_edit/paragraph_patch_plan.rs	fn single_run_insertion_alignment
 docx_edit/paragraph_patch_plan.rs	fn snapshot
@@ -1880,6 +2162,11 @@ docx_edit/peer_bootstrap.rs	use:media
 docx_edit/policy.rs	impl Owner / fn content_locked
 docx_edit/policy.rs	impl Ownership / fn owner
 docx_edit/presence.rs	fn apply_update_with_typing_inference
+docx_edit/presence.rs	fn encode_sticky
+docx_edit/presence.rs	fn index_loc
+docx_edit/presence.rs	fn resolve_sticky_selection
+docx_edit/presence.rs	struct InsertedContent
+docx_edit/presence.rs	struct TypingInference
 docx_edit/projection/marker_index.rs	impl MarkerIndex / fn revision
 docx_edit/projection/mod.rs	fn apply_host_metadata
 docx_edit/projection/mod.rs	fn assemble_stories
@@ -1899,10 +2186,12 @@ docx_edit/projection/mod.rs	impl EditingDoc / fn project_root
 docx_edit/projection/mod.rs	impl EditingDoc / fn project_story
 docx_edit/projection/mod.rs	impl EditingDoc / fn project_story_json
 docx_edit/projection/mod.rs	impl EditingDoc / fn projection_has_visited_source_story
+docx_edit/projection/mod.rs	impl LoweringInput<'_> / fn payload_json
 docx_edit/projection/mod.rs	impl ProjectionCache / fn begin_generation
 docx_edit/projection/mod.rs	impl ProjectionCache / fn prepare_source
 docx_edit/projection/mod.rs	impl ProjectionCache / fn resolve_source
 docx_edit/projection/mod.rs	impl ProjectionCache / fn source
+docx_edit/projection/mod.rs	impl ProjectionContext<'_, '_> / fn project_content_story
 docx_edit/projection/mod.rs	impl ProjectionHostMetadata / fn auxiliary_blocks
 docx_edit/projection/mod.rs	impl ProjectionHostMetadata / fn replaces_auxiliary
 docx_edit/projection/mod.rs	impl SourceCache / fn blocks
@@ -1916,10 +2205,12 @@ docx_edit/projection/mod.rs	type PackageProjection
 docx_edit/projection/stories_aux_dispatch.rs	fn project_root
 docx_edit/projection/story.rs	fn clamp_sections
 docx_edit/provenance.rs	const VERSION
+docx_edit/provenance.rs	fn capture_splice
 docx_edit/provenance.rs	fn decode_sidecar
 docx_edit/provenance.rs	fn decode_update_sidecar
 docx_edit/provenance.rs	fn encode_sidecar
 docx_edit/provenance.rs	fn references_older_insertions
+docx_edit/provenance.rs	fn seeded_span
 docx_edit/provenance.rs	fn state_digest
 docx_edit/provenance.rs	impl EditingDoc / fn adopt_staged_provenance
 docx_edit/provenance.rs	impl EditingDoc / fn apply_local_update_with_provenance
@@ -1929,10 +2220,13 @@ docx_edit/provenance.rs	impl EditingDoc / fn encode_edit_provenance
 docx_edit/provenance.rs	impl EditingDoc / fn encode_edit_provenance_for_transfer
 docx_edit/provenance.rs	impl EditingDoc / fn install_bootstrap_provenance
 docx_edit/provenance.rs	impl EditingDoc / fn invalidate_fork_provenance
+docx_edit/provenance.rs	impl EditingDoc / fn mark_provenance_key
+docx_edit/provenance.rs	impl EditingDoc / fn mark_provenance_range
 docx_edit/provenance.rs	impl EditingDoc / fn provenance_checkpoint
 docx_edit/provenance.rs	impl EditingDoc / fn provenance_snapshot
 docx_edit/provenance.rs	impl EditingDoc / fn restore_provenance
 docx_edit/provenance.rs	impl EditingDoc / fn stage_text_provenance
+docx_edit/provenance.rs	impl PendingSplice
 docx_edit/provenance.rs	impl Provenance / fn equal_output_candidates
 docx_edit/provenance.rs	impl Provenance / fn has_records
 docx_edit/provenance.rs	impl Provenance / fn merge
@@ -1940,9 +2234,11 @@ docx_edit/provenance.rs	impl Provenance / fn prove
 docx_edit/provenance.rs	impl Span / fn intersects
 docx_edit/provenance.rs	impl Span / fn slice
 docx_edit/provenance.rs	struct Incoming
+docx_edit/provenance.rs	struct PendingSplice
 docx_edit/provenance.rs	struct Proof
 docx_edit/provenance.rs	struct ProvenEdit
 docx_edit/provenance.rs	struct Sidecar
+docx_edit/provenance.rs	use:IndexedStory
 docx_edit/provenance.rs	use:UpdateOrigin
 docx_edit/queries.rs	enum NavDirection
 docx_edit/queries.rs	enum NavUnit
@@ -1961,6 +2257,7 @@ docx_edit/queries.rs	impl EditingDoc / fn nav_boundary
 docx_edit/queries.rs	impl EditingDoc / fn page_content
 docx_edit/queries.rs	impl EditingDoc / fn para_text
 docx_edit/queries.rs	impl EditingDoc / fn resolve_search
+docx_edit/queries.rs	impl EditingDoc / fn revision_ids_at
 docx_edit/queries.rs	impl EditingDoc / fn revision_stamps
 docx_edit/queries.rs	impl EditingDoc / fn selection_info
 docx_edit/queries.rs	impl EditingDoc / fn story_changes
@@ -2005,6 +2302,7 @@ docx_edit/read_state.rs	impl<'a> ValueAgg<'a> / fn fold
 docx_edit/read_state.rs	impl<'a> ValueAgg<'a> / fn uniform
 docx_edit/read_state.rs	struct SelectionContextInfo
 docx_edit/read_state.rs	use:TextView
+docx_edit/read_state.rs	use:capture_pilcrow
 docx_edit/read_types.rs	enum OutlineSource
 docx_edit/read_types.rs	fn payload_json
 docx_edit/read_types.rs	struct HeadingInfo
@@ -2036,6 +2334,8 @@ docx_edit/resident_font.rs	fn u32_at
 docx_edit/resident_font.rs	fn uint255
 docx_edit/resident_font.rs	impl fmt::Display for ResidentFontError
 docx_edit/resident_font.rs	impl std::error::Error for ResidentFontError
+docx_edit/resident_geometry.rs	impl EditingDoc / fn advance_resident_geometry
+docx_edit/resident_geometry.rs	impl ResidentGeometryIndex / fn move_text
 docx_edit/save/mod.rs	fn parse_source_part
 docx_edit/save/revision_ids.rs	const NO_SITE
 docx_edit/save/revision_ids.rs	enum Site
@@ -2093,6 +2393,16 @@ docx_edit/save/revision_ids/collect.rs	fn collect
 docx_edit/save/revision_ids/collect.rs	fn source_revision_id
 docx_edit/save/revision_ids/collect.rs	impl Collected / fn reserve_source_ids
 docx_edit/save/revision_ids/collect.rs	use:save
+docx_edit/save/sections.rs	fn section_save_plan
+docx_edit/save/sections.rs	fn sections_modeled
+docx_edit/save/sections.rs	fn tag_end
+docx_edit/save/sections.rs	fn tag_name_byte
+docx_edit/save/sections.rs	fn tag_name_end
+docx_edit/save/sections.rs	fn without_slash
+docx_edit/save/sections.rs	struct SectionPlan
+docx_edit/save/sections.rs	struct SectionPlanError
+docx_edit/save/sections.rs	struct SectionPlanInput
+docx_edit/save/sections.rs	use:ParagraphOrigin
 docx_edit/save/session.rs	const BODY_STORY
 docx_edit/save/session.rs	const CORE_PROPERTIES_NS
 docx_edit/save/session.rs	const CORE_PROPERTIES_PART
@@ -2161,6 +2471,7 @@ docx_edit/save/session.rs	struct WrittenParagraphs
 docx_edit/save/session.rs	use:DroppedStructure
 docx_edit/save/session.rs	use:KeptParagraph
 docx_edit/save/session.rs	use:Namespaces
+docx_edit/save/session.rs	use:ParagraphOrigin
 docx_edit/save/session.rs	use:ProjectionOutput
 docx_edit/save/session.rs	use:S13SaveOptions
 docx_edit/save/session.rs	use:S13SaveReport
@@ -2199,7 +2510,9 @@ docx_edit/sections.rs	impl EditingDoc / fn apply_section_plan
 docx_edit/sections.rs	impl EditingDoc / fn plan_section_break
 docx_edit/sections.rs	impl EditingDoc / fn plan_section_properties
 docx_edit/sections.rs	struct SectionPlan
+docx_edit/seed.rs	const MARK_FIELDS
 docx_edit/seed.rs	const PREVIEW_SEED
+docx_edit/seed.rs	const RUN_FLAGS
 docx_edit/seed.rs	enum Restoration
 docx_edit/seed.rs	fn begin_seeded_opening
 docx_edit/seed.rs	fn bounded_insert_numbering
@@ -2207,6 +2520,7 @@ docx_edit/seed.rs	fn checked_package_digest
 docx_edit/seed.rs	fn field_result_formatting
 docx_edit/seed.rs	fn field_run_digest
 docx_edit/seed.rs	fn is_opaque_seed_budget_error
+docx_edit/seed.rs	fn mark_run_formatting
 docx_edit/seed.rs	fn numbered_paragraph_properties_supported
 docx_edit/seed.rs	fn numbered_run_properties_supported
 docx_edit/seed.rs	fn numbered_style_properties_supported
@@ -2225,6 +2539,7 @@ docx_edit/seed.rs	fn seed_from_docx_with_generation_and_limits
 docx_edit/seed.rs	fn seed_parsed_docx_with
 docx_edit/seed.rs	fn seed_stories
 docx_edit/seed.rs	fn validate_peer_blocks
+docx_edit/seed.rs	fn without_nulls
 docx_edit/seed.rs	impl PatchParagraphStyles / fn from_source
 docx_edit/seed.rs	impl RunInheritance / fn new
 docx_edit/seed.rs	impl RunInheritance / fn table_attrs
@@ -2260,6 +2575,7 @@ docx_edit/seed.rs	impl SourceMetadata / fn styled_paragraph
 docx_edit/seed.rs	impl SourceMetadata / fn watch_comments
 docx_edit/seed.rs	impl StyleResolver / fn default_run_attrs
 docx_edit/seed.rs	impl StyleResolver / fn from_parts
+docx_edit/seed.rs	impl StyleResolver / fn next_paragraph_style
 docx_edit/seed.rs	impl StyleResolver / fn paragraph_defaults
 docx_edit/seed.rs	impl StyleResolver / fn paragraph_style_numbers
 docx_edit/seed.rs	struct StyledParagraph
@@ -2268,6 +2584,37 @@ docx_edit/seed.rs	use:ParagraphRecord
 docx_edit/seed.rs	use:escape_xml
 docx_edit/seed.rs	use:paragraph
 docx_edit/seed.rs	use:text
+docx_edit/segment_json.rs	fn segments_json
+docx_edit/segment_json.rs	fn segments_json_string
+docx_edit/segment_json.rs	impl Serialize for AnyJson<'_>
+docx_edit/segment_json.rs	impl Serialize for AttrsJson<'_>
+docx_edit/segment_json.rs	impl Serialize for SegmentJson<'_>
+docx_edit/segment_json.rs	impl Serialize for SegmentsJson<'_>
+docx_edit/segment_json.rs	struct AnyJson
+docx_edit/segment_json.rs	struct AttrsJson
+docx_edit/segment_json.rs	struct SegmentJson
+docx_edit/segment_json.rs	struct SegmentsJson
+docx_edit/segments.rs	impl ParagraphIndex / fn has_repeated
+docx_edit/segments.rs	impl ParagraphIndex / fn para_at
+docx_edit/segments.rs	impl ParagraphIndex / fn para_at_clamped
+docx_edit/segments.rs	impl ParagraphIndex / fn para_content_start
+docx_edit/segments.rs	impl ParagraphIndex / fn para_count
+docx_edit/segments.rs	impl ParagraphIndex / fn para_id_count
+docx_edit/segments.rs	impl ParagraphIndex / fn para_slot
+docx_edit/segments.rs	impl ParagraphIndex / fn para_span
+docx_edit/segments.rs	impl ParagraphIndex / fn pilcrow_id_at
+docx_edit/segments.rs	impl ParagraphIndex / fn shift_for_text_delete
+docx_edit/segments.rs	impl ParagraphIndex / fn shift_for_text_insert
+docx_edit/segments.rs	impl ParagraphIndex / fn shift_for_text_replace
+docx_edit/segments.rs	impl ParagraphIndex / fn unit_range
+docx_edit/segments.rs	impl SegmentIndex / fn formatted_segment_units
+docx_edit/segments.rs	impl SegmentIndex / fn is_text_range
+docx_edit/segments.rs	impl SegmentIndex / fn segment_units
+docx_edit/segments.rs	impl SegmentIndex / fn shift_for_text_delete
+docx_edit/segments.rs	impl SegmentIndex / fn shift_for_text_insert
+docx_edit/segments.rs	impl SegmentIndex / fn shift_for_text_insert_formatted
+docx_edit/segments.rs	impl SegmentIndex / fn splice_indexed_unit
+docx_edit/segments.rs	impl SegmentIndex / fn splice_unit_text
 docx_edit/session/args.rs	enum AdjacentStoryUnit
 docx_edit/session/args.rs	enum DeleteDirection
 docx_edit/session/args.rs	fn adjacent_story_unit
@@ -2325,6 +2672,7 @@ docx_edit/session/controls.rs	impl EditSessionCore / fn set_paragraph_attr
 docx_edit/session/controls.rs	use:ContentControlQuery
 docx_edit/session/controls.rs	use:ContentControlsOptions
 docx_edit/session/controls.rs	use:edit_ctx
+docx_edit/session/controls.rs	use:encode_sticky
 docx_edit/session/controls.rs	use:image_geometry_entries
 docx_edit/session/controls.rs	use:loc_index
 docx_edit/session/controls.rs	use:outcome_json
@@ -2372,6 +2720,7 @@ docx_edit/session/crdt.rs	impl EditSessionCore / fn set_media_tokens
 docx_edit/session/crdt.rs	impl EditSessionCore / fn set_partial_document
 docx_edit/session/crdt.rs	impl EditSessionCore / fn start_update_event_observation
 docx_edit/session/crdt.rs	use:SeedParagraph
+docx_edit/session/crdt.rs	use:UpdateEventObserver
 docx_edit/session/crdt.rs	use:apply_update_with_typing_inference
 docx_edit/session/crdt.rs	use:writable_story
 docx_edit/session/display.rs	impl EditSessionCore / fn display_canvas_skipped_effects
@@ -2460,11 +2809,13 @@ docx_edit/session/identity.rs	impl EditSessionCore / fn prime_save_seed_states
 docx_edit/session/identity.rs	impl EditSessionCore / fn prime_save_seed_states_slice
 docx_edit/session/identity.rs	impl EditSessionCore / fn record_saved_paragraph_ids
 docx_edit/session/identity.rs	impl EditSessionCore / fn resolve_paragraph_anchor
+docx_edit/session/identity.rs	impl EditSessionCore / fn run_inheritance_styles
 docx_edit/session/identity.rs	impl EditSessionCore / fn story_paragraph_ids
 docx_edit/session/identity.rs	impl EditSessionCore / fn written_paragraph_ids
 docx_edit/session/identity.rs	use:AnchorResolution
 docx_edit/session/identity.rs	use:AnchorUnsupported
 docx_edit/session/identity.rs	use:ParagraphIdRefusal
+docx_edit/session/identity.rs	use:ParagraphIdentitiesCache
 docx_edit/session/identity.rs	use:json
 docx_edit/session/identity.rs	use:origin_json
 docx_edit/session/identity.rs	use:paragraph_anchor_json
@@ -2507,6 +2858,7 @@ docx_edit/session/json.rs	fn source_story_json
 docx_edit/session/json.rs	fn source_story_kind
 docx_edit/session/json.rs	use:ParagraphAnchor
 docx_edit/session/json.rs	use:ParagraphIdDiagnostic
+docx_edit/session/json.rs	use:ParagraphOrigin
 docx_edit/session/json.rs	use:PersistedParagraphIds
 docx_edit/session/layout.rs	impl EditSessionCore / fn begin_region_layout
 docx_edit/session/layout.rs	impl EditSessionCore / fn layout_document_json
@@ -2641,10 +2993,15 @@ docx_edit/session/selection.rs	impl EditSessionCore / fn set_cell_selection
 docx_edit/session/selection.rs	impl EditSessionCore / fn set_selection
 docx_edit/session/selection.rs	impl EditSessionCore / fn settle_snapped_input
 docx_edit/session/selection.rs	use:IndexedLoc
+docx_edit/session/selection.rs	use:LocalCellPoint
+docx_edit/session/selection.rs	use:LocalCellSelection
+docx_edit/session/selection.rs	use:LocalSelection
 docx_edit/session/selection.rs	use:TableRange
 docx_edit/session/selection.rs	use:attrs_value
+docx_edit/session/selection.rs	use:encode_sticky
 docx_edit/session/selection.rs	use:index_loc
 docx_edit/session/selection.rs	use:loc_index
+docx_edit/session/selection.rs	use:resolve_sticky_selection
 docx_edit/session/selection.rs	use:tri_state_value
 docx_edit/session/tables.rs	impl EditSessionCore / fn delete_column
 docx_edit/session/tables.rs	impl EditSessionCore / fn delete_row
@@ -2663,6 +3020,7 @@ docx_edit/session/tables.rs	impl EditSessionCore / fn set_table_properties
 docx_edit/session/tables.rs	impl EditSessionCore / fn set_table_width
 docx_edit/session/tables.rs	impl EditSessionCore / fn split_cell
 docx_edit/session/tables.rs	impl EditSessionCore / fn validate_table_fragment
+docx_edit/session/tables.rs	use:CellLoc
 docx_edit/session/tables.rs	use:TableRange
 docx_edit/session/tables.rs	use:edit_ctx
 docx_edit/session/tables.rs	use:loc_index
@@ -2698,6 +3056,15 @@ docx_edit/session/text.rs	use:parse_para_attr_delta
 docx_edit/session/text.rs	use:text_receipt_json
 docx_edit/session/text.rs	use:writable_story
 docx_edit/session_ids.rs	impl SessionIds / fn adopt
+docx_edit/sticky_positions.rs	const POSITIONS_PER_STORY
+docx_edit/sticky_positions.rs	fn at_naming_table
+docx_edit/sticky_positions.rs	fn branch_of
+docx_edit/sticky_positions.rs	fn in_live_story
+docx_edit/sticky_positions.rs	impl EditingDoc / fn cached_sticky_index
+docx_edit/sticky_positions.rs	impl EditingDoc / fn cached_sticky_offset
+docx_edit/sticky_positions.rs	impl EditingDoc / fn indexed_pilcrow_id
+docx_edit/sticky_positions.rs	impl EditingDoc / fn resolve_cached_sticky_position
+docx_edit/sticky_positions.rs	impl EditingDoc / fn resolve_cached_sticky_selection
 docx_edit/stories.rs	enum AllStories
 docx_edit/stories.rs	enum StoryInfoKind
 docx_edit/stories.rs	enum StorySelection
@@ -3192,6 +3559,7 @@ docx_edit/target.rs	impl EditingDoc / fn refuse_empty_cell
 docx_edit/target.rs	impl EditingDoc / fn resolve_text_span
 docx_edit/target.rs	impl EditingDoc / fn selection_text
 docx_edit/target.rs	impl EditingDoc / fn writable
+docx_edit/target.rs	impl From<TextTarget> for EditTarget
 docx_edit/target.rs	impl Iterator for Occurrences<'_>
 docx_edit/target.rs	impl Mark / fn has
 docx_edit/target.rs	impl Mark / fn original_style_id
@@ -3233,9 +3601,10 @@ docx_edit/target.rs	impl StoryView / fn position_of_raw
 docx_edit/target.rs	impl StoryView / fn range_of_raw
 docx_edit/target.rs	impl StoryView / fn structurally_revised
 docx_edit/target.rs	impl TextTarget / fn story
-docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_office_base::shim::yrs::Transaction<'doc>>
-docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_office_base::shim::yrs::Transaction<'doc>> / fn committed
-docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_office_base::shim::yrs::TransactionMut<'doc>> / fn uncommitted
+docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_render_ooxml::shim::yrs::Transaction<'doc>>
+docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_render_ooxml::shim::yrs::Transaction<'doc>> / fn committed
+docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_render_ooxml::shim::yrs::TransactionMut<'doc>>
+docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_render_ooxml::shim::yrs::TransactionMut<'doc>> / fn uncommitted
 docx_edit/target.rs	impl<'a, T: ReadTxn> Views<'a, T>
 docx_edit/target.rs	impl<'a, T: ReadTxn> Views<'a, T> / fn check_story_readable
 docx_edit/target.rs	impl<'a, T: ReadTxn> Views<'a, T> / fn check_story_writable
@@ -3271,6 +3640,7 @@ docx_edit/target.rs	use:EditTarget
 docx_edit/target.rs	use:InlineFormatDelta
 docx_edit/target.rs	use:SelectionInfo
 docx_edit/target.rs	use:StorySelection
+docx_edit/target.rs	use:capture_pilcrow
 docx_edit/target.rs	use:cell_has_no_story
 docx_edit/target.rs	use:failure
 docx_edit/target.rs	use:refusal
@@ -3397,7 +3767,6 @@ docx_layout/display_list.rs	fn build_resident_display_pages_with_fonts
 docx_layout/display_list.rs	fn build_resident_display_pages_with_fonts_and_fingerprints
 docx_layout/display_list.rs	fn display_character_faces
 docx_layout/display_list.rs	fn display_mirror
-keep	docx_layout/display_list.rs	fn doc_attrs
 docx_layout/display_list.rs	fn measured_block_key
 docx_layout/display_list.rs	fn prune_resident_display_measured
 docx_layout/display_list.rs	fn prune_unreadable_blocks
@@ -3445,6 +3814,7 @@ docx_layout/floating_objects.rs	struct FloatRegionRegistry
 docx_layout/floating_objects.rs	struct FreeSpan
 docx_layout/floating_objects.rs	struct Rect
 docx_layout/footnotes.rs	fn footnote_columns_by_page
+docx_layout/footnotes.rs	fn stabilize_note_layout
 docx_layout/hooks.rs	fn analyze_keep_with_next
 docx_layout/hooks.rs	fn balance_terminal_continuous_text_columns
 docx_layout/hooks.rs	fn keep_with_next_group_must_advance
@@ -3454,6 +3824,7 @@ docx_layout/keep_together.rs	fn analyze_keep_with_next
 docx_layout/keep_together.rs	fn measure_keep_with_next_group
 docx_layout/keep_together.rs	fn measure_keep_with_next_group_at
 docx_layout/keep_together.rs	fn measure_keep_with_next_group_witnessing
+docx_layout/keep_together.rs	fn paragraph_keeps_lines
 docx_layout/line_fit.rs	fn fragment_fit_height
 docx_layout/measure_blocks.rs	fn collect_font_requirements
 docx_layout/measure_blocks.rs	fn collect_font_requirements_into
@@ -3479,9 +3850,15 @@ docx_layout/measure_blocks.rs	impl FloatFlow / fn new
 docx_layout/measure_blocks.rs	impl FloatFlow / fn steps
 docx_layout/measure_blocks.rs	impl FloatFlow / fn with_table_frames
 docx_layout/measure_blocks.rs	impl FloatFlow / fn with_table_wrap_frames
+docx_layout/measure_blocks.rs	impl FloatFlowReplay
+docx_layout/measure_blocks.rs	impl FloatSegmentFlow
+docx_layout/measure_blocks.rs	impl FloatingZone / fn same_as
+docx_layout/measure_blocks.rs	impl FlowState / fn same_as
 docx_layout/measure_blocks.rs	impl FontCharacters / fn iter
 docx_layout/measure_blocks.rs	impl FontRequirementCollector / fn finish_measured
 docx_layout/measure_blocks.rs	impl FontRequirementCollector / fn merge_named_into
+docx_layout/measure_blocks.rs	struct FloatFlowReplay
+docx_layout/measure_blocks.rs	struct FloatSegmentFlow
 docx_layout/mod.rs	fn apply_word_features
 docx_layout/mod.rs	fn build_display_list
 docx_layout/mod.rs	fn build_display_list_from_layout
@@ -3590,6 +3967,24 @@ docx_layout/placement.rs	use:visible_table_content
 docx_layout/progress.rs	fn set_hook
 docx_layout/regions.rs	fn number_format_resolves
 docx_layout/resolve_lines.rs	fn resolve_line_segments
+docx_layout/section_breaks.rs	const SINGLE_COLUMN
+docx_layout/section_breaks.rs	enum PageParity
+docx_layout/section_breaks.rs	fn apply_section_break
+docx_layout/section_breaks.rs	fn create_section_layout_tracker
+docx_layout/section_breaks.rs	fn empty_queue
+docx_layout/section_breaks.rs	fn js_max
+docx_layout/section_breaks.rs	fn overlay_margins
+docx_layout/section_breaks.rs	fn promote_queued_geometry
+docx_layout/section_breaks.rs	fn resolve_next_columns
+docx_layout/section_breaks.rs	fn resolve_next_margins
+docx_layout/section_breaks.rs	fn resolve_next_page_size
+docx_layout/section_breaks.rs	fn schedule_margins
+docx_layout/section_breaks.rs	struct ApplySectionBreakResult
+docx_layout/section_breaks.rs	struct PartialPageMargins
+docx_layout/section_breaks.rs	struct QueuedGeometry
+docx_layout/section_breaks.rs	struct SectionBreakOutcome
+docx_layout/section_breaks.rs	struct SectionGeometry
+docx_layout/section_breaks.rs	struct SectionLayoutTracker
 docx_layout/sequence_fields.rs	fn number_sequence_fields
 docx_layout/session.rs	const MAX_SESSIONS
 docx_layout/session.rs	const SHIFT_DOC_END
@@ -5472,6 +5867,7 @@ docx_parse/xml.rs	struct ParsedColor
 docx_raster/font.rs	fn measure_text
 docx_raster/mod.rs	fn render_page
 docx_raster/mod.rs	fn render_page_cached
+docx_raster/mod.rs	fn render_page_cached_scaled
 docx_raster/mod.rs	fn render_png
 docx_raster/mod.rs	impl PictureReason / fn as_str
 docx_raster/mod.rs	use:measure_text
@@ -5494,158 +5890,768 @@ fonts/mod.rs	use:decode_font_face
 fonts/mod.rs	use:decode_font_face_js
 fonts/mod.rs	use:face
 fonts/mod.rs	use:max_output_from_f64
-keep	docx_edit/identity.rs	impl SourceIndex / fn package_digest
-keep	docx_edit/batch.rs	enum EditOperation
-keep	docx_edit/batch.rs	enum OnUnsupported
-keep	docx_edit/batch.rs	enum TargetEdge
-keep	docx_edit/batch.rs	fn text_xor_runs
-keep	docx_edit/batch.rs	impl<'de> Deserialize<'de> for EditOperation
-keep	docx_edit/batch.rs	impl<'de> Deserialize<'de> for ParagraphInput
-keep	docx_edit/batch.rs	mod wire / enum EditOperationDef
-keep	docx_edit/batch.rs	mod wire / struct ParagraphInputDef
-keep	docx_edit/batch.rs	struct ParagraphInput
-keep	docx_edit/batch.rs	struct TextRun
-keep	docx_edit/bridge/group_pictures.rs	fn preview_connector_sources
-keep	docx_edit/canonical.rs	enum CanonicalItem
-keep	docx_edit/canonical.rs	fn covering_ordinals
-keep	docx_edit/content_controls.rs	enum ContentControlSelector
-keep	docx_edit/engine.rs	impl EngineSession / fn layout_document_with_regions_prefix_retained_json
-keep	docx_edit/engine.rs	impl EngineSession / fn layout_regions_retained_json
-keep	docx_edit/engine.rs	impl EngineSession / fn retained_region_layout_json
-keep	docx_edit/engine.rs	impl EngineSession / fn set_partial_document
-keep	docx_edit/mod.rs	use:seed_preview_envelope
-keep	docx_edit/save/revision_ids.rs	const FIELD_TREE_FIELDS
-keep	docx_edit/save/revision_ids.rs	const HYPERLINK_FIELDS
-keep	docx_edit/save/revision_ids.rs	const MAX_ID
-keep	docx_edit/save/revision_ids.rs	const PLACEHOLDER_LIMIT
-keep	docx_edit/save/revision_ids.rs	const SCENE_NODE_FIELDS
-keep	docx_edit/save/revision_ids.rs	const STRUCTURED_FIELDS
-keep	docx_edit/save/revision_ids.rs	enum ModelKind
-keep	docx_edit/save/revision_ids.rs	fn block_key
-keep	docx_edit/save/revision_ids.rs	fn field_if_not_skipped
-keep	docx_edit/save/revision_ids.rs	fn placeholder
-keep	docx_edit/save/revision_ids.rs	fn push_pointer
-keep	docx_edit/save/revision_ids.rs	impl ModelKind
-keep	docx_edit/save/revision_ids.rs	impl ModelKind / fn child
-keep	docx_edit/save/revision_ids.rs	impl ModelKind / fn fields
-keep	docx_edit/save/revision_ids.rs	impl ModelKind / fn for_record
-keep	docx_edit/save/revision_ids.rs	impl SessionIds
-keep	docx_edit/save/revision_ids.rs	impl SessionIds / fn placeholder
-keep	docx_edit/save/revision_ids.rs	struct Collected
-keep	docx_edit/save/revision_ids.rs	struct SessionIds
-keep	docx_edit/save/revision_ids.rs	struct SiteCount
-keep	docx_edit/save/revision_ids.rs	type FastMap
-keep	docx_edit/save/revision_ids.rs	type FastSet
-keep	docx_edit/save/revision_ids/collect.rs	fn scalar
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS>
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn annotation
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn at
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn block
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn body_blocks
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn classify_json_record
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn field
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn index
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn info
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn json
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn json_field
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn json_record
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn model
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn number
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn reserve
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn scan_xml
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn site
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn string_path
-keep	docx_edit/save/revision_ids/collect.rs	impl<const PATHS: bool> Collector<'_, PATHS> / fn tag
-keep	docx_edit/save/revision_ids/collect.rs	struct Collector
-keep	docx_edit/seed.rs	fn retain_referenced_body_stories
-keep	docx_edit/seed.rs	fn seed_preview_envelope
-keep	docx_edit/target.rs	enum SearchScope
-keep	docx_edit/target.rs	enum TextTarget
-docx_edit/target.rs	impl From<TextTarget> for EditTarget
-keep	docx_edit/target.rs	impl TextTarget
-docx_edit/target.rs	impl<'a, 'doc> Views<'a, exav_office_base::shim::yrs::TransactionMut<'doc>>
-keep	docx_edit/target.rs	struct ParagraphTarget
+pptx/open_options.rs	impl Presentation / fn open_with_options
+pptx/presentation.rs	impl Presentation / fn accept_proposal
+pptx/presentation.rs	impl Presentation / fn add_comment
+pptx/presentation.rs	impl Presentation / fn add_line
+pptx/presentation.rs	impl Presentation / fn add_picture
+pptx/presentation.rs	impl Presentation / fn add_shape
+pptx/presentation.rs	impl Presentation / fn add_text_box
+pptx/presentation.rs	impl Presentation / fn add_undo_barrier
+pptx/presentation.rs	impl Presentation / fn add_undo_boundary
+pptx/presentation.rs	impl Presentation / fn anchor_caret
+pptx/presentation.rs	impl Presentation / fn apply_edits
+pptx/presentation.rs	impl Presentation / fn apply_update
+pptx/presentation.rs	impl Presentation / fn apply_update_v1
+pptx/presentation.rs	impl Presentation / fn bring_shape_forward
+pptx/presentation.rs	impl Presentation / fn bring_shape_to_front
+pptx/presentation.rs	impl Presentation / fn check_table_edit
+pptx/presentation.rs	impl Presentation / fn check_table_edit_with_width
+pptx/presentation.rs	impl Presentation / fn delete_paragraph_break
+pptx/presentation.rs	impl Presentation / fn delete_slide
+pptx/presentation.rs	impl Presentation / fn delete_table_column
+pptx/presentation.rs	impl Presentation / fn delete_table_row
+pptx/presentation.rs	impl Presentation / fn duplicate_slide
+pptx/presentation.rs	impl Presentation / fn encode_diff
+pptx/presentation.rs	impl Presentation / fn encode_state_as_update
+pptx/presentation.rs	impl Presentation / fn encode_state_vector
+pptx/presentation.rs	impl Presentation / fn export_markdown
+pptx/presentation.rs	impl Presentation / fn export_structured
+pptx/presentation.rs	impl Presentation / fn find_text
+pptx/presentation.rs	impl Presentation / fn fonts_used
+pptx/presentation.rs	impl Presentation / fn format_text
+pptx/presentation.rs	impl Presentation / fn history_step
+pptx/presentation.rs	impl Presentation / fn insert_paragraph_break
+pptx/presentation.rs	impl Presentation / fn insert_slide
+pptx/presentation.rs	impl Presentation / fn insert_slide_with_placeholders
+pptx/presentation.rs	impl Presentation / fn insert_table_column
+pptx/presentation.rs	impl Presentation / fn insert_table_column_with_width
+pptx/presentation.rs	impl Presentation / fn insert_table_row
+pptx/presentation.rs	impl Presentation / fn insert_text
+pptx/presentation.rs	impl Presentation / fn layout_proposal_diff_slide
+pptx/presentation.rs	impl Presentation / fn layout_proposal_diff_slide_by_id
+pptx/presentation.rs	impl Presentation / fn list_proposals
+pptx/presentation.rs	impl Presentation / fn move_shape
+pptx/presentation.rs	impl Presentation / fn move_slide
+pptx/presentation.rs	impl Presentation / fn observe_update_v1
+pptx/presentation.rs	impl Presentation / fn open_collaborative
+pptx/presentation.rs	impl Presentation / fn open_collaborative_with_limits
+pptx/presentation.rs	impl Presentation / fn open_from_update
+pptx/presentation.rs	impl Presentation / fn preview_proposal
+pptx/presentation.rs	impl Presentation / fn proposal_slide_strip
+pptx/presentation.rs	impl Presentation / fn propose
+pptx/presentation.rs	impl Presentation / fn read_command_content
+pptx/presentation.rs	impl Presentation / fn read_content
+pptx/presentation.rs	impl Presentation / fn reject_proposal
+pptx/presentation.rs	impl Presentation / fn remove_comment
+pptx/presentation.rs	impl Presentation / fn remove_shape
+pptx/presentation.rs	impl Presentation / fn render_proposal
+pptx/presentation.rs	impl Presentation / fn render_proposal_with_fonts
+pptx/presentation.rs	impl Presentation / fn render_slide
+pptx/presentation.rs	impl Presentation / fn render_slide_with_fonts
+pptx/presentation.rs	impl Presentation / fn reply_to_comment
+pptx/presentation.rs	impl Presentation / fn resize_shape
+pptx/presentation.rs	impl Presentation / fn resolve_caret_anchor
+pptx/presentation.rs	impl Presentation / fn search_text
+pptx/presentation.rs	impl Presentation / fn send_shape_backward
+pptx/presentation.rs	impl Presentation / fn send_shape_to_back
+pptx/presentation.rs	impl Presentation / fn set_collaborative
+pptx/presentation.rs	impl Presentation / fn set_comment_flavor
+pptx/presentation.rs	impl Presentation / fn set_comment_position
+pptx/presentation.rs	impl Presentation / fn set_comment_status
+pptx/presentation.rs	impl Presentation / fn set_paragraph_alignment
+pptx/presentation.rs	impl Presentation / fn set_shape_adjust
+pptx/presentation.rs	impl Presentation / fn set_shape_fill
+pptx/presentation.rs	impl Presentation / fn set_shape_rect
+pptx/presentation.rs	impl Presentation / fn set_shape_stroke
+pptx/presentation.rs	impl Presentation / fn set_slide_background
+pptx/presentation.rs	impl Presentation / fn set_slide_layout
+pptx/presentation.rs	impl Presentation / fn set_slide_notes
+pptx/presentation.rs	impl Presentation / fn set_story_paragraphs
+pptx/presentation.rs	impl Presentation / fn set_undo_capture_mode
+pptx/presentation.rs	impl Presentation / fn undo_capture_mode
+pptx/presentation.rs	impl Presentation / fn validate_edits
+pptx_edit/batch.rs	fn execute
+pptx_edit/batch.rs	impl DeckSession / fn apply_edits
+pptx_edit/batch.rs	impl DeckSession / fn check_commit
+pptx_edit/batch.rs	impl DeckSession / fn stage_plan
+pptx_edit/batch.rs	impl DeckSession / fn validate_edits
+pptx_edit/batch.rs	impl Plan / fn would_apply
+pptx_edit/comments.rs	fn comment_ref
+pptx_edit/comments.rs	fn duplicate_comments
+pptx_edit/comments.rs	fn import_source_comments
+pptx_edit/comments.rs	fn require_modern
+pptx_edit/comments.rs	fn validate_fields
+pptx_edit/comments.rs	impl DeckSession / fn add_comment
+pptx_edit/comments.rs	impl DeckSession / fn remove_comment
+pptx_edit/comments.rs	impl DeckSession / fn reply_to_comment
+pptx_edit/comments.rs	impl DeckSession / fn set_comment_flavor
+pptx_edit/comments.rs	impl DeckSession / fn set_comment_position
+pptx_edit/comments.rs	impl DeckSession / fn set_comment_status
+pptx_edit/deck.rs	const MAX_PENDING_PICTURE_BYTES
+pptx_edit/deck.rs	fn array_index
+pptx_edit/deck.rs	fn backfill_blip_effects
+pptx_edit/deck.rs	fn backfill_hidden
+pptx_edit/deck.rs	fn backfill_ole_picture
+pptx_edit/deck.rs	fn backfill_picture_effects
+pptx_edit/deck.rs	fn backfill_table
+pptx_edit/deck.rs	fn backfill_tables
+pptx_edit/deck.rs	fn collect_hidden_shape_ids
+pptx_edit/deck.rs	fn collect_shape_entries
+pptx_edit/deck.rs	fn default_placeholder_transform
+pptx_edit/deck.rs	fn defer_legacy_runs
+pptx_edit/deck.rs	fn fingerprint_from_doc
+pptx_edit/deck.rs	fn import_source_ole_pictures
+pptx_edit/deck.rs	fn import_source_render_data
+pptx_edit/deck.rs	fn layout_master_path
+pptx_edit/deck.rs	fn layout_placeholder
+pptx_edit/deck.rs	fn layout_placeholder_specs
+pptx_edit/deck.rs	fn legacy_baseline_snapshot
+pptx_edit/deck.rs	fn legacy_preset_defaults
+pptx_edit/deck.rs	fn live_slide_index
+pptx_edit/deck.rs	fn merge_source_cell_pictures
+pptx_edit/deck.rs	fn merge_source_chart_properties
+pptx_edit/deck.rs	fn merge_source_effect_reference
+pptx_edit/deck.rs	fn merge_source_paragraph_properties
+pptx_edit/deck.rs	fn merge_source_render_shapes
+pptx_edit/deck.rs	fn merge_source_table
+pptx_edit/deck.rs	fn merge_source_text_body
+pptx_edit/deck.rs	fn migrate_doc
+pptx_edit/deck.rs	fn migrate_doc_to_v2_1
+pptx_edit/deck.rs	fn migrate_doc_to_v2_2
+pptx_edit/deck.rs	fn migrate_doc_to_v2_3
+pptx_edit/deck.rs	fn needs_ole_source
+pptx_edit/deck.rs	fn package_needs_ole_source
+pptx_edit/deck.rs	fn record_comment_flavor
+pptx_edit/deck.rs	fn remove_slide_entries
+pptx_edit/deck.rs	fn require_shape_kind
+pptx_edit/deck.rs	fn require_shape_membership
+pptx_edit/deck.rs	fn restore_preset_defaults
+pptx_edit/deck.rs	fn restore_shape_defaults
+pptx_edit/deck.rs	fn seeded_adjustments
+pptx_edit/deck.rs	fn seeded_hidden_shape_ids
+pptx_edit/deck.rs	fn slide_insert_position
+pptx_edit/deck.rs	fn snapshot_selected_slides
+pptx_edit/deck.rs	fn tombstone_shapes
+pptx_edit/deck.rs	fn validate_doc
+pptx_edit/deck.rs	fn validate_rect
+pptx_edit/deck.rs	impl DeckSession / fn add_line
+pptx_edit/deck.rs	impl DeckSession / fn add_picture
+pptx_edit/deck.rs	impl DeckSession / fn add_shape
+pptx_edit/deck.rs	impl DeckSession / fn add_text_box
+pptx_edit/deck.rs	impl DeckSession / fn bring_forward
+pptx_edit/deck.rs	impl DeckSession / fn bring_to_front
+pptx_edit/deck.rs	impl DeckSession / fn delete_slide
+pptx_edit/deck.rs	impl DeckSession / fn duplicate_slide
+pptx_edit/deck.rs	impl DeckSession / fn insert_slide
+pptx_edit/deck.rs	impl DeckSession / fn insert_slide_impl
+pptx_edit/deck.rs	impl DeckSession / fn insert_slide_with_placeholders
+pptx_edit/deck.rs	impl DeckSession / fn materialize_inherited
+pptx_edit/deck.rs	impl DeckSession / fn move_shape
+pptx_edit/deck.rs	impl DeckSession / fn move_slide
+pptx_edit/deck.rs	impl DeckSession / fn remove_shape
+pptx_edit/deck.rs	impl DeckSession / fn reorder_shape
+pptx_edit/deck.rs	impl DeckSession / fn resize_shape
+pptx_edit/deck.rs	impl DeckSession / fn send_backward
+pptx_edit/deck.rs	impl DeckSession / fn send_to_back
+pptx_edit/deck.rs	impl DeckSession / fn session_metadata
+pptx_edit/deck.rs	impl DeckSession / fn set_shape_adjust
+pptx_edit/deck.rs	impl DeckSession / fn set_shape_fill
+pptx_edit/deck.rs	impl DeckSession / fn set_shape_rect
+pptx_edit/deck.rs	impl DeckSession / fn set_shape_stroke
+pptx_edit/deck.rs	impl DeckSession / fn set_slide_background
+pptx_edit/deck.rs	impl DeckSession / fn set_slide_layout
+pptx_edit/deck.rs	impl DeckSession / fn set_slide_notes
+pptx_edit/deck.rs	impl<'a> SourceImport<'a> / fn source_snapshot
+pptx_edit/deck.rs	impl<'a> SourceImport<'a> / fn sync_package_json
+pptx_edit/deck.rs	struct DeckMetadata
+pptx_edit/deck.rs	struct DeckSize
+pptx_edit/deck.rs	struct LayoutMetadata
+pptx_edit/deck.rs	struct PlaceholderSpec
+pptx_edit/deck.rs	struct ShapeEntries
+pptx_edit/deck.rs	struct SlideMetadata
+pptx_edit/effects.rs	fn import_source
+pptx_edit/effects.rs	fn merge_shapes
+pptx_edit/effects.rs	fn preserve_shape_effect_references
+pptx_edit/effects.rs	fn preserve_theme_styles
+pptx_edit/engine.rs	fn parse_args
+pptx_edit/engine.rs	fn parse_client_id
+pptx_edit/engine.rs	fn peer_error
+pptx_edit/engine.rs	fn profiled
+pptx_edit/engine.rs	fn proposal_error
+pptx_edit/engine.rs	impl Document / fn accept_proposal_json
+pptx_edit/engine.rs	impl Document / fn add_comment_json
+pptx_edit/engine.rs	impl Document / fn add_line_json
+pptx_edit/engine.rs	impl Document / fn add_picture_json
+pptx_edit/engine.rs	impl Document / fn add_shape_json
+pptx_edit/engine.rs	impl Document / fn add_text_box
+pptx_edit/engine.rs	impl Document / fn add_text_box_json
+pptx_edit/engine.rs	impl Document / fn add_text_box_profiled_json
+pptx_edit/engine.rs	impl Document / fn add_undo_boundary
+pptx_edit/engine.rs	impl Document / fn adopt_peer_identity
+pptx_edit/engine.rs	impl Document / fn anchor_caret_json
+pptx_edit/engine.rs	impl Document / fn apply_edits_json
+pptx_edit/engine.rs	impl Document / fn apply_update_json
+pptx_edit/engine.rs	impl Document / fn bring_shape_forward_json
+pptx_edit/engine.rs	impl Document / fn bring_shape_to_front_json
+pptx_edit/engine.rs	impl Document / fn check_table_edit_json
+pptx_edit/engine.rs	impl Document / fn clear_update_observation
+pptx_edit/engine.rs	impl Document / fn comments_json
+pptx_edit/engine.rs	impl Document / fn delete_slide_json
+pptx_edit/engine.rs	impl Document / fn delete_table_column_json
+pptx_edit/engine.rs	impl Document / fn delete_table_row_json
+pptx_edit/engine.rs	impl Document / fn delete_text_json
+pptx_edit/engine.rs	impl Document / fn delete_text_profiled_json
+pptx_edit/engine.rs	impl Document / fn document_version
+pptx_edit/engine.rs	impl Document / fn drain_update_event
+pptx_edit/engine.rs	impl Document / fn duplicate_slide_json
+pptx_edit/engine.rs	impl Document / fn encode_diff
+pptx_edit/engine.rs	impl Document / fn encode_state_as_update
+pptx_edit/engine.rs	impl Document / fn encode_state_vector
+pptx_edit/engine.rs	impl Document / fn export_markdown_json
+pptx_edit/engine.rs	impl Document / fn export_structured_json
+pptx_edit/engine.rs	impl Document / fn find_text_json
+pptx_edit/engine.rs	impl Document / fn format_text_json
+pptx_edit/engine.rs	impl Document / fn insert_paragraph_break_json
+pptx_edit/engine.rs	impl Document / fn insert_slide
+pptx_edit/engine.rs	impl Document / fn insert_slide_json
+pptx_edit/engine.rs	impl Document / fn insert_slide_profiled_json
+pptx_edit/engine.rs	impl Document / fn insert_table_column_json
+pptx_edit/engine.rs	impl Document / fn insert_table_row_json
+pptx_edit/engine.rs	impl Document / fn insert_text
+pptx_edit/engine.rs	impl Document / fn insert_text_json
+pptx_edit/engine.rs	impl Document / fn insert_text_profiled_json
+pptx_edit/engine.rs	impl Document / fn list_proposals_json
+pptx_edit/engine.rs	impl Document / fn move_shape
+pptx_edit/engine.rs	impl Document / fn move_shape_json
+pptx_edit/engine.rs	impl Document / fn move_shape_profiled_json
+pptx_edit/engine.rs	impl Document / fn move_slide_json
+pptx_edit/engine.rs	impl Document / fn open_collaborative
+pptx_edit/engine.rs	impl Document / fn open_collaborative_from_update
+pptx_edit/engine.rs	impl Document / fn open_peer_deck_json
+pptx_edit/engine.rs	impl Document / fn open_replay_baseline
+pptx_edit/engine.rs	impl Document / fn peer_hydration_json
+pptx_edit/engine.rs	impl Document / fn preview_proposal_json
+pptx_edit/engine.rs	impl Document / fn proposal_slide_strip_json
+pptx_edit/engine.rs	impl Document / fn propose_json
+pptx_edit/engine.rs	impl Document / fn read_command_content_json
+pptx_edit/engine.rs	impl Document / fn read_content_json
+pptx_edit/engine.rs	impl Document / fn redo_json
+pptx_edit/engine.rs	impl Document / fn redo_receipt_json
+pptx_edit/engine.rs	impl Document / fn register_peer_fonts_json
+pptx_edit/engine.rs	impl Document / fn reject_proposal_json
+pptx_edit/engine.rs	impl Document / fn remove_comment_json
+pptx_edit/engine.rs	impl Document / fn remove_shape_json
+pptx_edit/engine.rs	impl Document / fn replay_json
+pptx_edit/engine.rs	impl Document / fn reply_to_comment_json
+pptx_edit/engine.rs	impl Document / fn resize_shape_json
+pptx_edit/engine.rs	impl Document / fn resolve_caret_anchor_json
+pptx_edit/engine.rs	impl Document / fn save_bytes
+pptx_edit/engine.rs	impl Document / fn search_text_json
+pptx_edit/engine.rs	impl Document / fn send_shape_backward_json
+pptx_edit/engine.rs	impl Document / fn send_shape_to_back_json
+pptx_edit/engine.rs	impl Document / fn session_metadata_json
+pptx_edit/engine.rs	impl Document / fn set_collaborative
+pptx_edit/engine.rs	impl Document / fn set_comment_flavor_json
+pptx_edit/engine.rs	impl Document / fn set_comment_position_json
+pptx_edit/engine.rs	impl Document / fn set_comment_status_json
+pptx_edit/engine.rs	impl Document / fn set_paragraph_alignment_json
+pptx_edit/engine.rs	impl Document / fn set_shape_adjust_json
+pptx_edit/engine.rs	impl Document / fn set_shape_fill_json
+pptx_edit/engine.rs	impl Document / fn set_shape_rect_json
+pptx_edit/engine.rs	impl Document / fn set_shape_stroke_json
+pptx_edit/engine.rs	impl Document / fn set_slide_layout_json
+pptx_edit/engine.rs	impl Document / fn set_slide_notes_json
+pptx_edit/engine.rs	impl Document / fn set_story_paragraphs_json
+pptx_edit/engine.rs	impl Document / fn set_undo_capture_mode
+pptx_edit/engine.rs	impl Document / fn snapshot_json
+pptx_edit/engine.rs	impl Document / fn start_update_observation
+pptx_edit/engine.rs	impl Document / fn story_formatting_json
+pptx_edit/engine.rs	impl Document / fn story_json
+pptx_edit/engine.rs	impl Document / fn undo_capture_mode
+pptx_edit/engine.rs	impl Document / fn undo_json
+pptx_edit/engine.rs	impl Document / fn undo_profiled_json
+pptx_edit/engine.rs	impl Document / fn undo_receipt_json
+pptx_edit/engine.rs	impl Document / fn validate_edits_json
+pptx_edit/engine.rs	impl Document / fn validate_proposal_json
+pptx_edit/engine.rs	impl EngineError / fn resource_limit
+pptx_edit/engine.rs	struct AddCommentArgs
+pptx_edit/engine.rs	struct AddLineArgs
+pptx_edit/engine.rs	struct AddPictureArgs
+pptx_edit/engine.rs	struct AddShapeArgs
+pptx_edit/engine.rs	struct AddTextBoxArgs
+pptx_edit/engine.rs	struct AnchorCaretArgs
+pptx_edit/engine.rs	struct CaretAnchorJson
+pptx_edit/engine.rs	struct CommentFlavorArgs
+pptx_edit/engine.rs	struct CommentIdArgs
+pptx_edit/engine.rs	struct CommentPositionArgs
+pptx_edit/engine.rs	struct CommentStatusArgs
+pptx_edit/engine.rs	struct FormatTextArgs
+pptx_edit/engine.rs	struct HistoryProfile
+pptx_edit/engine.rs	struct HistoryResult
+pptx_edit/engine.rs	struct InsertSlideArgs
+pptx_edit/engine.rs	struct InsertTextArgs
+pptx_edit/engine.rs	struct MoveShapeArgs
+pptx_edit/engine.rs	struct MoveSlideArgs
+pptx_edit/engine.rs	struct ParagraphBreakArgs
+pptx_edit/engine.rs	struct ProposalIdArgs
+pptx_edit/engine.rs	struct ReplyCommentArgs
+pptx_edit/engine.rs	struct ResizeShapeArgs
+pptx_edit/engine.rs	struct SearchTextArgs
+pptx_edit/engine.rs	struct SetParagraphAlignmentArgs
+pptx_edit/engine.rs	struct SetShapeAdjustArgs
+pptx_edit/engine.rs	struct SetShapeFillArgs
+pptx_edit/engine.rs	struct SetShapeRectArgs
+pptx_edit/engine.rs	struct SetShapeStrokeArgs
+pptx_edit/engine.rs	struct SetSlideLayoutArgs
+pptx_edit/engine.rs	struct SetSlideNotesArgs
+pptx_edit/engine.rs	struct SetStoryParagraphsArgs
+pptx_edit/engine.rs	struct ShapeArgs
+pptx_edit/engine.rs	struct SlideArgs
+pptx_edit/engine.rs	struct StoryArgs
+pptx_edit/engine.rs	struct StoryFormattingArgs
+pptx_edit/engine.rs	struct TableArgs
+pptx_edit/engine.rs	struct TableCheckArgs
+pptx_edit/metafile.rs	impl DeckSession / fn metafile_svg
+pptx_edit/mod.rs	fn collect_garbage
+pptx_edit/mod.rs	fn hydrate_doc_owned
+pptx_edit/mod.rs	fn parse_source_package
+pptx_edit/mod.rs	impl DeckSession / fn add_undo_barrier
+pptx_edit/mod.rs	impl DeckSession / fn apply_update_v1
+pptx_edit/mod.rs	impl DeckSession / fn attach_source
+pptx_edit/mod.rs	impl DeckSession / fn attach_source_if_matching
+pptx_edit/mod.rs	impl DeckSession / fn attach_source_owned
+pptx_edit/mod.rs	impl DeckSession / fn attach_source_package
+pptx_edit/mod.rs	impl DeckSession / fn automatic_undo_barrier
+pptx_edit/mod.rs	impl DeckSession / fn clear_undo_history
+pptx_edit/mod.rs	impl DeckSession / fn observe_update_v1
+pptx_edit/mod.rs	impl DeckSession / fn open_from_update
+pptx_edit/mod.rs	impl DeckSession / fn open_from_update_with_source
+pptx_edit/mod.rs	impl DeckSession / fn seeded_from
+pptx_edit/mod.rs	impl DeckSession / fn set_collaborative
+pptx_edit/mod.rs	impl DeckSession / fn set_undo_capture_mode
+pptx_edit/mod.rs	impl DeckSession / fn settle_table_edits
+pptx_edit/mod.rs	impl DeckSession / fn take_discarded_table_edits
+pptx_edit/mod.rs	impl DeckSession / fn undo_capture_mode
+pptx_edit/outline_gradients.rs	fn collect_outlines
+pptx_edit/outline_gradients.rs	fn import_source
+pptx_edit/outline_gradients.rs	fn merge_gradients
+pptx_edit/paragraph.rs	fn inherited_text_style
+pptx_edit/paragraph.rs	fn placeholder_text
+pptx_edit/paragraph.rs	impl DeckSession / fn story_formatting
+pptx_edit/peer.rs	impl DeckSession / fn adopt_peer_identity
+pptx_edit/peer.rs	impl DeckSession / fn open_peer_deck
+pptx_edit/peer.rs	impl DeckSession / fn open_replay_baseline
+pptx_edit/peer.rs	impl DeckSession / fn peer_identity
+pptx_edit/peer.rs	impl DeckSession / fn register_peer_fonts
+pptx_edit/peer.rs	impl DeckSession / fn verify_pristine
+pptx_edit/proposal_diff.rs	fn align_changed_paragraphs
+pptx_edit/proposal_diff.rs	fn align_paragraphs
+pptx_edit/proposal_diff.rs	fn diff_story
+pptx_edit/proposal_diff.rs	fn find_shape_mut
+pptx_edit/proposal_diff.rs	fn proposal_shape_changes
+pptx_edit/proposal_diff.rs	fn scoped_capture
+pptx_edit/proposal_diff.rs	fn scoped_stale_targets
+pptx_edit/proposal_diff.rs	fn scoped_target
+pptx_edit/proposal_diff.rs	fn shape_in_tree
+pptx_edit/proposal_diff.rs	fn story_owner
+pptx_edit/proposal_diff.rs	impl DeckSession / fn preview_doc_with_edits
+pptx_edit/proposal_diff.rs	impl DeckSession / fn preview_proposal_diff
+pptx_edit/proposal_diff.rs	impl DeckSession / fn preview_proposal_diff_slide
+pptx_edit/proposal_diff.rs	impl DeckSession / fn preview_proposal_diff_slide_by_id
+pptx_edit/proposal_diff.rs	impl ParagraphKey / fn similarity
+pptx_edit/proposal_diff.rs	struct ProposalDiffPreview
+pptx_edit/proposal_diff.rs	struct ProposalSlideDiff
+pptx_edit/proposal_diff.rs	type ParagraphPair
+pptx_edit/proposals.rs	fn apply_edit
+pptx_edit/proposals.rs	fn apply_structural_edit
+pptx_edit/proposals.rs	fn changes_for
+pptx_edit/proposals.rs	fn check_target
+pptx_edit/proposals.rs	fn resolve_edit
+pptx_edit/proposals.rs	impl DeckSession / fn accept_proposal
+pptx_edit/proposals.rs	impl DeckSession / fn accept_proposal_compact
+pptx_edit/proposals.rs	impl DeckSession / fn accept_proposal_inner
+pptx_edit/proposals.rs	impl DeckSession / fn pending_proposal
+pptx_edit/proposals.rs	impl DeckSession / fn preview_edits
+pptx_edit/proposals.rs	impl DeckSession / fn preview_proposal
+pptx_edit/proposals.rs	impl DeckSession / fn proposal_preview_session
+pptx_edit/proposals.rs	impl DeckSession / fn proposal_slide_strip
+pptx_edit/proposals.rs	impl DeckSession / fn propose
+pptx_edit/proposals.rs	impl DeckSession / fn reject_proposal
+pptx_edit/proposals.rs	impl ProposalStore / fn adopt_counter
+pptx_edit/proposals.rs	struct CompactProposalAcceptance
+pptx_edit/proposals.rs	struct ProposalStage
+pptx_edit/replay.rs	fn canonical_numbers
+pptx_edit/replay.rs	impl DeckSession / fn replay_diagnostics
+pptx_edit/replay.rs	impl DeckSession / fn replay_json
+pptx_edit/replay.rs	impl Op / fn dispatch
+pptx_edit/replay.rs	impl ReplayState / fn can_capture
+pptx_edit/replay.rs	struct Envelope
+pptx_edit/replay.rs	struct Reply
+pptx_edit/search.rs	impl DeckSession / fn search_text
+pptx_edit/search.rs	impl Needle / fn find_all
+pptx_edit/source_run_properties.rs	fn collect_source_tokens
+pptx_edit/source_run_properties.rs	fn common_pairs
+pptx_edit/source_run_properties.rs	fn exact_positions
+pptx_edit/source_run_properties.rs	fn has_property
+pptx_edit/source_run_properties.rs	fn import_source
+pptx_edit/source_run_properties.rs	fn latest
+pptx_edit/source_run_properties.rs	fn merge_property
+pptx_edit/source_run_properties.rs	fn recover_gap
+pptx_edit/source_run_properties.rs	fn recover_story
+pptx_edit/source_run_properties.rs	fn recover_stretch
+pptx_edit/source_run_properties.rs	fn token_values
+pptx_edit/source_run_properties.rs	impl SourceProperty / fn matches_any_client
+pptx_edit/staging.rs	impl DeckSession / fn adopt
+pptx_edit/staging.rs	impl DeckSession / fn rehearse
+pptx_edit/staging.rs	impl DeckSession / fn staged_update
+pptx_edit/story.rs	const PARAGRAPH_PROPERTY_KEYS
+pptx_edit/story.rs	fn import_source_numbering_restarts
+pptx_edit/story.rs	fn paragraph_offsets
+pptx_edit/story.rs	fn paragraph_text_segments
+pptx_edit/story.rs	fn patch_values
+pptx_edit/story.rs	fn replacement_bullet
+pptx_edit/story.rs	fn selected_pilcrows
+pptx_edit/story.rs	fn styled_characters
+pptx_edit/story.rs	impl DeckSession / fn anchor_caret
+pptx_edit/story.rs	impl DeckSession / fn delete_paragraph_break
+pptx_edit/story.rs	impl DeckSession / fn format_text
+pptx_edit/story.rs	impl DeckSession / fn insert_paragraph_break
+pptx_edit/story.rs	impl DeckSession / fn insert_text
+pptx_edit/story.rs	impl DeckSession / fn remove_replacement_paragraph
+pptx_edit/story.rs	impl DeckSession / fn resolve_caret_anchor
+pptx_edit/story.rs	impl DeckSession / fn set_paragraph_alignment
+pptx_edit/story.rs	impl DeckSession / fn set_replacement_properties
+pptx_edit/story.rs	impl DeckSession / fn set_story_paragraphs
+pptx_edit/structured/mod.rs	impl DeckSession / fn export_markdown
+pptx_edit/structured/mod.rs	impl DeckSession / fn export_structured
+pptx_edit/table.rs	fn edit_log
+pptx_edit/table.rs	impl DeckSession / fn check_table_edit
+pptx_edit/table.rs	impl DeckSession / fn check_table_edit_with_width
+pptx_edit/table.rs	impl DeckSession / fn delete_table_column
+pptx_edit/table.rs	impl DeckSession / fn delete_table_row
+pptx_edit/table.rs	impl DeckSession / fn edit_table
+pptx_edit/table.rs	impl DeckSession / fn insert_table_column
+pptx_edit/table.rs	impl DeckSession / fn insert_table_column_with_width
+pptx_edit/table.rs	impl DeckSession / fn insert_table_row
+pptx_edit/table.rs	impl DeckSession / fn plan_table_edit
+pptx_edit/table.rs	impl EditLog / fn lineage
+pptx_edit/target.rs	const FIND_DEFAULT_LIMIT
+pptx_edit/target.rs	const FIND_MAX_LIMIT
+pptx_edit/target.rs	fn first_datetime_field
+pptx_edit/target.rs	fn resolved_shape_text
+pptx_edit/target.rs	fn slide_header_footer
+pptx_edit/target.rs	fn visible_shapes_in_order
+pptx_edit/target.rs	impl DeckSession / fn find_text
+pptx_edit/target.rs	impl DeckSession / fn read_command_content
+pptx_edit/target.rs	impl DeckSession / fn read_content
+pptx_edit/target.rs	impl DeckSession / fn read_snapshot
+pptx_edit/undo.rs	impl DeckUndoManager / fn add_undo_barrier
+pptx_edit/undo.rs	impl DeckUndoManager / fn adopt_tables
+pptx_edit/undo.rs	impl DeckUndoManager / fn assert_replay_capture
+pptx_edit/undo.rs	impl DeckUndoManager / fn capture_mode
+pptx_edit/undo.rs	impl DeckUndoManager / fn drop_table
+pptx_edit/undo.rs	impl DeckUndoManager / fn ever_kept
+pptx_edit/undo.rs	impl DeckUndoManager / fn set_capture_mode
+pptx_edit/undo.rs	impl DeckUndoManager / fn track_table
+pptx_edit/undo.rs	impl DeckUndoManager / fn tracked_tables
+pptx_edit/undo.rs	impl crate::pptx_edit::DeckSession / fn enable_history_receipts
+pptx_edit/undo.rs	impl crate::pptx_edit::DeckSession / fn history_step
+pptx_edit/undo.rs	impl crate::pptx_edit::DeckSession / fn with_undo_capture
+pptx_parse/model.rs	impl PptxPackage / fn replace_part
+pptx_parse/relationships.rs	mod relationship_types / const SLIDE
+pptx_raster/mod.rs	fn render_slide
+pptx_render/layout.rs	impl SlideRenderer / fn layout_slide
+pptx_render/layout.rs	impl SlideRenderer / fn register_stand_in
+pptx_render/layout.rs	impl SlideRenderer / fn requested_font_faces
+pptx_render/layout.rs	impl SlideRenderer / fn requested_font_faces_with_scripts
+pptx_render/layout.rs	impl SlideRenderer / fn set_browser_coverage_fallback
+pptx_render/mod.rs	fn compile_json
+pptx_render/native.rs	impl SlideRenderer / fn has_fallback_font
+pptx_render/native.rs	impl SlideRenderer / fn has_font_face
+pptx_render/native.rs	impl SlideRenderer / fn register_priority_fallback_face
+xlsx/authority.rs	fn apply_remote
+xlsx/authority.rs	fn decode_update_layout_v1
+xlsx/authority.rs	fn hold_back_unreachable_v1
+xlsx/authority.rs	fn keys_as_read
+xlsx/authority.rs	fn migrate_pre_facet_formats
+xlsx/authority.rs	fn pre_facet_format
+xlsx/authority.rs	fn released_fingerprint
+xlsx/authority.rs	fn released_format
+xlsx/authority.rs	impl FingerprintReading / fn has_facets
+xlsx/authority.rs	impl WorkbookAuthority / fn apply_local_update_v1
+xlsx/authority.rs	impl WorkbookAuthority / fn apply_staged_update_v1
+xlsx/authority.rs	impl WorkbookAuthority / fn clear_history
+xlsx/authority.rs	impl WorkbookAuthority / fn deduplicate_sheet_order
+xlsx/authority.rs	impl WorkbookAuthority / fn dormant_defined_names
+xlsx/authority.rs	impl WorkbookAuthority / fn holds_released_reading
+xlsx/authority.rs	impl WorkbookAuthority / fn is_pristine
+xlsx/authority.rs	impl WorkbookAuthority / fn is_whole_document
+xlsx/authority.rs	impl WorkbookAuthority / fn keep_released_source_formats
+xlsx/authority.rs	impl WorkbookAuthority / fn keep_source_italic
+xlsx/authority.rs	impl WorkbookAuthority / fn keeps_table_headers
+xlsx/authority.rs	impl WorkbookAuthority / fn recovery_sheet_order_history
+xlsx/authority.rs	impl WorkbookAuthority / fn recovery_state_parts
+xlsx/authority.rs	impl WorkbookAuthority / fn redo_depth
+xlsx/authority.rs	impl WorkbookAuthority / fn restore_recovery_sheet_order_history
+xlsx/authority.rs	impl WorkbookAuthority / fn restore_recovery_state
+xlsx/authority.rs	impl WorkbookAuthority / fn seed_clients
+xlsx/authority.rs	impl WorkbookAuthority / fn seeds_another_bootstrap
+xlsx/authority.rs	impl WorkbookAuthority / fn snapshot_replacement_with_legacy_styles
+xlsx/authority.rs	impl WorkbookAuthority / fn source_auto_filter
+xlsx/authority.rs	impl WorkbookAuthority / fn source_defined_names
+xlsx/authority.rs	impl WorkbookAuthority / fn stage_updates_v1
+xlsx/authority.rs	impl WorkbookAuthority / fn undo_depth
+xlsx/authority.rs	impl WorkbookAuthority / fn upgrade_schema_from
+xlsx/authority.rs	impl WorkbookBase / fn builtin_reading_fingerprint
+xlsx/authority.rs	impl WorkbookStructure / fn allows_snapshot_transition
+xlsx/authority.rs	impl WorkbookStructure / fn describes_same_workbook
+xlsx/conditional.rs	impl Cache / fn set_budget
+xlsx/open_options.rs	impl Workbook / fn open_with_options
+xlsx/snapshot/assembly.rs	impl HydratedWorkbook / fn into_parts
+xlsx/snapshot/assembly.rs	impl WorkbookSnapshotBuilder / fn with_max_frame_bytes
+xlsx/snapshot/assembly.rs	impl WorkbookSnapshotEncoder / fn split_fallback_reason
+xlsx/snapshot/package.rs	impl PackageSlot / fn sheet_has_alternate_content
+xlsx/snapshot/yrs_split.rs	fn split_or_whole_v1
+xlsx/snapshot/yrs_split.rs	fn split_update_v1
+xlsx/snapshot/yrs_split.rs	struct SplitParts
+xlsx/structured/mod.rs	impl Workbook / fn bounded_export
+xlsx/structured/mod.rs	impl Workbook / fn export_limit_refusal
+xlsx/structured/mod.rs	impl Workbook / fn export_markdown
+xlsx/structured/mod.rs	impl Workbook / fn export_markdown_json
+xlsx/structured/mod.rs	impl Workbook / fn export_structured
+xlsx/structured/mod.rs	impl Workbook / fn export_structured_json
+xlsx/structured/mod.rs	impl Workbook / fn oversized_export
+xlsx/workbook.rs	const MAX_PENDING_COLLABORATION_UPDATES
+xlsx/workbook.rs	fn apply_proposed_number_format
+xlsx/workbook.rs	fn border_edges
+xlsx/workbook.rs	fn border_expected
+xlsx/workbook.rs	fn border_line_style
+xlsx/workbook.rs	fn contains_lowercased
+xlsx/workbook.rs	fn detect_border_preset
+xlsx/workbook.rs	fn eager_authority
+xlsx/workbook.rs	fn lowered_contains
+xlsx/workbook.rs	fn number_format_kind
+xlsx/workbook.rs	fn profiled
+xlsx/workbook.rs	fn sheet_content
+xlsx/workbook.rs	fn uniform_border_value
+xlsx/workbook.rs	fn validate_model
+xlsx/workbook.rs	impl SheetInfoCache / fn refresh_content
+xlsx/workbook.rs	impl Workbook / fn accept_proposal
+xlsx/workbook.rs	impl Workbook / fn adopt_cell_calculation
+xlsx/workbook.rs	impl Workbook / fn adopt_peer_version
+xlsx/workbook.rs	impl Workbook / fn apply_carried_ops
+xlsx/workbook.rs	impl Workbook / fn apply_format
+xlsx/workbook.rs	impl Workbook / fn apply_format_with_protection
+xlsx/workbook.rs	impl Workbook / fn apply_ops_profiled
+xlsx/workbook.rs	impl Workbook / fn apply_staged_remote_update
+xlsx/workbook.rs	impl Workbook / fn apply_update_v1
+xlsx/workbook.rs	impl Workbook / fn calculate_standalone_cell_preview
+xlsx/workbook.rs	impl Workbook / fn cell_alternate_preview_hint
+xlsx/workbook.rs	impl Workbook / fn cell_rect
+xlsx/workbook.rs	impl Workbook / fn cell_scroll_position
+xlsx/workbook.rs	impl Workbook / fn chart_at_point
+xlsx/workbook.rs	impl Workbook / fn chart_at_point_on
+xlsx/workbook.rs	impl Workbook / fn commit_precalculated_cells
+xlsx/workbook.rs	impl Workbook / fn commit_user
+xlsx/workbook.rs	impl Workbook / fn conditional_stats
+xlsx/workbook.rs	impl Workbook / fn display_list_frame_for
+xlsx/workbook.rs	impl Workbook / fn display_list_frame_timed
+xlsx/workbook.rs	impl Workbook / fn edit_cell
+xlsx/workbook.rs	impl Workbook / fn edit_cell_marked
+xlsx/workbook.rs	impl Workbook / fn edit_cell_profiled
+xlsx/workbook.rs	impl Workbook / fn edit_cell_profiled_with_protection
+xlsx/workbook.rs	impl Workbook / fn edit_cell_with_protection
+xlsx/workbook.rs	impl Workbook / fn edit_cells
+xlsx/workbook.rs	impl Workbook / fn edit_cells_from
+xlsx/workbook.rs	impl Workbook / fn edit_cells_with_protection
+xlsx/workbook.rs	impl Workbook / fn edit_pasted_cells
+xlsx/workbook.rs	impl Workbook / fn edit_pasted_cells_with_protection
+xlsx/workbook.rs	impl Workbook / fn edits_only_values
+xlsx/workbook.rs	impl Workbook / fn ensure_shared_table_headers_unchanged
+xlsx/workbook.rs	impl Workbook / fn fill_range
+xlsx/workbook.rs	impl Workbook / fn from_model
+xlsx/workbook.rs	impl Workbook / fn from_model_collaborative
+xlsx/workbook.rs	impl Workbook / fn gate_incoming
+xlsx/workbook.rs	impl Workbook / fn has_alternate_formula_cells
+xlsx/workbook.rs	impl Workbook / fn has_blank_formula_results
+xlsx/workbook.rs	impl Workbook / fn history_state
+xlsx/workbook.rs	impl Workbook / fn into_model
+xlsx/workbook.rs	impl Workbook / fn keeps_graph_current
+xlsx/workbook.rs	impl Workbook / fn merged_ranges
+xlsx/workbook.rs	impl Workbook / fn move_chart
+xlsx/workbook.rs	impl Workbook / fn move_chart_with_protection
+xlsx/workbook.rs	impl Workbook / fn mutation_result
+xlsx/workbook.rs	impl Workbook / fn needs_cell_alternate_preview
+xlsx/workbook.rs	impl Workbook / fn observe_update_v1
+xlsx/workbook.rs	impl Workbook / fn open_collaborative
+xlsx/workbook.rs	impl Workbook / fn open_collaborative_recalculated
+xlsx/workbook.rs	impl Workbook / fn open_recalculated
+xlsx/workbook.rs	impl Workbook / fn open_recalculated_with_seed
+xlsx/workbook.rs	impl Workbook / fn open_recalculating_stale
+xlsx/workbook.rs	impl Workbook / fn open_with_peer_hydration
+xlsx/workbook.rs	impl Workbook / fn open_with_peer_hydration_json
+xlsx/workbook.rs	impl Workbook / fn patch_range_style
+xlsx/workbook.rs	impl Workbook / fn patch_range_style_with_protection
+xlsx/workbook.rs	impl Workbook / fn peer_hydration
+xlsx/workbook.rs	impl Workbook / fn peer_hydration_json
+xlsx/workbook.rs	impl Workbook / fn png_display_list_for
+xlsx/workbook.rs	impl Workbook / fn prepare_proposal_commit
+xlsx/workbook.rs	impl Workbook / fn propose
+xlsx/workbook.rs	impl Workbook / fn recalculate_all
+xlsx/workbook.rs	impl Workbook / fn recalculate_cell_inputs
+xlsx/workbook.rs	impl Workbook / fn recalculate_prepared_cells
+xlsx/workbook.rs	impl Workbook / fn reject_proposal
+xlsx/workbook.rs	impl Workbook / fn remote_mutation_result
+xlsx/workbook.rs	impl Workbook / fn remove_hyperlink
+xlsx/workbook.rs	impl Workbook / fn repinned_frame_ops
+xlsx/workbook.rs	impl Workbook / fn resize_chart
+xlsx/workbook.rs	impl Workbook / fn resize_chart_with_protection
+xlsx/workbook.rs	impl Workbook / fn resolve_pending_remote_updates
+xlsx/workbook.rs	impl Workbook / fn restore_snapshot
+xlsx/workbook.rs	impl Workbook / fn save_warnings
+xlsx/workbook.rs	impl Workbook / fn save_with_warnings
+xlsx/workbook.rs	impl Workbook / fn search_text
+xlsx/workbook.rs	impl Workbook / fn selection_formatting
+xlsx/workbook.rs	impl Workbook / fn set_active_sheet
+xlsx/workbook.rs	impl Workbook / fn set_conditional_budget
+xlsx/workbook.rs	impl Workbook / fn set_hyperlink
+xlsx/workbook.rs	impl Workbook / fn set_rand_seed
+xlsx/workbook.rs	impl Workbook / fn set_range_number_format
+xlsx/workbook.rs	impl Workbook / fn set_range_number_format_with_protection
+xlsx/workbook.rs	impl Workbook / fn sheet_info
+xlsx/workbook.rs	impl Workbook / fn sheet_info_for
+xlsx/workbook.rs	impl Workbook / fn stage_local_update
+xlsx/workbook.rs	impl Workbook / fn stage_remote_updates
+xlsx/workbook.rs	impl Workbook / fn try_client_id
+xlsx/workbook.rs	impl Workbook / fn try_encode_state_as_update_v1
+xlsx/workbook.rs	impl Workbook / fn try_encode_state_vector_v1
+xlsx/workbook.rs	impl Workbook / fn validate_incoming_anchors
+xlsx/workbook.rs	impl Workbook / fn validate_incoming_filters
+xlsx/workbook.rs	impl Workbook / fn validate_incoming_names
+xlsx/workbook.rs	impl Workbook / fn validate_pending_remote_update
+xlsx/workbook.rs	impl Workbook / fn visible_merged_ranges
+xlsx/workbook.rs	struct SheetContent
+xlsx/workbook/batch.rs	fn capped_targets
+xlsx/workbook/batch.rs	fn edit_calculation
+xlsx/workbook/batch.rs	fn edit_seeds
+xlsx/workbook/batch.rs	fn needs_full_edit_recalculation
+xlsx/workbook/batch.rs	fn structure_calculation
+xlsx/workbook/batch.rs	fn structure_failure
+xlsx/workbook/batch.rs	fn validate_structure_sheet_name
+xlsx/workbook/batch.rs	impl EditOperation / fn is_conditional_format
+xlsx/workbook/batch.rs	impl EditOperation / fn is_structure
+xlsx/workbook/batch.rs	impl Workbook / fn apply_edits
+xlsx/workbook/batch.rs	impl Workbook / fn apply_edits_json
+xlsx/workbook/batch.rs	impl Workbook / fn apply_edits_json_with_calculation
+xlsx/workbook/batch.rs	impl Workbook / fn apply_edits_with_policy
+xlsx/workbook/batch.rs	impl Workbook / fn apply_structure
+xlsx/workbook/batch.rs	impl Workbook / fn bounded_json
+xlsx/workbook/batch.rs	impl Workbook / fn check_edit_request
+xlsx/workbook/batch.rs	impl Workbook / fn decode_agent_edits
+xlsx/workbook/batch.rs	impl Workbook / fn find_text_json
+xlsx/workbook/batch.rs	impl Workbook / fn plan_structure
+xlsx/workbook/batch.rs	impl Workbook / fn prepare_structure
+xlsx/workbook/batch.rs	impl Workbook / fn read_cells_json
+xlsx/workbook/batch.rs	impl Workbook / fn recalculate_edit_preview
+xlsx/workbook/batch.rs	impl Workbook / fn recalculate_planned_edits
+xlsx/workbook/batch.rs	impl Workbook / fn structure_op
+xlsx/workbook/batch.rs	impl Workbook / fn validate_edits
+xlsx/workbook/batch.rs	impl Workbook / fn validate_edits_json
+xlsx/workbook/batch.rs	impl Workbook / fn validate_edits_with_policy
+xlsx/workbook/batch.rs	struct StructurePlan
+xlsx/workbook/charts.rs	impl Workbook / fn chart_save_warnings
+xlsx/workbook/charts.rs	impl Workbook / fn edit_charts
+xlsx/workbook/preserved_fragments.rs	impl Workbook / fn fragment_save_warnings
+xlsx/workbook/proposal_preview.rs	fn value_at
+xlsx/workbook/proposal_preview.rs	impl Workbook / fn outcome_chart_space
+xlsx/workbook/proposal_preview.rs	impl Workbook / fn preview_proposal
+xlsx/workbook/proposal_preview.rs	impl Workbook / fn proposal_outcome
+xlsx/workbook/proposal_preview.rs	impl Workbook / fn render_proposal
+xlsx/workbook/proposal_preview.rs	struct Outcome
+xlsx/workbook/proposals.rs	impl Workbook / fn moved_results
+xlsx/workbook/proposals.rs	impl Workbook / fn pending_proposal
+xlsx/workbook/proposals.rs	impl Workbook / fn refuse_stale_proposal
+xlsx/workbook/proposals.rs	impl Workbook / fn stage_proposal
+xlsx/workbook/reads.rs	impl Workbook / fn calculation_status_json
+xlsx/workbook/reads.rs	impl Workbook / fn cell_edit_wire
+xlsx/workbook/reads.rs	impl Workbook / fn cell_json
+xlsx/workbook/reads.rs	impl Workbook / fn charts_json
+xlsx/workbook/reads.rs	impl Workbook / fn conditional_formats_json
+xlsx/workbook/reads.rs	impl Workbook / fn is_array_formula
+xlsx/workbook/reads.rs	impl Workbook / fn list_defined_names
+xlsx/workbook/reads.rs	impl Workbook / fn list_defined_names_json
+xlsx/workbook/reads.rs	impl Workbook / fn merged_range_list_json
+xlsx/workbook/reads.rs	impl Workbook / fn range_cells_json
+xlsx/workbook/reads.rs	impl Workbook / fn read_sheet_layout_json
+xlsx/workbook/reads.rs	impl Workbook / fn search_text_json
+xlsx/workbook/reads.rs	impl Workbook / fn selection_formatting_json
+xlsx/workbook/reads.rs	impl Workbook / fn sheet_info_for_json
+xlsx/workbook/reads.rs	impl Workbook / fn sheet_info_json
+xlsx/workbook/reads.rs	impl Workbook / fn sheet_info_wire_json
+xlsx/workbook/reads.rs	impl Workbook / fn visible_merged_ranges_json
+xlsx/workbook/reads.rs	struct CellEditWire
+xlsx/workbook/reads.rs	struct TextSearchMatchWire
+xlsx/workbook/recovery.rs	const CODEC_VERSION
+xlsx/workbook/recovery.rs	const MAGIC
+xlsx/workbook/recovery.rs	const PRESERVED_CELL_BYTES
+xlsx/workbook/recovery.rs	const PRESERVED_SHEET_BYTES
+xlsx/workbook/recovery.rs	fn capture_budget
+xlsx/workbook/recovery.rs	fn capture_history_stack
+xlsx/workbook/recovery.rs	fn decode_preserved
+xlsx/workbook/recovery.rs	fn read_sections
+xlsx/workbook/recovery.rs	fn read_state_table
+xlsx/workbook/recovery.rs	impl Workbook / fn recovery_checkpoint
+xlsx/workbook/recovery.rs	impl Workbook / fn recovery_checkpoint_with_history
+xlsx/workbook/recovery.rs	impl Workbook / fn restore_recovery_checkpoint
+xlsx/workbook/recovery.rs	impl<'a> PreservedStates<'a> / fn estimated_bytes
+xlsx/workbook/selection.rs	fn current_region
+xlsx/workbook/selection.rs	fn data_edge
+xlsx/workbook/selection.rs	fn merge_anchor
+xlsx/workbook/selection.rs	impl Workbook / fn selection_data
+xlsx/workbook/staging.rs	impl PreparedCommit / fn rewritten_table_cells
+xlsx/workbook/staging.rs	impl PreparedCommit / fn sheets_changed_by_rename
+xlsx/workbook/staging.rs	impl PreparedCommit / fn table_references_rewritten
+xlsx/workbook/staging.rs	impl Workbook / fn commit_prepared_cell_inputs
+xlsx/workbook/target.rs	const DEFAULT_FIND_LIMIT
+xlsx/workbook/target.rs	const MAX_FIND_LIMIT
+xlsx/workbook/target.rs	impl Workbook / fn ensure_objects_movable
+xlsx/workbook/target.rs	impl Workbook / fn find_in_cells
+xlsx/workbook/target.rs	impl Workbook / fn find_text
+xlsx/workbook/target.rs	impl Workbook / fn visible_sheet_neighbor
+xlsx/workbook/target.rs	struct FindOptions
+xlsx_calc/array.rs	fn evaluate_scalar
+xlsx_calc/graph.rs	impl DepGraph / fn add_sheet
+xlsx_calc/graph/snapshot.rs	impl SnapshotGraphBuilder / fn migrated_entries
+xlsx_model/date.rs	impl DateSystem / fn serial_to_unix_days
+xlsx_model/progress.rs	fn tick_n
+xlsx_model/sheet_qualifier.rs	fn sheet_qualifiers
+xlsx_model/workbook.rs	const MAX_DEFINED_NAMES
+xlsx_model/workbook.rs	impl Sheet / fn hyperlink_at
+xlsx_ops/proposals.rs	impl ProposalSet / fn with_id_counter
+xlsx_ops/undo.rs	impl UndoStack / fn redo_depth
+xlsx_ops/undo.rs	impl UndoStack / fn undo_depth
+xlsx_parse/mod.rs	const MAX_DEFINED_NAMES
+xlsx_parse/mod.rs	fn parse_workbook_with_package
+xlsx_parse/package.rs	fn part_content_types
+xlsx_parse/package.rs	impl PreservedPackage / fn requests_full_calculation
+xlsx_parse/package.rs	impl PreservedPackage / fn source_sheet_allows_chart_edits
+xlsx_parse/package.rs	impl PreservedPackage / fn source_sheet_page_setup
+xlsx_parse/package_facts.rs	impl<'a> PackageFactsView<'a> / fn source_present
+xlsx_parse/read.rs	fn parse_auto_filter
+xlsx_raster/native.rs	impl RasterFonts / fn shared_font_data
+xlsx_render/mod.rs	fn build_display_list
+xlsx_render/mod.rs	fn build_display_list_with_charts
+xlsx_render/mod.rs	fn build_display_list_with_charts_and_ghosts
+xlsx_render/mod.rs	fn build_display_list_with_geometry
+xlsx_render/mod.rs	fn build_display_list_with_geometry_and_text_runs
+xlsx_render/mod.rs	fn build_display_list_with_ghosts
+xlsx_render/mod.rs	fn build_display_list_with_text_runs
+xlsx_render/mod.rs	fn build_frame
+xlsx_render/mod.rs	fn build_frame_with_text_runs
+xlsx_render/mod.rs	fn build_print_display_list_with_charts
+xlsx_render/mod.rs	fn build_print_display_list_with_text_runs
 keep	docx_layout/hit.rs	*
 keep	docx_layout/hit_connector.rs	*
-keep	docx_layout/session.rs	enum BodySpan
-keep	docx_layout/session.rs	impl Sessions
-keep	docx_layout/session.rs	impl Sessions / fn new
-keep	docx_layout/session.rs	impl Stored
-keep	docx_layout/session.rs	struct Sessions
-keep	docx_layout/session.rs	struct Stored
-keep	docx_parse/s9.rs	fn parse_docx_preview_with_connectors_and_depth
-keep	docx_parse/s9.rs	fn parse_media_preview
 keep	xlsx_render/geometry.rs	*
 keep	xlsx_render/hit.rs	*
-back	docx/document/session.rs	impl ModelIds / fn failure
-back	docx/types.rs	const DEFAULT_SERIALIZATION_TIME
-back	docx_edit/batch.rs	enum EditFailureReason
-back	docx_edit/batch.rs	enum EditTarget
-back	docx_edit/batch.rs	fn failure
-back	docx_edit/batch.rs	fn unsupported
-back	docx_edit/batch.rs	impl EditFailure
-back	docx_edit/batch.rs	impl Fill<'_> / fn placeholder
-back	docx_edit/batch.rs	struct EditFailure
-back	docx_edit/canonical.rs	fn canonical_item_value
-back	docx_edit/canonical.rs	fn canonical_map
-back	docx_edit/canonical.rs	fn normalize_value
-back	docx_edit/canonical.rs	fn object
-back	docx_edit/canonical.rs	fn write_bytes
-back	docx_edit/canonical.rs	fn write_item
-back	docx_edit/canonical.rs	impl StorySink for Vec<CanonicalItem>
-back	docx_edit/compare/format.rs	impl RunStyles
-back	docx_edit/compare/format.rs	struct Chain
-back	docx_edit/compare/format.rs	struct Read
-back	docx_edit/compare/format.rs	struct RunStyles
-back	docx_edit/compare/format.rs	type ComplexScript
-back	docx_edit/compare/options.rs	const MAX_AUTHOR_UNITS
-back	docx_edit/compare/options.rs	const MAX_DATE_BYTES
-back	docx_edit/compare/options.rs	fn check_author_length
-back	docx_edit/compare/options.rs	fn check_date_length
-back	docx_edit/compare/options.rs	struct LimitsWire
-back	docx_edit/deterministic.rs	fn json_stable
-back	docx_edit/deterministic.rs	fn json_stable_fast
-back	docx_edit/deterministic.rs	fn json_stable_fast_at
-back	docx_edit/engine.rs	struct NegativeZero
-back	docx_edit/frame_delta.rs	impl StringTable
-back	docx_edit/frame_delta.rs	struct StringTable
-back	docx_edit/frame_delta/typed_page.rs	enum GlyphNum
-back	docx_edit/frame_delta/typed_page.rs	enum Slot
-back	docx_edit/frame_delta/typed_page.rs	fn ineligible
-back	docx_edit/frame_delta/typed_page.rs	fn unsupported
-back	docx_edit/frame_delta/typed_page.rs	impl PageHashes
-back	docx_edit/frame_delta/typed_page.rs	struct CompactGlyph
-back	docx_edit/frame_delta/typed_page.rs	struct EmitContainer
-back	docx_edit/frame_delta/typed_page.rs	struct EmitSer
-back	docx_edit/frame_delta/typed_page.rs	struct GlyphElemProbe
-back	docx_edit/frame_delta/typed_page.rs	struct GlyphFieldProbe
-back	docx_edit/frame_delta/typed_page.rs	struct GlyphSeqBuilder
-back	docx_edit/frame_delta/typed_page.rs	struct KeySer
-back	docx_edit/frame_delta/typed_page.rs	struct PageHashes
-back	docx_edit/frame_delta/typed_page.rs	struct Scope
-back	docx_edit/frame_delta/typed_page.rs	struct SerError
-back	docx_edit/mod.rs	impl EditingDoc / fn holds_pending_update
-back	docx_edit/paragraph_patch_plan.rs	fn same_attrs
-back	docx_edit/save/revision_ids.rs	const NO_SITE
-back	docx_edit/save/revision_ids/collect.rs	impl Collected
-back	docx_edit/save/session.rs	const DEFAULT_NOW
-back	docx_edit/structured/pages.rs	fn failure
-back	docx_edit/target.rs	const READ_PARAGRAPH_LIMIT
-back	docx_edit/target.rs	const READ_TEXT_LIMIT
-back	docx_edit/target.rs	impl<'a, T: ReadTxn> Views<'a, T> / fn doc
-back	docx_parse/serializer/s10.rs	impl SerializerDeterminism
-back	docx_parse/serializer/s10.rs	struct SerializerDeterminism
-back	docx_parse/serializer/s13.rs	fn default_true
-back	docx_parse/serializer/s13.rs	impl Default for S13SaveOptions
-back	docx_parse/serializer/s13.rs	struct S13SaveOptions
-back	docx_parse/serializer/s13.rs	struct S13SaveRequest
-back	docx_parse/serializer/s13.rs	struct S13SelectiveSave
-back	docx_parse/serializer/s13.rs	struct S13SourceParagraph
-back	docx_parse/serializer/s13.rs	struct S13SourceParagraphs
-pptx_edit/mod.rs	impl DeckSession / fn apply_update_v1
-pptx_edit/mod.rs	impl DeckSession / fn observe_update_v1
-pptx/presentation.rs	impl Presentation / fn apply_update_v1
-pptx/presentation.rs	impl Presentation / fn observe_update_v1
-pptx/presentation.rs	impl Presentation / fn apply_update
-pptx_edit/engine.rs	impl Document / fn apply_update_json
-pptx_edit/engine.rs	impl Document / fn start_update_observation

@@ -454,7 +454,13 @@ def release_builds():
     """What the release workflow builds: each binary as (name, features), and
     the command and output of the WASI module."""
     yml = (ROOT / ".github" / "workflows" / "release.yml").read_text()
-    bins = re.findall(r"^\s+bin: (\S+)\n(?:\s+features: (\S+)\n)?", yml, re.M)
+    # Step by step: a binary has two, its trial build and its upload.
+    bins = {}
+    for step in re.split(r"^\s+- ", yml, flags=re.M):
+        if name := re.search(r"^\s+bin: (\S+)$", step, re.M):
+            features = re.search(r"^\s+features: (\S+)$", step, re.M)
+            bins[name.group(1)] = features.group(1) if features else ""
+    bins = list(bins.items())
     wasi = re.search(r"run: (cargo build .*--target wasm32-wasip1.*)", yml).group(1).split()
     out = re.search(r"cp (target/wasm32-wasip1/release/\S+\.wasm)", yml).group(1)
     return bins, wasi, out

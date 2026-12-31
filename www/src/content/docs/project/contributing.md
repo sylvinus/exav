@@ -99,7 +99,7 @@ make lint    # CI's clippy passes (-D warnings), cargo fmt --check and a check o
 
 | target | what it covers | needs |
 | --- | --- | --- |
-| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums`, `--no-default-features`, `unstable-internals`, `testing-faults`, and exav-render's `office-*`, `markdown`, `text-pdf` and `text-office` passes | cargo-nextest, a C compiler |
+| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums` and with `pdf-pages`, `--no-default-features`, `_unstable-internals`, `_testing-faults`, and exav-render's `office-*`, `markdown`, `text-pdf` and `text-office` passes | cargo-nextest, a C compiler |
 | `make test-wasm` | the extractor, core and PE emulator unit tests on 32-bit `wasm32-wasip1` | `wasmtime` |
 | `make test-js` | the WASM bindings' vitest units and Playwright browser tests | Node.js, `wasm-pack`, python3; downloads Chromium |
 | `make test-viewer` | `@exav/viewer`: its wasm modules rebuilt from the current source, vitest units, the package as `npm publish` would upload it, the sink and wasm-import gates, and the demo driven in headless browsers under its Content-Security-Policy | Node.js, `wasm-bindgen-cli` at the version the viewer pins; downloads browsers |

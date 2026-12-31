@@ -424,15 +424,15 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.exav-viewer-notes {
+.exav-viewer-comments {
   padding-inline: 0.25rem;
   font-size: 0.875rem;
 }
-.exav-viewer-notes p {
+.exav-viewer-comments p {
   margin: 0;
   padding: 0.25rem 0.25rem;
 }
-.exav-viewer-notes-title {
+.exav-viewer-comments-title {
   font-weight: 500;
   color: var(--exav-viewer-text-strong);
 }
@@ -454,13 +454,13 @@
   align-items: center;
   gap: 0.25rem;
 }
-.exav-viewer-attachment .exav-viewer-note-entry {
+.exav-viewer-attachment .exav-viewer-comment-entry {
   display: flex;
   min-width: 0;
   flex: 1;
   flex-direction: column;
 }
-.exav-viewer-note-entry {
+.exav-viewer-comment-entry {
   display: block;
   width: 100%;
   padding: 0.375rem 0.5rem;
@@ -473,8 +473,15 @@
   overflow-wrap: anywhere;
   cursor: pointer;
 }
-.exav-viewer-note-entry:hover,
-.exav-viewer-note-entry[aria-current="true"] {
+.exav-viewer-comment-entry[data-resolved] {
+  color: var(--exav-viewer-muted);
+}
+.exav-viewer-comment-entry .exav-viewer-comment-resolved {
+  font-size: 0.75rem;
+  font-style: italic;
+}
+.exav-viewer-comment-entry:hover,
+.exav-viewer-comment-entry[aria-current="true"] {
   background: var(--exav-viewer-active);
 }
 .exav-viewer-outline-entry:hover {
@@ -923,7 +930,7 @@
   width: max-content;
   min-width: 100%;
   margin: 0 auto;
-  /* What the note's box is placed in. */
+  /* What the comment's box is placed in. */
   position: relative;
 }
 .exav-viewer-pdf-page {
@@ -1049,14 +1056,14 @@
 .exav-viewer-pdf-link:focus-visible {
   outline: 2px solid var(--exav-viewer-accent);
 }
-/* Notes (pdf/note-box.ts): a control over each note's place. Only an icon
+/* Comments (comments/comment-box.ts): a control over each one's place. Only an icon
    takes the pointer: under the others the text stays selectable. */
-.exav-viewer-pdf-notes {
+.exav-viewer-pdf-comments {
   position: absolute;
   inset: 0;
   pointer-events: none;
 }
-.exav-viewer-pdf-note {
+.exav-viewer-pdf-comment {
   position: absolute;
   padding: 0;
   border: 0;
@@ -1064,17 +1071,26 @@
   background: transparent;
   pointer-events: none;
 }
-.exav-viewer-pdf-note-icon {
+.exav-viewer-pdf-comment-icon {
   min-width: 24px;
   min-height: 24px;
   pointer-events: auto;
   cursor: pointer;
 }
-.exav-viewer-pdf-note:focus-visible,
-.exav-viewer-pdf-note-icon:hover {
+.exav-viewer-pdf-comment:focus-visible,
+.exav-viewer-pdf-comment-icon:hover {
   outline: 2px solid var(--exav-viewer-accent);
 }
-.exav-viewer-note-box {
+/* The words a comment of a Word file is about, while the comments are shown. */
+.exav-viewer-pdf-comment-words {
+  background: var(--exav-viewer-highlight);
+  mix-blend-mode: multiply;
+}
+.exav-viewer-pdf-comment-words[aria-expanded="true"] {
+  outline: 2px solid var(--exav-viewer-highlight-current);
+  outline-offset: 1px;
+}
+.exav-viewer-comment-box {
   position: absolute;
   z-index: 3;
   box-sizing: border-box;
@@ -1092,10 +1108,10 @@
   overflow-wrap: anywhere;
   touch-action: auto;
 }
-.exav-viewer-note p {
+.exav-viewer-comment p {
   margin: 0;
 }
-.exav-viewer-note-head {
+.exav-viewer-comment-head {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -1103,16 +1119,16 @@
   font-size: 0.75rem;
   color: var(--exav-viewer-muted);
 }
-.exav-viewer-note-author {
+.exav-viewer-comment-author {
   color: var(--exav-viewer-text-strong);
 }
-.exav-viewer-note-text {
+.exav-viewer-comment-text {
   white-space: pre-wrap;
 }
-.exav-viewer-note-file {
+.exav-viewer-comment-file {
   color: var(--exav-viewer-muted);
 }
-.exav-viewer-note-reply {
+.exav-viewer-comment-reply {
   margin-top: 0.5rem;
   margin-inline-start: 0.75rem;
   padding-inline-start: 0.5rem;

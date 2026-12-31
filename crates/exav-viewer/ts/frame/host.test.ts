@@ -353,6 +353,7 @@ describe("what the frame sends", () => {
       // A colour that would make the host fetch a URL the frame chose.
       { type: "controllers", session: 0, values: { layers: { kind: "layers", items: [{ id: "a", name: "a", color: "url(https://x.test/?leak)", visible: true }] } }, statics: {} },
       { type: "controllers", session: 0, values: { layers: LAYERS }, statics: { ground: { light: "#fff", dark: "red; background: url(x)" } } },
+      { type: "controllers", session: 0, values: { layers: LAYERS }, statics: { comments: { known: "yes" } } },
       // A controller the protocol does not have.
       { type: "controllers", session: 0, values: { layers: LAYERS, image: {} }, statics: {} },
       // A string past its limit.
@@ -977,37 +978,47 @@ describe("the viewport", () => {
   });
 });
 
-describe("the notes of the frame", () => {
-  const NOTE = { id: "1.0", page: 1, type: "Text", author: "A", date: "", text: "t", area: null, replies: [] };
+describe("the comments of the frame", () => {
+  const COMMENT = { id: "1.0", page: 1, type: "Text", author: "A", date: "", text: "t", area: null, replies: [] };
 
   it("are followed only while the host follows them, and opened by id", async () => {
     const f = await mount({}, "report.pdf");
-    await f.send({ type: "controllers", session: 0, values: { notes: null }, statics: {} });
-    const notes = f.controllers().notes!;
+    await f.send({ type: "controllers", session: 0, values: { comments: null }, statics: {} });
+    const comments = f.controllers().comments!;
     const told = () => f.received.filter((m) => m.type === "watch" || m.type === "unwatch").map((m) => `${m.type} ${m.key}`);
     expect(told()).toEqual([]);
-    const stop = notes.subscribe(() => {});
-    await until(() => expect(told()).toEqual(["watch notes"]));
-    expect(notes.get()).toEqual({ items: [], open: null, reading: false, capped: false });
-    await f.send({ type: "state", session: 0, key: "notes", value: { items: [NOTE], open: null, reading: false, capped: false } });
-    expect(notes.get().items).toEqual([NOTE]);
-    notes.open("1.0");
-    await until(() => expect(f.received.find((m) => m.type === "command")).toMatchObject({ target: "notes", action: "open", args: ["1.0"] }));
+    const stop = comments.subscribe(() => {});
+    await until(() => expect(told()).toEqual(["watch comments"]));
+    expect(comments.get()).toEqual({ items: [], open: null, reading: false, capped: false });
+    await f.send({ type: "state", session: 0, key: "comments", value: { items: [COMMENT], open: null, reading: false, capped: false } });
+    expect(comments.get().items).toEqual([COMMENT]);
+    comments.open("1.0");
+    await until(() => expect(f.received.find((m) => m.type === "command")).toMatchObject({ target: "comments", action: "open", args: ["1.0"] }));
     stop();
-    await until(() => expect(told()).toEqual(["watch notes", "unwatch notes"]));
+    await until(() => expect(told()).toEqual(["watch comments", "unwatch comments"]));
+  });
+
+  it("are known before they are followed where the frame says so", async () => {
+    const known = async (statics: object) => {
+      const f = await mount({}, "report.docx");
+      await f.send({ type: "controllers", session: 0, values: { comments: null }, statics });
+      return f.controllers().comments?.known;
+    };
+    expect(await known({ comments: { known: true } })).toBe(true);
+    expect(await known({})).toBeUndefined();
   });
 
   it("wait to be asked for where the frame says so, and are asked for with read", async () => {
     const f = await mount({}, "report.pdf");
-    await f.send({ type: "controllers", session: 0, values: { notes: null }, statics: {} });
-    const notes = f.controllers().notes!;
-    notes.subscribe(() => {});
-    await f.send({ type: "state", session: 0, key: "notes", value: { items: [], open: null, reading: false, capped: false, ask: true } });
-    expect(notes.get()).toMatchObject({ ask: true });
-    notes.read();
-    await until(() => expect(f.received.find((m) => m.type === "command")).toMatchObject({ target: "notes", action: "read" }));
-    await f.send({ type: "state", session: 0, key: "notes", value: { items: [], open: null, reading: true, capped: false, asked: true } });
-    expect(notes.get()).toMatchObject({ reading: true, asked: true });
+    await f.send({ type: "controllers", session: 0, values: { comments: null }, statics: {} });
+    const comments = f.controllers().comments!;
+    comments.subscribe(() => {});
+    await f.send({ type: "state", session: 0, key: "comments", value: { items: [], open: null, reading: false, capped: false, ask: true } });
+    expect(comments.get()).toMatchObject({ ask: true });
+    comments.read();
+    await until(() => expect(f.received.find((m) => m.type === "command")).toMatchObject({ target: "comments", action: "read" }));
+    await f.send({ type: "state", session: 0, key: "comments", value: { items: [], open: null, reading: true, capped: false, asked: true } });
+    expect(comments.get()).toMatchObject({ reading: true, asked: true });
   });
 });
 

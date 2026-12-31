@@ -628,12 +628,13 @@ fn extract_pepack(
     //
     // `cut` is the limit that ended a run which recovered nothing. It is held
     // until the packer is reported below, so that `--detect packed` can name it.
+    let mut why = None;
     #[cfg(feature = "pe-emu")]
     let cut = if identified.is_some_and(Packer::is_virtualizer) {
         None
     } else {
-        let label = identified.map(packer_name).unwrap_or("runtime");
-        match emulated_unpack(data, budget, visit, label)? {
+        let label = identified.map(packer_name).unwrap_or(UNNAMED);
+        match emulated_unpack_why(data, budget, visit, label, &mut why)? {
             Recovered::Halt => return Ok(Some(())),
             // The archive after the image, and in the image too when the
             // stub did not unfold all of it.
@@ -684,8 +685,10 @@ fn extract_pepack(
              unpacked; the bytes present were scanned, but signatures written \
              against native code cannot match the bytecode"
         } else {
-            "executable packed with a format exav cannot unpack; \
-             the packed bytes were scanned but the original image was not"
+            why.unwrap_or(
+                "executable packed with a format exav cannot unpack; \
+                 the packed bytes were scanned but the original image was not",
+            )
         };
         let e = Entry::unsupported(
             format!("{}-packed image", packer_name(packer)),
@@ -742,13 +745,63 @@ pub(crate) enum Recovered {
 ///   which is where a loader that never rewrites its own image puts the payload.
 ///
 /// A run a budget cut short ends in `Err` once its members are emitted, or in
-/// `Recovered::Cut` when it had recovered nothing.
+/// `Recovered::Cut` when it had recovered nothing. A run that stopped short
+/// for another reason is reported as an unsupported member after what it
+/// recovered.
 #[cfg(feature = "pe-emu")]
 pub(crate) fn emulated_unpack(
     data: &[u8],
     budget: &mut Budget,
     visit: crate::stream::Visit<()>,
     label: &str,
+) -> Result<Recovered, LimitHit> {
+    emulated_unpack_why(data, budget, visit, label, &mut None)
+}
+
+/// The label of a stub no packer's marks name.
+#[cfg(feature = "pe-emu")]
+const UNNAMED: &str = "runtime";
+
+/// Why a run that no limit cut did not finish the unpacking, in the words of
+/// the report.
+#[cfg(feature = "pe-emu")]
+fn unfinished_reason(end: x86::End) -> &'static str {
+    macro_rules! reason {
+        ($why:literal) => {
+            concat!(
+                "packed executable that could not be unpacked whole: ",
+                $why,
+                "; the packed bytes were scanned but the original program was not"
+            )
+        };
+    }
+    match end {
+        x86::End::Exited => reason!("the unpacking code exited before it started the program"),
+        x86::End::Instruction => {
+            reason!("the unpacking code uses an instruction the emulator does not run")
+        }
+        x86::End::Call => {
+            reason!("the unpacking code calls Windows functions the emulator does not provide")
+        }
+        x86::End::NotRun => {
+            reason!("the emulator could not load it (only 32-bit programs are run)")
+        }
+        x86::End::ReachedStart => reason!("the rebuilt program could not be written out"),
+        x86::End::Steps | x86::End::Idle | x86::End::Memory | x86::End::Fault => {
+            reason!("the unpacking code stopped on an error the emulator could not get past")
+        }
+    }
+}
+
+/// [`emulated_unpack`], with `why` set when the unpacking was left unfinished
+/// and no limit is the cause.
+#[cfg(feature = "pe-emu")]
+fn emulated_unpack_why(
+    data: &[u8],
+    budget: &mut Budget,
+    visit: crate::stream::Visit<()>,
+    label: &str,
+    why: &mut Option<&'static str>,
 ) -> Result<Recovered, LimitHit> {
     budget.count_entry()?;
     let cap = budget.reserve()?.min(budget.packed_image_cap());
@@ -764,8 +817,10 @@ pub(crate) fn emulated_unpack(
         max_dump: usize::try_from(cap.min(dump_cap)).unwrap_or(usize::MAX),
         max_pages: usize::try_from(cap.min(memory_cap) / exav_pe_emu::PAGE_SIZE as u64)
             .unwrap_or(usize::MAX),
+        max_payload_bytes: memory_cap.min(budget.left()),
         ..Default::default()
     };
+    let payload_total_cut = budget.left() < memory_cap;
     // Named before the run: what is left of the extraction total changes as
     // members are committed.
     let memory_hit = budget.pe_memory_exhausted(
@@ -785,15 +840,40 @@ pub(crate) fn emulated_unpack(
     // of the scan's are the same, both ended it, and both are named: raising
     // one alone would change nothing.
     let steps_cut = report.ticks >= limits.max_ticks;
-    let memory_cut =
-        report.out_of_pages && !report.unpacked.as_ref().is_some_and(|u| u.reached_oep);
+    let memory_cut = report.extra_too_large
+        || (report.out_of_pages && !report.unpacked.as_ref().is_some_and(|u| u.reached_oep));
     // The idle window ending the run is a limit only for an image the stub did
     // not finish writing: a run that has written everything it was filling has
     // lost nothing by stopping.
     let idle_cut = report.idle_stop && !report.filled;
-    let ended = |budget: &Budget, done: Recovered| {
-        if !steps_cut && !memory_cut && !idle_cut {
-            return Ok(done);
+    let payload_cut = report.extra_cut;
+    let cut = steps_cut || memory_cut || idle_cut || payload_cut;
+    let lost_nothing = report.idle_stop && report.filled;
+    let end = report.end;
+    // `short` is the reason to report when no limit explains the stop.
+    let ended = |budget: &mut Budget,
+                 visit: crate::stream::Visit<()>,
+                 why: &mut Option<&'static str>,
+                 done: Recovered,
+                 short: Option<&'static str>| {
+        if !cut {
+            *why = short;
+            let (Some(reason), Recovered::Emitted { .. }) = (short, &done) else {
+                return Ok(done);
+            };
+            budget.count_entry()?;
+            // An unnamed packer gives `--detect packed` no name to report.
+            let kind = if label == UNNAMED { "program" } else { "image" };
+            let e = Entry::unsupported(
+                format!("{label}-packed {kind}"),
+                data.len() as u64,
+                false,
+                reason,
+            );
+            return Ok(match crate::stream::emit_entry(e, budget, visit)? {
+                Some(()) => Recovered::Halt,
+                None => Recovered::Emitted { complete: false },
+            });
         }
         let hit = if steps_cut && room == stub_steps {
             budget.pe_steps_exhausted()
@@ -802,6 +882,10 @@ pub(crate) fn emulated_unpack(
         } else if steps_cut {
             budget.pe_stub_exhausted()
         } else if memory_cut {
+            memory_hit.clone()
+        } else if payload_cut && payload_total_cut {
+            budget.extracted_exhausted()
+        } else if payload_cut {
             memory_hit.clone()
         } else {
             budget.pe_idle_exhausted()
@@ -835,8 +919,12 @@ pub(crate) fn emulated_unpack(
     } else {
         Recovered::Nothing
     };
+    // With no image of its own: a loader that ran to its exit, or reached a
+    // program's start, has finished. Anything recovered or not, otherwise.
+    let finished = matches!(end, x86::End::Exited | x86::End::ReachedStart) && emitted;
+    let short = (!finished && !lost_nothing).then(|| unfinished_reason(end));
     let Some(unpacked) = report.unpacked else {
-        return ended(budget, fallback);
+        return ended(budget, visit, why, fallback, short);
     };
     // Output gate: only a buffer that reads back as a PE image is emitted. A
     // run that ended mid-decompression leaves the headers intact, so this
@@ -844,9 +932,11 @@ pub(crate) fn emulated_unpack(
     // headers the stub overwrote with something else, where there is no way to
     // tell code from rubble.
     if !looks_like_pe(&unpacked.data) {
-        return ended(budget, fallback);
+        return ended(budget, visit, why, fallback, short);
     }
-    let name = if unpacked.reached_oep {
+    let reached = unpacked.reached_oep;
+    let short = (!reached && !lost_nothing).then(|| unfinished_reason(end));
+    let name = if reached {
         format!("{label}-emulated")
     } else {
         format!("{label}-emulated-partial")
@@ -858,12 +948,8 @@ pub(crate) fn emulated_unpack(
     if crate::stream::emit_entry(entry, budget, visit)?.is_some() {
         return Ok(Recovered::Halt);
     }
-    ended(
-        budget,
-        Recovered::Emitted {
-            complete: unpacked.reached_oep,
-        },
-    )
+    let done = Recovered::Emitted { complete: reached };
+    ended(budget, visit, why, done, short)
 }
 
 /// The unpacked program of `packed` as clamscan writes it, for the packers

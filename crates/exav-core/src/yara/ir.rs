@@ -1197,7 +1197,12 @@ fn eval_of(
             ((total as f64) * p / 100.0).ceil() as i64
         }
     };
-    Some(Value::Bool(satisfied >= required))
+    // As in yara-x, `0 of` means `none of`.
+    Some(Value::Bool(if required == 0 {
+        satisfied == 0
+    } else {
+        satisfied >= required
+    }))
 }
 
 fn pattern_present(id: usize, anchor: &Option<Anchor>, ctx: &EvalCtx) -> Option<bool> {

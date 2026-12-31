@@ -46,6 +46,7 @@ Added
   (`image::decode` of exav-render).
 - Horizontal sampling factor 3, where every factor divides the largest one. The
   samples are repeated, as djpeg does.
+- `JpegDecoder::coefficient_bytes`, for the callers' memory limits.
 
 Changed
 

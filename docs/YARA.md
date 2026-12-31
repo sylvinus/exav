@@ -131,6 +131,10 @@ string-ops/`matches`); `for … in`/`for … of`/`with`; integer reads
 (`filename`/`filepath`/`extension`); rule references; global/private rules; and
 the `pe`/`math`/`hash`/`string`/`time`/`elf`/`dotnet` modules.
 
+**Global rules** apply to the rules of their own source only (one rule file, or
+one `Compiler::add_source` call), where yara-x applies them to a namespace.
+A rule of a later source that names a rule so gated sees it as not matching.
+
 **External variables** are declared string-typed by default (`Compiler::new`
 pre-declares the five standard ones; `Compiler::define_external` adds more) and
 set per scan (`Scanner::set_global`; exav-core threads the filename from

@@ -1,5 +1,6 @@
 //! Pages, sheets and slides of a DOCX, XLSX or PPTX drawn into pixels by
-//! exav-office. Feature `office-draw`.
+//! exav-render-docx, -xlsx and -pptx. A feature a format (`docx`, `xlsx`,
+//! `pptx`); `office-draw` is all three.
 //!
 //! [`pages`] draws pages at one scale: the whole file is read for them, for
 //! [`first_page`] no more than that page needs. A page's size is known only once
@@ -14,27 +15,46 @@ pub use crate::formats::office::open::{Kind, OpenError, Opened, Package, kind, k
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use exav_office::guard;
+use exav_render_ooxml::shim::guard;
 
 use crate::draw::{DrawLimits, Drawn};
-use crate::fonts::OfficeFace;
 use crate::formats::image::{self, Format};
+
+/// A face for Office files, by the family name a file asks for it with.
+#[derive(Clone)]
+pub struct OfficeFace {
+    pub family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub data: std::sync::Arc<[u8]>,
+}
 
 /// The scale at which a page has one pixel for each of its points. At 1 it has
 /// 96 pixels an inch.
 pub const POINT_SCALE: f64 = 0.75;
 
-/// The most pixels of one picture, and the longest side, that exav-office
+/// The most pixels of one picture, and the longest side, that the format crates
 /// draws.
 pub const MAX_PIXELS: u64 = 16_777_216;
 pub const MAX_SIDE: u32 = 16_384;
+
+/// Whether this build draws a file of this kind: the feature of the format it
+/// is, or converts to, is on. An encrypted file's format is not known.
+pub fn draws(kind: Kind) -> bool {
+    match kind {
+        Kind::Package(Package::Docx) | Kind::Docs(_) => cfg!(feature = "docx"),
+        Kind::Package(Package::Xlsx) | Kind::Sheets(_) => cfg!(feature = "xlsx"),
+        Kind::Package(Package::Pptx) | Kind::Slides(_) => cfg!(feature = "pptx"),
+        Kind::Encrypted => true,
+    }
+}
 
 /// Why nothing, or nothing more, was drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// There is no font to draw with.
     NoFont,
-    /// What exav-office says of the file or the page.
+    /// What the format crate says of the file or the page.
     Office(String),
     /// A picture it drew could not be read back.
     Picture,
@@ -64,7 +84,7 @@ pub struct Pass {
     /// Something is left out that is over no limit: a page that was not handed
     /// over, or content that is not drawn.
     pub left_out: bool,
-    /// What is left out, of any of the pages drawn: exav-office does not say
+    /// What is left out, of any of the pages drawn: the format crate does not say
     /// of which.
     pub missing: Vec<&'static str>,
     /// The characters drawn that no face covers. A caller can register one
@@ -140,7 +160,7 @@ fn draw(
     };
     static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if READY.get().is_none() {
-        exav_office::set_fallback(exav_office::Fallback {
+        exav_render_ooxml::set_fallback(exav_render_ooxml::Fallback {
             regular: fallback(false, false)?,
             italic: fallback(false, true)?,
             bold: fallback(true, false)?,
@@ -148,12 +168,12 @@ fn draw(
             sheet: fallback(false, false)?,
         })
         .map_err(|e| Error::Office(e.to_string()))?;
-        exav_office::set_decoder(tiff::open);
+        exav_render_ooxml::shim::image::set_decoder(tiff::open);
         let _ = READY.set(());
     }
-    let faces: Vec<exav_office::Face<'_>> = faces
+    let faces: Vec<exav_render_ooxml::Face<'_>> = faces
         .iter()
-        .map(|f| exav_office::Face {
+        .map(|f| exav_render_ooxml::Face {
             family: &f.family,
             bold: f.bold,
             italic: f.italic,
@@ -169,19 +189,27 @@ fn draw(
         }
     };
     let scale = scale as f32;
+    #[cfg(feature = "docx")]
     let first_only = wanted.is_none();
     let wanted = wanted.unwrap_or(&|page| page == 0);
     let run = || {
         guard::file(guard_limits(limits), || match package {
-            Package::Docx if first_only => {
-                exav_office::docx_first_page(data, &faces, scale).map(|png| {
+            #[cfg(feature = "docx")]
+            Package::Docx if first_only => exav_render_docx::docx_first_page(data, &faces, scale)
+                .map(|png| {
                     let _ = give(0, png);
                     1
-                })
-            }
-            Package::Docx => exav_office::docx_pages(data, &faces, scale, wanted, &mut give),
-            Package::Xlsx => exav_office::xlsx_sheets(data, &faces, scale, wanted, &mut give),
-            Package::Pptx => exav_office::pptx_slides(data, &faces, scale, wanted, &mut give),
+                }),
+            #[cfg(feature = "docx")]
+            Package::Docx => exav_render_docx::docx_pages(data, &faces, scale, wanted, &mut give),
+            #[cfg(feature = "xlsx")]
+            Package::Xlsx => exav_render_xlsx::xlsx_sheets(data, &faces, scale, wanted, &mut give),
+            #[cfg(feature = "pptx")]
+            Package::Pptx => exav_render_pptx::pptx_slides(data, &faces, scale, wanted, &mut give),
+            #[cfg(not(all(feature = "docx", feature = "xlsx", feature = "pptx")))]
+            _ => Err(exav_render_ooxml::Error::Office(
+                "this build does not draw files of this format".to_string(),
+            )),
         })
     };
     // What an earlier call left on this thread is not of this file.
@@ -192,8 +220,8 @@ fn draw(
         return Err(Error::Picture);
     }
     let count = count.map_err(|e| match e {
-        exav_office::Error::NoFallback => Error::NoFont,
-        exav_office::Error::Office(why) => Error::Office(why),
+        exav_render_ooxml::Error::NoFallback => Error::NoFont,
+        exav_render_ooxml::Error::Office(why) => Error::Office(why),
     })?;
     let mut missing: Vec<&'static str> = report.reasons().map(said).collect();
     if !missing_glyphs.is_empty() {
@@ -209,7 +237,7 @@ fn draw(
     })
 }
 
-/// The caller's limits where exav-office has one for the same thing, its own
+/// The caller's limits where the format crates have one for the same thing, its own
 /// defaults for the rest. Without a time limit there is none on the work.
 fn guard_limits(limits: &DrawLimits) -> guard::Limits {
     let mut to = guard::Limits::default();
@@ -240,7 +268,7 @@ fn said(reason: guard::Reason) -> &'static str {
     }
 }
 
-/// The pixels of a picture exav-office made, within [`MAX_PIXELS`].
+/// The pixels of a picture a format crate made, within [`MAX_PIXELS`].
 fn read_back(png: &[u8]) -> Option<Drawn> {
     let pixels = image::decode(png, Format::Png, MAX_PIXELS * 8).ok()?;
     Some(Drawn {

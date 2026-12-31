@@ -1,7 +1,7 @@
 # Excluded from the workspace (a wasm32-target artifact), so values are explicit.
 [package]
 name = "exav-unpack-wasm"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sylvinus/exav"
@@ -55,7 +55,7 @@ minimal = ["zip", "gzip", "tar"]
 # Deliberately absent from `default`, `standard`, `full` and `minimal`: reachable
 # only from a build that asks for it by name (`npm run build:e2e`), never from
 # anything published.
-testing-faults = []
+_testing-faults = []
 
 # `zip` and `rar` too: `joinSet` joins those sets with their decoders' own joiners.
 all-formats-no-emu = ["exav-unpack/all-formats-no-emu", "zip", "rar"]
@@ -122,7 +122,7 @@ wasm-opt = [
 ]
 
 [dependencies]
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [

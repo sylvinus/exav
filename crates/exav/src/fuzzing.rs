@@ -1,6 +1,6 @@
 //! Entry points for the fuzz targets over what the daemon reads off the
 //! network: the clamd command loop, the ICAP request loop and one HTTP request,
-//! over memory in place of a socket. Not an API; built only with the `fuzzing`
+//! over memory in place of a socket. Not an API; built only with the `_fuzzing`
 //! feature.
 
 use exav_core::{ScanOptions, Scanner};

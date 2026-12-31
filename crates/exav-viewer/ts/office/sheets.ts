@@ -65,15 +65,15 @@ export async function sniffSheet(bytes: Uint8Array, signal?: AbortSignal): Promi
   return (await officeFormat("sheets", bytes, signal)) as SheetFormat | "xlsx" | null;
 }
 
+export const sheetsWorker = (): Worker => new Worker(new URL("./sheets.worker.js", import.meta.url), { type: "module" });
+
 /** Converts in a worker; `signal` (the session's) stops it at once. */
 export async function convertSheet(
   bytes: Uint8Array,
   format: SheetFormat,
   options: { signal?: AbortSignal; timeoutMs?: number; maxMemory?: number } = {},
 ): Promise<SheetResult> {
-  const host: WorkerHost<SheetRequest, SheetResult> = createWorkerHost(
-    () => new Worker(new URL("./sheets.worker.js", import.meta.url), { type: "module" }),
-  );
+  const host: WorkerHost<SheetRequest, SheetResult> = createWorkerHost(sheetsWorker);
   const stop = () => host.destroy();
   options.signal?.addEventListener("abort", stop, { once: true });
   try {

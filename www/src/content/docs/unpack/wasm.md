@@ -157,7 +157,10 @@ verbatim; sanitize paths before writing them anywhere.
 ## Limits
 
 `Archive.open` and `unpack` take an optional limits object. Every key is
-optional; what you leave out keeps the browser default.
+optional; what you leave out (or set to `undefined` or `null`) keeps the browser
+default, and `Infinity` lifts a limit other than `maxRecursion`. A negative
+number, a fraction, `NaN`, a value of another type or an unknown key makes the
+call fail with an error that names it.
 
 ```js
 const archive = await Archive.open(file, {

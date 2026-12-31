@@ -205,7 +205,7 @@ const components = {
 | `Shell` | `open`, `onClose`, `title`, `width`, `children` | the dialog itself |
 | `StatusOverlay` | `status`, `format` | over the surface while loading, converting, empty or failed |
 | `Placeholder` | `state`, `label` | instead of the surface when `source` is null |
-| `OutlineRail` | `outline`, `find`, `notes`, `layers` | a PDF's sections, find box, notes and layers |
+| `OutlineRail` | `outline`, `find`, `comments`, `layers` | a PDF's sections, find box, comments and layers; a Word file's sections, find box and comments |
 | `PageBox` | `pages` | a PDF that numbers its pages itself: the page's label with its place, and a box that takes either |
 | `DrawingRail` | `layers`, `storeys`, `layouts`, `ground`, `selection`, `find`, `info`, `format` | drawings and models |
 | `SlidePager` | `pages` | a presentation's "Slide 2 / 9" |
@@ -221,10 +221,12 @@ const components = {
 | `PresentToggle` | `pages`, `pictures` | the slides alone, full screen on black: a click, Space, the arrows or a swipe turn them, Esc ends it on the slide shown last |
 | `FullscreenToggle` | none | the viewer's box in full screen and back, where the browser has full screen; it is the host page that asks for it, so the frame needs no permission |
 | `PanelToggle` | `open`, `title`, `hideLabel`, `icon`, `controls`, `toggle` | folds and unfolds the side panel; there when a rail is, on a touch screen too |
+| `CommentsToggle` | `open`, `toggle` | lists a Word file's comments in the side panel and marks their text; there when the file has comments |
 
-The six last ones sit together at the bottom right of the surface. Print,
-Present, full screen and the panel's toggle are buttons in one group. Replace one
-with `() => null` to drop it, or with your own, which receives the controller.
+The seven last ones sit together at the bottom right of the surface. Print,
+Present, full screen, the comments and the panel's toggle are buttons in one
+group. Replace one with `() => null` to drop it, or with your own, which
+receives the same props.
 
 On a touch screen, which pinches and has no use for buttons for a mouse, the
 element that has the attribute `data-pointer-only` is hidden, and a group left

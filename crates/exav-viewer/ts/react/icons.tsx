@@ -76,6 +76,12 @@ export const SearchIcon = () => (
     <path d="M21 21l-4.3-4.3" />
   </Svg>
 );
+/** A speech bubble with two lines of text. */
+export const CommentsIcon = () => (
+  <Svg size={18}>
+    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2zM8 8h8M8 12h5" />
+  </Svg>
+);
 export const Plus = () => (
   <Svg size={18}>
     <path d="M12 5v14M5 12h14" />

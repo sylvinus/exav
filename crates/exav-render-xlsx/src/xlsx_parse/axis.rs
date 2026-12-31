@@ -1,0 +1,334 @@
+// From BetterOffice 0.7.1 (Apache-2.0), changed by exav (paths, removed items): see exav-render-ooxml's UPSTREAM.md.
+//! Source-to-current row and column addresses for a preserved sheet.
+
+use std::ops::Range;
+
+use crate::xlsx_model::addr::{MAX_COLS, MAX_ROWS};
+
+/// A monotone partial map from source index to current index on one axis.
+#[derive(Clone, Debug, Eq)]
+pub struct AxisMap {
+    segments: Vec<Segment>,
+    limit: u32,
+    evicted: Vec<Range<u32>>,
+}
+
+/// `len` consecutive source indices from `source` that now start at `current`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Segment {
+    source: u32,
+    len: u32,
+    current: u32,
+}
+
+impl PartialEq for AxisMap {
+    /// Compares the coordinate projection stored in recovery checkpoints.
+    fn eq(&self, other: &Self) -> bool {
+        self.limit == other.limit && self.segments == other.segments
+    }
+}
+
+impl AxisMap {
+    pub fn identity(limit: u32) -> Self {
+        Self {
+            segments: vec![Segment {
+                source: 0,
+                len: limit,
+                current: 0,
+            }],
+            limit,
+            evicted: Vec::new(),
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.segments
+            == [Segment {
+                source: 0,
+                len: self.limit,
+                current: 0,
+            }]
+    }
+
+    /// Whether source order survives: only inserts and deletes, no track move.
+    pub(crate) fn is_monotone(&self) -> bool {
+        self.segments
+            .windows(2)
+            .all(|pair| pair[0].current + pair[0].len <= pair[1].current)
+    }
+
+    /// Whether an insert pushed any of these source tracks off the sheet.
+    pub(crate) fn has_evicted(&self, source: Range<u32>) -> bool {
+        let first = self
+            .evicted
+            .partition_point(|range| range.end <= source.start);
+        self.evicted
+            .get(first)
+            .is_some_and(|range| range.start < source.end)
+    }
+
+    /// Current index of a source index; `None` when deleted or past the limit.
+    pub fn current(&self, source: u32) -> Option<u32> {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.source + segment.len <= source);
+        let segment = self.segments.get(index)?;
+        (source >= segment.source).then(|| segment.current + (source - segment.source))
+    }
+
+    /// Current index of a source index, or of the first source index after it that survives
+    /// when it was deleted: where a deleted row or column's neighbour now sits. `None` when no
+    /// later index survives.
+    pub fn current_at_or_after(&self, source: u32) -> Option<u32> {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.source + segment.len <= source);
+        let segment = self.segments.get(index)?;
+        Some(segment.current + source.saturating_sub(segment.source))
+    }
+
+    /// The source index of a current index; `None` for an inserted one.
+    pub fn source(&self, current: u32) -> Option<u32> {
+        // a move keeps the segments ordered by source, not by current, so the
+        // current index is searched rather than binary-partitioned
+        self.segments.iter().find_map(|segment| {
+            (current >= segment.current && current < segment.current + segment.len)
+                .then(|| segment.source + (current - segment.current))
+        })
+    }
+
+    /// Current spans of a source span, in order; gaps stay split.
+    pub fn current_ranges(&self, source: Range<u32>) -> Vec<Range<u32>> {
+        Self::ranges(&self.segments, source)
+    }
+
+    pub(crate) fn current_ranges_bounded(&self, source: Range<u32>) -> Vec<Range<u32>> {
+        let first = self
+            .segments
+            .partition_point(|segment| segment.source + segment.len <= source.start);
+        let count = self.segments[first..].partition_point(|segment| segment.source < source.end);
+        Self::ranges(&self.segments[first..first + count], source)
+    }
+
+    fn ranges(segments: &[Segment], source: Range<u32>) -> Vec<Range<u32>> {
+        let mut ranges: Vec<Range<u32>> = Vec::new();
+        let mut cursor = source.start;
+        for segment in segments {
+            let start = segment.source.max(source.start);
+            let end = (segment.source + segment.len).min(source.end);
+            if start >= end {
+                continue;
+            }
+            let current = segment.current + (start - segment.source);
+            let range = current..current + (end - start);
+            match ranges.last_mut() {
+                Some(last) if last.end == range.start && cursor == start => {
+                    last.end = range.end;
+                }
+                _ => ranges.push(range),
+            }
+            cursor = end;
+        }
+        ranges
+    }
+
+    /// Records `count` indices inserted at current index `at`.
+    pub fn insert(&mut self, at: u32, count: u32) {
+        let mut segments = Vec::with_capacity(self.segments.len() + 1);
+        let mut evicted = std::mem::take(&mut self.evicted);
+        let mut push = |segment: Segment| {
+            let kept = segment.len.min(self.limit.saturating_sub(segment.current));
+            if kept < segment.len {
+                Self::record_eviction(
+                    &mut evicted,
+                    segment.source + kept..segment.source + segment.len,
+                );
+            }
+            self.push(&mut segments, segment);
+        };
+        for segment in &self.segments {
+            if segment.current + segment.len <= at {
+                push(*segment);
+            } else if segment.current >= at {
+                push(Segment {
+                    current: segment.current.saturating_add(count),
+                    ..*segment
+                });
+            } else {
+                let head = at - segment.current;
+                push(Segment {
+                    len: head,
+                    ..*segment
+                });
+                push(Segment {
+                    source: segment.source + head,
+                    len: segment.len - head,
+                    current: at.saturating_add(count),
+                });
+            }
+        }
+        self.segments = segments;
+        self.evicted = evicted;
+    }
+
+    fn record_eviction(evicted: &mut Vec<Range<u32>>, mut source: Range<u32>) {
+        let first = evicted.partition_point(|range| range.end < source.start);
+        let count = evicted[first..].partition_point(|range| range.start <= source.end);
+        if count > 0 {
+            source.start = source.start.min(evicted[first].start);
+            source.end = source.end.max(evicted[first + count - 1].end);
+        }
+        evicted.splice(first..first + count, [source]);
+    }
+
+    /// Records `count` indices deleted from current index `at`.
+    pub fn delete(&mut self, at: u32, count: u32) {
+        let end = at.saturating_add(count);
+        let mut segments = Vec::with_capacity(self.segments.len() + 1);
+        for segment in &self.segments {
+            let segment_end = segment.current + segment.len;
+            if segment_end <= at {
+                self.push(&mut segments, *segment);
+                continue;
+            }
+            if segment.current >= end {
+                self.push(
+                    &mut segments,
+                    Segment {
+                        current: segment.current - count,
+                        ..*segment
+                    },
+                );
+                continue;
+            }
+            if segment.current < at {
+                let head = at - segment.current;
+                self.push(
+                    &mut segments,
+                    Segment {
+                        len: head,
+                        ..*segment
+                    },
+                );
+            }
+            if segment_end > end {
+                let skipped = end - segment.current;
+                self.push(
+                    &mut segments,
+                    Segment {
+                        source: segment.source + skipped,
+                        len: segment.len - skipped,
+                        current: at,
+                    },
+                );
+            }
+        }
+        self.segments = segments;
+    }
+
+    /// Records `count` indices moved from current index `at` to the gap at
+    /// `before` (a permutation, not a shift, so the map is no longer monotone).
+    /// Both indices are current coordinates, as every other edit takes them.
+    pub fn move_block(&mut self, at: u32, count: u32, before: u32) {
+        let end = at.saturating_add(count);
+        if count == 0 || (before >= at && before <= end) {
+            return;
+        }
+        let target = if before > end { before - count } else { before };
+        let permuted = |current: u32| {
+            if current >= at && current < end {
+                target + (current - at)
+            } else if before > end && current >= end && current < before {
+                current - count
+            } else if before < at && current >= before && current < at {
+                current + count
+            } else {
+                current
+            }
+        };
+        // split every segment against the three current intervals the move
+        // distinguishes, then reorder the pieces by source: the map stays
+        // searchable by source and every lookup finds its permuted position
+        let bounds = [at, end, before];
+        let mut pieces: Vec<(u32, u32, u32)> = Vec::new();
+        for segment in &self.segments {
+            let segment_start = segment.current;
+            let segment_end = segment.current + segment.len;
+            let mut cuts = vec![segment_start, segment_end];
+            cuts.extend(
+                bounds
+                    .into_iter()
+                    .filter(|b| *b > segment_start && *b < segment_end),
+            );
+            cuts.sort_unstable();
+            cuts.dedup();
+            for window in cuts.windows(2) {
+                let (start, stop) = (window[0], window[1]);
+                if start >= stop {
+                    continue;
+                }
+                let source = segment.source + (start - segment.current);
+                let current = permuted(start);
+                let len = stop - start;
+                if current < self.limit {
+                    pieces.push((source, len.min(self.limit - current), current));
+                }
+            }
+        }
+        pieces.sort_unstable_by_key(|(source, _, _)| *source);
+        let mut segments = Vec::with_capacity(pieces.len());
+        for (source, len, current) in pieces {
+            self.push(
+                &mut segments,
+                Segment {
+                    source,
+                    len,
+                    current,
+                },
+            );
+        }
+        self.segments = segments;
+    }
+
+    /// Appends a segment clipped to the limit, merging gapless neighbors.
+    fn push(&self, segments: &mut Vec<Segment>, mut segment: Segment) {
+        if segment.current >= self.limit {
+            return;
+        }
+        segment.len = segment.len.min(self.limit - segment.current);
+        if segment.len == 0 {
+            return;
+        }
+        if let Some(last) = segments.last_mut()
+            && last.source + last.len == segment.source
+            && last.current + last.len == segment.current
+        {
+            last.len += segment.len;
+            return;
+        }
+        segments.push(segment);
+    }
+}
+
+/// Both axes of one preserved sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetAxes {
+    pub rows: AxisMap,
+    pub cols: AxisMap,
+}
+
+impl Default for SheetAxes {
+    fn default() -> Self {
+        Self {
+            rows: AxisMap::identity(MAX_ROWS),
+            cols: AxisMap::identity(MAX_COLS),
+        }
+    }
+}
+
+impl SheetAxes {
+    pub fn is_identity(&self) -> bool {
+        self.rows.is_identity() && self.cols.is_identity()
+    }
+}
+

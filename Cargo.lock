@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "exav"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "clap",
  "exav-core",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "exav-core"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "base64",
  "bit-set",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "exav-grep"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "clap",
  "exav-render",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "exav-imagehash"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "crc32fast",
  "exav-render",
@@ -721,25 +721,82 @@ dependencies = [
 ]
 
 [[package]]
-name = "exav-office"
-version = "0.0.4"
+name = "exav-pe-emu"
+version = "0.0.5"
 dependencies = [
- "base64",
- "exav-office-base",
- "exav-office-word",
- "exav-unpack",
- "hashbrown 0.17.2",
- "memchr",
- "serde",
- "serde_json",
- "thiserror",
- "unicode-properties",
- "unicode-segmentation",
+ "exav-x86",
+ "rustc-hash 2.1.4",
 ]
 
 [[package]]
-name = "exav-office-base"
-version = "0.0.4"
+name = "exav-qr"
+version = "0.0.5"
+dependencies = [
+ "image",
+]
+
+[[package]]
+name = "exav-render"
+version = "0.0.5"
+dependencies = [
+ "clap",
+ "encoding_rs",
+ "exav-qr",
+ "exav-render-cad",
+ "exav-render-docx",
+ "exav-render-ooxml",
+ "exav-render-pdf",
+ "exav-render-pptx",
+ "exav-render-shared",
+ "exav-render-xlsx",
+ "exav-unpack",
+ "flate2",
+ "hayro-jpeg2000",
+ "image",
+ "kurbo",
+ "png",
+ "pulldown-cmark",
+ "qrcode",
+ "quick-xml",
+ "serde_json",
+ "sha2",
+ "skrifa 0.50.0",
+]
+
+[[package]]
+name = "exav-render-cad"
+version = "0.0.5"
+dependencies = [
+ "exav-render-shared",
+ "exav-unpack",
+ "flate2",
+ "kurbo",
+ "quick-xml",
+ "serde_json",
+ "skrifa 0.50.0",
+]
+
+[[package]]
+name = "exav-render-docx"
+version = "0.0.5"
+dependencies = [
+ "base64",
+ "exav-render-ooxml",
+ "exav-unpack",
+ "foldhash",
+ "indexmap",
+ "memchr",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "unicode-segmentation",
+ "zmij",
+]
+
+[[package]]
+name = "exav-render-ooxml"
+version = "0.0.5"
 dependencies = [
  "base64",
  "bytemuck",
@@ -766,66 +823,57 @@ dependencies = [
 ]
 
 [[package]]
-name = "exav-office-word"
-version = "0.0.4"
+name = "exav-render-pdf"
+version = "0.0.5"
+dependencies = [
+ "bitflags",
+ "brotli-decompressor",
+ "exav-render-shared",
+ "exav-unpack",
+ "flate2",
+ "hayro-postscript",
+ "kurbo",
+ "memchr",
+ "moxcms 0.8.1",
+ "phf",
+ "rustc-hash 2.1.4",
+ "serde_json",
+ "siphasher",
+ "skrifa 0.50.0",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "exav-render-pptx"
+version = "0.0.5"
 dependencies = [
  "base64",
- "exav-office-base",
- "foldhash",
- "indexmap",
- "memchr",
- "quick-xml",
+ "exav-render-ooxml",
+ "exav-unpack",
  "serde",
  "serde_json",
  "thiserror",
+ "unicode-properties",
  "unicode-segmentation",
- "zmij",
 ]
 
 [[package]]
-name = "exav-pe-emu"
-version = "0.0.4"
-dependencies = [
- "exav-x86",
- "rustc-hash 2.1.4",
-]
-
-[[package]]
-name = "exav-qr"
-version = "0.0.4"
-dependencies = [
- "image",
-]
-
-[[package]]
-name = "exav-render"
-version = "0.0.4"
+name = "exav-render-shared"
+version = "0.0.5"
 dependencies = [
  "bcdec_rs",
  "bytemuck",
- "clap",
  "encoding_rs",
- "exav-office",
- "exav-qr",
  "exav-unpack",
  "fax",
  "flate2",
  "gif",
- "hayro-ccitt",
- "hayro-jbig2",
  "hayro-jpeg2000",
  "image",
  "kurbo",
  "lzma-rust2",
  "png",
- "pulldown-cmark",
- "qrcode",
- "quick-xml",
  "ruzstd",
- "serde_json",
- "sha2",
- "skrifa 0.50.0",
- "unicode-normalization",
  "vello_cpu",
  "weezl",
  "zenjxl-decoder",
@@ -833,12 +881,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "exav-render-xlsx"
+version = "0.0.5"
+dependencies = [
+ "exav-render-ooxml",
+ "exav-unpack",
+ "hashbrown 0.17.2",
+ "memchr",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "exav-unpack"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "aes",
  "base64",
- "bitflags",
  "bitstream-io",
  "brotli-decompressor",
  "bzip2",
@@ -859,9 +919,7 @@ dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
  "hayro-jpeg2000",
- "hayro-postscript",
  "html5gum",
- "kurbo",
  "lzfse_rust",
  "lzma-rust2",
  "lznt1",
@@ -871,7 +929,6 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.9.1",
  "moxcms 0.8.1",
- "phf",
  "ppmd-rust",
  "quick-xml",
  "rustc-hash 2.1.4",
@@ -880,8 +937,6 @@ dependencies = [
  "sevenz-rust2",
  "sha1",
  "sha2",
- "siphasher",
- "skrifa 0.50.0",
  "stringprep",
  "tar",
  "thiserror",
@@ -892,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "exav-update"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -903,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "exav-x86"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "iced-x86",
 ]

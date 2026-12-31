@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 
+use exav_render::pdf_model::{Attachment, Bounds, ObjectIdentifier};
 use exav_unpack::hayro::syntax::object::{Dict, Stream};
-use exav_unpack::pdf::{Attachment, Bounds, ObjectIdentifier};
 
 use super::{Kind, Open, cut, list, object, optional, string};
 

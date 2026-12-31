@@ -176,7 +176,7 @@ fn a_member_is_markdown_by_its_own_name() {
 }
 
 /// A one-page PDF, its text drawn by `content`, padded to `pad` bytes.
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 fn pdf_with(content: &str, pad: usize) -> Vec<u8> {
     let mut v = format!(
         "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
@@ -194,7 +194,7 @@ fn pdf_with(content: &str, pad: usize) -> Vec<u8> {
     v
 }
 
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 #[test]
 fn a_pdfs_text_is_matched_though_its_bytes_hold_it_in_pieces() {
     let pdf = pdf_with(
@@ -205,7 +205,7 @@ fn a_pdfs_text_is_matched_though_its_bytes_hold_it_in_pieces() {
     assert!(found(0, "pay to evil.example", None, &pdf));
 }
 
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 #[test]
 fn a_compressed_pdf_stream_is_read_through() {
     use std::io::Write;
@@ -717,7 +717,7 @@ fn a_pdf_link_annotations_target_is_judged() {
     ));
 }
 
-#[cfg(feature = "visible-text-pdf")]
+#[cfg(feature = "text-pdf")]
 #[test]
 fn a_pdf_link_whose_text_names_another_site_than_its_target_is_phishing() {
     let spoof = |label: &str| {

@@ -46,7 +46,8 @@ pub struct Hyperlink {
 pub struct Hyperlinks {
     /// Each distinct link once, in the order of the object map.
     pub links: Vec<Hyperlink>,
-    /// More links than were asked for: the rest were not collected.
+    /// More links than were asked for, or objects that were not read
+    /// ([`Dwg::is_spent`]): the rest were not collected.
     pub cut: bool,
 }
 
@@ -75,7 +76,9 @@ impl Dwg<'_> {
                 .collect::<Vec<_>>()
         });
         // A link is a copy of bytes of the objects: never more than they hold.
-        collect(found, max, self.objects().len().saturating_mul(2))
+        let mut links = collect(found, max, self.objects().len().saturating_mul(2));
+        links.cut |= self.is_spent();
+        links
     }
 
     /// The handles of the APPID entries named `PE_URL`.

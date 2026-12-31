@@ -1,6 +1,6 @@
 {
   "name": "@exav/viewer",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "type": "module",
   "description": "An embeddable file viewer for the browser: PDF, images (TIFF, BMP and more through memory-safe WebAssembly), DWG and DXF drawings, Word, Excel, PowerPoint, CSV, text, Markdown, JSON and XML, IFC, STEP, STL, OBJ, PLY, glTF and 3MF models, DICOM, electronic invoices (UBL, CII, FatturaPA), video, audio, and what is inside an archive. Each format's engine loads only when a file of that format is opened.",
   "license": "MIT",

@@ -228,16 +228,16 @@ fn block_reader<'a>(
     let reader = open_block(
         block, src, pack_range, pack_sizes, total, password, max_buffer,
     )?;
-    #[cfg(feature = "test-util")]
+    #[cfg(feature = "_test-util")]
     let reader: Box<dyn Read + 'a> = Box::new(Decoded(reader));
     Ok(reader)
 }
 
 /// A folder's decoder, its output counted as [`crate::work::Work::SevenzDecoded`].
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 struct Decoded<R>(R);
 
-#[cfg(feature = "test-util")]
+#[cfg(feature = "_test-util")]
 impl<R: Read> Read for Decoded<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let n = self.0.read(out)?;

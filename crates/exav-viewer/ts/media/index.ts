@@ -8,7 +8,7 @@ import { MATCHERS } from "../core/formats.js";
 import { planRect, RasterError, throwIfAborted } from "../core/pictures.js";
 import { bitmapOf, createCanvas, createPictures, release } from "../core/raster.js";
 import { writable } from "../core/store.js";
-import type { FormatPlugin, MediaController, MediaState, Raster, RasterOptions, Renderer } from "../core/types.js";
+import type { BuiltinPlugin, MediaController, MediaState, Raster, RasterOptions, Renderer } from "../core/types.js";
 
 export interface MediaOptions {
   /**
@@ -199,10 +199,13 @@ const player = (kind: "video" | "audio"): Renderer<MediaOptions> => ({
   },
 });
 
-export function video(options: MediaOptions = {}): FormatPlugin<MediaOptions> {
-  return { id: "video", match: MATCHERS.video, capabilities: ["media", "pictures"], options, load: async () => player("video") };
+/** The browser plays them. */
+const prefetch = async () => [];
+
+export function video(options: MediaOptions = {}): BuiltinPlugin<MediaOptions> {
+  return { id: "video", match: MATCHERS.video, capabilities: ["media", "pictures"], options, load: async () => player("video"), prefetch };
 }
 
-export function audio(options: MediaOptions = {}): FormatPlugin<MediaOptions> {
-  return { id: "audio", match: MATCHERS.audio, capabilities: ["media"], options, load: async () => player("audio") };
+export function audio(options: MediaOptions = {}): BuiltinPlugin<MediaOptions> {
+  return { id: "audio", match: MATCHERS.audio, capabilities: ["media"], options, load: async () => player("audio"), prefetch };
 }

@@ -173,6 +173,15 @@ impl Mem {
         }
     }
 
+    /// Whether code has been fetched from the page holding `addr`.
+    #[inline]
+    pub fn has_run(&mut self, addr: u32) -> bool {
+        match self.slot(addr >> PAGE_SHIFT) {
+            Some(slot) => self.pages[slot as usize].executed,
+            None => false,
+        }
+    }
+
     /// Whether the page holding `addr` runs code the run produced (see
     /// `Page::produced`). A page nothing has run from yet is not.
     #[inline]

@@ -44,8 +44,8 @@ test:
 test-native: need-nextest
 	$(NEXTEST) --workspace
 	# cargo-nextest does not run the documentation examples. `--doc` ignores
-	# `doctest = false`, which these two set.
-	$(CARGO) test --workspace --exclude exav-core --exclude exav-render --doc
+	# `doctest = false`, which these set.
+	$(CARGO) test --workspace --exclude exav-core --exclude exav-render --exclude exav-render-shared --doc
 	# The CLI as shipped: a `--workspace` build unifies features across crates,
 	# so it can hide an exav-core feature that `exav` itself does not forward.
 	$(NEXTEST) -p exav --features http
@@ -53,9 +53,9 @@ test-native: need-nextest
 	$(NEXTEST) -p exav-unpack --features checksums
 	$(NEXTEST) -p exav-core --features checksums --test all checksums_are_verified
 	$(NEXTEST) -p exav-unpack --no-default-features --features all-formats
-	# `unstable-internals` only makes modules public and adds the suite that
+	# `_unstable-internals` only makes modules public and adds the suite that
 	# uses them: the other tests run the same code as in the passes above.
-	$(NEXTEST) -p exav-core --features unstable-internals --test all bytecode_gating
+	$(NEXTEST) -p exav-core --features _unstable-internals --test all bytecode_gating
 	# Minimal build: compiles the `cfg(not(feature = ...))` fallbacks every other
 	# pass hides: the paths that must report unsupported rather than clean.
 	$(NEXTEST) -p exav-core --no-default-features
@@ -64,7 +64,7 @@ test-native: need-nextest
 	# The two text views of the scanner, each without the other and without
 	# `phishing`, which judges their links.
 	$(CARGO) check -p exav-core --no-default-features --features qr
-	$(CARGO) check -p exav-core --no-default-features --features visible-text
+	$(CARGO) check -p exav-core --no-default-features --features text
 	# Each format feature on its own: a whole feature set can hide a format
 	# that only compiles because another one brought its dependency in.
 	scripts/check-features.sh
@@ -75,11 +75,16 @@ test-native: need-nextest
 	# Without this pass the tests that check it skip themselves and the whole
 	# question goes unasked. A scanner that dies on crafted input and exits 0
 	# is indistinguishable, to a pipeline reading `$$?`, from a clean scan.
-	$(NEXTEST) -p exav-unpack --features testing-faults panic_containment
-	$(NEXTEST) -p exav --features testing-faults --test decoder_crash
+	$(NEXTEST) -p exav-unpack --features _testing-faults panic_containment
+	$(NEXTEST) -p exav --features _testing-faults --test decoder_crash
 	# ICAP scans in the worker pool: a scan held, a worker killed or aborted,
 	# which a test can only ask for in this build. Without it they skip.
-	$(NEXTEST) -p exav --features testing-faults --test icap_pool
+	$(NEXTEST) -p exav --features _testing-faults --test icap_pool
+	# The parts of exav-render that hold their own unit tests, which the
+	# `-p exav-render` passes below do not run.
+	$(NEXTEST) -p exav-render-shared --all-features
+	$(NEXTEST) -p exav-render-cad --all-features
+	$(NEXTEST) -p exav-render-pdf --features text-pdf,qr,jp2
 	# DWG and DXF, behind exav-render's `dwg` feature, alone, as @exav/viewer's
 	# DWG module builds it (the workspace pass runs them with the other features).
 	$(NEXTEST) -p exav-render --no-default-features --features dwg
@@ -100,29 +105,33 @@ test-native: need-nextest
 	# readers, as the viewer's sniff module builds it.
 	$(NEXTEST) -p exav-render --no-default-features --features office-csv
 	$(NEXTEST) -p exav-render --no-default-features --features office-sheets
-	$(NEXTEST) -p exav-render --no-default-features --features office-slides,office-test-util
-	$(NEXTEST) -p exav-render --no-default-features --features office-docs,office-test-util
+	$(NEXTEST) -p exav-render --no-default-features --features office-slides,_office-test-util
+	$(NEXTEST) -p exav-render --no-default-features --features office-docs,_office-test-util
 	# The text a reader sees, behind `text` (HTML, Office XML parts, drawings)
-	# and `text-pdf` (PDF, through the copies of hayro in exav-unpack: its own
-	# pass, so that the default passes do not run with it).
+	# and `text-pdf` (PDF, through exav-render's copies of hayro: its own pass,
+	# so that the default passes do not run with it). `pdf-pages` is what
+	# exav-unpack's PDF parser reads for it.
 	$(NEXTEST) -p exav-unpack --features text
 	$(NEXTEST) -p exav-render --no-default-features --features text
-	$(NEXTEST) -p exav-unpack --features text-pdf --test all text::
+	$(NEXTEST) -p exav-unpack --features text,pdf-pages -- pdf hayro
 	$(NEXTEST) -p exav-render --no-default-features --features text-pdf
 	# A PDF's pages drawn (`pdf`), and the exav-render command (`cli`).
 	$(NEXTEST) -p exav-render --no-default-features --features cli
-	# And Office pages (`office-draw`), the codes they draw, and JPEG XL.
-	$(NEXTEST) -p exav-render --features cli,office-draw,jxl,qr
-	# The daemon's thumbnails.
+	# And the codes drawn pages hold, those of Office files too (`cli` draws
+	# them), and JPEG XL.
+	$(NEXTEST) -p exav-render --features cli,jxl,qr
+	# The daemon's thumbnails, and the HTTP scans that a test holds, times out
+	# or kills, which it can only ask for with `_testing-faults`.
 	$(NEXTEST) -p exav --features thumbnail -- thumbnail picture_is_drawn
-	$(NEXTEST) -p exav-core --features visible-text-pdf --test all visible_text
+	$(NEXTEST) -p exav --features thumbnail,_testing-faults --test http_server
+	$(NEXTEST) -p exav-core --features text-pdf --test all visible_text
 	$(NEXTEST) -p exav-grep --features text-pdf --test text
 	# The office formats' text (DOC, XLS, PPT, RTF, flat OpenDocument, iWork...),
 	# behind `text-office`.
-	$(NEXTEST) -p exav-render --no-default-features --features text-office,office-test-util
-	$(NEXTEST) -p exav-core --features visible-text-office --test all visible_text
+	$(NEXTEST) -p exav-render --no-default-features --features text-office,_office-test-util
+	$(NEXTEST) -p exav-core --features text-office --test all visible_text
 	$(NEXTEST) -p exav-grep --features text-office --test text --test text_office
-	$(NEXTEST) -p exav --features visible-text-office --test office_text
+	$(NEXTEST) -p exav --features text-office --test office_text
 	# QR codes in images (`qr`, a default of exav and exav-grep): `--qr` in
 	# exav, and the exav-qr command (a second binary of exav-grep, tested with
 	# it). exav-render's reader and exav-core's scan of codes run in the
@@ -134,13 +143,13 @@ test-native: need-nextest
 	# And the codes the pages of a PDF draw, which a build with the PDF text
 	# reader (`text-pdf`, hayro) reads besides the pictures of the file.
 	$(NEXTEST) -p exav-render --features qr,text-pdf --test qr
-	$(NEXTEST) -p exav-core --features qr,visible-text-pdf --test all qr::
+	$(NEXTEST) -p exav-core --features qr,text-pdf --test all qr::
 	$(NEXTEST) -p exav-grep --features text-pdf
-	$(NEXTEST) -p exav --features visible-text-pdf --test qr
-	# And the codes the pages of Office files draw (`qr-office`).
-	$(NEXTEST) -p exav-core --features qr-office --test all qr::
-	$(NEXTEST) -p exav-grep --features qr-office --test qr
-	$(NEXTEST) -p exav --features qr-office --test qr
+	$(NEXTEST) -p exav --features text-pdf --test qr
+	# And the codes the pages of Office files draw (`qr` with `office-draw`).
+	$(NEXTEST) -p exav-core --features qr,office-draw --test all qr::
+	$(NEXTEST) -p exav-grep --features office-draw --test qr
+	$(NEXTEST) -p exav --features office-draw --test qr
 	# The compressor and nesting cases of allmatch_parity are behind
 	# exav-core's own format features, which `all-formats` does not name.
 	$(NEXTEST) -p exav-core --features gzip,bzip2,xz,zip,tar --test all allmatch_parity
@@ -153,6 +162,8 @@ test-native: need-nextest
 	# dependency review's counts and feature switches (on cargo tree output), and
 	# what the release stats count as worse.
 	python3 -I scripts/test-rustlex.py
+	# The check of exav-render's layers, on small crates.
+	python3 -I scripts/test-check-layers.py
 	python3 -I scripts/test-deps-review.py
 	python3 -I scripts/test-stats.py
 	# The release notes made from the changelog.
@@ -304,8 +315,12 @@ wasm-sizes:
 ##       workspace, which no test target compiles; the stable toolchain is enough)
 lint:
 	$(CARGO) fmt --all --check
+	python3 -I scripts/check-layers.py
 	$(CARGO) clippy --all-targets --features exav-core/http -- -D warnings
-	$(CARGO) clippy -p exav-core --all-targets --features unstable-internals -- -D warnings
+	$(CARGO) clippy -p exav-core --all-targets --features _unstable-internals -- -D warnings
+	$(CARGO) clippy -p exav-render-shared --all-targets --all-features -- -D warnings
+	$(CARGO) clippy -p exav-render-cad --all-targets --all-features -- -D warnings
+	$(CARGO) clippy -p exav-render-pdf --all-targets --features text-pdf,qr,jp2 -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --features dwg -- -D warnings
 	$(CARGO) clippy -p exav --all-targets --no-default-features --features yara,zip -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features ifc,step,invoice,dicom,stl,obj,ply,gltf -- -D warnings
@@ -317,12 +332,12 @@ lint:
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office-sheets -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office-slides -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office-docs -- -D warnings
-	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office,office-test-util -- -D warnings
+	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office,_office-test-util -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features -- -D warnings
-	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features text-office,office-test-util -- -D warnings
-	$(CARGO) clippy -p exav-core --all-targets --features visible-text-office -- -D warnings
+	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features text-office,_office-test-util -- -D warnings
+	$(CARGO) clippy -p exav-core --all-targets --features text-office -- -D warnings
 	$(CARGO) clippy -p exav-grep --all-targets --features text-office -- -D warnings
-	$(CARGO) clippy -p exav-unpack --all-targets --features text-pdf -- -D warnings
+	$(CARGO) clippy -p exav-unpack --all-targets --features text,pdf-pages -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --features qr -- -D warnings
 	$(CARGO) clippy -p exav-core --all-targets --features qr -- -D warnings
 	# `qr` is a default of exav and exav-grep: the first two are the shipped
@@ -331,9 +346,10 @@ lint:
 	$(CARGO) clippy -p exav --all-targets -- -D warnings
 	$(CARGO) clippy -p exav-grep --all-targets --no-default-features -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --features qr,text-pdf -- -D warnings
-	$(CARGO) clippy -p exav-core --all-targets --features qr,visible-text-pdf -- -D warnings
+	$(CARGO) clippy -p exav-core --all-targets --features qr,text-pdf -- -D warnings
 	$(CARGO) clippy -p exav-grep --all-targets --features text-pdf -- -D warnings
-	$(CARGO) clippy -p exav --all-targets --features visible-text-pdf -- -D warnings
+	$(CARGO) clippy -p exav --all-targets --features text-pdf -- -D warnings
+	$(CARGO) clippy -p exav --all-targets --features thumbnail,_testing-faults -- -D warnings
 	$(CARGO) check --manifest-path fuzz/Cargo.toml --bins
 
 ## fmt: format the code
@@ -368,7 +384,8 @@ release-binaries:
 	$(CARGO) build --release -p exav-grep
 	$(CARGO) build --release -p exav-grep --bin exav-qr
 	$(CARGO) build --release -p exav-unpack
-	$(CARGO) build --release -p exav-render --features cli
+	# With the settings of release.yml.
+	CARGO_PROFILE_RELEASE_LTO=thin CARGO_BUILD_JOBS=1 $(CARGO) build --release -p exav-render --features cli
 
 ## exec-check: no released binary holds a call that starts a program (`execve`,
 ##             `posix_spawn`, `system`, `fork`, `std::process::Command`), but

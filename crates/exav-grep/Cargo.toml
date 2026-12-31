@@ -25,14 +25,14 @@ path = "src/exav_qr.rs"
 required-features = ["qr"]
 
 [dependencies]
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, features = ["all-formats"] }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, features = ["all-formats"] }
 memchr = "2"
 regex = "1"
 clap = { workspace = true }
 walkdir = { workspace = true }
 # The text of a document as a reader sees it (`text`) and the QR codes in
 # images (`qr`).
-exav-render = { path = "../exav-render", version = "0.0.4", default-features = false, optional = true }
+exav-render = { path = "../exav-render", version = "0.0.5", default-features = false, optional = true }
 
 [features]
 default = ["decrypt", "text", "qr"]
@@ -56,9 +56,13 @@ qr = [
     "exav-render/ff", "exav-render/hdr", "exav-render/jp2", "exav-render/jbig2",
     "exav-render/raw",
 ]
-# And the codes that the pages, sheets and slides of Office files draw, by
-# exav-render's `office-draw`. Not a default.
-qr-office = ["qr", "exav-render/office-draw", "exav-render/builtin-fonts"]
+# The pages of a document (`docx`), the sheets of a workbook (`xlsx`) and the
+# slides of a presentation (`pptx`), drawn by exav-render. With `qr`, they are
+# read for the codes they draw. Not defaults. `office-draw` is all three.
+docx = ["dep:exav-render", "exav-render/docx", "exav-render/builtin-fonts"]
+xlsx = ["dep:exav-render", "exav-render/xlsx", "exav-render/builtin-fonts"]
+pptx = ["dep:exav-render", "exav-render/pptx", "exav-render/builtin-fonts"]
+office-draw = ["docx", "xlsx", "pptx"]
 # Decrypt encrypted members (ZIP/7z/DMG/Office) so their contents are searchable
 # rather than reported as unreadable.
 decrypt = ["exav-unpack/decrypt"]
@@ -67,7 +71,7 @@ decrypt = ["exav-unpack/decrypt"]
 # Draws the QR codes the `qr` tests read.
 qrcode = { version = "0.14", default-features = false }
 # Writes the encrypted ZIP the password test reads.
-exav-unpack = { path = "../exav-unpack", default-features = false, features = ["zip-write", "test-util"] }
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["zip-write", "_test-util"] }
 
 # docs.rs builds with every feature on, so the parts gated behind a feature
 # appear on the rendered page

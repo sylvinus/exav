@@ -309,15 +309,15 @@ describe("a Pages document", () => {
 });
 
 describe("prefetching a text document", () => {
-  it("names nothing for the kinds `docs` converts, whose module is the viewer's, but the external converter's files where it takes them", async () => {
-    const { prefetchUrls } = await import("./convert.js");
+  it("names the external converter's files where it takes the kind, and not where `docs` does", async () => {
+    const { prefetch } = await import("./convert.js");
     for (const kind of ["doc", "odt", "rtf", "pages"] as const) {
-      expect(await prefetchUrls(kind, "/assets/", EXAV)).toEqual([]);
-      expect(await prefetchUrls(kind, "/assets/", {})).toEqual([]);
+      expect(await prefetch(kind, "/assets/", EXAV)).toEqual([]);
+      expect(await prefetch(kind, "/assets/", {})).toEqual([]);
       // With an external converter set the kind goes to it by default: its module, and what it names.
-      expect(await prefetchUrls(kind, "/assets/", { externalConverter: "ext" })).toEqual(["https://converter.test/ext", "https://converter.test/pkg/data.br"]);
-      expect(await prefetchUrls(kind, "/assets/", { converter: "external", externalConverter: "ext" })).toHaveLength(2);
-      expect(await prefetchUrls(kind, "/assets/", { converter: "exav", externalConverter: "ext" })).toEqual([]);
+      expect(await prefetch(kind, "/assets/", { externalConverter: "ext" })).toEqual(["https://converter.test/ext", "https://converter.test/pkg/data.br"]);
+      expect(await prefetch(kind, "/assets/", { converter: "external", externalConverter: "ext" })).toHaveLength(2);
+      expect(await prefetch(kind, "/assets/", { converter: "exav", externalConverter: "ext" })).toEqual([]);
     }
   });
 });

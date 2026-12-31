@@ -12,7 +12,7 @@ pub(crate) mod common;
 pub mod detect;
 #[cfg(feature = "office-docs")]
 pub mod docs;
-#[cfg(any(feature = "thumbnail", feature = "office-draw"))]
+#[cfg(any(feature = "thumbnail", feature = "_office-draw"))]
 pub mod open;
 #[cfg(any(feature = "office-sheets", feature = "office-csv"))]
 pub mod sheets;
@@ -38,7 +38,7 @@ pub mod visible;
 /// What the tests of the converters need from `common`, which they cannot
 /// reach: writers of compound files, packages, protobuf messages and Snappy
 /// blocks.
-#[cfg(feature = "office-test-util")]
+#[cfg(feature = "_office-test-util")]
 #[doc(hidden)]
 pub mod test_util {
     pub use super::common::iwa::proto::write::W;

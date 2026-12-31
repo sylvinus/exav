@@ -5,7 +5,7 @@
 use super::pdf_raster::{self, Globals};
 use crate::hayro::syntax::PdfData;
 use crate::hayro::syntax::byte_reader::StreamEnding;
-pub(crate) use crate::hayro::syntax::crypto::readings::{Cipher, Opening};
+pub use crate::hayro::syntax::crypto::readings::{Cipher, Opening};
 use crate::hayro::syntax::crypto::{Decryptor, readings};
 use crate::hayro::syntax::object::dict::keys::{EF, FIRST, IMAGE, N, SUBTYPE, THUMB};
 use crate::hayro::syntax::object::stream::Decoded;
@@ -92,45 +92,81 @@ pub fn has_obfuscated_name_object(data: &[u8]) -> bool {
 /// reader that follows references through them. The cross-reference data is not
 /// relied on, so that a damaged file, common in malicious PDFs, does not stop
 /// extraction. The bytes are borrowed, not copied.
-pub(crate) struct Doc<'d> {
+pub struct Doc<'d> {
     headers: Vec<Header>,
     /// More headers than were kept: the object count is past its limit.
     capped: bool,
-    /// The objects read with no key.
-    plain: XRef<'d>,
+    /// Why some streams may end elsewhere than their `/Length` says, if a
+    /// limit ended the search for it.
+    cut: Option<String>,
+    bytes: PdfData<'d>,
 }
 
 impl<'d> Doc<'d> {
-    /// The document of `data`, keeping `max_headers` headers at most.
-    pub(crate) fn new(data: &'d [u8], max_headers: u64) -> Self {
+    /// The document of `data`, keeping the headers of `limits.max_members`
+    /// objects, and one more, at most.
+    pub fn new(data: &'d [u8], limits: &Limits) -> Self {
         let bytes = PdfData::from(data);
-        let max = usize::try_from(max_headers.saturating_add(1)).unwrap_or(usize::MAX);
+        let max = usize::try_from(limits.max_members.saturating_add(1)).unwrap_or(usize::MAX);
         let mut found = walk::index(data, None, max);
-        let mut plain = XRef::for_walk(bytes.clone(), &found.headers);
+        let mut cut = None;
         // A stream whose `/Length` is a reference ends where that object says,
         // which only the objects themselves tell.
         if found.indirect_lengths {
-            found = walk::index(data, Some(&plain), max);
-            plain = XRef::for_walk(bytes, &found.headers);
+            let xref = keyless(bytes.clone(), &found.headers, limits);
+            found = walk::index(data, Some(&xref), max);
+            cut = followed_out(&xref);
         }
         Self {
             headers: found.headers,
             capped: found.capped,
-            plain,
+            cut,
+            bytes,
         }
     }
 
     /// How the file is encrypted and whether `passwords` open it: the empty
     /// password is tried first.
-    pub(crate) fn open(&self, passwords: &[String], limits: &Limits) -> Opening {
+    pub fn open(&self, passwords: &[String], limits: &Limits) -> Opening {
+        let xref = keyless(self.bytes.clone(), &self.headers, limits);
         let max = limits.max_extracted_bytes;
-        readings::open(&self.plain, &self.headers, passwords, max)
+        let mut opening = readings::open(&xref, &self.headers, passwords, max);
+        if !matches!(opening.cipher, Cipher::Keyed(_)) {
+            opening.cut = opening.cut.or_else(|| followed_out(&xref));
+        }
+        opening.cut = opening.cut.or_else(|| self.cut.clone());
+        opening.trailer_cut = xref.counters().take_trailer_cut();
+        opening
     }
 
     /// The objects read as `cipher` decrypts them, with counters of their own.
-    pub(crate) fn reading(&self, cipher: &Cipher) -> XRef<'d> {
-        self.plain.with_decryptor(cipher.decryptor())
+    /// The reader is a new one: one that has read an object has the object
+    /// streams as they are with no key.
+    pub fn reading(&self, cipher: &Cipher) -> XRef<'d> {
+        XRef::for_walk(self.bytes.clone(), &self.headers).with_decryptor(cipher.decryptor())
     }
+}
+
+/// The objects at `headers` read with no key, before how the file is encrypted
+/// is known, within `limits`.
+fn keyless<'d>(bytes: PdfData<'d>, headers: &[Header], limits: &Limits) -> XRef<'d> {
+    let xref = XRef::for_walk(bytes, headers);
+    let max = Again::most(xref.bytes().len(), limits.max_extracted_bytes);
+    let counters = xref.counters();
+    counters.set_max_decoded(limits.max_buffer_bytes);
+    counters.set_room(limits.max_extracted_bytes);
+    counters.set_entries(limits.max_members);
+    counters.set_max_followed(max);
+    xref
+}
+
+/// Why `xref` no longer follows references, if it does not.
+fn followed_out(xref: &XRef) -> Option<String> {
+    xref.counters().is_followed_out().then(|| {
+        "PDF objects that many references name: more bytes to read again than \
+         a share of --max-extracted-bytes"
+            .to_string()
+    })
 }
 
 /// PDF: emit each stream object's content, decoded through its `/Filter` chain
@@ -154,14 +190,11 @@ pub(crate) fn extract_pdf(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
     // --- Phase 1: encryption ---
     // A PDF that does not open is reported unsupported (never parsed as
     // garbage, never silently clean).
-    let doc = Doc::new(data, budget.limits().max_members);
+    let doc = Doc::new(data, budget.limits());
     let opening = doc.open(&budget.passwords, budget.limits());
     if let Some(why) = &opening.cut {
         budget.skip(format_args!("{why}"));
     }
-    // The trailer is no object of the walk: what was not read of it is noted
-    // here.
-    let trailer_cut = doc.plain.counters().take_trailer_cut();
     if matches!(opening.cipher, Cipher::Locked) {
         budget.count_entry()?;
         let e = Entry::unsupported(
@@ -244,7 +277,7 @@ pub(crate) fn extract_pdf(data: &[u8], budget: &mut Budget, visit: Sink) -> crat
     }
     // A value passed over for its depth is not a clean read: reported once the
     // members are seen, unless a limit ended the scan first.
-    let trailer = trailer_cut.then(|| {
+    let trailer = opening.trailer_cut.then(|| {
         format!("PDF trailer: a value nested past {MAX_OBJECT_NESTING_DEPTH} levels is not read")
     });
     // A page's thumbnail is a picture by being named as one, which may come

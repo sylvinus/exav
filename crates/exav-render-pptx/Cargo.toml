@@ -1,0 +1,33 @@
+[package]
+name = "exav-render-pptx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license = "MIT AND Apache-2.0"
+description = "Draws PowerPoint (PPTX) files to pictures, in safe Rust"
+keywords = ["pptx", "powerpoint", "presentation", "office", "render"]
+include = ["src/**", "README.md", "LICENSE", "LICENSE-APACHE", "NOTICE"]
+
+# The import script writes upstream's features as `all()` and `any()`. Not an
+# attribute: clippy checks this before it reads any.
+[lints.clippy]
+non_minimal_cfg = "allow"
+
+[dev-dependencies]
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["woff2", "zip-write"] }
+
+# Has a `main` of its own.
+[[test]]
+name = "growth"
+harness = false
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+exav-render-ooxml = { path = "../exav-render-ooxml", version = "0.0.5" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
+thiserror = "2"
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category", "emoji"] }
+unicode-segmentation = "1.12"

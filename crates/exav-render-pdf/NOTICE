@@ -1,0 +1,115 @@
+exav-render-pdf: notices
+========================
+
+exav-render-pdf is licensed under the MIT License (see LICENSE). This file
+covers what it holds of other projects.
+
+hayro, Apache-2.0 OR MIT (source copies and derivative)
+-------------------------------------------------------
+
+src/hayro/ holds copies of three crates of the hayro project, edited as exav's
+own code: hayro-cmap 0.1.2 in cmap/, hayro-font 0.6.0 in font/ and
+hayro-interpret 0.10.0 in interpret/ (the `text-pdf` and `pdf` features). Each
+directory has a README.md that lists what differs from upstream, and keeps
+upstream's LICENSE-MIT and LICENSE-APACHE.
+
+Upstream: https://github.com/LaurenzV/hayro
+Copyright (c) The Hayro Authors
+
+The copies also carry code and tables that hayro took from other projects. The
+text of the Apache License 2.0 is in src/hayro/font/LICENSE-APACHE.
+
+- pdf.js (https://github.com/mozilla/pdf.js), Apache-2.0, Copyright Mozilla
+  Foundation: the CalRGB colour conversion (interpret/color/cal_rgb.rs) and,
+  taken by exav, the glyph numbers of Windows fonts (font/windows_order.rs).
+- Apache PDFBox (https://github.com/apache/pdfbox), Apache-2.0, Copyright the
+  Apache Software Foundation: the font encoding tables of font/generated/.
+
+The CMYK profile interpret/assets/CGATS001Compat-v2-micro.icc, from
+https://github.com/saucecontrol/Compact-ICC-Profiles, and interpret/assets/
+LAB.icc, made with LCMS2, are both CC0-1.0
+(interpret/assets/CGATS_LICENSE.txt).
+
+Adobe CMap Resources, BSD-3-Clause
+----------------------------------
+
+src/hayro/cmap/assets/ holds the predefined CMaps of the Adobe CMap Resources
+(https://github.com/adobe-type-tools/cmap-resources), as hayro-cmap packs them.
+A native build with `pdf-cmaps` has them in it. Copyright 1990-2023 Adobe; the
+licence is in src/hayro/cmap/assets/LICENSE.txt.
+
+Foxit fonts, BSD-3-Clause
+-------------------------
+
+src/hayro/font/assets/*.pfb are the fonts of the standard 14, extracted from
+PDFium. Original code copyright 2014 Foxit Software Inc.
+(src/hayro/font/assets/LICENSE_FOXIT).
+
+Copyright 2014 PDFium Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Adobe Glyph List, BSD-3-Clause
+------------------------------
+
+src/hayro/font/generated/glyph_names.rs holds the glyph names of the Adobe
+Glyph List.
+
+Upstream: https://github.com/adobe-type-tools/agl-aglfn
+
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or
+without modification, are permitted provided that the
+following conditions are met:
+
+Redistributions of source code must retain the above
+copyright notice, this list of conditions and the following
+disclaimer.
+
+Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following
+disclaimer in the documentation and/or other materials
+provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors
+may be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

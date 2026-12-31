@@ -114,7 +114,7 @@ pub(crate) mod ole;
 mod ole_crypto;
 #[cfg(feature = "ole")]
 pub mod ppt;
-#[cfg(all(feature = "ole", feature = "decrypt", feature = "test-util"))]
+#[cfg(all(feature = "ole", feature = "decrypt", feature = "_test-util"))]
 pub use ole_crypto::encrypt_ooxml;
 #[cfg(all(feature = "ole", feature = "decrypt"))]
 pub use ole_crypto::{PackageRefused, decrypt_package};

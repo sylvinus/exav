@@ -10,13 +10,8 @@ homepage.workspace = true
 keywords = ["image", "dwg", "ifc", "office", "cad"]
 categories = ["multimedia::images", "rendering::data-formats"]
 readme = "README.md"
-# The stroke font the build script compiles in, and the licences and notices.
-include = ["src/**/*", "fonts/**/*", "build.rs", "README.md", "LICENSE", "NOTICE"]
-
-# The vendored `tiff` decoder's doc examples are written for it as a crate of
-# its own: here their `use tiff::...` cannot resolve.
-[lib]
-doctest = false
+# The built-in fonts, and the licences and notices.
+include = ["src/**/*", "fonts/**/*", "README.md", "LICENSE", "NOTICE"]
 
 [[bin]]
 name = "exav-render"
@@ -38,59 +33,30 @@ required-features = ["pdf"]
 [dependencies]
 # The command's arguments (`cli`).
 clap = { workspace = true, optional = true }
-# The decoders are at the versions libclamav 1.5.4 links, so that exav-imagehash
-# reproduces ClamAV's hash bit for bit, except zune-jpeg for JPEG, which is
-# newer (see `src/image_codecs/README.md`). JPEG and TIFF are not `image`
-# features: they go through `src/image_codecs/`, `image`'s own decoders over
-# exav-unpack's copy of zune-jpeg (JPEG) and over 0.4.21 built without its SIMD
-# code (JPEG in TIFF), its only `unsafe`, which `image` and `tiff` cannot turn
-# off. Pinned with `=` for `cargo install`, which resolves without Cargo.lock.
+# The other parts. `exav-render-shared` holds the drawing scene, the image
+# decoders and the small readers; a feature here is forwarded to the parts it
+# reaches.
+exav-render-shared = { path = "../exav-render-shared", version = "0.0.5", default-features = false }
+# The PDF engine (`_pdf`) and the drawing and model readers (`dwg`, `ifc`...).
+exav-render-pdf = { path = "../exav-render-pdf", version = "0.0.5", default-features = false, optional = true }
+exav-render-cad = { path = "../exav-render-cad", version = "0.0.5", default-features = false, optional = true }
+# Pictures, at the versions and for the reasons `exav-render-shared` gives.
 image = { version = "=0.25.9", default-features = false, features = ["png", "gif", "bmp"], optional = true }
 png = { version = "=0.18.0", optional = true }
-gif = { version = "=0.14.1", optional = true }
-# The vendored `tiff` decoder's dependencies, as tiff 0.10.3 has them less
-# `half`, and `bytemuck` for its byte casts.
-zune-jpeg-04 = { package = "zune-jpeg", version = "=0.4.21", default-features = false, features = ["std"], optional = true }
-fax34 = { package = "fax", version = "=0.2.6", optional = true }
 flate2 = { version = "1.1.10", optional = true }
-# Also `gif`'s LZW. 0.1.12, not libclamav's 0.1.10: it only corrects a debug
-# assertion that a TIFF stream without a clear code tripped; it decodes the same.
-weezl = { version = "=0.1.12", optional = true }
-bytemuck = { version = "1", optional = true }
-# Zstandard strips and tiles of a TIFF, for the viewer's `decode_any` only (as
-# exav-unpack reads them, same version).
-ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
-# LZMA strips and tiles of a TIFF (libtiff's `LZMA`, written by GDAL), for the
-# viewer's `decode_any` only; the LZMA2 decoder that exav-unpack uses, same version.
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std"], optional = true }
-# JPEG 2000, JBIG2 and CCITT fax, which libclamav does not decode.
-# `forbid(unsafe_code)` crates, built without `simd` (fearless_simd, whose
-# intrinsics are `unsafe`) and `image` (the `image` and moxcms integration).
-# hayro-ccitt is hayro-jbig2's own MMR decoder.
-# BC1 to BC7 blocks for the viewer's DDS fallback (`decode_any`): safe, no
-# dependencies, MIT.
-bcdec_rs = { version = "=0.2.0", optional = true }
+# JPEG 2000 pictures of DICOM files.
 hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["std"], optional = true }
-hayro-jbig2 = { version = "=0.5.0", default-features = false, features = ["std"], optional = true }
-hayro-ccitt = { version = "=0.6.0", optional = true }
-# JPEG XL: zenjxl-decoder, a fork of the libjxl team's jxl-rs that is
-# `#![forbid(unsafe_code)]` unless its `allow-unsafe` feature is on, with
-# limits on pixels and memory. Built without its SIMD (the default
-# `all-simd`) and without `threads`; no CMS, no JPEG reconstruction.
-zenjxl-decoder = { version = "=0.3.10", default-features = false, optional = true }
 # Its readers, each feature asking for the formats it needs and none of the
 # scanner's others: DXF's pairs, records and code pages and DWG's bit codes,
 # sections and objects, which the drawing model (`cad`) is read from (`dwg`);
 # the office converters' (`_office`); and, with no format at all, the
 # description of a PDF image's samples (`raster`).
-exav-unpack = { path = "../exav-unpack", version = "0.0.4", default-features = false, optional = true }
+exav-unpack = { path = "../exav-unpack", version = "0.0.5", default-features = false, optional = true }
 # Markdown: CommonMark with tables and strikethrough, read as events. Without
 # its `html` and `simd` features: no markup is made, and its only `unsafe`
 # (the SIMD scanners) is off.
 pulldown-cmark = { version = "=0.13.6", default-features = false, optional = true }
-# The rasterizer of `draw`, without PNG, text and threads, and the curves it
-# takes (the version hayro's copy in exav-unpack hands over).
-vello_cpu = { version = "=0.4.0", default-features = false, features = ["std", "u8_pipeline"], optional = true }
+# The paths the QR search of a drawn page builds.
 kurbo = { version = "0.13", optional = true }
 # ODF's XML. 0.41 bounds namespace declarations per element and checks
 # duplicate attributes in linear time (RUSTSEC-2026-0194, -0195).
@@ -100,90 +66,89 @@ encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc
 # QR codes in images (`qr`): rqrr vendored without `unsafe` and without its
 # dependencies. Without its `img` integration: the search holds a grey image of
 # its own, and stops at a deadline, a memory budget and caps by itself.
-exav-qr = { path = "../exav-qr", version = "0.0.4", default-features = false, optional = true }
-# Pages, sheets and slides of Office files as pixels (`office-draw`).
-exav-office = { path = "../exav-office", version = "0.0.4", optional = true }
-# Glyph outlines, advances and kerning of the fonts a drawing's text is drawn
-# with (`cad-draw`), at the version and features exav-unpack's PDF fonts have.
+exav-qr = { path = "../exav-qr", version = "0.0.5", default-features = false, optional = true }
+# Pages, sheets and slides of Office files as pixels (`docx`, `xlsx`, `pptx`),
+# a crate a format, and what they share.
+exav-render-docx = { path = "../exav-render-docx", version = "0.0.5", optional = true }
+exav-render-ooxml = { path = "../exav-render-ooxml", version = "0.0.5", optional = true }
+exav-render-pptx = { path = "../exav-render-pptx", version = "0.0.5", optional = true }
+exav-render-xlsx = { path = "../exav-render-xlsx", version = "0.0.5", optional = true }
+# Reads the family and style of a font file (`fonts`), at the version and
+# features of the parts that draw with it.
 skrifa = { version = "0.50", default-features = false, features = ["std", "type1"], optional = true }
-# Accents apart from their letters, for the search in a PDF's text (`pdf`).
-# `pdf` has it already through `stringprep`.
-unicode-normalization = { version = "0.1.25", optional = true }
 
 [features]
 default = ["image", "webp", "ico", "pnm", "qoi", "dds", "ff", "hdr", "jp2", "jbig2", "ccitt", "raw", "icc"]
 # A picture's own colour profile is applied to show it (`image::decode_any`, a
 # RAW preview), by exav-unpack's profile reader. Not the hashed samples.
-icc = ["image", "dep:exav-unpack", "exav-unpack/icc"]
+icc = ["image", "dep:exav-unpack", "exav-unpack/icc", "exav-render-shared/icc"]
 # Raster images: PNG, GIF, JPEG, TIFF and BMP, plus the formats below.
 image = [
-    "dep:image", "dep:png", "dep:gif", "dep:exav-unpack", "exav-unpack/jpeg",
-    "dep:zune-jpeg-04", "dep:fax34", "dep:flate2", "dep:weezl",
-    "dep:bytemuck", "dep:ruzstd", "dep:lzma-rust2",
+    "dep:image", "dep:png", "dep:exav-unpack", "exav-unpack/jpeg", "exav-render-shared/image",
 ]
 # Each is a decoder without `unsafe`: image-webp and qoi are
 # `forbid(unsafe_code)`, the others are `image`'s own. OpenEXR is left out: its
 # crate pulls `rayon-core` and `smallvec`.
-webp = ["image", "image/webp"]
-ico = ["image", "image/ico"]
-pnm = ["image", "image/pnm"]
-qoi = ["image", "image/qoi"]
-dds = ["image", "image/dds", "dep:bcdec_rs"]
-ff = ["image", "image/ff"]
-hdr = ["image", "image/hdr"]
-# JPEG 2000: with `image`, a JP2 or JPX file or a raw codestream (.j2k,
-# .j2c); and a PDF's JPXDecode streams (`pdf_image`). exav-unpack reads what
-# the headers ask for.
-jp2 = ["dep:hayro-jpeg2000", "dep:exav-unpack"]
-# JBIG2: with `image`, a single-page JBIG2 file; and a PDF's JBIG2Decode
-# streams (`pdf_image`).
-jbig2 = ["dep:hayro-jbig2"]
-# A PDF's CCITTFaxDecode streams (`pdf_image`).
-ccitt = ["dep:hayro-ccitt"]
+webp = ["image", "exav-render-shared/webp"]
+ico = ["image", "exav-render-shared/ico"]
+pnm = ["image", "exav-render-shared/pnm"]
+qoi = ["image", "exav-render-shared/qoi"]
+dds = ["image", "exav-render-shared/dds"]
+ff = ["image", "exav-render-shared/ff"]
+hdr = ["image", "exav-render-shared/hdr"]
+# JPEG 2000: a JP2 or JPX file or a raw codestream (.j2k, .j2c). exav-unpack
+# reads what the headers ask for.
+jp2 = ["image", "dep:exav-unpack", "exav-render-shared/jp2", "exav-render-pdf?/jp2"]
+# The first page of a JBIG2 file; with `raster`, a PDF's JBIG2Decode streams.
+jbig2 = ["image", "dep:exav-unpack", "exav-unpack/jbig2", "exav-render-shared/jbig2"]
+# The fax strips of a TIFF that its decoder does not read; with `raster`, a
+# PDF's CCITTFaxDecode streams.
+ccitt = ["image", "dep:exav-unpack", "exav-unpack/ccitt", "exav-render-shared/ccitt"]
 # Camera RAW files (DNG, CR2, CR3, NEF, ARW, ORF, RW2, RAF, PEF, SRW, 3FR,
 # IIQ, X3F...), shown by the largest JPEG or RGB preview they embed
 # (`image::raw`), found by exav-unpack's RAW reader, which the scanner lists the
 # same previews with, or developed from the sensor data at half its size when
 # the preview is a thumbnail and the layout is one that is read.
-raw = ["image", "dep:exav-unpack", "exav-unpack/pictures"]
+raw = ["image", "dep:exav-unpack", "exav-unpack/pictures", "exav-render-shared/raw"]
 # JPEG XL, first frame, as 8-bit grey or RGBA. Not a default: libclamav does
 # not decode it, so the scanner's image hash has no use for it, and it is the
 # largest decoder here.
-jxl = ["image", "dep:zenjxl-decoder"]
+jxl = ["image", "exav-render-shared/jxl"]
 # DXF (R12 to 2018) and DWG (R13 to 2018) into the drawing model
 # (`cad`), tessellated for a GPU.
-dwg = ["dep:exav-unpack", "exav-unpack/dxf", "exav-unpack/dwg"]
+dwg = ["dep:exav-unpack", "exav-unpack/dxf", "exav-unpack/dwg", "exav-render-cad/dwg"]
 # IFC (IFC2X3, IFC4, IFC4X3) models into triangle meshes (`ifc`, `mesh`).
-ifc = []
+ifc = ["exav-render-cad/ifc"]
 # STEP parts and assemblies (AP203, AP214, AP242) into the same meshes
 # (`step`, `mesh`), with the reader and faces IFC has.
-step = []
+step = ["exav-render-cad/step"]
 # Binary and ASCII STL into the same meshes (`stl`, `mesh`).
-stl = []
+stl = ["exav-render-cad/stl"]
 # Wavefront OBJ (`obj`), Stanford PLY (`ply`) and glTF 2.0 with GLB (`gltf`,
 # with an in-tree JSON reader) into the same meshes.
-obj = []
-ply = []
-gltf = []
+obj = ["exav-render-cad/obj"]
+ply = ["exav-render-cad/ply"]
+gltf = ["exav-render-cad/gltf"]
 # 3MF (`threemf`): the ZIP package and the model's XML through exav-unpack's
 # readers; quick-xml for the types of the XML events.
-threemf = ["dep:exav-unpack", "exav-unpack/zip", "exav-unpack/xml", "dep:quick-xml"]
+threemf = ["dep:exav-unpack", "exav-unpack/zip", "exav-unpack/xml", "exav-render-cad/threemf"]
 # DICOM files (`dicom`): the elements, the frames as stored values or RGB
 # (native, RLE, JPEG, lossless JPEG, JPEG 2000), and their window.
 dicom = [
     "text-view", "jp2", "dep:exav-unpack", "exav-unpack/dicom", "dep:encoding_rs",
     "exav-unpack/jpeg",
+    "dep:hayro-jpeg2000", "exav-render-shared/_ljpeg",
 ]
 # Markdown into a tree of blocks and inlines (`markdown`), as data: no HTML
 # is ever made. exav-unpack for the characters a link target may not hold.
 markdown = ["dep:pulldown-cmark", "dep:exav-unpack"]
 # JSON and XML indented and a diff's lines marked, as data (`text_view`), for
 # the viewer's text pages. No dependency.
-text-view = []
+text-view = ["exav-render-shared/_json-string"]
 # An electronic invoice (UBL, CII, ZUGFeRD 1.0, FatturaPA) as the data of a page
 # (`invoice`): exav-unpack's XML tree and `text_view`'s JSON strings;
 # quick-xml for the types of the XML events.
-invoice = ["text-view", "dep:exav-unpack", "exav-unpack/xml", "exav-unpack/p7m", "dep:quick-xml", "dep:encoding_rs"]
+invoice = ["text-view", "dep:exav-unpack", "exav-unpack/xml", "exav-unpack/p7m", "dep:quick-xml", "dep:encoding_rs", "exav-render-shared/_xmlenc"]
 # The text of a document as a reader sees it, one entry for every kind that has
 # some (`text`): Markdown, HTML, Office and OpenDocument XML parts and the
 # hyperlinks of their packages, an email's headers, PDF (hayro), drawings and
@@ -192,32 +157,44 @@ text = ["markdown", "dwg", "ifc", "exav-unpack/text", "exav-unpack/zip", "exav-u
 # And PDF's, read by hayro: the largest part of `text`. With the rasterizer
 # (`draw`), which `qr` uses on the pages of a PDF and the layouts of a drawing
 # (`cad-draw`).
-text-pdf = ["text", "cad-draw", "exav-unpack/text-pdf"]
+text-pdf = ["text", "cad-draw", "_pdf", "exav-render-pdf/text-pdf", "exav-render-cad/text-pdf"]
+# The PDF engine (`hayro`: fonts, character maps, interpreter) and the page
+# model (`pdf_model`), over exav-unpack's parser. Not a feature to ask for.
+_pdf = [
+    "dep:exav-unpack", "exav-unpack/pdf-pages", "exav-unpack/icc", "exav-unpack/xml",
+    "dep:exav-render-pdf",
+]
+# The predefined CJK CMaps (`hayro::predefined_cmap`), for drawing. A native
+# build holds them (250 KB); a WebAssembly one is handed them at run time
+# (`hayro::cmap::set_bundle`).
+pdf-cmaps = ["_pdf", "exav-render-pdf/pdf-cmaps"]
 # Grey pixels from the raw samples of a PDF image that exav-unpack describes
 # (`image::from_raster`). Not a default.
-raster = ["image", "dep:exav-unpack"]
+raster = ["image", "dep:exav-unpack", "exav-render-shared/raster"]
 # The payloads of the QR codes in an image (`qr`), read by exav-qr from the
 # pixels `image` decodes, or `raster` builds (the CCITT and JBIG2 images of a
 # PDF through `ccitt` and `jbig2`). Not a default. With `text-pdf` too, the
 # pages of a PDF and the layouts of a DWG or DXF are drawn and read for their
 # codes (`qr::search`, whose `text::Access` is exav-unpack's).
-qr = ["image", "raster", "ccitt", "jbig2", "dep:exav-qr", "exav-unpack/text"]
+qr = ["image", "raster", "ccitt", "jbig2", "dep:exav-qr", "exav-unpack/text", "exav-render-shared/qr", "exav-render-pdf?/qr", "exav-render-cad?/qr"]
 # A scene of drawing operations drawn into pixels (`draw`).
-draw = ["dep:vello_cpu", "dep:kurbo"]
+draw = ["exav-render-shared/draw", "dep:kurbo"]
 # A PDF's pages as such scenes (`pdf`), encrypted files included.
-pdf = ["draw", "dep:exav-unpack", "exav-unpack/pdf-cmaps","exav-unpack/decrypt", "exav-unpack/woff2","dep:unicode-normalization"]
-# The standard fonts' substitutes are given at run time, not built in
-# (`exav-unpack`'s feature of the same name).
-pdf-fonts-handed = ["pdf", "exav-unpack/pdf-fonts-handed"]
+pdf = ["draw", "_pdf", "pdf-cmaps", "exav-unpack/decrypt", "exav-unpack/woff2", "exav-render-pdf/pdf"]
+# The substitutes of the 14 standard fonts are not in the build: it is handed
+# them at run time (`hayro::font::handed::set`). Without them their text is not
+# drawn, so only a caller that gives them (the viewer's PDF module) sets it.
+pdf-fonts-handed = ["pdf", "exav-render-pdf/pdf-fonts-handed"]
 # A layout of a DWG or DXF as a scene (`cad::draw`), its text drawn from
 # outline fonts read by skrifa (WOFF2 ones too).
-cad-draw = ["dwg", "draw", "dep:skrifa", "exav-unpack/woff2"]
+cad-draw = ["dwg", "draw", "dep:skrifa", "exav-unpack/woff2", "exav-render-cad/cad-draw"]
 # A small PNG of a picture, a PDF's first page or a DWG or DXF drawing
 # (`thumbnail`): every picture format of the defaults, with their profiles and
 # the camera RAW previews. JPEG XL with feature `jxl` too.
 thumbnail = [
     "image", "webp", "ico", "pnm", "qoi", "dds", "ff", "hdr", "jp2", "jbig2", "ccitt", "raw",
-    "icc", "pdf", "cad-draw", "office", "dep:png",
+    "icc", "pdf", "cad-draw", "office", "office-draw", "dep:png",
+    "exav-render-shared/thumbnail",
 ]
 # Latin, Greek and Cyrillic fonts, Exav Sans C and Caladea (`fonts/pdf/`, 2.7 MB)
 # built in (`fonts`), for what `thumbnail` and `office-draw` draw.
@@ -232,11 +209,11 @@ text-office = ["text", "office"]
 # What every office converter shares (`formats::office::common`): ZIP
 # packages, style sheets, and the readers of exav-unpack (compound files,
 # BIFF, OfficeArt, XML, code pages, HTML, BinHex). Not a feature to ask for.
-_office = ["dep:flate2", "dep:encoding_rs", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/binhex", "exav-unpack/html", "exav-unpack/xml", "exav-unpack/zip", "exav-unpack/zip-write"]
+_office = ["dep:flate2", "dep:encoding_rs", "dep:exav-unpack", "exav-unpack/ole", "exav-unpack/binhex", "exav-unpack/html", "exav-unpack/xml", "exav-unpack/zip", "exav-unpack/zip-write", "exav-render-shared/_pixels"]
 # Spreadsheets into XLSX (`sheets`): Excel 2 to 2003, ODS, FODS, OTS, Apple
 # Numbers, XML Spreadsheet 2003, HTML tables and SYLK. Also the chart writer
 # the presentations use for ODF charts.
-office-sheets = ["_office", "exav-unpack/offcrypto"]
+office-sheets = ["_office", "exav-unpack/offcrypto", "exav-render-shared/_xmlenc"]
 # CSV and TSV into a one-sheet XLSX (`sheets::convert_csv`): the XLSX writer and
 # the text rule of exav-unpack, none of the workbook readers.
 office-csv = ["_office", "exav-unpack/text"]
@@ -244,25 +221,33 @@ office-csv = ["_office", "exav-unpack/text"]
 # OTP and Apple Keynote; drawings: ODG, OTG, FODG and Visio (VSDX). It
 # compiles the spreadsheet reader (an embedded workbook's chart), which opens
 # a workbook with a password.
-office-slides = ["_office", "exav-unpack/offcrypto"]
+office-slides = ["_office", "exav-unpack/offcrypto", "exav-render-shared/_xmlenc"]
 # Text documents into DOCX (`docs`): Word 6 to 2003, ODT, FODT, OTT, RTF,
 # Word 2003 XML, Apple Pages and HTML pages (Word's "Save as Web Page"), which
 # are read with the HTML reader of `exav-unpack`.
 office-docs = ["_office", "exav-unpack/rtf"]
 # Every office converter.
 office = ["office-sheets", "office-csv", "office-slides", "office-docs"]
-# Pages, sheets and slides of a DOCX, XLSX or PPTX as pixels (`office_draw`),
-# by exav-office. Not a default.
-office-draw = ["office", "image", "cad-draw", "exav-unpack/decrypt", "dep:exav-office"]
+# The pages of a document (`docx`), the sheets of a workbook (`xlsx`) and the
+# slides of a presentation (`pptx`) as pixels (`office_draw`), by exav-render-*,
+# the older and open formats of the same kind converted first. Not a default.
+docx = ["_office-draw", "dep:exav-render-docx"]
+xlsx = ["_office-draw", "dep:exav-render-xlsx"]
+pptx = ["_office-draw", "dep:exav-render-pptx"]
+# What the three share. Not a feature to ask for.
+_office-draw = ["office", "image", "cad-draw", "exav-unpack/decrypt", "dep:exav-render-ooxml"]
+# All three.
+office-draw = ["docx", "xlsx", "pptx"]
 # Writers of compound files, protobuf messages and Snappy blocks, for the
 # tests that build the documents they read. Not a feature to ask for.
-office-test-util = ["_office", "exav-unpack/test-util"]
+_office-test-util = ["_office", "exav-unpack/_test-util"]
 
 [dev-dependencies]
 serde_json = "1"
 # The writers of compound files, ZIP packages and encrypted workbooks the
-# converters' own tests build their inputs with.
-exav-unpack = { path = "../exav-unpack", default-features = false, features = ["ole", "offcrypto", "test-util", "zip-write"] }
+# converters' own tests build their inputs with, and the decryption that those of
+# a PDF's text need.
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["ole", "offcrypto", "_test-util", "zip-write", "decrypt"] }
 # The drawing fixtures are gzipped.
 flate2 = "1.1.10"
 # The DWG oracle test names local corpus files by hash.
@@ -276,7 +261,7 @@ required-features = ["thumbnail"]
 
 [[test]]
 name = "office_draw"
-required-features = ["cli", "office-draw"]
+required-features = ["cli"]
 
 [[test]]
 name = "dwg"
@@ -383,6 +368,10 @@ name = "text"
 required-features = ["text"]
 
 [[test]]
+name = "text_pdf"
+required-features = ["text-pdf"]
+
+[[test]]
 name = "qr"
 required-features = ["qr", "image"]
 
@@ -396,7 +385,7 @@ required-features = ["office-sheets"]
 
 [[test]]
 name = "office_slides"
-required-features = ["office-slides", "office-test-util"]
+required-features = ["office-slides", "_office-test-util"]
 
 [[test]]
 name = "office_slides_draw"
@@ -404,11 +393,11 @@ required-features = ["office-slides"]
 
 [[test]]
 name = "office_text_slides"
-required-features = ["office-slides", "office-test-util"]
+required-features = ["office-slides", "_office-test-util"]
 
 [[test]]
 name = "office_slides_vsdx"
-required-features = ["office-slides", "office-test-util"]
+required-features = ["office-slides", "_office-test-util"]
 
 [[test]]
 name = "office_slides_keynote_xml"
@@ -420,11 +409,11 @@ required-features = ["office-slides"]
 
 [[test]]
 name = "office_slides_old_ppt"
-required-features = ["office-slides", "office-test-util"]
+required-features = ["office-slides", "_office-test-util"]
 
 [[test]]
 name = "office_docs_doc"
-required-features = ["office-docs", "office-test-util"]
+required-features = ["office-docs", "_office-test-util"]
 
 [[test]]
 name = "saturate"
@@ -436,19 +425,19 @@ required-features = ["office-docs", "office-slides", "office-sheets"]
 
 [[test]]
 name = "office_memory"
-required-features = ["office-docs", "office-slides", "office-sheets", "office-test-util"]
+required-features = ["office-docs", "office-slides", "office-sheets", "_office-test-util"]
 
 [[test]]
 name = "office_docs_formats"
-required-features = ["office-docs", "office-test-util"]
+required-features = ["office-docs", "_office-test-util"]
 
 [[test]]
 name = "office_docs_html"
-required-features = ["office-docs", "office-test-util"]
+required-features = ["office-docs", "_office-test-util"]
 
 [[test]]
 name = "office_text_docs"
-required-features = ["office-docs", "office-test-util"]
+required-features = ["office-docs", "_office-test-util"]
 
 [[example]]
 name = "office_docs_convert"

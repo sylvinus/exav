@@ -90,7 +90,7 @@ which leaves the renderer out until a drawing is opened.
 | `limits` | `maxExtractedBytes`, `maxMembers` and `maxCompressionRatio`, as resolved (0: none). |
 | `headBytes` | `sniffBytes`. |
 | `table()` | The whole detection table as JSON (the matchers, the unknown types and the container types), for a server-side copy. |
-| `prefetch(formats)` | Loads these formats' code and fetches the assets their plugins list, for offline use ([Integration](/viewer/integration/#offline)). For PDF: the engine's worker and module, the package's Latin and standard fonts and CMaps. Not the `@exav/fonts` package of `fonts.url`, which is fetched when a page first lacks a character. |
+| `prefetch(formats)` | Fetches what it takes to open files of these formats offline: the detection's worker, and for each format its code, workers, modules and fonts, with those of the format a converted one is shown as ([Integration](/viewer/integration/#offline), which says what stays out). |
 | `plugins`, `assetBase` | As given. |
 
 Plugins are matched in the order given. The order of `allPlugins()` is
@@ -257,7 +257,7 @@ interface ByteRanges {
 }
 ```
 
-A `ranges` source is read as the PDF engines and the ZIP reader ask for it (a
+A `ranges` source is read as the PDF engine and the ZIP reader ask for it (a
 PDF's pages on screen, an archive's directory and the members opened), and
 whole, 4 MiB at a time, by the other engines. The sandboxed frame reads files this
 way, over its port.
@@ -305,7 +305,8 @@ quote in `<mark>` elements (boxes, which need pages, are not drawn there).
 |---|---|---|
 | PDF, and a file an external converter turns into a PDF | yes | yes, in the page's text: a scanned page with no text has none |
 | Text, Markdown, JSON, XML, source code | no | yes |
-| Word, PowerPoint, Excel, images, drawings, models | no | no: the list is ignored |
+| Word, PowerPoint | yes | yes, in the page's or slide's text |
+| Excel, CSV, images, drawings, models | no | no: the list is ignored |
 
 The `highlights` controller (below) holds each one as found:
 `{ id, state, page, rects, color?, label?, text? }`, `state` being
@@ -508,8 +509,7 @@ main part for Office Open XML, `content.xml` for OpenDocument). `wrong_type`:
 its first bytes are not those of the format (`signature-mismatch`): a text file
 named `.docx`. They replace the format's code only, and only after the file
 failed; the `cause` is the failure. A DOCX, XLSX or PPTX that starts as a ZIP
-and has no directory at all (a download cut short) is `damaged` without
-waiting for its engine, which would draw its own English message over it; bytes
+and has no directory at all (a download cut short) is `damaged` too; bytes
 after the end record are not that, the engine judges them. A file that is sound as far as they look,
 or that they do not check (`not-inspected`), keeps the format's code. The end
 of a file given by an address is asked for with a suffix range request; an
@@ -527,27 +527,27 @@ Each is present when the format has it. All are stores.
 
 | Controller | Formats | What it holds, what it does |
 |---|---|---|
-| `pages` | PDF, Word (pages), PowerPoint (slides) | `{ unit, current, total, label?, notes? }`; `goTo(page)`, and `next()`, `prev()` for slides. `notes`: the current slide's speaker notes. A PDF that numbers its pages itself has `label`, the current page's ("iv", "A-3"), and `goToLabel(text)`, which goes to the page labelled `text`, else to the page of that number, and returns (a promise of) `false` when there is none. The default UI has a box for it on every PDF of two pages or more |
-| `zoom` | PDF, images, drawings, Word, Excel, PowerPoint, CSV | `{ scale, min, max }`, where `scale` is 1 at the fitted view (a page to the width, a sheet at 100 %, an image or drawing whole) and more or less when zoomed in or out, so a button back to it is wanted when it is not 1; `setScale(scale, anchor?)`, `fit()` |
+| `pages` | PDF, Word (pages), PowerPoint (slides) | `{ unit, current, total, more?, label?, notes? }`; `goTo(page)`, and `next()`, `prev()` for slides. `more`: more pages than `total` are on their way (the first pages of a long Word file, shown before the rest). `notes`: the current slide's speaker notes. A PDF that numbers its pages itself has `label`, the current page's ("iv", "A-3"), and `goToLabel(text)`, which goes to the page labelled `text`, else to the page of that number, and returns (a promise of) `false` when there is none. The default UI has a box for it on every PDF of two pages or more |
+| `zoom` | PDF, images, drawings, Word, Excel, CSV | `{ scale, min, max }`, where `scale` is 1 at the fitted view (a page to the width, a sheet at 100 %, an image or drawing whole) and more or less when zoomed in or out, so a button back to it is wanted when it is not 1; `setScale(scale, anchor?)`, `fit()` |
 | `sheets` | Excel, CSV | `{ items: { index, name, hidden?, color? }[], current, selected? }`; `select(index)`. The engine draws no tabs: the UI does (the default UI below the sheet). `hidden`: the file hides the sheet; `color`: its tab's, `#rrggbb`. `selected` is the selection: `{ range, text, formula?, copies }`, `range` as a spreadsheet writes it (`B2`, `B2:D9`, `B:D`), `text` and `formula` (without its `=`) the first cell's, whole (at most 32,767 characters through the sandboxed frame), and `copies` false when the cells are too many to copy (over 100,000) |
 | `pictures` | every format that draws something (not text or archives) | `{ count, space, paper?, printed? }`; `raster(page, options)`, `toBlob(page, options)` and `render(page, longEdge)`: a page drawn again at the size and region asked for, as an `ImageBitmap` or an image file ([Pictures of pages](#pictures-of-pages), below). In the sandboxed frame, the picture is pixels sent out of it, checked for their size |
 | `viewport` | the same | what the session shows now, as a region of one page, in the coordinates of `pictures.space`: `{ space, page, layout?, region }`, or `null` while nothing is drawn. Read-only, and worked out only while it is followed or read ([below](#pictures-of-pages)) |
 | `media` | video, audio | `{ kind, paused, ended, currentTime, duration, buffered, volume, muted, rate, waiting, blocked }`; `play()`, `pause()`, `seek(seconds)`, `setVolume(v)`, `setMuted(m)`, `setRate(r)`, for a host drawing its own player (`video({ controls: "none" })`). `blocked`: the browser refused to start without a click on the player itself |
-| `drag` | PDF, Word, PowerPoint | what a mouse drag does: `{ mode: "pan" \| "select", available }`; `choose(mode)`. `available` is true once the page is larger than the viewer, which is when the choice matters; below that a drag always selects text. Hand ("pan") is the default |
-| `outline` | PDF | the document's own outline, flattened: `{ title, page, depth, offset }`; `goTo(entry)` |
-| `highlights` | PDF, text | the file's [highlights](#highlights) as found: `{ items: { id, state, page, rects, color?, label?, text? }[], current }`; `set(list)`, `goTo(id)` |
-| `layers` | DWG, DXF (layers), IFC (categories), STEP (parts, by their path in the assembly), PDF | `{ kind, items: { id, name, color, visible, level?, locked?, heading? }[] }`; `setVisible(id, visible)`, `setAll(visible)`. A PDF's come in the file's own order with its headings (`heading`) and nesting (`level`), no colour (`color` is `""`), those it locks (`locked`), and exclusive sets: switching one of a set on switches the others off. A switch draws the page again, and the text, the links, the notes and the find follow it |
+| `drag` | PDF, Word | what a mouse drag does: `{ mode: "pan" \| "select", available }`; `choose(mode)`. `available` is true once the page is larger than the viewer, which is when the choice matters; below that a drag always selects text. Hand ("pan") is the default |
+| `outline` | PDF, Word | the document's own outline, flattened: `{ title, page, depth, offset }`; `goTo(entry)` |
+| `highlights` | PDF, Word, PowerPoint, text | the file's [highlights](#highlights) as found: `{ items: { id, state, page, rects, color?, label?, text? }[], current }`; `set(list)`, `goTo(id)` |
+| `layers` | DWG, DXF (layers), IFC (categories), STEP (parts, by their path in the assembly), PDF | `{ kind, items: { id, name, color, visible, level?, locked?, heading? }[] }`; `setVisible(id, visible)`, `setAll(visible)`. A PDF's come in the file's own order with its headings (`heading`) and nesting (`level`), no colour (`color` is `""`), those it locks (`locked`), and exclusive sets: switching one of a set on switches the others off. A switch draws the page again, and the text, the links, the comments and the find follow it |
 | `storeys` | IFC (a model with two or more building storeys that hold something) | `{ items: { id, name, elevation, visible }[] }`, highest first (`elevation` in metres, or `null`); `setVisible(id, visible)`, `setAll(visible)`. A hidden storey's elements, outlines included, are not drawn, not picked, and not in pictures; the default UI lists them above the categories |
 | `layouts` | DWG, DXF | model space and each paper layout; `select(id)`, `""` being model space |
 | `ground` | DWG, DXF, IFC, STEP | `"light"` or `"dark"`; `set(ground)`, which never fetches the file again and keeps hidden layers hidden |
 | `selection` | IFC, STEP (`name` and `category` only) | the element last tapped: `{ name, category, storey?, globalId?, details? }`; `details` is `"waiting"` while the engine reads it, `"unavailable"` when it could not, or `{ type, materials, sets: { name, quantities, fromType, items: { name, value, unit }[] }[], truncated }`, every string the file's own text (`truncated`: past `maxPropertyBytes`, the lists are cut) |
 | `info` | STL, OBJ, PLY, glTF, 3MF | `{ triangles, points?, sizeX, sizeY, sizeZ, unit?, figures?, noArea?, vertices?, shells?, area?, volume?, openEdges?, nonManifoldEdges?, flippedEdges?, partial? }`: the part's size at once, and its figures once they are made (`figures`: 0 while the engine measures, 1 when they are in, -1 when they could not be made), in the file's units (STL millimetres by the slicers' convention, glTF metres, OBJ and PLY none, 3MF the one it states, `unit` giving its size in metres); `triangles` are those drawn; `points` is the count of a point cloud (a PLY file without faces: `triangles` is 0, there are no figures, and the points count against `maxPoints`, not `maxTriangles`); `noArea` those of the file that have no area, not drawn, which the figures count (one closes an edge that a single drawn triangle has, as some writers leave such cracks); `volume` only when the surface is closed; `partial` is 1 when the file holds more triangles than `maxTriangles` and the figures are those of what was read |
 | `find` | DWG, DXF, PDF, Word, PowerPoint, spreadsheets (the cells' displayed text) | `{ query, count, current, capped, searching? }`; `setQuery(query)` (empty: clears and stops), `next()`, `prev()`. In a drawing, its text in every font on the layers that are shown; case, accents, spaces and punctuation do not count. In a PDF, the text of its pages, read from the one in view outwards while `searching` is true and `count` grows; case and accents do not count, and a phrase is found over a line end or a hyphen there. The view goes to the match and boxes mark it. `capped`: there were more than `maxFindHits` |
-| `notes` | PDF | the document's notes (sticky notes, and the text of highlights and other markups): `{ items: { id, page, type, author, date, text, file?, area, replies }[], open, reading, capped, ask?, asked? }`; `open(id)` goes to a note and opens its box, `open(null)` closes it. The pages are read only while the store is followed. Of a file read from the web in parts, nothing is read for the list until `read()`: `ask` says it waits for that, `asked` that it was called. The note icons on the pages show without it. `area` is in fractions of the page; `file` names an attached file, which `attachments` opens; `capped`: there were more than `maxNotes`. On the page a note opens on a click or a tap, or Enter once tabbed to, and Escape or a press elsewhere closes it. `notes: false` in `pdf()` leaves all of it out |
+| `comments` | PDF; Word, when the file has comments | the document's comments: of a PDF, its sticky notes and the text of its highlights and other markups: `{ items: { id, page, type, author, date, text, file?, resolved?, area, replies }[], open, reading, capped, ask?, asked? }`; `open(id)` goes to a comment and opens its box, `open(null)` closes it. The pages are read only while the store is followed. Of a file read from the web in parts, nothing is read for the list until `read()`: `ask` says it waits for that, `asked` that it was called. The icons on the pages show without it. `resolved`: marked as resolved in a Word file, which the list and the box say. `area` is in fractions of the page; `file` names an attached file, which `attachments` opens; `capped`: there were more than `maxComments`. On the page a comment opens on a click or a tap, or Enter once tabbed to, and Escape or a press elsewhere closes it. `known` is true for a Word file: its pages show where the comments are only while the store is followed. `comments: false` in `pdf()` or `docx()` leaves all of it out |
 | `attachments` | PDF | the files inside the document, those of its list and those of its pages' attachment annotations: `{ items: { id, name, size? }[], capped, opening, failed }`; `open(id)` shows one in place of the pages, through the `archive` controller (`of: "pdf"`), where the viewer opens its format, and `save(id)` downloads it. Nothing is read or opened before it is asked for. `size` is what the file declares. The annotations' files of every page are listed at once; for a file read in parts, as their pages are shown. `capped`: there are more than `maxAttachments`. `failed`: `{ id, key }`, a message key. `attachments: false` in `pdf()` leaves all of it out |
 | `image` | images | the image surface: transforms, and layers to draw on |
 | `archive` | archives, invoices | the members; `open(index)`, `back()`, and `opened`: the member's own session. An invoice has it only while one of its attached files is open, with `of: "invoice"`; `back()` returns to the invoice |
-| `warnings` | DWG, DXF, IFC, STEP, STL, OBJ, PLY, glTF, 3MF, PDF ([its keys](#the-pdf-engine)) | what the picture lacks, as message keys and counts, with `names` when there is something to name: for a drawing, its external references, which are not drawn (`external_references`, the files they name), entities of a kind not drawn (`unknown_entities`, their types), its thumbnail shown because nothing in it is drawn (`preview_shown`), the entities left out past `maxPrimitives` (`scene_truncated`) and custom objects saved without their graphics (`proxy_without_graphics`); for a model, the elements left out past `maxTriangles` (`model_truncated`, STL: `model_partial`), STEP and IFC faces too intricate to draw exactly (`model_inexact_faces`), geometry of a kind not drawn (`model_unsupported`), a STEP file's dimensions, tolerances and notes, not shown (`model_annotations`), a damaged file (`model_damaged`), 3MF objects of type `other` that a component names, not drawn (`model_other_objects`), a point cloud cut at `maxPoints` (`model_partial`), the textures of a glTF, OBJ or 3MF scaled down to `maxTextureSize` (`model_textures_scaled`), left out for `maxTextureBytes` (`model_textures_bytes`) or `maxTextures` (`model_textures_count`), or that could not be read or decoded (`model_textures_unreadable`), and the material libraries of an OBJ that were not found (`model_library_missing`); in the sandboxed frame, any format: a file to be read by ranges that the server sent whole (`source_read_whole`) |
+| `warnings` | DWG, DXF, IFC, STEP, STL, OBJ, PLY, glTF, 3MF, PDF ([its keys](#the-pdf-engine)), Word, PowerPoint, Excel, CSV (`pdf_content_missing`: the pages, slides or sheets with parts not drawn; `office_more_failed`: only the first pages of a Word file could be shown) | what the picture lacks, as message keys and counts, with `names` when there is something to name: for a drawing, its external references, which are not drawn (`external_references`, the files they name), entities of a kind not drawn (`unknown_entities`, their types), its thumbnail shown because nothing in it is drawn (`preview_shown`), the entities left out past `maxPrimitives` (`scene_truncated`) and custom objects saved without their graphics (`proxy_without_graphics`); for a model, the elements left out past `maxTriangles` (`model_truncated`, STL: `model_partial`), STEP and IFC faces too intricate to draw exactly (`model_inexact_faces`), geometry of a kind not drawn (`model_unsupported`), a STEP file's dimensions, tolerances and notes, not shown (`model_annotations`), a damaged file (`model_damaged`), 3MF objects of type `other` that a component names, not drawn (`model_other_objects`), a point cloud cut at `maxPoints` (`model_partial`), the textures of a glTF, OBJ or 3MF scaled down to `maxTextureSize` (`model_textures_scaled`), left out for `maxTextureBytes` (`model_textures_bytes`) or `maxTextures` (`model_textures_count`), or that could not be read or decoded (`model_textures_unreadable`), and the material libraries of an OBJ that were not found (`model_library_missing`); in the sandboxed frame, any format: a file to be read by ranges that the server sent whole (`source_read_whole`) |
 
 An archive's member is a session like any other, in `archive.opened.session`:
 its status and controllers are followed the same way, an archive inside it
@@ -616,10 +616,10 @@ every format that has one.
 
 | Plugin | Options |
 |---|---|
-| `pdf()` | `fonts` (see [Fonts a PDF does not hold](#fonts-a-pdf-does-not-hold)), `minZoom`, `maxZoom` (multiples of the page fitted to the width, default 0.25, which shows a whole page on any screen, and 6), `drag` (what a mouse drag does on a page larger than the viewer: `"pan"`, the default, or `"select"`; the user can switch, see the `drag` controller), `prerenderMargin`, `pageMaxPixels`, `detailMaxPixels`, `outlineMaxDepth`, `outlineMaxEntries`, `maxFindHits` ([find](#controllers): default 10,000, `0` for no limit), `notes` ([notes](#controllers), default true), `maxNotes` (the most notes and replies listed, and note controls on a page: default 10,000, `0` for no limit), `maxKeptPictureBytes` (the most memory, per document, for decoded pictures kept so that a zoom does not decode them again, default 512 MiB, `0` keeps none), `attachments` (the files inside the document, listed in the side panel, default true: see the `attachments` [controller](#controllers)), `maxAttachments` (the most files listed, default 1,000, `0` for no limit), `maxAttachmentBytes` (the most bytes of one that is shown or saved, default 512 MiB, `0` for no limit; the engine never decodes more than its 512 MiB bound on a stream). A link of the document to another page or a named action (next, previous, first, last page) is followed, an address is opened (`http:`, `https:` or `mailto:`); any other action does nothing |
+| `pdf()` | `fonts` (see [Fonts a PDF does not hold](#fonts-a-pdf-does-not-hold)), `minZoom`, `maxZoom` (multiples of the page fitted to the width, default 0.25, which shows a whole page on any screen, and 6), `drag` (what a mouse drag does on a page larger than the viewer: `"pan"`, the default, or `"select"`; the user can switch, see the `drag` controller), `prerenderMargin`, `pageMaxPixels`, `detailMaxPixels`, `outlineMaxDepth`, `outlineMaxEntries`, `maxFindHits` ([find](#controllers): default 10,000, `0` for no limit), `comments` (whether they are [shown and listed](#controllers), default true), `maxComments` (the most comments and replies listed, and controls that open one on a page: default 10,000, `0` for no limit), `maxKeptPictureBytes` (the most memory, per document, for decoded pictures kept so that a zoom does not decode them again, default 512 MiB, `0` keeps none), `attachments` (the files inside the document, listed in the side panel, default true: see the `attachments` [controller](#controllers)), `maxAttachments` (the most files listed, default 1,000, `0` for no limit), `maxAttachmentBytes` (the most bytes of one that is shown or saved, default 512 MiB, `0` for no limit; the engine never decodes more than its 512 MiB bound on a stream). A link of the document to another page or a named action (next, previous, first, last page) is followed, an address is opened (`http:`, `https:` or `mailto:`); any other action does nothing |
 | `image()` | `wasmDecoders` (default false: the plugin then claims only the formats current browsers draw, PNG, JPEG, WebP, GIF, AVIF (Safari 16.4 or later) and SVG; true adds what exav-render decodes in WebAssembly, TIFF, BMP, ICO, PNM, QOI, DDS, Farbfeld, Radiance HDR, JPEG 2000, JBIG2 and JPEG XL, and camera RAW files, shown by the largest preview they embed that fits `maxDecodeBytes`, or developed from the sensor data at half size when that preview is a thumbnail (DNG, CR2, MRW, ORF, NEF and RAF of uncompressed samples), in a file of its own and as the members an archive opens), `maxDecodeBytes` (default 256 MiB), `overlay(file)` and `detail(file)` (below), `onTap(file, point, context)`, `minScale`, `maxScale`, `wheelStep`, `wheel` (what a plain wheel or two-finger scroll does: `"zoom"` about the pointer, the default, `"pan"` the sheet, as a document reader scrolls, or `"page"`, which leaves it to the page; see [Wheel](#wheel). Ctrl or ⌘ with the wheel, a trackpad pinch, zooms with all three, a mouse notch by a step of about 35%), `detailDelayMs` (how long the view stays still before `detail` is redrawn, default 150), `detailMargin` (pixels drawn sharp beyond each edge, default 64), `tapSlop`, `crossOrigin` (the `<img>`'s, default `"anonymous"` so that pixels can be read back; `null` shows an image from a server without CORS, unreadable) |
-| `dwg()`, `dxf()` | `arrowKeys` (the arrows a focused drawing takes: `"all"`, the default, or `"vertical"`, Up and Down only, which leaves Left and Right to the page; see [Keyboard](#keyboard)), `keyboard` (default true; `false`: the drawing takes no key and is no tab stop), `wheel` (what a plain wheel does: `"zoom"`, the default, `"pan"`, or `"page"`, which leaves it to the page; see [Wheel](#wheel)), `ground`, `colors` (`{ light, dark }`), `lineweights` (`"drawing"`, the default, as the drawing's `$LWDISPLAY` says; `"always"`; `"never"`, every line a pixel), `monochrome` (everything in ink, as monochrome.ctb plots; default false), `fontsUrl` (a directory serving the bundled fonts, for a host that publishes them itself), `timeoutMs` (default 120,000: past it the engine is stopped and the file reported unreadable), `maxPrimitives` (default 8,000,000 strokes and fill vertices per layout, up to 256 MB of buffers: past it the rest of the drawing is left out, with a warning), `maxDecompressedBytes` (default 512 MiB: what the compressed sections of a 2004 or later DWG may expand to; past it the file is reported unreadable), `maxEntities` (default 1,000,000, about 512 MiB of the module's memory: past it the rest of the drawing is left out, with a warning), `maxFindHits` (default 10,000: the most hits the text search keeps, then it says there are more; `0` for no limit). While a drawing parses, the thumbnail it was saved with (PNG or BMP), if any, stands in for it |
-| `docx()`, `xlsx()`, `pptx()`, `csv()` | `fonts` (as for `pdf()`: where `@exav/fonts` is served, see [Fonts a PDF does not hold](#fonts-a-pdf-does-not-hold)), `minZoom`, `maxZoom`, `drag`, `prerenderMargin`, `pageMaxPixels`, `detailMaxPixels`, `maxFindHits`, `outlineMaxDepth`, `outlineMaxEntries` (as for `pdf()`), `maxExtractedBytes` (what the document's parts may inflate to in all) and `maxArchiveEntries` (the most entries its ZIP may list), by default the viewer's `maxExtractedBytes` and `maxMembers`, `maxPartBytes` (default 268,435,456, 256 MiB: what one part may inflate to), `maxPages` (default 5,000: the most pages or slides shown), `maxSheetCells` (default 5,000,000: the most cells read of a sheet), `timeoutMs` (default 120,000: past it the engine is stopped and the file reported unreadable). `0` turns a limit off. A picture of more than 33,554,432 pixels is drawn from a smaller copy. Each document is read and drawn in a worker |
+| `dwg()`, `dxf()` | `arrowKeys` (the arrows a focused drawing takes: `"all"`, the default, or `"vertical"`, Up and Down only, which leaves Left and Right to the page; see [Keyboard](#keyboard)), `keyboard` (default true; `false`: the drawing takes no key and is no tab stop), `wheel` (what a plain wheel does: `"zoom"`, the default, `"pan"`, or `"page"`, which leaves it to the page; see [Wheel](#wheel)), `ground`, `colors` (`{ light, dark }`), `lineweights` (`"drawing"`, the default, as the drawing's `$LWDISPLAY` says; `"always"`; `"never"`, every line a pixel), `monochrome` (everything in ink, as monochrome.ctb plots; default false), `fontsUrl` (a directory serving the bundled fonts, for a host that publishes them itself; on another origin, the page's `connect-src` has to name it), `timeoutMs` (default 120,000: past it the engine is stopped and the file reported unreadable), `maxPrimitives` (default 8,000,000 strokes and fill vertices per layout, up to 256 MB of buffers: past it the rest of the drawing is left out, with a warning), `maxDecompressedBytes` (default 512 MiB: what the compressed sections of a 2004 or later DWG may expand to; past it the file is reported unreadable), `maxEntities` (default 1,000,000, about 512 MiB of the module's memory: past it the rest of the drawing is left out, with a warning), `maxFindHits` (default 10,000: the most hits the text search keeps, then it says there are more; `0` for no limit). While a drawing parses, the thumbnail it was saved with (PNG or BMP), if any, stands in for it |
+| `docx()`, `xlsx()`, `pptx()`, `csv()` | `fonts` (as for `pdf()`: where the font packages are served, see [Fonts a PDF does not hold](#fonts-a-pdf-does-not-hold)), `minZoom`, `maxZoom`, `drag`, `prerenderMargin`, `pageMaxPixels`, `detailMaxPixels`, `maxFindHits`, `outlineMaxDepth`, `outlineMaxEntries` (as for `pdf()`), `maxExtractedBytes` (what the document's parts may inflate to in all) and `maxArchiveEntries` (the most entries its ZIP may list), by default the viewer's `maxExtractedBytes` and `maxMembers`, `maxPartBytes` (default 268,435,456, 256 MiB: what one part may inflate to), `maxPages` (default 5,000: the most pages or slides shown), `maxSheetCells` (default 5,000,000: the most cells read of a sheet), for `docx()` `comments` (whether they are [shown and listed](#controllers), default true), `maxComments` (the most comments and replies, default 10,000) and `maxCommentBytes` (the most bytes of their text, default 4 MiB), `timeoutMs` (default 120,000: past it the engine is stopped and the file reported unreadable). `0` turns a limit off. A picture of more than 33,554,432 pixels is drawn from a smaller copy. Each document is read and drawn in a worker |
 | `rtf()`, `doc()`, `odt()`, `pages()`, `ppt()`, `odp()`, `keynote()`, `xls()`, `ods()`, `numbers()`, `odg()`, `visio()`, `coreldraw()`, `publisher()`, `pagemaker()`, `freehand()`, `quarkxpress()`, `zonerdraw()`, `wpg()` | `converter` (which goes first, the other taking what it cannot read: by default the package's converters, and for text documents the external one when there is one; `"exav"` or `"external"` for every format, or one per format, `{ doc: "exav", odt: "external" }`), `externalConverter` (a package name that `@exav/viewer/vite` or `exav-viewer-assets` copied, or the URL of an ES module; default none, see [Integration](/viewer/integration/#the-external-converter)), `timeoutMs` (default 120,000: past it the conversion's worker, or the wait for the external converter, is stopped and the file reported unreadable), `maxMemory` (bytes a conversion may take. The package's converters count their own: 1 GiB by default, at most 1.5 GiB; past it the file is reported unreadable rather than shown with pictures missing. The external converter gets the number as set, and none when it is not). What the bytes are decides within each kind: an RTF saved as .doc is read as RTF, an XLSX named .xls is shown as it is |
 | `invoice()` | `maxBytes` (default 33,554,432, 32 MiB: the largest file read as an invoice; a larger one is shown as its XML; `0` for no limit), `maxMemoryBytes` (default 536,870,912, 512 MiB: the most memory the XML tree may take; `0` for no limit), `timeoutMs` (default 30,000; `0` for no limit), `save` (default true: a Save button beside Open on each file packed in the invoice; `false`: none). The same options go through the sandboxed viewer's `options.invoice` |
 | `dicom()` | `maxBytes` (default 536,870,912, 512 MiB: the largest file read), `maxInflatedBytes` (default 512 MiB: the most a deflated data set may inflate to), `maxFrameBytes` (default 512 MiB: the most memory one frame may take while it is decoded), `maxElements` (default 2,000,000 data elements, items and fragments), `maxTags` (default 5,000: the most elements listed; the rest are counted), `timeoutMs` (default 30,000, for each request). `0` turns a limit off |
@@ -673,9 +673,9 @@ worker a document.
 The engine also gives the `find` controller: a find box in the default UI's
 side panel, above the sections. Folding the panel ends the search.
 
-The same panel lists the document's [notes](#controllers): at once for a file
-held whole, and behind a "Show notes" button for one read from the web in
-parts, where listing them downloads more of the file.
+The same panel lists the document's comments (the [`comments`](#controllers)
+controller): at once for a file held whole, and behind a "Show comments" button
+for one read from the web in parts, where listing them downloads more of the file.
 
 The same panel lists the document's [layers](#controllers). In a tagged PDF,
 the text a screen reader reads carries the file's structure: headings with
@@ -711,15 +711,31 @@ A PDF may name a font and leave it out. The engine then draws with:
   left out, fetched when a page needs one;
 - the Latin, Greek and Cyrillic fonts of the package (Arimo, Tinos, Cousine),
   fetched when a page needs one;
-- for Calibri and Cambria (Exav Sans C, which is Carlito renamed, and Caladea,
-  which have their widths),
-  Chinese, Japanese, Korean, other scripts, symbols, mathematics and emoji (in
-  one colour), the `@exav/fonts` package (version 0.1, numbered apart from the
-  viewer), which the viewer does not install. Serve its folder and give
-  `pdf({ fonts: { url: "/fonts/" } })`. Its `fonts.json` is read when a page
-  first lacks a character, and each file is checked against its `sha256` there.
-  The Office plugins take the same `fonts` option, and `exav-render` draws with
-  the same files.
+- two packages (version 0.1, numbered apart from the viewer), which the viewer
+  does not install: `@exav/fonts` (about 3 MB) for Calibri and Cambria (Exav
+  Sans C, which is Carlito renamed, and Caladea, which have their widths), other
+  scripts, symbols, mathematics and emoji (in one colour), and
+  `@exav/fonts-cjk` (about 41 MB) for Chinese, Japanese and Korean.
+
+Install the first, or both, and serve their folders:
+
+```sh
+npm install @exav/fonts
+cp -r node_modules/@exav/fonts public/fonts
+# and for Chinese, Japanese and Korean
+npm install @exav/fonts-cjk
+cp -r node_modules/@exav/fonts-cjk public/fonts-cjk
+```
+
+```ts
+pdf({ fonts: { url: "/fonts/" } }); // the first alone
+pdf({ fonts: { url: ["/fonts/", "/fonts-cjk/"] } }); // both
+```
+
+The `fonts.json` of each folder is read when a page first lacks a character. It
+says which files the folder has, so a file is asked of that folder alone, and it
+gives the `sha256` each file is checked against. The Office plugins take the
+same `fonts` option, and `exav-render` draws with the same files.
 
 Nothing is fetched for a page that lacks no character. A page is shown at once,
 without the text whose file has not come, and drawn again when it has. A page
@@ -740,9 +756,10 @@ cannot be had, that text is neither drawn nor read, and the page warns
 `pdf_font_missing`. With `fonts.latinUrl`, the CMaps and the substitutes of the
 standard fonts are read from that folder: copy them there with the Latin fonts.
 
-In the sandboxed frame, `options.pdf.fonts` takes `timeoutMs` and `url`, the
-latter absolute or relative to the frame's page, served with `Access-Control-Allow-Origin` (the frame's origin
-is opaque). The frame's policy allows its own origin and `origins.connect`.
+In the sandboxed frame, `options.pdf.fonts` takes `timeoutMs` and `url`: one
+address or a list of at most 16, each absolute or relative to the frame's page
+and served with `Access-Control-Allow-Origin` (the frame's origin is opaque).
+The frame's policy allows its own origin and `origins.connect`.
 
 ### Printing
 
@@ -788,8 +805,8 @@ if (pictures) {
 ```
 
 `pictures.get()` is `{ count, space, paper? }`: the number of pages, the
-coordinates a `region` is written in and, for a PDF, each
-page's width and height in points. A page is 1-based: a PDF or Word page, a
+coordinates a `region` is written in and, for a PDF, a Word file or a
+presentation, each page's width and height in points. A page is 1-based: a PDF or Word page, a
 PowerPoint slide, a spreadsheet's sheet, 1 for an image or a model, a CAD
 layout in the order of the `layouts` controller (model space first), 1 for a
 video (the frame being shown).
@@ -839,12 +856,9 @@ change the region, and give it back as `region` to draw something near what
 the user sees; `region: "current"` draws exactly that.
 
 A session that never uses the viewport pays nothing for it. For the formats
-where working it out costs (Word, PowerPoint, Excel, CSV, PDF: boxes to
-measure, and for a sheet a second copy of the workbook), it is worked out
-while the store has a listener, and once for each `get()` without one. A
-spreadsheet's is measured asynchronously: its `get()` returns the last
-measure and starts the next, so subscribe to follow it. For images,
-drawings and models it is read off the view's own state, a few arithmetic
+where working it out costs (PDF and Word: boxes to measure), it is worked
+out while the store has a listener, and once for each `get()` without one.
+For the others it is read off the view's own state, a few arithmetic
 operations, and kept up to date. `region: "current"` does not need the
 viewport to be followed.
 
@@ -892,9 +906,17 @@ export function gltf(): FormatPlugin<Record<string, never>> {
     options: {},
     // Nothing heavy may be reachable before this import.
     load: () => import("./gltf-renderer.js").then((m) => m.renderer),
+    // Optional: what else opening a file fetches, for `viewer.prefetch`.
+    prefetch: async () => ["/assets/gltf.wasm"],
   };
 }
 ```
+
+`viewer.prefetch` calls `load`, then fetches the URLs that `prefetch(assetBase)`
+gives. Leave it out when the renderer's chunk is all there is. A chunk or a
+worker the renderer starts later can be loaded in it, as its address is not
+known once bundled. The formats of the package all have it: their type requires
+it.
 
 ```ts
 // gltf-renderer.ts

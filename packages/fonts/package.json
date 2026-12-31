@@ -1,7 +1,7 @@
 {
   "name": "@exav/fonts",
   "version": "0.1.0",
-  "description": "Free fonts for Chinese, Japanese, Korean and other scripts, symbols, mathematics and emoji, and Exav Sans C and Caladea, to draw the documents that do not hold their fonts.",
+  "description": "Free fonts for Arabic, Thai, Indic and other scripts, symbols, mathematics and emoji, and Exav Sans C and Caladea, to draw the documents that do not hold their fonts.",
   "license": "OFL-1.1",
   "repository": {
     "type": "git",
@@ -12,7 +12,6 @@
   "author": "Sylvain Zimmer",
   "keywords": [
     "fonts",
-    "cjk",
     "noto",
     "pdf",
     "woff2"

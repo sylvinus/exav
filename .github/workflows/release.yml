@@ -9,7 +9,8 @@
 # wasi-bin`, same command CI's `wasm` job builds). The npm packages are
 # published from these tarballs (docs/RELEASING.md), so that npm and the
 # release carry the same bytes.
-# The `fonts` job publishes `@exav/fonts` itself, when its version is new.
+# The `fonts` job publishes `@exav/fonts` and `@exav/fonts-cjk` itself, each when
+# its version is new.
 #
 # Every build maps the checkout and the cargo home to fixed names
 # (scripts/build-flags.sh), and scripts/check-build-paths.py refuses to upload
@@ -43,8 +44,9 @@ jobs:
       # Everything a release publishes is labelled with a version of its own:
       # the binaries with the workspace's, the npm packages with theirs. One
       # that was not bumped ships next to the others under another number, and
-      # nothing else fails. Checked before anything is built. `@exav/fonts` is
-      # apart: its version does not follow the tag (the `fonts` job).
+      # nothing else fails. Checked before anything is built. The font
+      # packages are apart: their versions do not follow the tag (the `fonts`
+      # job).
       - name: Check every version matches the tag
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -172,7 +174,11 @@ jobs:
           include: LICENSE,NOTICE
           dry-run: true
           dry-run-intended: true
+      # Fat LTO of this one takes more memory than the macOS runner may have.
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_BUILD_JOBS: "1"
         with:
           bin: exav-render
           locked: true
@@ -259,8 +265,11 @@ jobs:
           include: LICENSE,NOTICE
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
-      # Its command is behind the `cli` feature.
+      # Its command is behind the `cli` feature. Built as in the dry run above.
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_BUILD_JOBS: "1"
         with:
           bin: exav-render
           locked: true
@@ -349,16 +358,17 @@ jobs:
           cp NOTICE "$wasi.NOTICE.txt"
           gh release upload "$GITHUB_REF_NAME" --clobber crates/exav-unpack-wasm/*.tgz crates/exav-viewer/*.tgz "$wasi.wasm" "$wasi.LICENSE.txt" "$wasi.NOTICE.txt"
 
-  # `@exav/fonts`: its version is its own and changes only with the fonts, so it
-  # is built and published when that version is not on npm yet, and only then.
-  # Built here, published by the job below: what this one installs never runs
-  # where the package can be published.
+  # `@exav/fonts` and `@exav/fonts-cjk`: the version of each is its own and
+  # changes only with its fonts, so it is built and published when that version
+  # is not on npm yet, and only then. Built here, published by the job below:
+  # what this one installs never runs where the packages can be published.
   fonts-pack:
     needs: create-release
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
+      # A JSON list of the folders of `packages/` to publish.
       publish: ${{ steps.npm.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
@@ -370,58 +380,72 @@ jobs:
           registry-url: https://registry.npmjs.org
       # A registry that cannot be read fails the job: only its "not found"
       # means the version is free.
-      - name: Look for the version on npm
+      - name: Look for the versions on npm
         id: npm
         run: |
-          VERSION=$(node -p "require('./packages/fonts/package.json').version")
-          if found=$(npm view "@exav/fonts@$VERSION" version 2>"$RUNNER_TEMP/npm.err"); then
-            :
-          elif grep -q E404 "$RUNNER_TEMP/npm.err"; then
-            found=
-          else
-            cat "$RUNNER_TEMP/npm.err"
-            exit 1
-          fi
-          if [ -n "$found" ]; then
-            echo "@exav/fonts $VERSION is on npm"
-          else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
+          publish=
+          for package in fonts fonts-cjk; do
+            VERSION=$(node -p "require('./packages/$package/package.json').version")
+            if found=$(npm view "@exav/$package@$VERSION" version 2>"$RUNNER_TEMP/npm.err"); then
+              :
+            elif grep -q E404 "$RUNNER_TEMP/npm.err"; then
+              found=
+            else
+              cat "$RUNNER_TEMP/npm.err"
+              exit 1
+            fi
+            if [ -n "$found" ]; then
+              echo "@exav/$package $VERSION is on npm"
+            else
+              publish="$publish${publish:+,}\"$package\""
+            fi
+          done
+          echo "publish=[$publish]" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
-        if: steps.npm.outputs.publish == 'true'
+        if: steps.npm.outputs.publish != '[]'
         with:
           python-version: "3.12"
-      # The sources and the command are those of cut.py's header; cut.py refuses
+      # The sources and the commands are those of cut.py's header; cut.py refuses
       # a source that is not the pinned file.
-      - name: Cut the fonts
-        if: steps.npm.outputs.publish == 'true'
+      - name: Cut and pack the fonts
+        if: steps.npm.outputs.publish != '[]'
+        env:
+          PUBLISH: ${{ steps.npm.outputs.publish }}
         run: |
           python -m pip install --only-binary=:all: fonttools==4.57.0 brotli==1.1.0
-          mkdir "$RUNNER_TEMP/fonts"
-          cd "$RUNNER_TEMP/fonts"
-          python "$GITHUB_WORKSPACE/packages/fonts/cut.py" --urls | xargs -n 1 curl -fsSLO --retry 3
-          python "$GITHUB_WORKSPACE/packages/fonts/cut.py" . "$GITHUB_WORKSPACE/packages/fonts"
-      - name: Pack
-        if: steps.npm.outputs.publish == 'true'
-        working-directory: packages/fonts
-        run: |
-          npm pack
-          count=$(tar -tzf exav-fonts-*.tgz | grep -c '\.woff2$')
-          [ "$count" = 49 ] || { echo "expected 49 fonts in the tarball, found $count"; exit 1; }
-          size=$(stat -c %s exav-fonts-*.tgz)
-          [ "$size" -le 50000000 ] || { echo "the tarball has $size bytes, over 50000000"; exit 1; }
+          mkdir "$RUNNER_TEMP/tarballs"
+          # The folder, how many fonts it has and the most bytes of its tarball.
+          for made in "fonts 33 5000000" "fonts-cjk 16 50000000"; do
+            read -r package fonts most <<<"$made"
+            case "$PUBLISH" in *"\"$package\""*) ;; *) continue ;; esac
+            mkdir "$RUNNER_TEMP/$package"
+            cd "$RUNNER_TEMP/$package"
+            python "$GITHUB_WORKSPACE/packages/fonts/cut.py" "$package" --urls | xargs -n 1 curl -fsSLO --retry 3
+            python "$GITHUB_WORKSPACE/packages/fonts/cut.py" "$package" . "$GITHUB_WORKSPACE/packages/$package"
+            cd "$GITHUB_WORKSPACE/packages/$package"
+            tarball="$RUNNER_TEMP/tarballs/$(npm pack --silent --pack-destination "$RUNNER_TEMP/tarballs")"
+            count=$(tar -tzf "$tarball" | grep -c '\.woff2$')
+            [ "$count" = "$fonts" ] || { echo "expected $fonts fonts in $tarball, found $count"; exit 1; }
+            size=$(stat -c %s "$tarball")
+            [ "$size" -le "$most" ] || { echo "$tarball has $size bytes, over $most"; exit 1; }
+            mv "$tarball" "$RUNNER_TEMP/tarballs/$package.tgz"
+          done
       - uses: actions/upload-artifact@v4
-        if: steps.npm.outputs.publish == 'true'
+        if: steps.npm.outputs.publish != '[]'
         with:
           name: exav-fonts
-          path: packages/fonts/exav-fonts-*.tgz
+          path: ${{ runner.temp }}/tarballs/*.tgz
           if-no-files-found: error
 
-  # npm trusted publishing: no token, the package's settings on npmjs.com name
-  # this repository and this file.
+  # npm trusted publishing: no token, the settings of each package on npmjs.com
+  # name this repository and this file.
   fonts:
     needs: fonts-pack
-    if: needs.fonts-pack.outputs.publish == 'true'
+    if: needs.fonts-pack.outputs.publish != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.fonts-pack.outputs.publish) }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -434,4 +458,4 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: npm publish ./exav-fonts-*.tgz
+      - run: npm publish "./${{ matrix.package }}.tgz"

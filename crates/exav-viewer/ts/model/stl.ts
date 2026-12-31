@@ -1,5 +1,6 @@
 import type * as THREE from "three";
 
+import { fetchNeeds } from "../core/prefetch.js";
 import { writable } from "../core/store.js";
 import type { Renderer } from "../core/types.js";
 import {
@@ -23,6 +24,7 @@ import type { ModelOptions } from "./index.js";
 import { batchMaterial, createTextures, decodeImages } from "./materials.js";
 import { cloudMesh, pointSize } from "./points.js";
 import { createScene } from "./scene.js";
+import { loadThree } from "./three.js";
 
 /**
  * A blue grey rather than white: the ground behind is pale, and a white part
@@ -37,6 +39,11 @@ type MeshKind = Exclude<ModelKind, "ifc" | "step">;
 const Z_UP: Record<MeshKind, boolean> = { stl: true, obj: false, ply: false, gltf: false, "3mf": true };
 
 const KIND_NAMES: Record<MeshKind, string> = { stl: "STL", obj: "OBJ", ply: "PLY", gltf: "glTF", "3mf": "3MF" };
+
+const loadRoom = () => import("three/examples/jsm/environments/RoomEnvironment.js");
+
+/** What a model whose meshes `worker` makes fetches. */
+export const prefetchWith = (worker: () => Worker) => fetchNeeds({ workers: [worker], chunks: [loadThree, loadRoom] });
 
 /** The renderer of `kind`, its meshes made in the worker `worker` starts (`modelWorker`, or `threemfWorker` for a 3MF). */
 export const rendererFor = (kind: MeshKind, worker: () => Worker): Renderer<ModelOptions> => ({
@@ -53,12 +60,7 @@ export const rendererFor = (kind: MeshKind, worker: () => Worker): Renderer<Mode
     ctx.signal.addEventListener("abort", dispose, { once: true });
 
     try {
-      const [three, { OrbitControls }, { RoomEnvironment }, source] = await Promise.all([
-        import("three"),
-        import("three/examples/jsm/controls/OrbitControls.js"),
-        import("three/examples/jsm/environments/RoomEnvironment.js"),
-        ctx.source.bytes(),
-      ]);
+      const [[three, { OrbitControls }], { RoomEnvironment }, source] = await Promise.all([loadThree(), loadRoom(), ctx.source.bytes()]);
       if (disposed || ctx.signal.aborted) throw new DOMException("aborted", "AbortError");
       ctx.status({ phase: "loading", step: "read" });
       const bytes = source.slice();

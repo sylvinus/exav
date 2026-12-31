@@ -1,7 +1,8 @@
 import { languageDirection } from "../core/languages.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import type { Controllers, RenderContext, Renderer, RendererHandle, Session, ViewerFile } from "../core/types.js";
 import { createSurface, SURFACE_DEFAULTS, type Surface } from "../image/surface.js";
-import { openDicom, type DicomEngine } from "./engine.js";
+import { dicomWorker, openDicom, type DicomEngine } from "./engine.js";
 import type { DicomOptions } from "./index.js";
 import type { DicomFrame, DicomInfo } from "./types.js";
 import { words, type Key, type Say } from "./words.js";
@@ -45,6 +46,9 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", 
   if (text) e.textContent = text;
   return e;
 }
+
+/** Not what an encapsulated document is shown with: its format is not known yet. */
+export const prefetch = () => fetchNeeds({ workers: [dicomWorker] });
 
 export const renderer: Renderer<DicomOptions> = {
   async mount(host, ctx) {

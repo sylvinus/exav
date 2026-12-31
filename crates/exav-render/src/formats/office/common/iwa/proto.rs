@@ -155,7 +155,7 @@ impl<'a> Iterator for Fields<'a> {
 }
 
 /// A protobuf writer, for tests that build documents.
-#[cfg(any(test, feature = "office-test-util"))]
+#[cfg(any(test, feature = "_office-test-util"))]
 pub mod write {
     #[derive(Default, Clone)]
     pub struct W(pub Vec<u8>);

@@ -13,7 +13,7 @@
 import { MATCHERS } from "../core/formats.js";
 import type { ArrowKeys } from "../core/keys.js";
 import type { CanvasWheel } from "../core/wheel.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export interface StepOptions {
   /** The arrows a focused model takes to turn its view, as `IfcOptions.arrowKeys`. */
@@ -51,12 +51,13 @@ export interface StepOptions {
   rasterSupersample?: number;
 }
 
-export function step(options: StepOptions = {}): FormatPlugin<StepOptions> {
+export function step(options: StepOptions = {}): BuiltinPlugin<StepOptions> {
   return {
     id: "step",
     match: MATCHERS.step,
     capabilities: ["layers", "ground", "selection", "pictures", "viewport"],
     options,
     load: () => import("./renderer.js").then((m) => m.renderer),
+    prefetch: () => import("./renderer.js").then((m) => m.prefetch()),
   };
 }

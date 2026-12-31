@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RenderContext } from "../core/types.js";
-import { nativeFirst, prefetchUrls, rendererFor, statusOf } from "./convert.js";
+import { nativeFirst, prefetch, rendererFor, statusOf } from "./convert.js";
 import { ExternalConversionError, externalUrl, loadExternal, NeedsConverterError } from "./external.js";
 import type { ConversionOptions, ConvertedFormat } from "./index.js";
 
@@ -219,21 +219,22 @@ describe("where the module is", () => {
 });
 
 describe("prefetching a converted format", () => {
-  it("names nothing for what the package's own converters take, whose modules are the viewer's", async () => {
+  // The package's own converters are workers, which `core/prefetch.test.ts` counts.
+  it("names nothing of the external converter for what the package's own take first", async () => {
     for (const kind of ["xls", "ods", "numbers", "ppt", "odp", "keynote", "odg", "visio"] as const) {
-      expect(await prefetchUrls(kind, "/a/")).toEqual([]);
-      expect(await prefetchUrls(kind, "/a/", { externalConverter: FAKE })).toEqual([]);
+      expect(await prefetch(kind, "/a/")).toEqual([]);
+      expect(await prefetch(kind, "/a/", { externalConverter: FAKE })).toEqual([]);
     }
   });
 
   it("names nothing for a kind without an external converter", async () => {
-    expect(await prefetchUrls("coreldraw", "/a/")).toEqual([]);
+    expect(await prefetch("coreldraw", "/a/")).toEqual([]);
   });
 
   it("names the external converter's module and what it says it fetches, relative to the module", async () => {
-    expect(await prefetchUrls("coreldraw", "/a/", { externalConverter: FAKE })).toEqual([FAKE, new URL("fake-data-coreldraw.bin", FAKE).href]);
-    expect(await prefetchUrls("doc", "/a/", { externalConverter: FAKE })).toEqual([FAKE, new URL("fake-data-doc.bin", FAKE).href]);
+    expect(await prefetch("coreldraw", "/a/", { externalConverter: FAKE })).toEqual([FAKE, new URL("fake-data-coreldraw.bin", FAKE).href]);
+    expect(await prefetch("doc", "/a/", { externalConverter: FAKE })).toEqual([FAKE, new URL("fake-data-doc.bin", FAKE).href]);
     // The package's own `docs` takes a text document when the options say so.
-    expect(await prefetchUrls("doc", "/a/", { converter: "exav", externalConverter: FAKE })).toEqual([]);
+    expect(await prefetch("doc", "/a/", { converter: "exav", externalConverter: FAKE })).toEqual([]);
   });
 });

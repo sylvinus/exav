@@ -9,14 +9,14 @@ import type { Store } from "../core/store.js";
 import type {
   ArchiveController,
   AttachmentsController,
-  DocumentNote,
+  DocumentComment,
   DragController,
   FindController,
   FormatId,
   GroundController,
   LayersController,
   LayoutsController,
-  NotesController,
+  CommentsController,
   OutlineController,
   PagesController,
   PicturesController,
@@ -34,7 +34,7 @@ import { printPictures } from "../core/print.js";
 import { passwordForm, type PasswordForm } from "../core/password-form.js";
 import { useViewerContext } from "./context.js";
 import { useFullscreen, usePanel, useStore, type PanelInfo } from "./hooks.js";
-import { ArrowLeft, ChevronLeft, ChevronRight, Close, Download, FileIcon, PaperclipIcon, FolderIcon, FullscreenExitIcon, FullscreenIcon, Hand, LayersIcon, ListIcon, Minus, PanelClose, Plus, Printer, ResetIcon, SearchIcon, Spinner, TextCursor } from "./icons.js";
+import { ArrowLeft, ChevronLeft, ChevronRight, Close, Download, FileIcon, PaperclipIcon, FolderIcon, FullscreenExitIcon, FullscreenIcon, Hand, LayersIcon, ListIcon, Minus, CommentsIcon, PanelClose, Plus, Printer, ResetIcon, SearchIcon, Spinner, TextCursor } from "./icons.js";
 import { PresentToggle, type PresentToggleProps } from "./present.js";
 import type { MessageKey } from "./messages.js";
 import { ElementDetailsView } from "./element-details.js";
@@ -65,7 +65,7 @@ export interface PageBoxProps {
 export interface OutlineRailProps {
   /** Absent for slides and sheets, whose panel has the search alone. */
   outline?: OutlineController;
-  notes?: NotesController;
+  comments?: CommentsController;
   /** The search of the document's text, above the sections. */
   find?: FindController;
   /** PDF: the document's layers, above the sections. */
@@ -123,6 +123,10 @@ export interface PanelToggleProps extends PanelInfo {
   open: boolean;
   toggle: () => void;
 }
+export interface CommentsToggleProps {
+  open: boolean;
+  toggle: () => void;
+}
 
 export interface ViewerComponents {
   /** The dialog itself: a native `<dialog>` by default. */
@@ -158,6 +162,8 @@ export interface ViewerComponents {
   FullscreenToggle: Overridable<FullscreenToggleProps>;
   /** Folds and unfolds the side panel (sections, layers), beside the zoom buttons. Shown on a touch screen too. */
   PanelToggle: Overridable<PanelToggleProps>;
+  /** Word: lists the comments in the side panel and marks their text, or neither. There when the file has comments. */
+  CommentsToggle: Overridable<CommentsToggleProps>;
   /** A PDF zoomed past the viewer: drag to move the page, or to select text. */
   DragToggle: Overridable<DragToggleProps>;
 }
@@ -314,55 +320,56 @@ function DocumentFind({ find }: { find: FindController }) {
 }
 
 /**
- * A PDF's notes, by page: each leads to its place and opens its box. Following
+ * The comments by page: each leads to its place and opens its box. Following
  * them is what reads them, so a folded panel reads nothing.
  */
-function NoteList({ notes }: { notes: NotesController }) {
+function CommentList({ comments }: { comments: CommentsController }) {
   const { t } = useViewerContext();
-  const state = useStore(notes);
+  const state = useStore(comments);
   if (!state) return null;
   if (state.items.length === 0) {
     // Only a list that was, or is to be, asked for says that it has nothing yet.
     if (!state.ask && !state.asked) return null;
     return (
-      <div className="exav-viewer-rail-section exav-viewer-notes">
+      <div className="exav-viewer-rail-section exav-viewer-comments">
         {state.ask ? (
-          <button type="button" className="exav-viewer-note-entry" onClick={() => notes.read()}>
-            {t("notes_show")}
+          <button type="button" className="exav-viewer-comment-entry" onClick={() => comments.read()}>
+            {t("comments_show")}
           </button>
         ) : (
-          <p className="exav-viewer-muted">{t(state.reading ? "notes_reading" : "notes_none")}</p>
+          <p className="exav-viewer-muted">{t(state.reading ? "comments_reading" : "comments_none")}</p>
         )}
       </div>
     );
   }
-  const pages = new Map<number, DocumentNote[]>();
-  for (const note of state.items) {
-    const list = pages.get(note.page);
-    if (list) list.push(note);
-    else pages.set(note.page, [note]);
+  const pages = new Map<number, DocumentComment[]>();
+  for (const comment of state.items) {
+    const list = pages.get(comment.page);
+    if (list) list.push(comment);
+    else pages.set(comment.page, [comment]);
   }
   return (
-    <div className="exav-viewer-rail-section exav-viewer-rail-scroll exav-viewer-notes">
-      <p className="exav-viewer-notes-title">{t("notes")}</p>
+    <div className="exav-viewer-rail-section exav-viewer-rail-scroll exav-viewer-comments">
+      <p className="exav-viewer-comments-title">{t("comments")}</p>
       {[...pages].map(([page, list]) => (
-        <div key={page} role="group" aria-label={t("notes_page", { page })}>
-          <p className="exav-viewer-muted">{t("notes_page", { page })}</p>
+        <div key={page} role="group" aria-label={t("comments_page", { page })}>
+          <p className="exav-viewer-muted">{t("comments_page", { page })}</p>
           {list.map((n) => {
             const words = clipText(n.text.replace(/\s+/g, " "), 80);
             return (
-              <button key={n.id} type="button" className="exav-viewer-note-entry" aria-current={state.open === n.id ? "true" : undefined} onClick={() => notes.open(n.id)}>
-                <span className="exav-viewer-note-author" dir="auto">
-                  {n.author || t("note")}
+              <button key={n.id} type="button" className="exav-viewer-comment-entry" data-resolved={n.resolved} aria-current={state.open === n.id ? "true" : undefined} onClick={() => comments.open(n.id)}>
+                <span className="exav-viewer-comment-author" dir="auto">
+                  {n.author || t("comment")}
                 </span>
                 {words && <span dir="auto"> {words}</span>}
-                {n.file !== undefined && <span className="exav-viewer-note-file"> {t("note_file", { name: n.file })}</span>}
+                {n.file !== undefined && <span className="exav-viewer-comment-file"> {t("comment_file", { name: n.file })}</span>}
+                {n.resolved && <span className="exav-viewer-comment-resolved"> {t("comment_resolved")}</span>}
               </button>
             );
           })}
         </div>
       ))}
-      {state.capped && <p className="exav-viewer-muted">{t("notes_more")}</p>}
+      {state.capped && <p className="exav-viewer-muted">{t("comments_more")}</p>}
     </div>
   );
 }
@@ -374,14 +381,14 @@ function AttachmentList({ attachments }: { attachments: AttachmentsController })
   if (!s?.items.length) return null;
   return (
     <div className="exav-viewer-rail-section exav-viewer-rail-scroll exav-viewer-attachments">
-      <p className="exav-viewer-notes-title">{t("attachments")}</p>
+      <p className="exav-viewer-comments-title">{t("attachments")}</p>
       <ul>
         {s.items.map((file) => {
           const name = shownName(file.name);
           return (
             <li key={file.id}>
               <div className="exav-viewer-attachment">
-                <button type="button" className="exav-viewer-note-entry" disabled={s.opening !== null && s.opening !== file.id} onClick={() => void attachments.open(file.id)}>
+                <button type="button" className="exav-viewer-comment-entry" disabled={s.opening !== null && s.opening !== file.id} onClick={() => void attachments.open(file.id)}>
                   <span className="exav-viewer-truncate" title={name}>
                     {name}
                   </span>
@@ -405,20 +412,20 @@ function AttachmentList({ attachments }: { attachments: AttachmentsController })
   );
 }
 
-function OutlineRail({ outline, find, notes, layers, attachments }: OutlineRailProps) {
+function OutlineRail({ outline, find, comments, layers, attachments }: OutlineRailProps) {
   const { t } = useViewerContext();
   const entries = useStore(outline) ?? [];
   // A rail of one entry only jumps to where the reader already is.
   const sections = entries.length >= 2;
   const files = !!useStore(attachments)?.items.length;
-  if (!sections && !find && !notes && !layers && !files) return null;
+  if (!sections && !find && !comments && !layers && !files) return null;
   // A document with files and no sections has the paperclip on its panel.
   const [title, icon] = sections ? (["sections", <ListIcon key="i" />] as const) : files ? (["attachments", <PaperclipIcon key="i" />] as const) : (["find_label_document", <SearchIcon key="i" />] as const);
   return (
     <Rail title={t(title)} hideLabel={t(sections ? "sections_hide" : "panel_hide")} icon={icon}>
       {attachments && <AttachmentList attachments={attachments} />}
       {find && <DocumentFind find={find} />}
-      {notes && <NoteList notes={notes} />}
+      {comments && <CommentList comments={comments} />}
       {layers && <LayerList layers={layers} />}
       {sections && (
         <div className="exav-viewer-rail-scroll exav-viewer-outline">
@@ -855,6 +862,16 @@ function PanelToggle({ open, title, hideLabel, icon, controls, toggle }: PanelTo
   );
 }
 
+function CommentsToggle({ open, toggle }: CommentsToggleProps) {
+  const { t } = useViewerContext();
+  const label = t("comments_show");
+  return (
+    <button type="button" className="exav-viewer-icon-button exav-viewer-icon-button-small" onClick={toggle} aria-pressed={open} aria-label={label} title={label}>
+      <CommentsIcon />
+    </button>
+  );
+}
+
 function FullscreenToggle(_: FullscreenToggleProps) {
   const { t } = useViewerContext();
   const button = useRef<HTMLButtonElement>(null);
@@ -1017,4 +1034,5 @@ const DEFAULTS: { [K in keyof ViewerComponents]: ComponentType<any> } = {
   DragToggle,
   FullscreenToggle,
   PanelToggle,
+  CommentsToggle,
 };

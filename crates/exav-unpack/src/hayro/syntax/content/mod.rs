@@ -99,7 +99,7 @@ impl<'a> UntypedIter<'a> {
         }
     }
 
-    #[cfg(feature = "text-pdf")]
+    #[cfg(feature = "pdf-pages")]
     fn resume(data: &'a [u8], place: Place) -> Self {
         let mut iter = Self::new(data);
         iter.reader.jump(place.offset);
@@ -247,9 +247,9 @@ struct ReadState {
 }
 
 /// Where the reading of a content stream is.
-#[cfg(feature = "text-pdf")]
+#[cfg(feature = "pdf-pages")]
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Place {
+pub struct Place {
     offset: usize,
     state: ReadState,
 }
@@ -412,16 +412,16 @@ impl<'a> TypedIter<'a> {
 
     /// The instructions of `data` from `place` on, where an iterator over the
     /// same data stopped.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn resume(data: &'a [u8], place: Place) -> Self {
+    #[cfg(feature = "pdf-pages")]
+    pub fn resume(data: &'a [u8], place: Place) -> Self {
         Self {
             untyped: UntypedIter::resume(data, place),
         }
     }
 
     /// Where the next instruction starts.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn place(&self) -> Place {
+    #[cfg(feature = "pdf-pages")]
+    pub fn place(&self) -> Place {
         Place {
             offset: self.untyped.reader.offset(),
             state: self.untyped.state.clone(),
@@ -464,8 +464,8 @@ impl<'a> TypedIter<'a> {
 
     /// Whether more path operators in a row than pdf.js bears have come without
     /// their operands. It gives up the content there.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn paths_are_damaged(&self) -> bool {
+    #[cfg(feature = "pdf-pages")]
+    pub fn paths_are_damaged(&self) -> bool {
         self.untyped.state.bad_paths > MAX_BAD_PATHS
     }
 }

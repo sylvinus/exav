@@ -5,7 +5,7 @@
 import { MATCHERS } from "../core/formats.js";
 import type { ArrowKeys } from "../core/keys.js";
 import type { CanvasWheel } from "../core/wheel.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 
 export interface CadOptions {
   /**
@@ -97,23 +97,25 @@ export interface CadOptions {
 
 const CAPABILITIES = ["layers", "layouts", "ground", "zoom", "find", "pictures", "viewport"] as const;
 
-export function dwg(options: CadOptions = {}): FormatPlugin<CadOptions> {
+export function dwg(options: CadOptions = {}): BuiltinPlugin<CadOptions> {
   return {
     id: "dwg",
     match: MATCHERS.dwg,
     capabilities: CAPABILITIES,
     options,
     load: () => import("./view.js").then((m) => m.renderer),
+    prefetch: () => import("./view.js").then((m) => m.prefetch(options)),
   };
 }
 
 /** The same engine: exav-render's drawing model reads ASCII and binary DXF. */
-export function dxf(options: CadOptions = {}): FormatPlugin<CadOptions> {
+export function dxf(options: CadOptions = {}): BuiltinPlugin<CadOptions> {
   return {
     id: "dxf",
     match: MATCHERS.dxf,
     capabilities: CAPABILITIES,
     options,
     load: () => import("./view.js").then((m) => m.renderer),
+    prefetch: () => import("./view.js").then((m) => m.prefetch(options)),
   };
 }

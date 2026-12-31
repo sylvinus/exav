@@ -157,7 +157,7 @@ fn a_compressed_database_travels_compressed_and_is_installed_plain() {
 }
 
 /// The `.exavdb` format version this build loads.
-const EXAVDB_VERSION: u32 = 5;
+const EXAVDB_VERSION: u32 = 6;
 
 /// A valid `.exavdb`: magic + version + payload + trailing CRC-32.
 fn exavdb_body() -> Vec<u8> {

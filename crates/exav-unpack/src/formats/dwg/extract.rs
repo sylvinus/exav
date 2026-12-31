@@ -362,7 +362,7 @@ fn from_objects(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extract
     {
         return Ok(Some(r));
     }
-    if !dwg.left_out().is_empty() || unreadable > 0 {
+    if !dwg.left_out().is_empty() || unreadable > 0 || dwg.is_spent() {
         return unsupported(
             "dwg-damaged",
             false,

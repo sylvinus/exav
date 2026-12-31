@@ -3,8 +3,8 @@ a damaged or very large file within its budget of time and memory, and draw what
 can be drawn of it. See `office_import_safety_excel.py` for the form.
 """
 
-# The mark of a partial result, in exav-office and inside exav-office-base.
-LEFT_OUT = "exav_office_base::shim::guard::left_out(exav_office_base::shim::guard::Reason::LeftOut);"
+# The mark of a partial result, in exav-render-pptx and inside exav-render-ooxml.
+LEFT_OUT = "exav_render_ooxml::shim::guard::left_out(exav_render_ooxml::shim::guard::Reason::LeftOut);"
 LEFT_OUT_BASE = "crate::shim::guard::left_out(crate::shim::guard::Reason::LeftOut);"
 
 PAIRS = {
@@ -325,8 +325,8 @@ fn emit_bubble<S""",
                 let size = parts
                     .get(part_path.as_str())
                     .map_or(0, |bytes| bytes.len() as u64);
-                exav_office_base::shim::guard::work(1 + size / 16)
-                    && exav_office_base::shim::guard::memory(size)
+                exav_render_ooxml::shim::guard::work(1 + size / 16)
+                    && exav_render_ooxml::shim::guard::memory(size)
             })
             .and_then(|root| parse_chart_part(root, theme));
 """,
@@ -339,7 +339,7 @@ fn emit_bubble<S""",
                 if shape
 """,
             """    for node in nodes {
-        if !exav_office_base::shim::guard::work(1) {
+        if !exav_render_ooxml::shim::guard::work(1) {
             return None;
         }
         match node {
@@ -408,8 +408,8 @@ fn emit_bubble<S""",
         # Pictures are moved, not copied, and no second copy of the file is
         # kept.
         (
-            "    let source_parts = exav_office_base::ooxml_opc::unzip_parts(data).map_err(PptxError::Container)?;\n",
-            "    let mut source_parts = exav_office_base::ooxml_opc::unzip_parts(data).map_err(PptxError::Container)?;\n",
+            "    let source_parts = exav_render_ooxml::ooxml_opc::unzip_parts(data).map_err(PptxError::Container)?;\n",
+            "    let mut source_parts = exav_render_ooxml::ooxml_opc::unzip_parts(data).map_err(PptxError::Container)?;\n",
         ),
         (
             """    let media = source_parts
@@ -434,8 +434,8 @@ fn emit_bubble<S""",
 """,
         ),
         (
-            "        source_container: exav_office_base::ooxml_opc::SourceContainer::new(data.to_vec()),\n",
-            "        source_container: exav_office_base::ooxml_opc::SourceContainer::new(Vec::new()),\n",
+            "        source_container: exav_render_ooxml::ooxml_opc::SourceContainer::new(data.to_vec()),\n",
+            "        source_container: exav_render_ooxml::ooxml_opc::SourceContainer::new(Vec::new()),\n",
         ),
     ],
     "pptx_parse/src/theme.rs": [
@@ -471,7 +471,7 @@ fn emit_bubble<S""",
         (
             """            cells.push(parse_table_cell(cell, relationships, part, budget)?);
 """,
-            """            if !exav_office_base::shim::guard::memory(1_024) {
+            """            if !exav_render_ooxml::shim::guard::memory(1_024) {
                 break;
             }
             cells.push(parse_table_cell(cell, relationships, part, budget)?);
@@ -482,7 +482,7 @@ fn emit_bubble<S""",
             .map(|column| {
 """,
             """            .flat_map(|grid| grid.children_named("gridCol"))
-            .take_while(|_| exav_office_base::shim::guard::memory(64))
+            .take_while(|_| exav_render_ooxml::shim::guard::memory(64))
             .map(|column| {
 """,
         ),
@@ -490,7 +490,7 @@ fn emit_bubble<S""",
             """    let mut levels = vec![ParagraphProperties::default(); 9];
 """,
             """    if element.child_elements().into_iter().next().is_none()
-        || !exav_office_base::shim::guard::memory(
+        || !exav_render_ooxml::shim::guard::memory(
             9 * std::mem::size_of::<ParagraphProperties>() as u64,
         )
     {
@@ -505,7 +505,7 @@ fn emit_bubble<S""",
             """            let stops = fill
                 .and_then(|fill| fill.gradient.as_ref())
                 .map_or(0, |gradient| gradient.stops.len() as u64);
-            if exav_office_base::shim::guard::memory(100 * (1 + stops)) {
+            if exav_render_ooxml::shim::guard::memory(100 * (1 + stops)) {
                 *slot = fill.cloned();
             }
 """,
@@ -556,11 +556,11 @@ fn emit_bubble<S""",
 """,
         ),
         (
-            """            exav_office_base::ooxml_drawingml::ColorTransform::from_xml(child.local_name(), child.attribute("val"))
+            """            exav_render_ooxml::ooxml_drawingml::ColorTransform::from_xml(child.local_name(), child.attribute("val"))
         })
         .collect();
 """,
-            """            exav_office_base::ooxml_drawingml::ColorTransform::from_xml(child.local_name(), child.attribute("val"))
+            """            exav_render_ooxml::ooxml_drawingml::ColorTransform::from_xml(child.local_name(), child.attribute("val"))
         })
         .take(32)
         .collect();
@@ -619,7 +619,7 @@ fn emit_bubble<S""",
                 let style = style_from_run_properties(&run.properties, theme);
                 let index = story.len(txn);
 """,
-            """            if !run.text.is_empty() && exav_office_base::shim::guard::memory(3_584) {
+            """            if !run.text.is_empty() && exav_render_ooxml::shim::guard::memory(3_584) {
                 let style = style_from_run_properties(&run.properties, theme);
                 let index = story.len(txn);
 """,
@@ -645,7 +645,7 @@ fn emit_bubble<S""",
             """            self.primitives.push(Primitive::Shape {
                 clip: Some(op_clip),
 """,
-            """            if !exav_office_base::shim::guard::memory(
+            """            if !exav_render_ooxml::shim::guard::memory(
                 (op.path.len() as u64 + op_clip.len() as u64) * 56,
             ) {
                 break;
@@ -659,7 +659,7 @@ fn emit_bubble<S""",
             """        output.push(ShapedCluster {
             text: text_slice.to_owned(),
 """,
-            """        if !exav_office_base::shim::guard::memory(200) {
+            """        if !exav_render_ooxml::shim::guard::memory(200) {
             return Err(RenderError::ResourceLimit("text of a slide".to_owned()));
         }
         output.push(ShapedCluster {
@@ -670,7 +670,7 @@ fn emit_bubble<S""",
         (
             """                let style = table_style.cell(position, cell, span, row_span);
 """,
-            """                if !exav_office_base::shim::guard::work(1 + row_span as u64 / 16) {
+            """                if !exav_render_ooxml::shim::guard::work(1 + row_span as u64 / 16) {
                     break;
                 }
                 let style = table_style.cell(position, cell, span, row_span);

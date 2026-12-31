@@ -22,22 +22,22 @@ built from the current source:
 <!-- sizes:wasm -->
 | Module | Opens | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- |
-| `exav_viewer_image` | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW | 2,666,686 | 797,056 | 1,019,824 |
-| `exav_viewer_dwg` | DWG, DXF | 994,368 | 395,010 | 493,473 |
-| `exav_viewer_model` | IFC, STEP, STL, OBJ, PLY, glTF | 681,012 | 243,109 | 303,052 |
-| `exav_viewer_threemf` | 3MF | 274,116 | 118,461 | 136,004 |
-| `exav_viewer_text` | Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs | 219,562 | 80,033 | 97,138 |
-| `exav_viewer_dicom` | DICOM files | 734,353 | 295,225 | 359,771 |
-| `exav_viewer_invoice` | UBL, CII, ZUGFeRD 1.0 and FatturaPA invoices | 303,711 | 149,651 | 188,047 |
-| `exav_viewer_sheets` | XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX | 1,326,182 | 508,167 | 624,023 |
-| `exav_viewer_slides` | PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX | 1,060,572 | 446,321 | 538,483 |
-| `exav_viewer_docs` | DOC, ODT, FODT, RTF, Pages, to DOCX | 1,123,820 | 439,931 | 539,414 |
-| `exav_viewer_table` | CSV, TSV, to XLSX | 239,298 | 100,782 | 115,671 |
-| `exav_viewer_office_docx` | DOCX | 9,775,488 | 2,910,536 | 4,025,172 |
-| `exav_viewer_office_xlsx` | XLSX | 4,675,916 | 1,549,736 | 2,024,762 |
-| `exav_viewer_office_pptx` | PPTX | 4,576,336 | 1,523,241 | 2,012,647 |
-| `exav_viewer_sniff` | What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is | 211,493 | 95,356 | 108,649 |
-| `exav_viewer_pdf` | PDF | 5,013,399 | 1,440,813 | 1,956,780 |
+| `exav_viewer_image` | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000, JBIG2, JPEG XL, camera RAW | 2,671,868 | 798,047 | 1,020,979 |
+| `exav_viewer_dwg` | DWG, DXF | 994,769 | 395,529 | 494,028 |
+| `exav_viewer_model` | IFC, STEP, STL, OBJ, PLY, glTF | 681,940 | 243,048 | 303,441 |
+| `exav_viewer_threemf` | 3MF | 274,140 | 118,286 | 136,033 |
+| `exav_viewer_text` | Every text file (its encoding, and whether it is text), Markdown, JSON, XML and diffs | 220,672 | 80,356 | 97,630 |
+| `exav_viewer_dicom` | DICOM files | 735,993 | 296,463 | 360,321 |
+| `exav_viewer_invoice` | UBL, CII, ZUGFeRD 1.0 and FatturaPA invoices | 305,303 | 150,858 | 188,778 |
+| `exav_viewer_sheets` | XLS, ODS, FODS, Numbers, SpreadsheetML 2003, HTML tables, SYLK, to XLSX | 1,327,209 | 508,098 | 624,465 |
+| `exav_viewer_slides` | PPT, ODP, FODP, Keynote, ODG, Visio (VSDX), to PPTX | 1,060,522 | 446,373 | 538,457 |
+| `exav_viewer_docs` | DOC, ODT, FODT, RTF, Pages, to DOCX | 1,123,929 | 440,108 | 539,416 |
+| `exav_viewer_table` | CSV, TSV, to XLSX | 239,298 | 100,761 | 115,672 |
+| `exav_viewer_office_docx` | DOCX | 9,026,264 | 2,727,865 | 3,749,902 |
+| `exav_viewer_office_xlsx` | XLSX | 4,243,920 | 1,418,467 | 1,847,326 |
+| `exav_viewer_office_pptx` | PPTX | 4,581,464 | 1,525,136 | 2,016,121 |
+| `exav_viewer_sniff` | What a file is, from its first bytes (exav's own detection), a DOCX, XLSX or PPTX's ZIP directory (exav-unpack's ZIP reader), and which Office formats a compound file or a ZIP is | 212,073 | 95,516 | 108,837 |
+| `exav_viewer_pdf` | PDF | 5,004,141 | 1,441,865 | 1,958,154 |
 <!-- /sizes:wasm -->
 
 Sizes are in bytes, of the files in the package's `wasm/`; a server that
@@ -77,7 +77,7 @@ table is written from the build (`npm run sizes`):
 | Peer | Range | Tested with | Needed for | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- | --- | --- |
 | `three` | `>=0.170.0 <1` | 0.186.1 | IFC, STEP, STL, OBJ, PLY, glTF, 3MF | 754,038 | 157,011 | 193,026 |
-| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.4 | Archives | 2,759,039 | 967,760 | 1,243,948 |
+| `@exav/unpack-wasm` | `>=0.0.3` | 0.0.5 | Archives | 2,768,226 | 969,735 | 1,247,157 |
 | `react`, `react-dom` | `^19.0.0` |  | The React components (`@exav/viewer/react`); the host's own React, not measured |  |  |  |
 <!-- /sizes:peers -->
 
@@ -222,26 +222,26 @@ they share, the Office viewers' common code above all):
 <!-- sizes:frame -->
 | A frame for | `formats` | Size | Brotli | Gzip |
 | --- | --- | --- | --- | --- |
-| The frame itself, in every one |  | 1,891,186 | 347,370 | 393,180 |
-| PDF | `pdf` | 9,469,766 | 4,120,755 | 4,710,966 |
-| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 4,794,375 | 1,248,840 | 1,531,729 |
-| DWG, DXF | `dwg` | 5,442,703 | 3,070,109 | 3,242,533 |
-| IFC | `ifc` | 3,604,419 | 864,024 | 1,022,243 |
-| STEP | `step` | 3,605,505 | 864,630 | 1,022,946 |
-| STL, OBJ, PLY, glTF | `stl` | 3,607,468 | 865,159 | 1,023,350 |
-| 3MF | `3mf` | 3,194,788 | 739,361 | 855,036 |
-| Electronic invoices | `invoice` | 2,683,945 | 691,938 | 808,985 |
-| DICOM | `dicom` | 2,867,360 | 748,451 | 873,395 |
-| Word | `docx` | 14,258,568 | 5,601,619 | 6,791,623 |
-| Excel, CSV | `xlsx` | 9,395,276 | 4,341,093 | 4,906,359 |
-| PowerPoint | `pptx` | 9,058,988 | 4,214,276 | 4,779,023 |
-| XLS, ODS, Numbers | `xls` | 10,730,746 | 4,852,682 | 5,534,176 |
-| PPT, ODP, Keynote, ODG, Visio | `ppt` | 10,129,037 | 4,664,043 | 5,321,344 |
-| DOC, ODT, RTF, Pages | `rtf` | 15,391,786 | 6,044,989 | 7,334,858 |
-| Markdown, text | `text` | 2,345,651 | 530,562 | 607,671 |
-| Archives | `archive` | 4,911,378 | 1,424,669 | 1,762,546 |
-| Video, audio | `video` | 2,110,523 | 445,033 | 504,403 |
-| Every format |  | 42,028,973 | 14,932,564 | 18,772,113 |
+| The frame itself, in every one |  | 1,896,505 | 348,554 | 394,640 |
+| PDF | `pdf` | 9,468,537 | 4,124,099 | 4,714,943 |
+| Images: PNG, JPEG, WebP, GIF, SVG and the formats of the image module | `image` | 4,805,681 | 1,251,266 | 1,534,632 |
+| DWG, DXF | `dwg` | 5,449,432 | 3,072,124 | 3,244,929 |
+| IFC | `ifc` | 3,611,634 | 865,435 | 1,024,469 |
+| STEP | `step` | 3,612,746 | 866,057 | 1,025,187 |
+| STL, OBJ, PLY, glTF | `stl` | 3,614,713 | 866,661 | 1,025,611 |
+| 3MF | `3mf` | 3,201,134 | 740,740 | 856,932 |
+| Electronic invoices | `invoice` | 2,693,003 | 695,013 | 812,070 |
+| DICOM | `dicom` | 2,875,195 | 751,147 | 875,722 |
+| Word | `docx` | 13,519,649 | 5,422,071 | 6,519,833 |
+| Excel, CSV | `xlsx` | 8,973,424 | 4,212,959 | 4,732,442 |
+| PowerPoint | `pptx` | 9,074,091 | 4,219,265 | 4,785,958 |
+| XLS, ODS, Numbers | `xls` | 10,310,119 | 4,724,553 | 5,360,795 |
+| PPT, ODP, Keynote, ODG, Visio | `ppt` | 10,144,288 | 4,669,175 | 5,328,347 |
+| DOC, ODT, RTF, Pages | `rtf` | 14,653,174 | 5,865,703 | 7,063,165 |
+| Markdown, text | `text` | 2,352,955 | 532,367 | 609,947 |
+| Archives | `archive` | 4,927,353 | 1,428,288 | 1,767,721 |
+| Video, audio | `video` | 2,116,541 | 446,418 | 506,100 |
+| Every format |  | 40,877,696 | 14,631,831 | 18,336,418 |
 <!-- /sizes:frame -->
 
 The core is the page, its policy and the code that decides which engine
@@ -583,17 +583,38 @@ not in `assetBase`, so they need a runtime rule of their own:
 { urlPattern: ({ url }) => url.pathname.startsWith("/assets/"), handler: "CacheFirst", options: { cacheName: "assets" } },
 ```
 
-`prefetch` loads each format's code and fetches what its plugin needs, six
-at a time. For PDF: the engine's worker and module, the Latin and
-standard fonts and the CMaps.
-The `@exav/fonts` package is not fetched: precache it if files that need it
-(Calibri, Cambria, Chinese, Japanese, Korean, other scripts, symbols,
-mathematics, emoji) must open offline. Each format is done once per page, and one
-whose fetch failed is tried again on the next call.
+`prefetch` fetches the detection's worker and module, and all that a file of
+each format needs: its code, its workers and modules, and the package's fonts
+where it draws with them. For a converted format (`.doc`, `.ppt`, `.ods`...)
+that is the converter and what draws its result: `["doc"]` fetches Word's engine
+too, `["docx"]` does not fetch the converter. For a format an external converter
+reads, it is that converter's files and the PDF engine. The formats are those of
+the viewer's plugins, by `id`; ask for each one the user may open.
 
-In the sandboxed mode a hidden frame does the fetching and the browser's HTTP
-cache keeps the files, so serve the frame under a path with the package's
-version and `max-age=31536000, immutable`. This is tested in Chromium.
+What stays out:
+
+- The font packages: precache `@exav/fonts` if files that need it (Calibri,
+  Cambria, other scripts, symbols, mathematics, emoji) must open offline, and
+  `@exav/fonts-cjk` for Chinese, Japanese and Korean. For Office formats the
+  index of each one you serve is fetched.
+- What files inside a file are shown with: the members of an archive, the
+  attachments of a PDF or an invoice, a document in a DICOM file. Ask for their
+  formats as well.
+- The second converter, where two can read a format: the one that is tried when
+  the first cannot read a file.
+- Files next to the file: the buffers and textures of a model, by their address.
+
+Each format is done once per page, and one whose fetch failed is tried again on
+the next call.
+
+Without a service worker, it is the browser's HTTP cache that keeps the files:
+what your server sends must be cacheable, and a private window may not keep the
+largest (Chromium does not keep Word's module there).
+
+In the sandboxed mode a hidden frame does the fetching and the HTTP cache
+keeps the files, so serve the frame under a path with the package's
+version and `max-age=31536000, immutable`. This is tested in Chromium and
+Firefox; WebKit does not give a sandboxed frame back what it fetched.
 
 ## Content-Security-Policy
 
@@ -645,9 +666,9 @@ over `name` for the extension. A `url` source is fetched by the engines
 that stream (PDF, `<img>`, `<video>`) and read whole by the others.
 `init` passes headers or credentials to the fetch: a PDF or an image with
 `init` is then read whole rather than streamed, as the requests of the PDF
-engines and of `<img>` do not carry it. `<video>` and `<audio>` cannot either: give
+engine and of `<img>` do not carry it. `<video>` and `<audio>` cannot either: give
 them a URL that needs no headers (a signed one, through `resolve`). A
-`ranges` source is read by the PDF engines and the ZIP reader as they need it, and
+`ranges` source is read by the PDF engine and the ZIP reader as they need it, and
 whole by the other engines. A file whose bytes are not there yet has
 `source: null` and a `placeholder`.
 

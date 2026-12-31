@@ -113,6 +113,17 @@ describe("an IFC selection from the frame", () => {
     expect(checkOptions({ ifc: { maxPropertyBytes: 0 } })).toEqual({ ifc: { maxPropertyBytes: 0 } });
   });
 
+  it("takes one address of fonts to the frame or a short list, without what is not an address", () => {
+    const url = (value: unknown) => [checkOptions({ pdf: { fonts: { url: value } } }).pdf!.fonts!.url, checkOptions({ office: { fonts: { url: value } } }).office!.fonts!.url];
+    const twice = (value: unknown) => [value, value];
+    expect(url("/fonts/")).toEqual(twice("/fonts/"));
+    expect(url(["/fonts/", "/fonts-cjk/"])).toEqual(twice(["/fonts/", "/fonts-cjk/"]));
+    expect(url(["/fonts/", 1, null, { href: "/x/" }, ["/y/"]])).toEqual(twice(["/fonts/"]));
+    expect(url(Array(16).fill("/f/"))).toEqual(twice(Array(16).fill("/f/")));
+    expect(url(Array(17).fill("/f/"))).toEqual(twice(undefined));
+    expect(url({ 0: "/fonts/", length: 1 })).toEqual(twice(undefined));
+  });
+
   it("takes the PDF engine to the frame, by its two names alone", () => {
     // Typed so that an option added to `docx()` and the others has to be named here.
     const office: Required<OfficeViewOptions> = {
@@ -131,6 +142,9 @@ describe("an IFC selection from the frame", () => {
       maxPartBytes: 8,
       maxPages: 9,
       maxSheetCells: 0,
+      comments: false,
+      maxComments: 12,
+      maxCommentBytes: 13,
       timeoutMs: 11,
     };
     expect(checkOptions({ office })).toEqual({ office });
@@ -164,39 +178,41 @@ describe("a status from the frame", () => {
   });
 });
 
-describe("the notes from a frame", () => {
-  const state = (value: unknown) => checkFrameMessage({ type: "state", session: 0, key: "notes", value });
-  const note = { id: "1.0", page: 1, type: "Text", author: "A", date: "", text: "a\nb", area: { x: 0, y: 0, width: 0.5, height: 0.5 }, replies: [{ author: "B", date: "", text: "r" }] };
-  const notes = (items: unknown[]) => ({ items, open: null, reading: false, capped: false });
+describe("the comments from a frame", () => {
+  const state = (value: unknown) => checkFrameMessage({ type: "state", session: 0, key: "comments", value });
+  const comment = { id: "1.0", page: 1, type: "Text", author: "A", date: "", text: "a\nb", area: { x: 0, y: 0, width: 0.5, height: 0.5 }, replies: [{ author: "B", date: "", text: "r" }] };
+  const comments = (items: unknown[]) => ({ items, open: null, reading: false, capped: false });
 
   it("are refused unless each field is what it says, and within the limits", () => {
-    expect(state(notes([note]))).toMatchObject({ value: { items: [note] } });
+    expect(state(comments([comment]))).toMatchObject({ value: { items: [comment] } });
+    expect(state(comments([{ ...comment, resolved: true }]))).toMatchObject({ value: { items: [{ resolved: true }] } });
     const bad = [
-      { ...note, page: 0 },
-      { ...note, text: "x".repeat(MAX_TEXT + 1) },
-      { ...note, area: { x: -1, y: 0, width: 1, height: 1 } },
-      { ...note, replies: [{ author: "B", date: "", text: 3 }] },
-      { ...note, type: "a b" },
+      { ...comment, resolved: "yes" },
+      { ...comment, page: 0 },
+      { ...comment, text: "x".repeat(MAX_TEXT + 1) },
+      { ...comment, area: { x: -1, y: 0, width: 1, height: 1 } },
+      { ...comment, replies: [{ author: "B", date: "", text: 3 }] },
+      { ...comment, type: "a b" },
     ];
-    for (const n of bad) expect(state(notes([n])), JSON.stringify(n).slice(0, 200)).toBeNull();
-    expect(state(notes(Array.from({ length: MAX_ITEMS + 1 }, () => note)))).toBeNull();
-    // The replies of all the notes count together.
-    const half = { ...note, replies: Array.from({ length: MAX_ITEMS / 2 + 1 }, () => note.replies[0]) };
-    expect(state(notes([half]))).not.toBeNull();
-    expect(state(notes([half, half]))).toBeNull();
+    for (const n of bad) expect(state(comments([n])), JSON.stringify(n).slice(0, 200)).toBeNull();
+    expect(state(comments(Array.from({ length: MAX_ITEMS + 1 }, () => comment)))).toBeNull();
+    // The replies of all the comments count together.
+    const half = { ...comment, replies: Array.from({ length: MAX_ITEMS / 2 + 1 }, () => comment.replies[0]) };
+    expect(state(comments([half]))).not.toBeNull();
+    expect(state(comments([half, half]))).toBeNull();
   });
 
   it("carry no character that hides another, and no field of their own", () => {
-    const out = state(notes([{ ...note, author: "A\u202E", text: "t\u202E", href: "x" }])) as unknown as { value: { items: Record<string, unknown>[] } };
+    const out = state(comments([{ ...comment, author: "A\u202E", text: "t\u202E", href: "x" }])) as unknown as { value: { items: Record<string, unknown>[] } };
     expect(out.value.items[0]).toMatchObject({ author: "A\uFFFD", text: "t\uFFFD" });
     expect(out.value.items[0]).not.toHaveProperty("href");
   });
 
   it("are cut by the frame to what the host takes, and say so", () => {
     const long = "x".repeat(MAX_TEXT + 100);
-    const fitted = fitSnapshot("notes", { items: [{ ...note, text: long, type: "Text" }], open: null, reading: false, capped: false } as never);
+    const fitted = fitSnapshot("comments", { items: [{ ...comment, text: long, type: "Text" }], open: null, reading: false, capped: false } as never);
     expect(state(fitted)).not.toBeNull();
-    const many = fitSnapshot("notes", { items: Array.from({ length: MAX_ITEMS + 5 }, () => note), open: null, reading: false, capped: false } as never) as unknown as { capped: boolean };
+    const many = fitSnapshot("comments", { items: Array.from({ length: MAX_ITEMS + 5 }, () => comment), open: null, reading: false, capped: false } as never) as unknown as { capped: boolean };
     expect(many.capped).toBe(true);
     expect(state(many)).not.toBeNull();
   });

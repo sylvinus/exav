@@ -109,6 +109,67 @@ const EXTRA_EXPORTS: &[(&str, &str)] = &[
     ("advapi32.dll", include_str!("exports/advapi32.txt")),
 ];
 
+macro_rules! export_lists {
+    ($($file:literal),*) => {
+        &[$(($file, include_str!(concat!("exports/", $file, ".txt")))),*]
+    };
+}
+
+/// The same lists for the DLLs that are only made when something loads them,
+/// named by file without `.dll`. Their names follow the first [`ANON_ORDINALS`]
+/// ordinals, which stay nameless: a documented name says nothing about its
+/// ordinal, and an import by ordinal must not be given one.
+const LOADED_EXPORTS: &[(&str, &str)] = export_lists!(
+    "activeds",
+    "cabinet",
+    "comctl32",
+    "comdlg32",
+    "crypt32",
+    "dbghelp",
+    "dwmapi",
+    "gdi32",
+    "imagehlp",
+    "imm32",
+    "iphlpapi",
+    "mpr",
+    "msi",
+    "msimg32",
+    "netapi32",
+    "ole32",
+    "oleacc",
+    "oleaut32",
+    "oledlg",
+    "powrprof",
+    "psapi",
+    "rpcrt4",
+    "secur32",
+    "setupapi",
+    "shell32",
+    "shlwapi",
+    "userenv",
+    "uxtheme",
+    "version",
+    "virtdisk",
+    "winhttp",
+    "wininet",
+    "winmm",
+    "winspool.drv",
+    "wintrust",
+    "wldap32",
+    "ws2_32",
+    "wsock32",
+    "wtsapi32"
+);
+
+/// The list of a module made on load, if there is one.
+fn loaded_export_list(name: &str) -> Option<&'static str> {
+    let stem = name.strip_suffix(".dll").unwrap_or(name);
+    LOADED_EXPORTS
+        .iter()
+        .find(|(m, _)| *m == stem)
+        .map(|(_, list)| *list)
+}
+
 /// Handle values with fixed meanings on Windows.
 const INVALID_HANDLE: u32 = 0xffff_ffff;
 /// First handle handed out for the program's own file, and the mapping handle
@@ -292,6 +353,10 @@ enum Api {
     },
     /// Returns a fixed value and cleans `argc` arguments off the stack.
     Const(u32),
+    /// `GetFullPathName`, with `C:\` as the current directory.
+    GetFullPathName {
+        wide: bool,
+    },
 }
 
 struct ApiSpec {
@@ -331,6 +396,8 @@ const APIS: &[ApiSpec] = &[
         2,
         Api::Const(APPMODEL_ERROR_NO_PACKAGE),
     ),
+    k("GetFullPathNameA", 4, Api::GetFullPathName { wide: false }),
+    k("GetFullPathNameW", 4, Api::GetFullPathName { wide: true }),
     k(
         "GetModuleFileNameA",
         3,
@@ -1166,7 +1233,11 @@ impl<'a> Env<'a> {
             used += entry_cost(ename);
         }
 
-        if let Some((_, list)) = EXTRA_EXPORTS.iter().find(|(m, _)| *m == name) {
+        let preloaded = EXTRA_EXPORTS.iter().find(|(m, _)| *m == name);
+        let list = preloaded
+            .map(|(_, list)| *list)
+            .or_else(|| loaded_export_list(name));
+        if let Some(list) = list {
             let known: std::collections::HashSet<&str> =
                 implemented.iter().map(|(n, ..)| *n).collect();
             for ename in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -1213,13 +1284,17 @@ impl<'a> Env<'a> {
         // answer an import by ordinal, which a stub resolves by indexing the
         // export table itself: past `NumberOfFunctions` it takes a fallback
         // that does not exist on Windows. Such a module gets nameless slots
-        // after its named exports, up to `ANON_ORDINALS` functions.
-        let anon = if EXTRA_EXPORTS.iter().any(|(m, _)| *m == name) {
-            0
+        // after its named exports, up to `ANON_ORDINALS` functions. With a
+        // list of names for a module made on load, the nameless ordinals come
+        // first instead (see `LOADED_EXPORTS`).
+        let (before, after) = if EXTRA_EXPORTS.iter().any(|(m, _)| *m == name) {
+            (0, 0)
+        } else if loaded_export_list(&name).is_some() {
+            (ANON_ORDINALS, 0)
         } else {
-            ANON_ORDINALS.saturating_sub(n)
+            (0, ANON_ORDINALS.saturating_sub(n))
         };
-        let total = n + anon;
+        let total = before + n + after;
         let funcs_rva = ed_rva + 40;
         let names_rva = funcs_rva + total * 4;
         let ords_rva = names_rva + n * 4;
@@ -1241,11 +1316,11 @@ impl<'a> Env<'a> {
         let mut str_rva = strings_rva;
         for (i, (ename, api, argc)) in exports.iter().enumerate() {
             let i = i as u32;
-            mem.write_u32(base + funcs_rva + i * 4, trap - base)
+            mem.write_u32(base + funcs_rva + (before + i) * 4, trap - base)
                 .map_err(Stop::Fault)?;
             mem.write_u32(base + names_rva + i * 4, str_rva)
                 .map_err(Stop::Fault)?;
-            mem.write_u16(base + ords_rva + i * 2, i as u16)
+            mem.write_u16(base + ords_rva + i * 2, (before + i) as u16)
                 .map_err(Stop::Fault)?;
             write_c_str(mem, base + str_rva, ename)?;
             str_rva += ename.len() as u32 + 1;
@@ -1260,7 +1335,8 @@ impl<'a> Env<'a> {
             );
             trap += TRAP_STRIDE;
         }
-        for i in n..total {
+        // The slots with no name: each a trap called `#ordinal`.
+        for i in (0..before).chain(before + n..total) {
             mem.write_u32(base + funcs_rva + i * 4, trap - base)
                 .map_err(Stop::Fault)?;
             self.add_trap(
@@ -1552,6 +1628,38 @@ impl<'a> Env<'a> {
         was
     }
 
+    /// Whether `addr` is the entry point of an EXE laid out at the start of an
+    /// allocation, entered from `from` outside it. A copy of the running file's
+    /// own headers is the stub moving itself, not another program.
+    pub fn is_placed_program_entry(&mut self, mem: &mut Mem, from: u32, addr: u32) -> bool {
+        const IMAGE_FILE_DLL: u16 = 0x2000;
+        self.bulk_bytes += self.allocations.len() as u64 * SCAN_CHARGE;
+        let holds = |&&(base, size): &&(u32, u32)| addr >= base && addr - base < size;
+        let Some(&(base, size)) = self.allocations.iter().find(holds) else {
+            return false;
+        };
+        if size < 0x200 || (from >= base && from - base < size) || mem.snapshot(base, 2) != *b"MZ" {
+            return false;
+        }
+        let pe = mem.read_u32(base.wrapping_add(0x3c)).unwrap_or(u32::MAX);
+        // Signature, COFF header and the optional header up to the entry point.
+        if pe > size.min(0x1000) - 44 {
+            return false;
+        }
+        let at = base.wrapping_add(pe);
+        let entry = mem.read_u32(at.wrapping_add(40)).unwrap_or(0);
+        if mem.snapshot(at, 4) != *b"PE\0\0"
+            || mem.read_u16(at.wrapping_add(22)).unwrap_or(IMAGE_FILE_DLL) & IMAGE_FILE_DLL != 0
+            || mem.read_u16(at.wrapping_add(24)).ok() != Some(0x10b)
+            || entry == 0
+            || base.wrapping_add(entry) != addr
+        {
+            return false;
+        }
+        let headers = (pe as usize + 0x78).min(self.file.len());
+        mem.snapshot(base, headers) != self.file[..headers]
+    }
+
     /// Bytes moved by block-copy APIs since the last call, and reset.
     ///
     /// The driver turns this into ticks ([`BULK_BYTES_PER_TICK`]) so the budget
@@ -1641,6 +1749,43 @@ impl<'a> Env<'a> {
                 let cap = arg(cpu, mem, 2)?;
                 let path = "C:\\sample.exe";
                 write_str(mem, buf, path, wide, cap)?
+            }
+            Api::GetFullPathName { wide } => {
+                let name = arg(cpu, mem, 0)?;
+                let cap = arg(cpu, mem, 1)?;
+                let buf = arg(cpu, mem, 2)?;
+                let part = arg(cpu, mem, 3)?;
+                let name = self.name(mem, name, wide)?;
+                let unc = name.starts_with("\\\\");
+                let full = match name {
+                    n if n.is_empty() || unc || n.get(1..2) == Some(":") => n,
+                    n if n.starts_with(['\\', '/']) => format!("C:{n}"),
+                    n => format!("C:\\{n}"),
+                };
+                let len = full.chars().count() as u32;
+                if len == 0 {
+                    0
+                } else if len >= cap {
+                    // The size needed, with the terminator.
+                    len + 1
+                } else {
+                    write_str(mem, buf, &full, wide, cap)?;
+                    if part != 0 {
+                        let step = if wide { 2 } else { 1 };
+                        let file = full
+                            .chars()
+                            .rev()
+                            .take_while(|&c| c != '\\' && c != '/')
+                            .count() as u32;
+                        let at = if file == 0 {
+                            0
+                        } else {
+                            buf.wrapping_add((len - file) * step)
+                        };
+                        mem.write_u32(part, at).map_err(Stop::Fault)?;
+                    }
+                    len
+                }
             }
             Api::VirtualAlloc { ex } => {
                 let first = u32::from(ex);
@@ -2976,6 +3121,32 @@ mod tests {
         );
     }
 
+    /// A stub that resolves imports by hashing names walks the export table of
+    /// a DLL made on load. The names it finds there must not move the DLL's
+    /// ordinals, which the documentation says nothing about.
+    #[test]
+    fn a_loaded_dll_names_its_exports_after_the_nameless_ordinals() {
+        let (mut mem, mut env) = env();
+        let base = env.load_module(&mut mem, "GDI32.dll");
+        let dir = base + 0x1000;
+        let field = |mem: &mut Mem, at: u32| mem.read_u32(at).unwrap();
+        let names = field(&mut mem, dir + 24);
+        let funcs = base + field(&mut mem, dir + 28);
+        let strings = base + field(&mut mem, dir + 32);
+        let ords = base + field(&mut mem, dir + 36);
+        let found = (0..names).find(|i| {
+            let name = base + mem.read_u32(strings + i * 4).unwrap();
+            read_str(&mut mem, name, false).unwrap() == "CreateFontIndirectA"
+        });
+        let i = found.expect("a documented export of gdi32");
+        let ordinal = u32::from(mem.read_u16(ords + i * 2).unwrap());
+        assert!(ordinal >= ANON_ORDINALS);
+        let target = base + field(&mut mem, funcs + ordinal * 4);
+        assert_eq!(env.export_at(target).unwrap().1, "CreateFontIndirectA");
+        let first = base + field(&mut mem, funcs);
+        assert_eq!(env.export_at(first).unwrap().1, "#1");
+    }
+
     /// Call a stdcall kernel32 export with `args` and return EAX.
     fn call_k32(env: &mut Env, mem: &mut Mem, name: &str, args: &[u32]) -> u32 {
         let mut cpu = Cpu::new();
@@ -2987,6 +3158,27 @@ mod tests {
         cpu.eip = trap_for(env, "kernel32.dll", name);
         assert_eq!(env.call(&mut cpu, mem).unwrap(), ApiEffect::Continue);
         cpu.regs[EAX]
+    }
+
+    #[test]
+    fn get_full_path_name_qualifies_the_name_and_points_at_the_file() {
+        let (mut mem, mut env) = env();
+        let (name, buf, part) = (0x0040_0100, 0x0040_0200, 0x0040_0300);
+        mem.map(0x0040_0000, 0x1000).unwrap();
+        write_c_str(&mut mem, name, "sample.exe").unwrap();
+        let full = "C:\\sample.exe";
+        let n = call_k32(
+            &mut env,
+            &mut mem,
+            "GetFullPathNameA",
+            &[name, 260, buf, part],
+        );
+        assert_eq!(n as usize, full.len());
+        assert_eq!(read_str(&mut mem, buf, false).unwrap(), full);
+        assert_eq!(mem.read_u32(part).unwrap(), buf + 3);
+        // Too small a buffer: the size needed.
+        let n = call_k32(&mut env, &mut mem, "GetFullPathNameA", &[name, 4, buf, 0]);
+        assert_eq!(n as usize, full.len() + 1);
     }
 
     /// `VirtualQuery` answers for the allocation an address is in, and for the

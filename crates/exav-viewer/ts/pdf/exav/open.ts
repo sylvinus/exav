@@ -55,10 +55,10 @@ async function reachOf(source: PdfSource, signal: AbortSignal): Promise<UrlBytes
 }
 
 /**
- * `notes: false`: the pages are drawn without the icons of their sticky notes.
+ * `comments: false`: the pages are drawn without the icons of their sticky notes.
  * `maxKeptPictureBytes`: as in `PdfOptions`.
  */
-export function createPdfEngine(config: { assetBase?: string; fonts?: PdfFonts; notes?: boolean; maxKeptPictureBytes?: number; createWorker?: () => Worker } = {}): PdfEngine {
+export function createPdfEngine(config: { assetBase?: string; fonts?: PdfFonts; comments?: boolean; maxKeptPictureBytes?: number; createWorker?: () => Worker } = {}): PdfEngine {
   const start = config.createWorker ?? createExavWorker;
   const fonts = createFontStore(config.fonts);
   return {
@@ -91,7 +91,7 @@ export function createPdfEngine(config: { assetBase?: string; fonts?: PdfFonts; 
         inParts.set(false);
         notInParts.set(true);
       };
-      const session = createSession(early?.start ?? start, "ranges" in file ? file.ranges : file.data, lost, whole, fonts, password, config.notes, config.maxKeptPictureBytes);
+      const session = createSession(early?.start ?? start, "ranges" in file ? file.ranges : file.data, lost, whole, fonts, password, config.comments, config.maxKeptPictureBytes);
       const abort = () => session.destroy();
       signal?.addEventListener("abort", abort, { once: true });
       try {

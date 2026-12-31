@@ -45,7 +45,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # emulator that runs a packer's stub. The reader is in the emulator's crate
 # because the emulator has to read PEs and sits below this crate. Without
 # `pe-emu` only the reader is built: no emulator, no `exav-x86`, no `rustc-hash`.
-exav-pe-emu = { version = "0.0.4", path = "../exav-pe-emu", default-features = false }
+exav-pe-emu = { version = "0.0.5", path = "../exav-pe-emu", default-features = false }
 
 # --- Per-format optional deps. Each is pulled in only by the feature(s) below
 # that need it; a dep shared by several formats (e.g. `flate2`) is compiled if
@@ -89,22 +89,20 @@ xz4rust = { version = "0.2.3", default-features = false, features = ["std", "bcj
 # 0.9.1 bounds a block's decoded size (RUSTSEC-2026-0344). Without `hash`
 # (`twox-hash`): exav does not check zstd's content checksum.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
-# The `br` content coding of HTTP (`content_coding`), and the predefined CMaps
-# (`hayro/cmap`).
+# The `br` content coding of HTTP (`content_coding`), WOFF2 fonts and a PDF's
+# `BrotliDecode` filter.
 brotli-decompressor = { version = "~5.0", default-features = false, features = ["std"], optional = true }
 crc32fast = { version = "1.5.3", optional = true }
-# HTML (`html`) and the text of a document (`text`, `text-pdf`). HTML is read by html5gum's
+# HTML (`html`) and the text of a document (`text`). HTML is read by html5gum's
 # tokenizer alone (no tree; `forbid(unsafe_code)`, no dependency without its
 # `jetscii` feature).
 html5gum = { version = "=0.9.0", default-features = false, optional = true }
-# PDF: `src/hayro/` holds copies of hayro-syntax (the parser, under `pdf`),
-# hayro-cmap, hayro-font and hayro-interpret (a PDF's text and pages, drawn with
-# the glyphs' Unicode, under `text-pdf`), 0.10.0, 0.1.2, 0.6.0 and 0.10.0, which
-# are exav's own code from the copy on (`src/hayro/*/README.md`). What they depend on is
-# here: the hayro crates pinned with `=` for `cargo install`, the others at the
-# minor versions upstream's manifests ask for.
+# PDF: `src/hayro/syntax` is a copy of hayro-syntax 0.10.0, exav's own code from
+# the copy on (its `README.md`). What it depends on is here: the hayro crates
+# pinned with `=` for `cargo install`, the others at the minor versions
+# upstream's manifest asks for.
 #
-# hayro-syntax: its Flate reader (the version `flate2` resolves to, so that one
+# Its Flate reader (the version `flate2` resolves to, so that one
 # inflater is compiled) and its collections.
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"], optional = true }
 rustc-hash = { version = "2", optional = true }
@@ -112,20 +110,13 @@ rustc-hash = { version = "2", optional = true }
 # zune-jpeg 0.5.19 (`src/zune_jpeg/README.md`), which needs this version. Pinned
 # with `=` for `cargo install`.
 zune-core = { version = "=0.5.6", default-features = false, features = ["std"], optional = true }
-# hayro-syntax's other image filters: the decoders exav-render uses.
+# Its other image filters (`pdf-pages`, `ccitt`, `jbig2`), `forbid(unsafe_code)`
+# crates built without their `simd` feature. exav-render uses the first itself,
+# and the other two through this crate.
 hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["std"], optional = true }
 hayro-jbig2 = { version = "=0.5.0", default-features = false, features = ["std"], optional = true }
 hayro-ccitt = { version = "=0.6.0", default-features = false, features = ["std"], optional = true }
-# hayro-cmap, hayro-font and hayro-interpret. kurbo: the curves hayro hands a
-# device.
-hayro-postscript = { version = "=0.2.0", default-features = false, optional = true }
-bitflags = { version = "2.10", optional = true }
-kurbo = { version = "0.13", optional = true }
-phf = { version = "0.13.1", default-features = false, features = ["macros"], optional = true }
-siphasher = { version = "1", optional = true }
-# Without `autohint_shaping`: it reads the font's substitution tables, for which
-# a damaged font can take minutes, and a PDF names its glyphs.
-skrifa = { version = "0.50", default-features = false, features = ["std", "type1"], optional = true }
+# ICC colour profiles (`icc`).
 moxcms = { version = "0.8.1", default-features = false, features = ["in_place", "lut"], optional = true }
 
 [features]
@@ -136,11 +127,11 @@ cli = ["dep:chrono"]
 # `catch_unwind` boundary in `walk` can be tested for what it is: the
 # thing that turns an arbitrary decoder panic into a reported limit instead of a
 # dead process. Never enabled by a shipped build; the test suite turns it on.
-testing-faults = []
+_testing-faults = []
 # `source::CHUNK` at 4 KiB instead of 1 MiB, so a test's small input crosses
 # many chunk seams. Never enabled by a shipped build; exav-core's tests turn it
 # on.
-small-chunks = []
+_small-chunks = []
 # Every container/format exav can extract. Disable this (with
 # `default-features = false`) and enable only the formats you need for a smaller
 # build, e.g. `features = ["zip"]` for a ZIP-only extractor. A format exav
@@ -300,7 +291,7 @@ ole = ["dep:flate2", "dep:encoding_rs"]
 # (`cfb::build`), a spill held in memory (`spill::MemSpill`) and, with
 # `zip-write`, ZipCrypto members from the ZIP writer (`FileOptions::zipcrypto`),
 # and the counts of work the tests bound (`work`).
-test-util = []
+_test-util = []
 # `brotli` is for the `BrotliDecode` filter.
 pdf = ["brotli", "dep:flate2", "dep:miniz_oxide", "dep:rustc-hash"]
 # The JPEG decoder (the hidden `jpeg` module), for a PDF's pictures and for
@@ -311,24 +302,21 @@ html =["dep:html5gum", "dep:encoding_rs"]
 # XML as tokens and as a bounded tree (the public `xml` module).
 xml = ["dep:quick-xml"]
 # The text a reader sees in HTML and in the XML parts of Office and
-# OpenDocument files (the public `text` module). `text-pdf` adds PDF's.
+# OpenDocument files (the public `text` module). A PDF's is exav-render's.
 text = ["html", "xml"]
-# The predefined CJK CMaps (`hayro::predefined_cmap`), for drawing. A native
-# build holds them (250 KB); a WebAssembly one is handed them at run time
-# (`hayro::cmap::set_bundle`).
-pdf-cmaps = ["text-pdf"]
-# The substitutes of the 14 standard fonts are not in the build: it is handed
-# them at run time (`hayro::font::handed::set`). Without them their text is not
-# drawn, so only a caller that gives them (the viewer's PDF module) sets it.
-pdf-fonts-handed = ["text-pdf"]
+# What the PDF reader needs to work out a page, for exav-render: the operators of
+# its content, and its pictures decoded. The scanner's own reading does not ask
+# for it.
+pdf-pages = ["pdf", "jpeg", "ccitt", "jbig2", "dep:hayro-jpeg2000"]
+# CCITT fax into rows of bits (the hidden `ccitt` module), for a PDF's pictures
+# and for exav-render's TIFF and PDF image readers.
+ccitt = ["dep:hayro-ccitt"]
+# A PDF's JBIG2 streams into rows of bits (the hidden `jbig2` module), for a
+# PDF's pictures and for exav-render's readers of JBIG2 files and PDF images.
+jbig2 = ["dep:hayro-jbig2"]
 # ICC colour profiles (the public `icc` module), read by moxcms without its
 # SIMD code.
 icc = ["dep:moxcms"]
-text-pdf = [
-    "text", "pdf", "jpeg", "dep:hayro-jpeg2000", "dep:hayro-jbig2", "dep:hayro-ccitt",
-    "dep:hayro-postscript","dep:bitflags", "dep:kurbo", "dep:phf",
-    "dep:siphasher", "dep:skrifa", "icc",
-]
 email = ["dep:mail-parser"]
 # AutoCAD DXF: the files a drawing embeds (an OLE2FRAME's object), and the
 # public `dxf` module that drawing readers (exav-render's) build on.
@@ -396,9 +384,9 @@ name = "cli"
 required-features = ["zip", "cli"]
 
 [dev-dependencies]
-# Turns `zip-write` and `test-util` on for every test target, which build their
+# Turns `zip-write` and `_test-util` on for every test target, which build their
 # ZIP fixtures (some encrypted) with them whatever format features the build has.
-exav-unpack = { path = ".", default-features = false, features = ["zip-write", "test-util"] }
+exav-unpack = { path = ".", default-features = false, features = ["zip-write", "_test-util"] }
 # Used only in tests to compare decoder output against external-oracle digests.
 sha2 = "0.11"
 # Test helpers build ZIP fixtures and gunzip stored disk images; as optional
@@ -430,7 +418,7 @@ lzfse_rust = "0.2.1"
 tar = { version = "0.4", default-features = false }
 
 # docs.rs builds with every feature on, so the parts gated behind a feature
-# (in particular exav-core's `unstable-internals`) appear on the rendered page
+# (in particular exav-core's `_unstable-internals`) appear on the rendered page
 # instead of silently missing from it.
 [package.metadata.docs.rs]
 all-features = true

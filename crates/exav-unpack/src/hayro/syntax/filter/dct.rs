@@ -1,3 +1,5 @@
+//! JPEG pictures.
+
 use crate::hayro::syntax::object::Dict;
 use crate::hayro::syntax::object::dict::keys::COLOR_TRANSFORM;
 use crate::hayro::syntax::object::stream::{ImageColorSpace, ImageData, ImageDecodeParams};
@@ -6,7 +8,8 @@ use crate::jpeg::{ColorSpace, Decoder, Rounding, Scale};
 use alloc::borrow::Cow;
 use core::num::NonZeroU32;
 
-pub(crate) fn decode(
+/// Decodes the picture.
+pub fn decode(
     data: &[u8],
     params: &Dict<'_>,
     image_params: &ImageDecodeParams,
@@ -58,6 +61,9 @@ pub(crate) fn decode(
     let (scale, (width, height)) = reduced(size, image_params.target_dimension);
     decoder.set_output(out_colorspace);
     decoder.set_scale(scale);
+    if let Some(stop) = image_params.stop.clone() {
+        decoder.set_stop(move || stop());
+    }
     let mut decoded = decoder.decode().ok()?;
 
     if matches!(out_colorspace, CMYK | ColorSpace::YCCK) && components == 4 && transformed {
@@ -124,7 +130,7 @@ fn adobe_transform(data: &[u8]) -> Option<u8> {
 
 /// The smallest of a half, a quarter and an eighth of the size that is not
 /// smaller than `target`, and the size it gives.
-pub(crate) fn reduced(
+pub fn reduced(
     (width, height): (u32, u32),
     target: Option<(u32, u32)>,
 ) -> (Option<Scale>, (u32, u32)) {
@@ -138,25 +144,31 @@ pub(crate) fn reduced(
         .unwrap_or((None, (width, height)))
 }
 
-/// Whether decoding holds the whole picture whatever size it gives, see
-/// [`Decoder::buffers_whole`]. Yes for one whose headers do not read.
-pub(crate) fn buffers_whole(data: &[u8], image_params: &ImageDecodeParams) -> bool {
-    let max = usize::from(u16::MAX);
-    maybe_patch_jpeg_dimensions(data, image_params).is_none_or(|data| {
-        Decoder::open(&data, Rounding::Libjpeg, max, max)
-            .map_or(true, |decoder| decoder.buffers_whole())
-    })
+/// A picture as stored.
+pub struct Frame {
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// Its colour components.
+    pub components: u8,
+    /// See [`Decoder::coefficient_bytes`].
+    pub coefficient_bytes: u64,
 }
 
-/// The width, height and components of the picture as stored, read from the
-/// frame header alone.
-pub(crate) fn frame(data: &[u8], image_params: &ImageDecodeParams) -> Option<(u32, u32, u8)> {
+/// The picture's headers as [`decode`] reads them: by the decoder, so that no
+/// file has one size here and another there. `None` if it does not open.
+pub fn frame(data: &[u8], image_params: &ImageDecodeParams) -> Option<Frame> {
     let data = maybe_patch_jpeg_dimensions(data, image_params)?;
-    let sof = find_sof_marker(&data)?;
-    let at = |i: usize| data.get(sof.checked_add(i)?).copied();
-    let height = u16::from_be_bytes([at(5)?, at(6)?]);
-    let width = u16::from_be_bytes([at(7)?, at(8)?]);
-    Some((u32::from(width), u32::from(height), at(9)?))
+    let max = usize::from(u16::MAX);
+    let decoder = Decoder::open(&data, Rounding::Libjpeg, max, max).ok()?;
+    let (width, height) = decoder.dimensions();
+    Some(Frame {
+        width: width.into(),
+        height: height.into(),
+        components: decoder.components(),
+        coefficient_bytes: decoder.coefficient_bytes(),
+    })
 }
 
 fn maybe_patch_jpeg_dimensions<'a>(
@@ -233,4 +245,28 @@ fn find_sof_marker(data: &[u8]) -> Option<usize> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_picture_is_given_up_when_it_is_told_to_stop() {
+        let data =
+            include_bytes!("../../../../../exav-render/tests/fixtures/images/progressive-2000.jpg");
+        let decode = |stopped: bool| {
+            let params = ImageDecodeParams {
+                num_components: Some(1),
+                width: 2000,
+                height: 2000,
+                stop: Some(Arc::new(move || stopped)),
+                ..Default::default()
+            };
+            decode(data, &Dict::empty(), &params)
+        };
+        assert!(decode(false).is_some());
+        assert!(decode(true).is_none());
+    }
 }

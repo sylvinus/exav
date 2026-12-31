@@ -214,6 +214,8 @@ where
 }
 
 /// `smallvec![a, b]` and `smallvec![a; n]`, as `vec!`.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! smallvec {
     () => {
         $crate::hayro::smallvec::SmallVec::new()
@@ -225,7 +227,7 @@ macro_rules! smallvec {
         $crate::hayro::smallvec::SmallVec::from_iter([$($item),+])
     };
 }
-pub(crate) use smallvec;
+pub use smallvec;
 
 #[cfg(test)]
 mod tests {

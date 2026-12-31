@@ -1,8 +1,8 @@
 //! The files of the caller's that reading a page looked up: the predefined
 //! CMaps, and the substitutes of the standard fonts.
 
-use exav_unpack::hayro::cmap;
-use exav_unpack::hayro::font::handed;
+use exav_render::hayro::cmap;
+use exav_render::hayro::font::handed;
 
 use super::CMAPS;
 

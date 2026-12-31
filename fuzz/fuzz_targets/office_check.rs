@@ -1,5 +1,5 @@
 //! What the `office_*` targets share: a package made from the input, and the
-//! checks on what exav-office draws of it.
+//! checks on what the format crates draw of it.
 //!
 //! The input of the structured targets is a list of parts, each a line
 //! `@@@ name` and the bytes up to the next such line. The target zips them
@@ -13,8 +13,8 @@ use std::ops::ControlFlow;
 use std::sync::Once;
 
 use exav_fuzz_support::alloc::bounded;
-use exav_office::guard::{self, Limits, Reason};
-use exav_office::{Face, Fallback, set_fallback};
+use exav_render_ooxml::shim::guard::{self, Limits, Reason};
+use exav_render_ooxml::{Face, Fallback, set_fallback};
 use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -485,9 +485,9 @@ fn draw(kind: Kind, package: &[u8], scale: f32) -> Drawn {
     // it why they stopped.
     let wanted = &|number: usize| number < PAGES;
     let (result, report) = guard::file(limits(package.len()), || match kind {
-        Kind::Docx => exav_office::docx_pages(package, faces, scale, wanted, each),
-        Kind::Xlsx => exav_office::xlsx_sheets(package, faces, scale, wanted, each),
-        Kind::Pptx => exav_office::pptx_slides(package, faces, scale, wanted, each),
+        Kind::Docx => exav_render_docx::docx_pages(package, faces, scale, wanted, each),
+        Kind::Xlsx => exav_render_xlsx::xlsx_sheets(package, faces, scale, wanted, each),
+        Kind::Pptx => exav_render_pptx::pptx_slides(package, faces, scale, wanted, each),
     });
     Drawn {
         result: result.map_err(|e| e.to_string()),

@@ -24,7 +24,7 @@ async function play(iframe: HTMLIFrameElement, ok: boolean) {
   return message;
 }
 
-const viewer = () => createSandboxedViewer({ url: "https://frame.test/index.html", formats: ["pdf", "image"], options: { pdf: { notes: false } } });
+const viewer = () => createSandboxedViewer({ url: "https://frame.test/index.html", formats: ["pdf", "image"], options: { pdf: { comments: false } } });
 
 beforeEach(() => void vi.spyOn(console, "warn").mockImplementation(() => {}));
 afterEach(() => {
@@ -40,7 +40,7 @@ describe("prefetch in the sandbox", () => {
     expect(iframe!.getAttribute("sandbox")).toBe("allow-scripts");
     expect(iframe!.style.display).toBe("none");
     expect(iframe!.getAttribute("src")).toBe("https://frame.test/index.html");
-    expect(await play(iframe!, true)).toEqual({ type: "prefetch", formats: ["pdf"], options: { pdf: { notes: false } } });
+    expect(await play(iframe!, true)).toEqual({ type: "prefetch", formats: ["pdf"], options: { pdf: { comments: false } } });
     await done;
     expect(frames()).toEqual([]);
     // Once per page.

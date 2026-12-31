@@ -419,6 +419,11 @@ fn clamd_ping(port: u16) -> String {
 
 /// Send one ICAP `RESPMOD` carrying `body` and return the whole answer.
 fn icap_respmod(port: u16, body: &[u8]) -> String {
+    icap_respmod_with(port, body, "")
+}
+
+/// `icap_respmod` with more ICAP header lines, each ended by CRLF.
+fn icap_respmod_with(port: u16, body: &[u8], headers: &str) -> String {
     let mut s = dial(port, "icap");
     let http = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
     // Asking for the connection to close is what lets the answer be read to
@@ -427,7 +432,7 @@ fn icap_respmod(port: u16, body: &[u8]) -> String {
     let head = format!(
         "RESPMOD icap://127.0.0.1:{port}/avscan ICAP/1.0\r\n\
          Host: 127.0.0.1\r\n\
-         Connection: close\r\n\
+         Connection: close\r\n{headers}\
          Encapsulated: res-hdr=0, res-body={}\r\n\r\n",
         http.len()
     );
@@ -1539,6 +1544,41 @@ fn reload_works_in_the_thread_model() {
     );
     wait_for_log(&server, "reloading signatures");
     until_delta(scan, &server);
+}
+
+/// What ICAP blocks, and what the policy lets through unexamined, is in the
+/// `--log` file as well as on stderr.
+#[test]
+fn icap_blocks_and_policy_passes_are_in_the_log_file() {
+    let sigs = sig_dir();
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("scans.log");
+    let server = Server::start(
+        dir,
+        &[
+            "--listen",
+            "icap://127.0.0.1:0",
+            "--log",
+            log.to_str().unwrap(),
+            "--max-input-bytes",
+            "64",
+            "--partial-as",
+            "ok",
+            "-d",
+            sigs.path().to_str().unwrap(),
+        ],
+    );
+    let icap = server.icap();
+    icap_respmod(icap, b"malwareA");
+    // Past the size limit, only a client that takes a 204 can be told to pass.
+    icap_respmod_with(icap, &[b'a'; 65], "Allow: 204\r\n");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    for line in [
+        "RESPMOD avscan blocked (infected: Exav.Test.Alpha",
+        "RESPMOD avscan passed unscanned by policy (LIMITS-EXCEEDED",
+    ] {
+        assert!(logged.contains(line), "{line}: {logged:?}");
+    }
 }
 
 /// ICAP served alone reloads on `SIGUSR2`, and `SIGHUP` does not stop it.

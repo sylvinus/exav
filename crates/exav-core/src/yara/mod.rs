@@ -123,9 +123,10 @@ use serde::{Deserialize, Serialize};
 /// shortcut. (This is independent of the outer `.exavdb` format serial in
 /// `crate::database`, which guards the whole file.) Version 1 is exav 0.0.1's;
 /// version 2 replaced the atom automaton with the anchor index the signature
-/// engine uses. Bumped once per release at most.
+/// engine uses; version 3 records the source of each rule. Bumped once per
+/// release at most.
 #[cfg(feature = "yara")]
-const YARA_BLOB_VERSION: u32 = 2;
+const YARA_BLOB_VERSION: u32 = 3;
 
 /// The data fields are always present (so the on-disk database format is identical
 /// whether or not the `yara` feature is built), but the actual compilation and
@@ -630,6 +631,32 @@ mod tests {
             assert_eq!(first(&d, hit, None).as_deref(), Some("YARA.blob_demo"));
             assert!(d.unofficial());
             assert!(first(&d, miss, None).is_none());
+        }
+    }
+
+    /// A `global` rule gates the rules of its own file, and those of another
+    /// that name one of them, in a database stored and loaded again too.
+    #[test]
+    fn a_global_rule_gates_only_its_own_file() {
+        let mut db = YaraDb::new();
+        db.extend_from_text(
+            "private global rule g { strings: $a = \"gate\" condition: $a } \
+             rule mine { condition: true }",
+            true,
+        );
+        db.extend_from_text(
+            "rule other { condition: true } rule leans { condition: mine }",
+            true,
+        );
+        db.finalize();
+        let bytes = rmp_serde::to_vec(&db).expect("encode YaraDb");
+        let reloaded: YaraDb = rmp_serde::from_slice(&bytes).expect("decode YaraDb");
+        for d in [db, reloaded] {
+            assert_eq!(d.scan(b"x", None), ["YARA.other"]);
+            assert_eq!(
+                d.scan(b"gate", None),
+                ["YARA.mine", "YARA.other", "YARA.leans"]
+            );
         }
     }
 

@@ -1,9 +1,10 @@
 import { TEXT_KINDS, type TextKind } from "../core/formats.js";
 import { createHighlights } from "../core/highlights.js";
+import { fetchNeeds } from "../core/prefetch.js";
 import { writable } from "../core/store.js";
 import type { RenderContext, Renderer, RendererHandle } from "../core/types.js";
 import { clip, MAX_BYTES, MAX_LINE, MAX_LINES, sanitize, splitLines } from "./decode.js";
-import { openTextEngine, type TextEngine } from "./engine.js";
+import { openTextEngine, textWorker, type TextEngine } from "./engine.js";
 import { lineLength, type Line } from "./lines.js";
 import type { Parsed } from "./markdown.js";
 import { drawBlocks } from "./markdown-view.js";
@@ -73,6 +74,8 @@ function clipped(line: Line): Line | null {
   }
   return out;
 }
+
+export const prefetch = () => fetchNeeds({ workers: [textWorker] });
 
 export const renderer: Renderer<TextOptions> = {
   async mount(host, ctx) {

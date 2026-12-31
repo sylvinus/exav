@@ -51,6 +51,47 @@ describe("the font store", () => {
     warn.mockRestore();
   });
 
+  it("asks each file of the first folder that lists it, and none for a file of neither", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const index = (...files: [string, string?][]) => JSON.stringify({ fonts: files.map(([file, sha256]) => ({ file, sha256 })) });
+    const served: Record<string, string> = {
+      "http://host.test/fonts/fonts.json": index(["thai"], ["both", await hashOf("first")]),
+      "http://cdn.test/cjk/fonts.json": index(["jp", await hashOf("japanese")], ["both", await hashOf("second")]),
+      "http://host.test/fonts/thai": "thai",
+      "http://host.test/fonts/both": "first",
+      "http://cdn.test/cjk/jp": "japanese",
+      "http://cdn.test/cjk/both": "second",
+    };
+    const asked: string[] = [];
+    const fetcher = (async (input: RequestInfo | URL) => {
+      asked.push(String(input));
+      return served[String(input)] === undefined ? answer("", 404) : answer(served[String(input)]!);
+    }) as typeof fetch;
+    const store = createFontStore({ url: ["http://host.test/fonts", "http://cdn.test/cjk/", "http://host.test/fonts"] }, fetcher);
+    const fonts = (JSON.parse(text((await store.index())!)) as { fonts: { file: string }[] }).fonts;
+    expect(fonts.map((f) => f.file)).toEqual(["thai", "both", "jp"]);
+    expect(text(await store.file("jp"))).toBe("japanese");
+    expect(text(await store.file("both"))).toBe("first");
+    expect(await store.file("none")).toHaveLength(0);
+    expect(asked).toEqual(["http://host.test/fonts/fonts.json", "http://cdn.test/cjk/fonts.json", "http://cdn.test/cjk/jp", "http://host.test/fonts/both"]);
+    warn.mockRestore();
+  });
+
+  it("goes on with the folders that answer, and asks the others once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const asked: string[] = [];
+    const fetcher = (async (input: RequestInfo | URL) => {
+      asked.push(String(input));
+      return String(input) === "http://host.test/fonts/fonts.json" ? answer('{"fonts":[{"file":"thai"}]}') : answer("", 404);
+    }) as typeof fetch;
+    const store = createFontStore({ url: ["http://", "http://host.test/gone", "http://host.test/fonts"] }, fetcher);
+    for (let i = 0; i < 2; i++) expect(text((await store.index())!)).toBe('{"fonts":[{"file":"thai"}]}');
+    expect(asked).toEqual(["http://host.test/gone/fonts.json", "http://host.test/fonts/fonts.json"]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(createFontStore({ url: [] }, fetcher).hasPackage).toBe(false);
+    warn.mockRestore();
+  });
+
   it("asks for nothing without a package, and for a Latin file where the host says", async () => {
     const { asked, fetcher } = server({ "Tinos-Bold.woff2": "tinos" });
     const store = createFontStore({ latinUrl: "http://host.test/fonts" }, fetcher);
@@ -81,7 +122,7 @@ describe("the font store", () => {
 
   it("gives the CMaps as the build's file only, from beside the Latin fonts where the host says", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const file = readFileSync("../exav-unpack/src/hayro/cmap/assets/cmaps.brotli");
+    const file = readFileSync("../exav-render-pdf/src/hayro/cmap/assets/cmaps.brotli");
     const serving = (bytes: Uint8Array) => vi.fn(async () => new Response(bytes as Uint8Array<ArrayBuffer>)) as unknown as typeof fetch;
     const fetcher = serving(new Uint8Array(file));
     expect(await createFontStore({ latinUrl: "http://host.test/fonts" }, fetcher).file("cmaps.brotli")).toHaveLength(file.length);
@@ -96,7 +137,7 @@ describe("the font store", () => {
     expect(fetcher).toHaveBeenCalledWith("http://host.test/fonts/FoxitSerifBold.pfb", expect.anything());
     const listed = packagedUrls({ latinUrl: "http://host.test/fonts" });
     expect(listed.filter((url) => url.endsWith(".pfb"))).toHaveLength(14);
-    for (const name of readdirSync("../exav-unpack/src/hayro/font/assets").filter((f) => f.endsWith(".pfb")))
+    for (const name of readdirSync("../exav-render-pdf/src/hayro/font/assets").filter((f) => f.endsWith(".pfb")))
       expect(listed).toContain(`http://host.test/fonts/${name}`);
   });
 });

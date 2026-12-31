@@ -56,15 +56,16 @@ impl<'a> Array<'a> {
             .filter_map(move |item| item.resolve(&ctx)?.try_into().ok())
     }
 
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn ctx(&self) -> &ReaderContext<'a> {
+    /// What the entries are read with.
+    #[cfg(feature = "pdf-pages")]
+    pub fn ctx(&self) -> &ReaderContext<'a> {
         &self.ctx
     }
 
     /// The number in each place of the array, `None` in the place of an entry
     /// that is none.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn numbers(&self) -> impl Iterator<Item = Option<f32>> + use<'a> {
+    #[cfg(feature = "pdf-pages")]
+    pub fn numbers(&self) -> impl Iterator<Item = Option<f32>> + use<'a> {
         let ctx = self.ctx.clone();
         self.raw_iter()
             .map(move |item| item.resolve(&ctx)?.try_into().ok())

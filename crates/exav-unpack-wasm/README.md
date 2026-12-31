@@ -194,7 +194,10 @@ allows. A solid 7z or RAR is decoded up to the member, and a format read whole
 ### Limits
 
 Both entry points take an optional limits object. Every key is optional; what
-you leave out keeps the browser default.
+you leave out (or set to `undefined` or `null`) keeps the browser default, and
+`Infinity` lifts a limit other than `maxRecursion`. A negative number, a
+fraction, `NaN`, a value of another type or an unknown key makes the call fail
+with an error that names it.
 
 ```js
 const archive = await Archive.open(file, {

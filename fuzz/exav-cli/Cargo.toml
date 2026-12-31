@@ -14,12 +14,12 @@ path = "../../crates/exav/src/main.rs"
 doc = false
 test = false
 
-# `fuzzing` adds `exav_cli::fuzzing` (src/fuzzing.rs) and makes the clamd verbs
+# `_fuzzing` adds `exav_cli::fuzzing` (src/fuzzing.rs) and makes the clamd verbs
 # that take a path answer an error. `icap` is the ICAP server, `http-listen` the
 # HTTP scan listener.
 [features]
-default = ["icap", "http-listen", "fuzzing"]
-fuzzing = []
+default = ["icap", "http-listen", "_fuzzing"]
+_fuzzing = []
 icap = []
 http-listen = ["dep:sha2"]
 # Declared so the source's `cfg`s name known features; never on (no TLS stack,
@@ -28,7 +28,9 @@ thumbnail = []
 http-scan = []
 http-update = []
 qr = []
-testing-faults = []
+phishing = []
+dlp = []
+_testing-faults = []
 
 # What crates/exav/Cargo.toml depends on, with the versions its workspace gives
 # `clap` and `walkdir`. Keep them in step: a dependency added there and not

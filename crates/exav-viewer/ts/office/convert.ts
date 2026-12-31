@@ -13,27 +13,32 @@
  * `SlideConversionError`, `DocConversionError`). A file neither takes ends
  * in a `NeedsConverterError` where no external converter is set.
  */
+import { fetchNeeds } from "../core/prefetch.js";
 import { timeLimit } from "../core/time-limit.js";
 import type { Renderer, RenderContext, ViewerFile } from "../core/types.js";
 import type { ConversionOptions, ConvertedFormat } from "./index.js";
-import { convertDocs, DocConversionError, sniffDocs } from "./docs.js";
+import { convertDocs, DocConversionError, docsWorker, sniffDocs } from "./docs.js";
 import { ExternalConversionError, externalUrl, loadExternal, NeedsConverterError, statusOf } from "./external.js";
-import { nativeFirst, nativeOf, type Native } from "./route.js";
-import { convertSheet, SheetConversionError, sniffSheet } from "./sheets.js";
-import { convertSlides, SlideConversionError, sniffSlides } from "./slides.js";
+import { firstConverter, nativeFirst, nativeOf, type Native } from "./route.js";
+import { convertSheet, SheetConversionError, sheetsWorker, sniffSheet } from "./sheets.js";
+import { convertSlides, SlideConversionError, slidesWorker, sniffSlides } from "./slides.js";
+import { zipWorker } from "./zip-engine.js";
 
 export { statusOf };
 export { docsFirst, nativeFirst, slidesFirst } from "./route.js";
 
+const WORKERS: Record<Native, () => Worker> = { sheets: sheetsWorker, slides: slidesWorker, docs: docsWorker };
+
 /**
- * What a file of `kind` fetches besides the viewer's code, for
- * `Viewer.prefetch`: nothing where the package's own converter takes it,
- * their modules being the viewer's; else the external converter's module and
- * what it names (`prefetch`).
+ * What converting a file of `kind` fetches: the package's converter, with what
+ * tells the file's format; or the external converter's module and what it
+ * names (`prefetch`). Of two converters, the first alone.
  */
-export async function prefetchUrls(kind: ConvertedFormat, assetBase: string, options: ConversionOptions = {}): Promise<string[]> {
-  if (nativeFirst(kind, options) || options.externalConverter === undefined) return [];
-  const url = await externalUrl(options.externalConverter, assetBase);
+export async function prefetch(kind: ConvertedFormat, assetBase: string, options: ConversionOptions = {}): Promise<readonly string[]> {
+  const converter = firstConverter(kind, options);
+  if (converter === null) return [];
+  if (converter !== "external") return fetchNeeds({ workers: [zipWorker, WORKERS[converter]] });
+  const url = await externalUrl(options.externalConverter!, assetBase);
   const module = await loadExternal(url);
   const named = (await module.prefetch?.(kind)) ?? [];
   return [url, ...named.map((u) => new URL(u, url).href)];

@@ -64,7 +64,7 @@ const NOT_GIVEN: [&str; 2] = ["FoxitFixedBoldItalic.pfb", "FoxitDingbats.pfb"];
 fn font_file(name: &str) -> Vec<u8> {
     let assets = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../exav-unpack/src/hayro/font/assets/"
+        "/../exav-render-pdf/src/hayro/font/assets/"
     );
     std::fs::read(format!("{assets}{name}")).unwrap()
 }

@@ -4,7 +4,7 @@ import { CAP_RATIO, FACE_COUNT, FAMILIES, cssFont, decodeFace, familiesFor } fro
 
 /**
  * The face byte is a contract with `TrueTypeFace::to_byte` in
- * `crates/exav-render/src/formats/dwg/font.rs`, which packs `family * 4 + bold * 2 + italic`.
+ * `crates/exav-render-cad/src/formats/dwg/font.rs`, which packs `family * 4 + bold * 2 + italic`.
  * If the two sides drift, text silently renders in the wrong face, so the
  * packing is restated here rather than derived from the code under test.
  */

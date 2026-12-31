@@ -2,6 +2,8 @@
 import { partsRenderer, TooLarge } from "../ifc/renderer.js";
 import { DEFAULT_MAX_PARTS } from "../model/engine.js";
 
+export { prefetch } from "../ifc/renderer.js";
+
 /** For what the file gives no colour: a light steel grey. */
 const GREY = "#b4bac2";
 

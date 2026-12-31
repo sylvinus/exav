@@ -1,6 +1,6 @@
 import type { GlyphAtlas, GlyphRequest } from './glyph-atlas.js'
 
-/** Bytes per text placement record, matching crates/exav-render/src/formats/dwg/text.rs. */
+/** Bytes per text placement record, matching crates/exav-render-cad/src/formats/dwg/text.rs. */
 export const TEXT_RECORD_BYTES = 48
 /**
  * Offset in a record of its `searchOnly` byte: 1 for text drawn in the

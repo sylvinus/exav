@@ -1,16 +1,12 @@
 // node pdfjs.mjs LIST OUTDIR MAXPAGES: renders the first MAXPAGES pages of each PDF named in LIST
-// (one path a line) at scale 1 on white in headless Chromium with the pdfjs-dist of the viewer, writes
+// (one path a line) at scale 1 on white in headless Chromium with the pdfjs-dist of package.json, writes
 // OUTDIR/<stem>-<page>.png, prints one JSON line per page: ms to render, size, or the failure.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { chromium } from "playwright";
 
-// The viewer's node_modules (playwright, pdfjs-dist), a Linux install of it.
-const root = process.env.EXAV_VIEWER_DIR ?? path.resolve(import.meta.dirname, "../../crates/exav-viewer");
-const require = createRequire(root + "/package.json");
-const { chromium } = require("playwright");
-const pdfjs = path.join(root, "node_modules", "pdfjs-dist");
+const pdfjs = path.join(import.meta.dirname, "node_modules", "pdfjs-dist");
 
 const [list, out, maxArg] = process.argv.slice(2);
 const max = Number(maxArg);

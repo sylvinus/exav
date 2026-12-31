@@ -1,10 +1,12 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createViewer } from "../core/viewer.js";
-import type { Session } from "../core/types.js";
-import type { AskPassword, LoadedPdf } from "./engine.js";
-import { pdf } from "./index.js";
+import { writable } from "../core/store.js";
+import type { FormatPlugin, Session } from "../core/types.js";
+import type { AskPassword, LoadedPdf, PdfEngine } from "./engine.js";
+import { pdf, type PdfOptions } from "./index.js";
 import type { Reader } from "./reader.js";
+import { pagesRenderer } from "./renderer.js";
 
 /** What the engine opens next: `ask` as the renderer gives it. */
 let opens: (ask: AskPassword) => Promise<LoadedPdf>;
@@ -67,6 +69,50 @@ async function mounted(): Promise<Session> {
   await vi.waitFor(() => expect(s.controllers.get().find).toBeTruthy());
   return s;
 }
+
+describe("the comments of a Word file", () => {
+  const comment = (page: number, n: number) => ({ id: `${page}.${n}`, page, type: "Comment", author: "A", date: "", text: "t", area: null, replies: [] });
+  const commented = (known: "all" | "cut", per = 1): LoadedPdf => ({ ...doc(), commentsKnown: known, comments: async (page) => Array.from({ length: per }, (_, i) => comment(page, i)) });
+  const word = async (first: LoadedPdf, options: PdfOptions = {}) => {
+    opens = async () => first;
+    const plugin = { ...pdf(options), load: async () => pagesRenderer<PdfOptions>(() => ({ open: () => opens(async () => "") }) as unknown as PdfEngine,"office") } as FormatPlugin;
+    const s = createViewer({ plugins: [plugin] }).mount(document.body.appendChild(document.createElement("div")), file("one.pdf"));
+    session = s;
+    await vi.waitFor(() => expect(s.status.get().phase).toBe("ready"));
+    return s;
+  };
+
+  it("have a controller when the document has some, also one shown in its place", async () => {
+    const s = await word(doc());
+    expect(s.controllers.get().comments).toBeUndefined();
+    opens = async () => commented("cut");
+    expect(await s.replace(file("two.pdf"))).toBe(true);
+    const comments = s.controllers.get().comments!;
+    expect(comments.known).toBe(true);
+    comments.subscribe(() => {});
+    await vi.waitFor(() => expect(comments.get()).toMatchObject({ reading: false, capped: true }));
+    expect(comments.get().items.map((n) => n.id)).toEqual(["1.0", "2.0"]);
+    opens = async () => doc();
+    expect(await s.replace(file("three.pdf"))).toBe(true);
+    expect(s.controllers.get().comments).toBeUndefined();
+    expect(s.controllers.get().pages).toBeTruthy();
+  });
+
+  it("are left out by the option", async () => {
+    const s = await word(commented("all"), { comments: false });
+    expect(s.controllers.get().comments).toBeUndefined();
+  });
+
+  it("are read again when the whole document follows its first pages", async () => {
+    const more = writable<LoadedPdf | "failed" | null>(null);
+    const s = await word({ ...commented("all"), more });
+    const comments = s.controllers.get().comments!;
+    comments.subscribe(() => {});
+    await vi.waitFor(() => expect(comments.get()).toMatchObject({ reading: false, items: [{ id: "1.0" }, { id: "2.0" }] }));
+    more.set(commented("all", 2));
+    await vi.waitFor(() => expect(comments.get().items.map((n) => n.id)).toEqual(["1.0", "1.1", "2.0", "2.1"]));
+  });
+});
 
 describe("a PDF replaced by another", () => {
   it("looks for the query again without moving the view", async () => {

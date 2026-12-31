@@ -577,7 +577,7 @@ pub(crate) struct Reads {
 impl Reads {
     /// Each read bounded by [`DEFAULT_IDLE`], a command by `command`, and
     /// nothing else.
-    #[cfg(any(test, feature = "fuzzing"))]
+    #[cfg(any(test, feature = "_fuzzing"))]
     pub(crate) fn with_command(command: Option<Duration>) -> Self {
         Reads {
             idle: DEFAULT_IDLE,
@@ -816,7 +816,7 @@ impl SetWriteTimeout for &std::os::unix::net::UnixStream {
 }
 
 /// Memory has no socket to wait on.
-#[cfg(any(test, feature = "fuzzing"))]
+#[cfg(any(test, feature = "_fuzzing"))]
 impl SetWriteTimeout for &mut Vec<u8> {
     fn write_wait(&self) -> io::Result<Option<Duration>> {
         Ok(None)
@@ -4367,10 +4367,10 @@ fn serve_job(
             disarm();
             let sent = write_reply(&mut writer, None, reply.as_bytes(), delim);
             CURRENT_CONN_FD.store(-1, Ordering::Relaxed);
-            sent?;
-            let picture = draw_in_worker(&header, size, &reply, held.as_ref(), db, opts);
+            let picture =
+                sent.map(|()| draw_in_worker(&header, size, &reply, held.as_ref(), db, opts));
             CANCEL_FD.store(-1, Ordering::Relaxed);
-            thumbnail::send(stream, &picture)
+            thumbnail::send(stream, &picture?)
         }
         (Assignment::Client(job), Some(client)) => {
             use std::os::fd::{AsRawFd, OwnedFd};
@@ -4484,7 +4484,7 @@ fn scan_for_front(
 #[cfg(unix)]
 fn scan_reply(job: &JobHeader, held: &Held, db: &Scanner, opts: &ScanOptions) -> String {
     let rest = if job.unread { Rest::Unread } else { Rest::Read };
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     ask_hold_for_tests(job.name.as_deref());
     let target = job.name.as_deref().unwrap_or(UNNAMED_OBJECT);
     if job.as_exinstream {
@@ -4565,10 +4565,10 @@ fn draw_in_worker(
     DRAWING.store(true, Ordering::Relaxed);
     let restore = lower_address_space(settings.max_bytes);
     if let Some(time) = settings.time {
-        set_timer(time + thumbnail::GRACE);
+        set_timer(time.saturating_add(thumbnail::GRACE));
     }
     // The scan has taken its own hold by now; `/v1/thumbnail` has none.
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     {
         ask_hold_for_tests(job.name.as_deref());
         hold_for_tests();
@@ -4706,7 +4706,7 @@ fn receive_picture(
 
     let settings = thumbnail::settings();
     let time = settings.and_then(|s| s.time);
-    let wait = time.map(|t| t + thumbnail::GRACE * 2);
+    let wait = time.map(|t| t.saturating_add(thumbnail::GRACE * 2));
     let from = Instant::now();
     if worker.buffer().is_empty()
         && let Some(client) = client
@@ -4746,14 +4746,14 @@ fn exinstream_reply(
 
 /// Seconds the next scan of this process is held for, which
 /// [`ask_hold_for_tests`] sets and [`contained`] spends.
-#[cfg(all(unix, feature = "testing-faults"))]
+#[cfg(all(unix, feature = "_testing-faults"))]
 static HOLD_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Hold a job's scan a while, so that a test can act on a worker that is busy:
 /// an object whose name has `__exav_hold_<secs>__` in it waits that many
 /// seconds, inside the scan, where it counts as running. The wait ends early
 /// the way a scan's does, by the per-job alarm. Never in a shipped build.
-#[cfg(all(unix, feature = "testing-faults"))]
+#[cfg(all(unix, feature = "_testing-faults"))]
 fn ask_hold_for_tests(name: Option<&str>) {
     const MARKER: &str = "__exav_hold_";
     let secs = name
@@ -4770,7 +4770,7 @@ fn ask_hold_for_tests(name: Option<&str>) {
 }
 
 /// The hold [`ask_hold_for_tests`] asked for, taken once.
-#[cfg(all(unix, feature = "testing-faults"))]
+#[cfg(all(unix, feature = "_testing-faults"))]
 fn hold_for_tests() {
     let secs = HOLD_SECS.swap(0, Ordering::Relaxed);
     let until = Instant::now() + Duration::from_secs(secs);
@@ -5963,7 +5963,7 @@ fn dispatch(
     let word = &*cmd.word;
     // The fuzz target feeds this arbitrary bytes, and a path in them would be
     // opened on the machine fuzzing.
-    #[cfg(feature = "fuzzing")]
+    #[cfg(feature = "_fuzzing")]
     if matches!(
         word.to_ascii_uppercase().as_str(),
         "SCAN" | "CONTSCAN" | "MULTISCAN" | "ALLMATCHSCAN"
@@ -6107,7 +6107,7 @@ pub(crate) fn contained<T>(scan: impl FnOnce() -> io::Result<T>) -> io::Result<T
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
         before_scan::run();
-        #[cfg(all(unix, feature = "testing-faults"))]
+        #[cfg(all(unix, feature = "_testing-faults"))]
         hold_for_tests();
         scan()
     }))

@@ -200,7 +200,7 @@ fn the_pictures_read_from_a_file_that_holds_several_are_a_setting() {
 /// A PDF of `pages` pages of 300 by 300 points, the last drawing the code for
 /// `https://www.paypal.com@evil.example/login` as one square of four points to
 /// a dark module, and the others nothing.
-#[cfg(all(feature = "qr", feature = "visible-text-pdf"))]
+#[cfg(all(feature = "qr", feature = "text-pdf"))]
 fn pdf_drawing_a_code(pages: usize) -> Vec<u8> {
     let code = qrcode::QrCode::new(b"https://www.paypal.com@evil.example/login").unwrap();
     let n = code.width();
@@ -254,7 +254,7 @@ fn pdf_drawing_a_code(pages: usize) -> Vec<u8> {
 
 /// The codes the pages of a PDF draw are read, as far as the flags of the
 /// drawing say, and what is left is not reported clean.
-#[cfg(all(feature = "qr", feature = "visible-text-pdf"))]
+#[cfg(all(feature = "qr", feature = "text-pdf"))]
 #[test]
 fn the_codes_a_pdf_draws_are_read_within_the_limits_of_the_drawing() {
     let dir = TempDir::new().unwrap();

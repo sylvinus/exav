@@ -28,12 +28,12 @@ import type {
   ArchiveController,
   ArchiveMember,
   BuiltinFormat,
+  CommentsState,
   Controllers,
   Detector,
   FileSource,
   FormatId,
   Highlight,
-  NotesState,
   OutlineEntry,
   Raster,
   RasterOptions,
@@ -248,8 +248,8 @@ export interface SandboxedViewer extends Viewer {
 /** Keys taken from a frame in one second, at most. */
 export const KEY_RATE = 30;
 
-/** The notes before the host follows them, when the frame has read none. */
-const NO_NOTES: NotesState = { items: [], open: null, reading: false, capped: false };
+/** The comments before the host follows them, when the frame has read none. */
+const NO_COMMENTS: CommentsState = { items: [], open: null, reading: false, capped: false };
 /** Why a file is not delivered: no format the frame opens is what its bytes or its name say. */
 const NOT_OPENED = Symbol("not opened");
 /** What the frame did with a `replace`: `kept`, the document before is still the one shown. */
@@ -599,7 +599,7 @@ function mountFrame(
       status,
       controllers,
       stores: {},
-      watchers: { viewport: 0, notes: 0 },
+      watchers: { viewport: 0, comments: 0 },
       session: {
         get file() {
           return id === 0 ? current : info.file;
@@ -1007,12 +1007,13 @@ function mountFrame(
         prev: () => void command(id, "find", "prev"),
         takeKey: (take) => void command(id, "find", "takeKey", [take]),
       };
-    const notes = store("notes");
-    if (notes)
-      c.notes = {
-        ...derived(watchedStore(id, "notes", notes), (state) => state ?? NO_NOTES),
-        open: (note) => void command(id, "notes", "open", [note]),
-        read: () => void command(id, "notes", "read"),
+    const comments = store("comments");
+    if (comments)
+      c.comments = {
+        ...derived(watchedStore(id, "comments", comments), (state) => state ?? NO_COMMENTS),
+        open: (comment) => void command(id, "comments", "open", [comment]),
+        read: () => void command(id, "comments", "read"),
+        ...(statics.comments?.known && { known: true as const }),
       };
     const attachments = store("attachments");
     if (attachments)

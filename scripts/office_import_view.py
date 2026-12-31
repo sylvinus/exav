@@ -313,7 +313,7 @@ PAIRS = {
     "xlsx_raster/src/native.rs": [
         # First: the next pair writes the same ending.
         (
-            "    exav_office_base::ooxml_raster::encode_png(pixmap, w, h)\n}\n\n",
+            "    exav_render_ooxml::ooxml_raster::encode_png(pixmap, w, h)\n}\n\n",
             "    Ok(pixmap)\n}\n\n",
         ),
         (
@@ -324,7 +324,7 @@ PAIRS = {
             ") -> Result<Vec<u8>, String> {\n"
             "    let pixmap = render_pixmap(dl, fonts, images)?;\n"
             "    let (w, h) = (pixmap.width(), pixmap.height());\n"
-            "    exav_office_base::ooxml_raster::encode_png(pixmap, w, h)\n"
+            "    exav_render_ooxml::ooxml_raster::encode_png(pixmap, w, h)\n"
             "}\n"
             "\n"
             "/// [`render_png_with_fonts_and_images`] before it is encoded.\n"
@@ -338,16 +338,16 @@ PAIRS = {
     ],
     "pptx_raster/src/lib.rs": [
         (
-            "    pub fonts: exav_office_base::fonts::FontPolicy,\n}\n\nimpl Default for RenderOptions {\n",
-            "    pub fonts: exav_office_base::fonts::FontPolicy,\n"
+            "    pub fonts: exav_render_ooxml::fonts::FontPolicy,\n}\n\nimpl Default for RenderOptions {\n",
+            "    pub fonts: exav_render_ooxml::fonts::FontPolicy,\n"
             "    /// Draws the `width` x `height` pixels from `(x, y)` of the slide at\n"
             "    /// `scale`, and returns them premultiplied, not as a PNG.\n"
             "    pub window: Option<(f32, f32, u32, u32)>,\n"
             "}\n\nimpl Default for RenderOptions {\n",
         ),
         (
-            "            fonts: exav_office_base::fonts::FontPolicy::default(),\n",
-            "            fonts: exav_office_base::fonts::FontPolicy::default(),\n"
+            "            fonts: exav_render_ooxml::fonts::FontPolicy::default(),\n",
+            "            fonts: exav_render_ooxml::fonts::FontPolicy::default(),\n"
             "            window: None,\n",
         ),
         (

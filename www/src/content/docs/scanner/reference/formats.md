@@ -49,16 +49,16 @@ Beside its bytes, a document is matched through its visible text: the words
 without the marks, tags, escapes or run boundaries, entities decoded, and each
 link followed by where it goes (`label (target)`). That text is one more view,
 which `Target:0` and `Target:7` signatures see, and `--detect phishing` judges
-its links. It is the `visible-text` [feature](/scanner/reference/feature-flags/),
+its links. It is the `text` [feature](/scanner/reference/feature-flags/),
 off under `--clamav-compat`.
 
 | Read in the default build | Read with an opt-in feature |
 |---|---|
-| Markdown (`.md`, `.markdown`), HTML, the XML parts of Word, PowerPoint (speaker notes included), Excel and OpenDocument files, the hyperlinks of a DOCX, PPTX or XLSX (each label with the target its `.rels` part gives, Word's `HYPERLINK` fields too), an email's headers (From, Sender, Reply-To, To, Cc, Bcc, Subject, Date, with display names and RFC 2047 words decoded), the targets of a PDF's links and actions, IFC models and other STEP files (names, descriptions, property values), DXF and DWG drawings (their hyperlinks too) | PDF, with the text under each link as its label (`visible-text-pdf`); DOC, XLS, PPT (speaker notes included), RTF, Word 2003 XML, SpreadsheetML 2003, SYLK, flat OpenDocument (FODT, FODS, FODP, FODG), Numbers, Pages and Keynote (`visible-text-office`) |
+| Markdown (`.md`, `.markdown`), HTML, the XML parts of Word, PowerPoint (speaker notes included), Excel and OpenDocument files, the hyperlinks of a DOCX, PPTX or XLSX (each label with the target its `.rels` part gives, Word's `HYPERLINK` fields too), an email's headers (From, Sender, Reply-To, To, Cc, Bcc, Subject, Date, with display names and RFC 2047 words decoded), the targets of a PDF's links and actions, IFC models and other STEP files (names, descriptions, property values), DXF and DWG drawings (their hyperlinks too) | PDF, with the text under each link as its label (`text-pdf`); DOC, XLS, PPT (speaker notes included), RTF, Word 2003 XML, SpreadsheetML 2003, SYLK, flat OpenDocument (FODT, FODS, FODP, FODG), Numbers, Pages and Keynote (`text-office`) |
 
 A document whose text is not all read is still scanned as bytes, and the scan
 is `PARTIAL`, never `OK`: a text cut short, a drawing past a limit, and with
-`visible-text-office` an office document whose text cannot be taken out
+`text-office` an office document whose text cannot be taken out
 (encrypted, past a limit that follows `--max-object-bytes`, damaged). Another document that does not parse has
 no text view, and its bytes are scanned as any file's. A compound file
 (`.doc`, `.xls`, `.ppt` and their templates) is read as an office document by
@@ -68,7 +68,7 @@ text of each read.
 
 In the default build a PDF's link targets are read from its objects, without
 their labels, so `--detect phishing` judges what a target says by itself (a
-host hidden behind a user name); with `visible-text-pdf` it also judges a link
+host hidden behind a user name); with `text-pdf` it also judges a link
 by the page text under its rectangle.
 
 ### QR codes
@@ -102,13 +102,15 @@ thumbnail and the pictures of a multi-picture JPEG, every directory of a TIFF
 file, every preview of a camera file. A camera file is read through those
 previews, not through the largest of them as well; its sensor data is not read.
 
-A code may be drawn, not stored as a picture. The pages, sheets and slides of
-Office files are drawn and read for codes too, by the engine that draws them in
+A code may be drawn, not stored as a picture. Two
+[features](/scanner/reference/feature-flags/), neither a default, read those. A
+build with `office-draw` draws the pages, sheets and slides of Office files and
+reads them for codes, by the engine that draws them in
 the [viewer](/viewer/), older and OpenDocument formats after conversion, under
 the same limits and budgets as a PDF's pages. A code made of cells, table
 squares, shapes or characters, or of a picture drawn cropped, joined or turned,
 is found so; what is not drawn makes the scan `PARTIAL`. A build that also has
-the PDF text reader (`visible-text-pdf`) reads the pages of a PDF for what they paint,
+the PDF text reader (`text-pdf`) reads the pages of a PDF for what they paint,
 from the interpretation that gives the page's text: filled shapes (rectangles
 and paths with either fill rule, strokes and their dashes), the outlines of
 glyphs and Type 3 glyphs, tiling patterns, the clips they are drawn under,
@@ -250,7 +252,7 @@ them in every object:
 |---|---|
 | **Unpacked, per format** | UPX, every method, on PE, ELF and Mach-O (a UPX-packed DOS executable is typed and reported `UNSCANNABLE`, not unpacked); MPRESS, by running ClamAV's own `.cbc` unpacker on exav's bytecode interpreter, so only with `bytecode.cvd` loaded |
 | **Unpacked by running the stub** | ASPack, Petite, FSG, NsPack, MEW, Upack, WWPack, PESpin, Yoda's Cryptor, and anything else that looks packed, under a bounded x86 interpreter that captures the image the stub rebuilds ([PE stub emulation](/scanner/concepts/pe-emulation/)) |
-| **Reported `UNSCANNABLE`** | A file whose packer exav identified but could not unpack. A file sent to the emulator only because of its shape is scanned as it is if nothing comes out |
+| **Reported `UNSCANNABLE`** | A file whose packer exav identified but could not unpack, and one whose stub stopped part-way. A file sent to the emulator only because of its shape is scanned as it is if nothing comes out |
 | **Reported, never unpacked** | VMProtect, Themida/WinLicense, Enigma: virtualizers; the functions they virtualize cannot be recovered, and the rest of the image is not unpacked |
 
 The unpacked image is scanned as a PE of its own, and what the bytecode

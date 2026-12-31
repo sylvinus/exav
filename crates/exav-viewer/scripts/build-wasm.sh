@@ -68,11 +68,11 @@ for feature in $(node scripts/wasm-modules.mjs features); do
 done
 # The predefined CMaps, which the PDF module is handed when a page names one,
 # and the licence their data is under.
-CMAPS=../exav-unpack/src/hayro/cmap/assets
+CMAPS=../exav-render-pdf/src/hayro/cmap/assets
 cp "$CMAPS/cmaps.brotli" "$OUT/cmaps.brotli"
 cp "$CMAPS/LICENSE.txt" "$OUT/cmaps.LICENSE.txt"
 # The substitutes of the standard fonts, handed to the PDF module the same way.
-FONTS=../exav-unpack/src/hayro/font/assets
+FONTS=../exav-render-pdf/src/hayro/font/assets
 cp "$FONTS"/Foxit*.pfb "$OUT/"
 cp "$FONTS/LICENSE_FOXIT" "$OUT/foxit.LICENSE.txt"
 node scripts/check-wasm-imports.mjs "$OUT"

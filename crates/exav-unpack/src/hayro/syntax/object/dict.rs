@@ -113,7 +113,8 @@ impl<'a> Dict<'a> {
         Reader::new(&self.data()[offset..]).read_with_context::<MaybeRef<T>>(self.ctx())
     }
 
-    pub(crate) fn ctx(&self) -> &ReaderContext<'a> {
+    /// What the entries are read with.
+    pub fn ctx(&self) -> &ReaderContext<'a> {
         match &self.0 {
             Inner::Empty => ReaderContext::dummy_ref(),
             Inner::Some(repr) => &repr.ctx,
@@ -466,10 +467,12 @@ struct Repr<'a> {
     ctx: ReaderContext<'a>,
 }
 
-pub(crate) struct InlineImageDict<'a>(Dict<'a>);
+/// The dictionary of an inline image, under its full key names.
+pub struct InlineImageDict<'a>(Dict<'a>);
 
 impl<'a> InlineImageDict<'a> {
-    pub(crate) fn get_dict(&self) -> &Dict<'a> {
+    /// The dictionary itself.
+    pub fn get_dict(&self) -> &Dict<'a> {
         &self.0
     }
 }

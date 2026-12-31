@@ -35,10 +35,10 @@ The supported features include:
 pub(crate) mod sync;
 
 mod data;
-pub(crate) mod filter;
+pub mod filter;
 pub(crate) mod pdf;
-#[cfg(any(feature = "decrypt", feature = "text-pdf"))]
-pub(crate) mod pdf_doc;
+#[cfg(any(feature = "decrypt", feature = "pdf-pages"))]
+pub mod pdf_doc;
 pub(crate) mod startxref;
 pub(crate) mod trivia;
 pub(crate) mod util;

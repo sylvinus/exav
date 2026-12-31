@@ -104,19 +104,19 @@ export const MODULES = [
     feature: "office-docx",
     // The file, its parts inflated (up to `maxExtractedBytes`), the laid-out document, its fonts and one picture.
     maxMemoryMiB: 2048,
-    why: "exav-office's Word engine",
+    why: "exav-render-docx's engine",
     opens: "DOCX",
   },
   {
     feature: "office-xlsx",
     maxMemoryMiB: 2048,
-    why: "exav-office's spreadsheet engine",
+    why: "exav-render-xlsx's engine",
     opens: "XLSX",
   },
   {
     feature: "office-pptx",
     maxMemoryMiB: 2048,
-    why: "exav-office's presentation engine",
+    why: "exav-render-pptx's engine",
     opens: "PPTX",
   },
   {

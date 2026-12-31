@@ -13,13 +13,15 @@ export interface Reply {
   content?: Uint8Array;
 }
 
+export const invoiceWorker = (): Worker => new Worker(new URL("./invoice.worker.js", import.meta.url), { type: "module" });
+
 /**
  * The invoice reader (`exav_viewer_invoice.wasm`) in a worker of its own for
  * one file, gone once the file is read. `signal` stops it at once. `timeoutMs`
  * 0: no deadline. `bytes` is handed over to the worker.
  */
 export async function readInvoice(request: Request, timeoutMs: number, signal: AbortSignal): Promise<{ data: Invoice; content?: Uint8Array }> {
-  const host = createWorkerHost<Request, Reply>(() => new Worker(new URL("./invoice.worker.js", import.meta.url), { type: "module" }));
+  const host = createWorkerHost<Request, Reply>(invoiceWorker);
   const stop = () => host.destroy();
   signal.addEventListener("abort", stop, { once: true });
   try {

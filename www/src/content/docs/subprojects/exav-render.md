@@ -10,10 +10,10 @@ which hashes the pixels it returns. The crate is `forbid(unsafe_code)`.
 
 ```toml
 [dependencies]
-exav-render = "0.0.4"                                            # images
-exav-render = { version = "0.0.4", features = ["dwg"] }           # and drawings
-exav-render = { version = "0.0.4", features = ["ifc", "stl"] }    # and models
-exav-render = { version = "0.0.4", features = ["office"] }        # and office documents
+exav-render = "0.0.5"                                            # images
+exav-render = { version = "0.0.5", features = ["dwg"] }           # and drawings
+exav-render = { version = "0.0.5", features = ["ifc", "stl"] }    # and models
+exav-render = { version = "0.0.5", features = ["office"] }        # and office documents
 ```
 
 ## Images
@@ -44,10 +44,11 @@ implementation sees.
 
 The decoders are the versions libclamav 1.5.4 links: that is what lets
 exav-imagehash reproduce `sigtool --fuzzy-img` to the bit. JPEG and TIFF go
-through `src/image_codecs/`, the `image` crate's own decoders over a
-zune-jpeg without its SIMD code, its only `unsafe`. A JPEG is hashed with the
-rounding the databases' hashes have, and shown with libjpeg's. An image that
-libclamav's decoders refuse is given to the hash as `decode_any` reads it.
+through exav-render-shared's `src/image_codecs/`, the `image` crate's own
+decoders over a zune-jpeg without its SIMD code, its only `unsafe`. A JPEG is
+hashed with the rounding the databases' hashes have, and shown with libjpeg's.
+An image that libclamav's decoders refuse is given to the hash as `decode_any`
+reads it.
 
 With the `icc` feature (default), `decode_any` and a RAW preview give sRGB for a
 TIFF, BMP, JPEG 2000 or JPEG XL that carries a colour profile or names another
@@ -174,7 +175,8 @@ the bounds and the JSON.
 ## Office documents
 
 Word, Excel and PowerPoint files (DOCX, XLSX, PPTX) are drawn into pixels by
-exav's own Office engine, `exav-office`: a changed, render-only copy of the
+exav's own Office engine (the crates `exav-render-docx`, `exav-render-xlsx` and
+`exav-render-pptx`, which can be used alone): a changed, render-only copy of the
 drawing part of [BetterOffice](https://github.com/openooxml/betteroffice)
 (Rust, Apache-2.0), with no unsafe code. It draws for `exav-render` and for
 [@exav/viewer](/viewer/), so a server and a browser place the same text in the
@@ -193,6 +195,12 @@ Exav Sans C (Carlito renamed) and Caladea stand for Calibri and Cambria, with
 the same widths, and emoji are drawn in one colour. Drawing is bounded; what is left out at a limit,
 or cannot be drawn, is reported and the rest of the file is still drawn. SVG
 pictures are drawn from the PNG copy that Office stores beside them.
+
+In the library this is `exav_render::office_draw`, with a feature a format, so
+that a build links only what it draws: `docx` (documents), `xlsx` (workbooks)
+and `pptx` (presentations), each with the older and open formats of its kind.
+`office-draw` is all three. None is a default; `thumbnail` and `cli` take all
+three.
 
 ### Converters
 
@@ -333,13 +341,16 @@ decoded. An IFC model or another STEP file gives the strings of each instance
 (names, descriptions, property values) without GlobalIds. DXF and DWG
 drawings give their TEXT and MTEXT, attributes with their tags and prompts,
 dimension overrides, multileaders' text, and block and layer names. PDF
-(`text-pdf`) is read by exav-unpack's copy of
+(`text-pdf`) is read by a copy of
 [hayro](https://github.com/LaurenzV/hayro) (see below): each
 page is interpreted, its glyphs come with their Unicode, and they are put back
 in lines and words from where they sit. In all of them a link is its label
 followed by its target, `label (target)`, whatever the target is, and
 `Visible::links` lists the pairs whose label is not the target, for a check of
-what a link says against where it goes.
+what a link says against where it goes. `text::extract_pdf` also hands each page
+to the caller's own drawing device, from the interpretation that makes the text:
+`PdfPages` is told the file is open, `PdfDraw` gives a device for a page and is
+told what of it was not read (`PageLacks`).
 
 With `text-office` (not a default; it turns on `office`) the legacy and flat
 office formats the XML parts do not reach are read too: DOC, XLS, PPT, RTF,
@@ -394,8 +405,9 @@ unwind, a panic of the reader on a crafted image is caught and reported in
 caller that holds its limits as options (`Settings` also has `max_frames`,
 `max_draw_ops`, `max_pages` and `max_grid_cells`, and `unpack_limits` is the
 `exav_unpack::Limits` that bound what the streams of a PDF decompress to):
-The pages, sheets and slides of Office files are drawn and read for codes in the
-same way, so codes made of cells, shapes or cropped pictures are found. `name`
+With features `docx`, `xlsx` and `pptx` (`office-draw` is all three), the
+pages, sheets and slides of Office files of those kinds are drawn and read for
+codes in the same way, so codes made of cells, shapes or cropped pictures are found. `name`
 is the object's name, and `raster` is `Some` for a PDF image, which
 exav-unpack describes (its raw samples, or the CCITT or JBIG2 codec still on
 the bytes, `RasterCodec::Jbig2` carrying the globals shared by the images of a
@@ -422,8 +434,9 @@ for payload in &found.payloads {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The PDF reader is a copy of hayro-syntax, hayro-font and hayro-interpret in
-exav-unpack, edited as exav's own code (safe Rust). A stream that decodes to
+The PDF reader is a copy of hayro-syntax in exav-unpack, the scanner's own
+parser, with copies of hayro-cmap, hayro-font and hayro-interpret in
+exav-render-pdf, edited as exav's own code (safe Rust). A stream that decodes to
 more than `--max-object-bytes` is cut, and the page is reported as not
 read whole. A panic in it is contained. `text-pdf` is not a default of the
 crates that use it because it adds the crates for fonts, curves, colours and
@@ -522,7 +535,8 @@ empty box.
 
 A line thinner than a pixel is drawn one pixel wide and paler by its width,
 never under three quarters of full strength. A width of 0 and dotted lines keep
-full strength.
+full strength. Letters outlined in their own colour, which is how some programs
+make bold text, get an outline of at least one pixel, so that the bold shows.
 
 A page that the page tree lists and that cannot be read keeps its number and is
 empty. It is said (`the page is lost: the file is damaged`), and the exit status
@@ -668,18 +682,6 @@ std::fs::write("small.png", &made.png)?;
 Arimo, Tinos and Cousine, and Exav Sans C and Caladea, which have the widths of
 Calibri and Cambria (2.7 MB); `Fonts::load` adds those of folders.
 
-## PDF images
-
-`pdf_image` decodes the JPXDecode, JBIG2Decode (with `/JBIG2Globals`) and
-CCITTFaxDecode (feature `ccitt`, default, through
-[hayro-ccitt](https://crates.io/crates/hayro-ccitt)) images of PDF streams
-into the buffers pdf.js reads from its own decoders: the layout for each
-`/ColorSpace` (`/Indexed` included) and `/SMaskInData`, the components and
-colour conversions, the rows of bits, and the failures, as observed on
-pdf.js's OpenJPEG and PDFium builds. Lossless JPEG 2000, JBIG2 and fax
-images decode to the same bytes as pdf.js's; lossy JPEG 2000 one level apart on a few samples, and
-16-bit JPEG 2000 one level apart at most.
-
 ## DWG and DXF
 
 Feature `dwg`. DXF, ASCII or binary, R12 to 2018, is read into the
@@ -732,8 +734,8 @@ runs it in a worker it stops after two minutes (`timeoutMs`). In a wasm
 build with `panic = "abort"` a panic or a failed allocation traps the
 instance, and the worker is replaced.
 
-`src/formats/dwg/DESIGN.md` explains the buffers, the coordinate origin kept
-in `f64` while vertices are `f32`, and the text layout.
+exav-render-cad's `src/formats/dwg/DESIGN.md` explains the buffers, the
+coordinate origin kept in `f64` while vertices are `f32`, and the text layout.
 
 ### The DXF drawing model
 
@@ -952,7 +954,7 @@ exav-unpack's reader, without DTDs or entities. `Limits` bounds the file
 (`max_bytes`, 32 MiB) and the XML tree (`max_memory`, 512 MiB); `0` turns
 either off. `Invoice::to_json` is what the viewer draws from.
 
-```rust,no_run
+```rust
 use exav_render::invoice::{read, Limits};
 
 let invoice = read(&std::fs::read("invoice.xml")?, &Limits::default())?;

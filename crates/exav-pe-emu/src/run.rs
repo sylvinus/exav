@@ -57,7 +57,7 @@
 //! phase is abandoned and execution proceeds to the entry point rather than
 //! ending the run: the payload is still worth trying to recover from there.
 
-use crate::cpu::{Cpu, EAX, EBX, ESP, Stop};
+use crate::cpu::{Cpu, EAX, EBP, EBX, ESP, Stop};
 use crate::image::PeImage;
 use crate::mem::{Fault, Mem, PAGE_SIZE};
 use crate::win::{ApiEffect, BULK_BYTES_PER_TICK, Env, INITIAL_ESP, TEB_BASE};
@@ -147,6 +147,10 @@ pub struct EmuLimits {
     pub max_pages: usize,
     /// Largest dump to build.
     pub max_dump: usize,
+    /// Most bytes the images found in allocated memory may come to together
+    /// ([`Report::extra`]). Allocations can overlap, so the page cap does not
+    /// bound them.
+    pub max_payload_bytes: u64,
     /// How much of the image must have been rebuilt before a jump into it can
     /// be the original entry point (`MIN_UNPACK_DIRTY`).
     pub min_unpack_dirty: u64,
@@ -171,6 +175,7 @@ impl Default for EmuLimits {
             // 192 MiB of emulated memory.
             max_pages: 48 * 1024,
             max_dump: 64 << 20,
+            max_payload_bytes: 192 << 20,
             min_unpack_dirty: MIN_UNPACK_DIRTY,
             min_partial_dirty: MIN_PARTIAL_DIRTY,
             trace: false,
@@ -196,6 +201,30 @@ pub struct Unpacked {
     pub bound: Vec<(u32, [u8; 4])>,
 }
 
+/// What ended a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The stub transferred control to the program it rebuilt, in its own
+    /// image or in memory it allocated.
+    ReachedStart,
+    /// The stub called `ExitProcess` or returned to the loader.
+    Exited,
+    /// [`EmuLimits::max_ticks`].
+    Steps,
+    /// [`EmuLimits::max_idle_ticks`].
+    Idle,
+    /// [`EmuLimits::max_pages`].
+    Memory,
+    /// An instruction the emulator does not run, or bytes that are none.
+    Instruction,
+    /// Too many calls to Windows functions the emulator does not implement.
+    Call,
+    /// A fault or an exception nothing handled.
+    Fault,
+    /// Nothing ran: not a 32-bit PE, or one that could not be set up.
+    NotRun,
+}
+
 /// Outcome of one emulation, including the diagnostics that make a stub which
 /// did *not* unpack actionable.
 #[derive(Debug)]
@@ -203,6 +232,8 @@ pub struct Report {
     pub unpacked: Option<Unpacked>,
     /// Why the run ended, in a form fit for a log line.
     pub stop: String,
+    /// The same, for a caller to decide on.
+    pub end: End,
     pub ticks: u64,
     /// Exports the stub called that the emulator does not implement.
     pub missing_apis: Vec<String>,
@@ -210,8 +241,14 @@ pub struct Report {
     pub dirty_bytes: u64,
     /// PE images found in memory the stub allocated. Independent of
     /// `unpacked`: a loader that never writes to its own image produces these
-    /// and nothing else.
+    /// and nothing else. Identical images are listed once.
     pub extra: Vec<Vec<u8>>,
+    /// An image in allocated memory was left out of `extra` for being larger
+    /// than [`EmuLimits::max_dump`].
+    pub extra_too_large: bool,
+    /// Images were left out of `extra` at [`EmuLimits::max_payload_bytes`], or
+    /// once collecting them had cost as many ticks as a run may.
+    pub extra_cut: bool,
     /// The last instructions executed, when tracing was on.
     pub tail: Vec<String>,
     /// Every Windows call the run made, when tracing was on.
@@ -247,10 +284,13 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
     let mut report = Report {
         unpacked: None,
         stop: String::new(),
+        end: End::NotRun,
         ticks: 0,
         missing_apis: Vec::new(),
         dirty_bytes: 0,
         extra: Vec::new(),
+        extra_too_large: false,
+        extra_cut: false,
         tail: Vec::new(),
         api_calls: Vec::new(),
         fpu_approximated: false,
@@ -352,12 +392,14 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
     let mut progress_deadline: u64 = ticks.saturating_add(limits.max_idle_ticks);
     let mut idle_stop = false;
     let stop_reason: String;
+    let mut end = End::Fault;
     let mut trace: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut recheck: Vec<u64> = vec![0; image.sections.len() + 1];
 
     loop {
         if ticks >= limits.max_ticks {
             stop_reason = format!("instruction budget ({} ticks) exhausted", limits.max_ticks);
+            end = End::Steps;
             break;
         }
         // A stub that is unpacking writes pages continuously. One that has not
@@ -369,6 +411,7 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
             if mem.take_write_spread() < MIN_WRITE_SPREAD {
                 stop_reason = format!("no progress in {} ticks", limits.max_idle_ticks);
                 idle_stop = true;
+                end = End::Idle;
                 break;
             }
             progress_deadline = ticks.saturating_add(limits.max_idle_ticks);
@@ -418,6 +461,7 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
 
         if eip == process_return {
             stop_reason = "the stub returned to the loader".to_string();
+            end = End::Exited;
             break;
         }
         if eip == seh_return || eip == seh_nested {
@@ -462,6 +506,7 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
                 }
                 Ok(ApiEffect::Exit) => {
                     stop_reason = "the stub called ExitProcess".to_string();
+                    end = End::Exited;
                     break;
                 }
                 Ok(ApiEffect::Unimplemented) => {
@@ -474,6 +519,7 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
                             "too many unimplemented exports ({})",
                             env.missing_apis.last().cloned().unwrap_or_default()
                         );
+                        end = End::Call;
                         break;
                     }
                     continue;
@@ -555,8 +601,25 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
             {
                 oep = Some(rva);
                 stop_reason = format!("reached the original entry point at RVA {rva:#x}");
+                end = End::ReachedStart;
                 break;
             }
+        }
+
+        // A loader that lays the program out in memory it allocated, not in
+        // its own image, ends the same way: by entering its entry point. Looked
+        // at once a page, on the first instruction run from it.
+        if oep.is_none()
+            && eip >> 12 != last_eip >> 12
+            && !(image.base..image_end).contains(&eip)
+            && !mem.has_run(eip)
+        {
+            if env.is_placed_program_entry(&mut mem, last_eip, eip) {
+                stop_reason = "reached the entry point of a program placed in memory".to_string();
+                end = End::ReachedStart;
+                break;
+            }
+            ticks += env.take_bulk_bytes() / BULK_BYTES_PER_TICK;
         }
 
         if limits.trace {
@@ -564,6 +627,26 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
                 trace.pop_front();
             }
             trace.push_back(disassemble(&cpu, &mut mem));
+        }
+
+        // An instruction breakpoint is taken before the instruction runs.
+        if cpu.dr7 & 0xff != 0 && !cpu.rf {
+            let hit = cpu.instruction_breakpoints();
+            if hit != 0 {
+                ticks += 1;
+                cpu.dr6 = 0xffff_0ff0 | hit;
+                match seh.raise(&mut cpu, &mut mem, STATUS_SINGLE_STEP, eip, None) {
+                    Ok(true) => continue,
+                    _ if in_tls && abandon_tls(&mut cpu, &mut mem, &image, process_return) => {
+                        in_tls = false;
+                        continue;
+                    }
+                    _ => {
+                        stop_reason = "hardware breakpoint with no handler".to_string();
+                        break;
+                    }
+                }
+            }
         }
 
         // The trap flag has to be sampled *before* the instruction: setting it
@@ -576,6 +659,7 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
                 ticks += t;
                 last_eip = eip;
                 seh.landing = false;
+                cpu.rf = false;
                 // After the step, because that is when a page's first fetch
                 // settles whether it holds produced code.
                 if eip >> 12 != run_page {
@@ -635,6 +719,9 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
                     }
                     _ => {
                         stop_reason = describe(&stop);
+                        if matches!(stop, Stop::Invalid(_) | Stop::Unsupported(..)) {
+                            end = End::Instruction;
+                        }
                         break;
                     }
                 }
@@ -643,6 +730,7 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
         if mem.at_capacity() {
             mem.note_out_of_pages();
             stop_reason = "emulated memory budget exhausted".to_string();
+            end = End::Memory;
             break;
         }
     }
@@ -650,6 +738,7 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
     report.ticks = ticks;
     report.out_of_pages = mem.out_of_pages();
     report.stop = stop_reason;
+    report.end = end;
     report.fpu_approximated = cpu.fpu_approximated;
     report.missing_apis = std::mem::take(&mut env.missing_apis);
     report.tail = trace.into_iter().collect();
@@ -680,9 +769,11 @@ pub fn unpack(file: &[u8], limits: &EmuLimits) -> Report {
     // or not the stub also rewrote its own image, because a loader that unfolds
     // the payload into fresh pages and runs it from there never touches the
     // image at all, and that shape is a dropper, not an edge case.
-    let (extra, left_out) = allocated_payloads(&env, &mut mem, limits.max_dump, file);
-    report.extra = extra;
-    report.out_of_pages |= left_out;
+    let found = allocated_payloads(&env, &mut mem, limits, file);
+    report.ticks = report.ticks.saturating_add(found.ticks);
+    report.extra = found.images;
+    report.extra_too_large = found.too_large;
+    report.extra_cut = found.cut;
     // What the stub resolved the imports of those, and of its own image, to
     // is an address of the emulator's: a table that names the exports is
     // written for each.
@@ -750,8 +841,24 @@ fn filled_whole(image: &PeImage, mem: &Mem) -> bool {
     filling
 }
 
+/// Where EBP points when the run enters the file's code: above the return
+/// address and the arguments, in what would be the caller's frame.
+const INITIAL_EBP: u32 = INITIAL_ESP + 0x20;
+
+/// Windows calls a program's entry point from a function that has a frame
+/// (`BaseThreadInitThunk`), so EBP is a stack address and `[ebp]`, `[ebp+4]`
+/// hold the saved EBP and a return address. A stub with no frame of its own
+/// writes its locals below that EBP.
+fn caller_frame(cpu: &mut Cpu, mem: &mut Mem, return_to: u32) -> Result<(), Fault> {
+    mem.write_u32(INITIAL_EBP, 0)?;
+    mem.write_u32(INITIAL_EBP + 4, return_to)?;
+    cpu.regs[EBP] = INITIAL_EBP;
+    Ok(())
+}
+
 /// Point the CPU at the entry point with the stack a thread starts with: EBX at
-/// the PEB, and a return address (plus `DllMain`'s three arguments for a DLL).
+/// the PEB, EBP at the caller's frame, and a return address (plus `DllMain`'s
+/// three arguments for a DLL).
 fn start_entry(
     cpu: &mut Cpu,
     mem: &mut Mem,
@@ -761,6 +868,7 @@ fn start_entry(
     cpu.eip = image.base.wrapping_add(image.entry_rva);
     cpu.regs[ESP] = INITIAL_ESP;
     cpu.regs[EBX] = crate::win::PEB_BASE;
+    caller_frame(cpu, mem, process_return).map_err(|_| ())?;
     // A DLL is entered as `DllMain(hinstDLL, DLL_PROCESS_ATTACH, NULL)`. Those
     // three arguments have to be on the stack: a packed DLL's stub reads them,
     // and without them it faults on its first instruction.
@@ -795,6 +903,7 @@ fn enter_tls_callback(
     tls_return: u32,
 ) -> Result<(), ()> {
     cpu.regs[ESP] = INITIAL_ESP;
+    caller_frame(cpu, mem, tls_return).map_err(|_| ())?;
     cpu.push32(mem, 0) // reserved
         .and_then(|()| cpu.push32(mem, DLL_PROCESS_ATTACH))
         .and_then(|()| cpu.push32(mem, image_base))
@@ -949,13 +1058,28 @@ fn rebuilt(
     dirty * 4 >= pages
 }
 
+/// What [`allocated_payloads`] found, and what it left out.
+#[derive(Default)]
+struct Payloads {
+    images: Vec<Vec<u8>>,
+    /// [`Report::extra_too_large`].
+    too_large: bool,
+    /// [`Report::extra_cut`].
+    cut: bool,
+    /// What copying the candidates cost.
+    ticks: u64,
+}
+
 /// Regions the stub allocated that hold a PE image. Some packers rebuild the
 /// original program in fresh memory and only then map it over themselves, or
-/// never do, and run it from there. True beside them when one was left out for
-/// being larger than `cap`.
-fn allocated_payloads(env: &Env, mem: &mut Mem, cap: usize, file: &[u8]) -> (Vec<Vec<u8>>, bool) {
-    let mut out = Vec::new();
-    let mut left_out = false;
+/// never do, and run it from there.
+fn allocated_payloads(env: &Env, mem: &mut Mem, limits: &EmuLimits, file: &[u8]) -> Payloads {
+    use std::hash::BuildHasher;
+    let mut found = Payloads::default();
+    // Keyed per run, so a stub cannot make two images collide.
+    let keys = std::collections::hash_map::RandomState::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut held = 0u64;
     for &(base, size) in &env.allocations {
         if size < 0x200 || mem.snapshot(base, 2) != *b"MZ" {
             continue;
@@ -965,11 +1089,20 @@ fn allocated_payloads(env: &Env, mem: &mut Mem, cap: usize, file: &[u8]) -> (Vec
         if signature > size - 4 || mem.snapshot(base + signature, 4) != *b"PE\0\0" {
             continue;
         }
-        if size as usize > cap {
-            left_out = true;
+        if size as usize > limits.max_dump {
+            found.too_large = true;
             continue;
         }
+        // Allocations overlap, so copying them is work no page cap bounds.
+        if found.ticks >= limits.max_ticks {
+            found.cut = true;
+            break;
+        }
+        found.ticks += 1 + u64::from(size) / BULK_BYTES_PER_TICK;
         let mut body = mem.snapshot(base, size as usize);
+        if !seen.insert((size, keys.hash_one(&body))) {
+            continue;
+        }
         let Some(payload) = PeImage::parse(&body) else {
             continue;
         };
@@ -982,17 +1115,19 @@ fn allocated_payloads(env: &Env, mem: &mut Mem, cap: usize, file: &[u8]) -> (Vec
             && file.len() >= 0x200
             && body[..file.len().min(0x1000)] == file[..file.len().min(0x1000)];
         if !same_prefix {
+            if held + u64::from(size) > limits.max_payload_bytes {
+                found.cut = true;
+                continue;
+            }
+            held += u64::from(size);
             // The bytes are memory, as Windows mapped the payload, and its
             // section table still gives file offsets: put the raw pointers
             // where the sections are, as the dump of the stub's own image has.
             payload.lay_out_as_memory(&mut body, payload.entry_rva);
-            out.push(body);
-        }
-        if out.len() >= 4 {
-            break;
+            found.images.push(body);
         }
     }
-    (out, left_out)
+    found
 }
 
 /// One trace line: the instruction at `eip` plus the register state going into
@@ -1240,7 +1375,12 @@ fn write_context(cpu: &Cpu, mem: &mut Mem, addr: u32) -> Result<(), Stop> {
     let put = |c: &mut Vec<u8>, off: usize, v: u32| {
         c[off..off + 4].copy_from_slice(&v.to_le_bytes());
     };
-    put(&mut ctx, 0x00, 0x0001_0007); // ContextFlags: FULL
+    put(&mut ctx, 0x00, 0x0001_0017); // ContextFlags: FULL, DEBUG_REGISTERS
+    for (i, &dr) in cpu.dr.iter().enumerate() {
+        put(&mut ctx, 0x04 + i * 4, dr); // Dr0..Dr3
+    }
+    put(&mut ctx, 0x14, cpu.dr6); // Dr6
+    put(&mut ctx, 0x18, cpu.dr7); // Dr7
     put(&mut ctx, 0x8c, 0x0000); // SegGs
     put(&mut ctx, 0x90, 0x003b); // SegFs
     put(&mut ctx, 0x94, 0x0023); // SegEs
@@ -1273,6 +1413,15 @@ fn read_context(cpu: &mut Cpu, mem: &mut Mem, addr: u32) -> Result<(), Stop> {
     cpu.eip = get(mem, 0xb8)?;
     let flags = get(mem, 0xc0)?;
     cpu.set_eflags(flags);
+    cpu.rf = flags & (1 << 16) != 0;
+    // CONTEXT_DEBUG_REGISTERS: without it the registers stay as they are.
+    if get(mem, 0x00)? & 0x0001_0010 == 0x0001_0010 {
+        for (off, dr) in (0x04..).step_by(4).zip(cpu.dr.iter_mut()) {
+            *dr = get(mem, off)?;
+        }
+        cpu.dr6 = get(mem, 0x14)?;
+        cpu.dr7 = get(mem, 0x18)?;
+    }
     cpu.regs[4] = get(mem, 0xc4)?;
     Ok(())
 }
@@ -1334,6 +1483,28 @@ mod tests {
         d[s1 + 20..s1 + 24].copy_from_slice(&(stub_raw as u32).to_le_bytes());
         d[stub_raw..stub_raw + stub.len()].copy_from_slice(stub);
         d
+    }
+
+    /// The loader reads raw data to the end of the file-alignment block.
+    #[test]
+    fn a_section_is_read_up_to_the_file_alignment() {
+        let mut file = packed_pe(&[0x90, 0xc3], 0x1000);
+        let raw_size = 0x80 + 24 + 0xe0 + 40 + 16;
+        file[raw_size..raw_size + 4].copy_from_slice(&1u32.to_le_bytes());
+        let report = unpack(&file, &tiny_limits());
+        assert_eq!(report.end, End::Exited, "{}", report.stop);
+    }
+
+    /// Eronana's stub sets up no frame and keeps a value below EBP.
+    #[test]
+    fn a_stub_with_no_frame_finds_the_callers() {
+        let stub = [
+            0x89, 0x45, 0xfc, // mov [ebp-4], eax
+            0x8b, 0x45, 0x04, // mov eax, [ebp+4]
+            0xc3, // ret
+        ];
+        let report = unpack(&packed_pe(&stub, 0x1000), &tiny_limits());
+        assert_eq!(report.end, End::Exited, "{}", report.stop);
     }
 
     /// MEW ends its import loop on a `GetProcAddress` of a name that is not
@@ -1889,12 +2060,15 @@ mod tests {
         payload_in_memory(&mut mem, base);
         env.allocations.push((base, 0x3000));
         // One larger than the cap is said to be left out.
-        assert_eq!(
-            allocated_payloads(&env, &mut mem, 0x2fff, &[]),
-            (vec![], true)
-        );
-        let (found, left_out) = allocated_payloads(&env, &mut mem, 1 << 20, &[]);
-        assert_eq!((found.len(), left_out), (1, false));
+        let limits = |max_dump| EmuLimits {
+            max_dump,
+            ..Default::default()
+        };
+        let p = allocated_payloads(&env, &mut mem, &limits(0x2fff), &[]);
+        assert_eq!((p.images.len(), p.too_large), (0, true));
+        let p = allocated_payloads(&env, &mut mem, &limits(1 << 20), &[]);
+        assert_eq!((p.images.len(), p.too_large), (1, false));
+        let found = p.images;
         let pe = PeImage::parse(&found[0]).unwrap();
         for s in &pe.sections {
             assert_eq!(s.raw_ptr, s.vaddr, "a raw pointer is the address");
@@ -1914,10 +2088,38 @@ mod tests {
         mem.write_bytes(base, &own[..0x1000]).unwrap();
         env.allocations.push((base, 0x3000));
         assert!(
-            allocated_payloads(&env, &mut mem, 1 << 20, &own)
-                .0
+            allocated_payloads(&env, &mut mem, &EmuLimits::default(), &own)
+                .images
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn every_image_in_allocated_memory_is_listed_once_within_the_caps() {
+        let mut mem = Mem::new(4096);
+        let own = packed_pe(&[0xc3], 0x1000);
+        let mut env = Env::new(&mut mem, 0x0040_0000, 0x3000, &own).unwrap();
+        // Six different images, then the first one again.
+        for i in 0..7u32 {
+            let base = 0x0100_0000 + i * 0x1_0000;
+            payload_in_memory(&mut mem, base);
+            mem.write_bytes(base + 0x1100, &[(i % 6) as u8 + 1])
+                .unwrap();
+            env.allocations.push((base, 0x3000));
+        }
+        let run = |env: &Env, mem: &mut Mem, max_ticks, max_payload_bytes| {
+            let limits = EmuLimits {
+                max_ticks,
+                max_payload_bytes,
+                ..Default::default()
+            };
+            let p = allocated_payloads(env, mem, &limits, &[]);
+            (p.images.len(), p.cut)
+        };
+        assert_eq!(run(&env, &mut mem, u64::MAX, u64::MAX), (6, false));
+        assert_eq!(run(&env, &mut mem, u64::MAX, 2 * 0x3000), (2, true));
+        // Copying one image is 193 ticks.
+        assert_eq!(run(&env, &mut mem, 3 * 193, u64::MAX), (3, true));
     }
 
     /// Run `code`, then the tail that jumps into the program, with a handler
@@ -1965,6 +2167,36 @@ mod tests {
             Ok(()),
             "the stepped instruction ran twice"
         );
+    }
+
+    /// A handler arms a breakpoint through the debug registers of its
+    /// `CONTEXT`; the breakpoint is taken, and resuming with RF runs the
+    /// instruction.
+    #[test]
+    fn a_breakpoint_set_in_the_context_is_taken_once() {
+        let code = [
+            0x31, 0xdb, // xor ebx, ebx
+            0xcc, // int3
+            0x90, // nop, at 0x402016
+            0x83, 0xfb, 0x01, // cmp ebx, 1
+            0x75, 0x0a, // jne past the tail, to jmp $
+        ];
+        let mut handler = vec![
+            0x8b, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0x8b, 0x4c, 0x24, 0x0c, // mov ecx, [esp+0xc]
+            0x81, 0x38, 0x03, 0x00, 0x00, 0x80, // cmp dword [eax], breakpoint
+            0x75, 0x17, // jne step
+            0xc7, 0x41, 0x04, 0x16, 0x20, 0x40, 0x00, // Dr0 = 0x402016
+            0xc7, 0x41, 0x18, 0x01, 0x00, 0x00, 0x00, // Dr7 = L0
+            0xff, 0x81, 0xb8, 0, 0, 0, // inc Eip, past the int3
+            0x31, 0xc0, 0xc3,
+        ];
+        handler.extend_from_slice(&[
+            0xff, 0x81, 0xa4, 0, 0, 0, // step: inc Ebx
+            0x81, 0x89, 0xc0, 0, 0, 0, 0, 0, 0x01, 0, // EFlags |= RF
+            0x31, 0xc0, 0xc3,
+        ]);
+        assert_eq!(reaches_the_program(&code, |_| handler.clone()), Ok(()));
     }
 
     /// An access violation carries what was done to which address, and one

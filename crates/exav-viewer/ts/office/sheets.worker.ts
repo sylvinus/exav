@@ -4,11 +4,7 @@ import init, { convertSheets } from "../../wasm/exav_viewer_sheets.js";
 import { serve } from "../core/worker-host.js";
 import type { SheetRequest, SheetResult } from "./sheets.js";
 
-let ready: Promise<unknown> | null = null;
-
-serve<SheetRequest, SheetResult>(async ({ bytes, format, maxCells, maxMemory }) => {
-  ready ??= init();
-  await ready;
+serve<SheetRequest, SheetResult>(init, async ({ bytes, format, maxCells, maxMemory }) => {
   const converted = convertSheets(new Uint8Array(bytes), format, maxCells, maxMemory);
   try {
     const xlsx = converted.takeXlsx();

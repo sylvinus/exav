@@ -98,7 +98,7 @@ scope.onmessage = (event) => {
   void loading.then((ready) => {
     if (!ready) return;
     // Before the document is made: it keeps what it was told.
-    if ((m.type === "open" || m.type === "open-ranged") && m.notes === false) pdf.showNotes(false);
+    if ((m.type === "open" || m.type === "open-ranged") && m.comments === false) pdf.showNotes(false);
     if ((m.type === "open" || m.type === "open-ranged") && m.keepPictures !== undefined) pdf.keepPictures(m.keepPictures);
     if (m.type === "open") {
       // Each attempt copies the bytes into the module.

@@ -31,11 +31,12 @@ provenance of every line they submit.
 
 ## The Office engine is a copy
 
-`crates/exav-office*` hold a copy of BetterOffice, written by
-`scripts/office-import.py`. Keep upstream's files as they are: put a change in
-a stand-in module (`crates/exav-office/src/shim/`) or at the doors (`draw.rs`),
-and list any edit of a copied file in `crates/exav-office/UPSTREAM.md` with its
-reason, so that the next upstream release can be merged.
+`crates/exav-render-{docx,xlsx,pptx,ooxml}` hold a copy of BetterOffice, written
+by `scripts/office-import.py`. Keep upstream's files as they are: put a change
+in a stand-in module (`crates/exav-render-ooxml/src/shim/`) or at the doors
+(`draw.rs`), and list any edit of a copied file in
+`crates/exav-render-ooxml/UPSTREAM.md` with its reason, so that the next
+upstream release can be merged.
 
 ## Writing an extractor: classify every way you decline to scan
 
@@ -72,6 +73,16 @@ returns `Err`, so a test using it cannot see members reported before a mid-way
 failure, and will report a working fix as broken. Use `walk`, which is what the
 scanner uses.
 
+## Adding a format to the viewer
+
+Every format of `crates/exav-viewer` opens offline after `viewer.prefetch`. Its
+plugin is a `BuiltinPlugin`, which does not compile without `prefetch`: list
+there the workers, chunks and files that opening a file loads after `load`, with
+`fetchNeeds` (`ts/core/prefetch.ts`), or answer an empty list when there is
+nothing. A format converted into another names it in `shownAs`. Then give it a
+file in `e2e/offline.spec.ts`, which opens one of each format with the server
+gone and fails on anything that was not listed.
+
 ## Where documentation goes
 
 There are two trees, and they are not interchangeable.
@@ -106,7 +117,7 @@ make lint     # the clippy passes and cargo fmt --check CI runs, and a check of 
 
 | target | what it covers | needs |
 | --- | --- | --- |
-| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums`, `--no-default-features`, `unstable-internals`, `testing-faults` | [cargo-nextest](https://nexte.st), at least the version in `scripts/nextest.toml` |
+| `make test-native` | the workspace under every feature pass: default, `http`, `exav-unpack` with `checksums`, `--no-default-features`, `_unstable-internals`, `_testing-faults` | [cargo-nextest](https://nexte.st), at least the version in `scripts/nextest.toml` |
 | `make test-wasm` | the extractor + core unit tests on 32-bit `wasm32-wasip1` | `wasmtime` |
 | `make test-js` | the WASM bindings' vitest units and playwright browser e2e | node, wasm-pack, python3 |
 | `make test-viewer` | `@exav/viewer`: unit tests, the built package and the demo in headless browsers | node, `wasm-bindgen-cli`, browsers |

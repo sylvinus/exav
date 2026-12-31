@@ -5,8 +5,7 @@
 //! and takes its name once whole. The command holds the Latin, Greek and
 //! Cyrillic fonts of @exav/viewer.
 //!
-//! Built with feature `office-draw`, it also draws the pages, sheets and slides
-//! of Office files.
+//! It also draws the pages, sheets and slides of Office files.
 //!
 //! `--thumbnail` writes a small picture instead, of an image too
 //! (`exav_render::thumbnail`).
@@ -18,7 +17,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "office-draw")]
 #[path = "main/office.rs"]
 mod office;
 
@@ -39,10 +37,10 @@ use exav_render::draw::scene::Scene;
 use exav_render::draw::{DrawLimits, Gap, LayerId, PageView, draw_bands};
 use exav_render::dwg::{Document as DwgDocument, Drawing, Kind};
 use exav_render::pdf::{Document, OpenError, Use, load};
+use exav_render::pdf_model::{Bounds, Model};
 use exav_render::view::{self, Size};
 use exav_render::{fonts, thumbnail};
 use exav_unpack::hayro::syntax::Pdf;
-use exav_unpack::pdf::{Bounds, Model};
 
 const WHOLE: u8 = 0;
 const WITH_GAPS: u8 = 1;
@@ -61,11 +59,7 @@ fn set_level<W: Write>(encoder: &mut png::Encoder<'_, W>, level: u8) {
     }
 }
 
-const ABOUT: &str = if cfg!(feature = "office-draw") {
-    "draw PDF pages, DWG or DXF drawings and Office files into PNG files"
-} else {
-    "draw PDF pages and DWG or DXF drawings into PNG files"
-};
+const ABOUT: &str = "draw PDF pages, DWG or DXF drawings and Office files into PNG files";
 
 #[derive(Parser)]
 #[command(name = "exav-render", about = ABOUT, long_about = None, version)]
@@ -896,8 +890,8 @@ fn run_drawing(cli: &Cli, data: &[u8], limits: &DrawLimits) -> Result<u8, String
     let budget = cli
         .max_primitives()?
         .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-    let drawing =
-        document.tessellate_within((!layout.is_empty()).then_some(layout), Some(ground), budget);
+    let layout = (!layout.is_empty()).then_some(layout);
+    let drawing = document.tessellate_until(layout, Some(ground), budget, deadline);
     if let Some(name) = draw::unknown_layer(&drawing, &asked.layers) {
         return Err(format!("{shown}: no layer \"{name}\""));
     }
@@ -1027,17 +1021,14 @@ fn run(cli: &Cli) -> Result<u8, String> {
     if Kind::detect(&data).is_some() {
         return run_drawing(cli, &data, &limits);
     }
-    #[cfg(feature = "office-draw")]
     if let Some(kind) = office::kind(&data) {
         return office::run(cli, &data, kind, &limits);
     }
     if !is_pdf(&data) {
-        let known = if cfg!(feature = "office-draw") {
-            "PDF, DWG, DXF or Office file"
-        } else {
-            "PDF, DWG or DXF"
-        };
-        return Err(format!("{}: not a {known}", cli.file.display()));
+        return Err(format!(
+            "{}: not a PDF, DWG, DXF or Office file",
+            cli.file.display()
+        ));
     }
     if cli.xrefs.is_some() {
         return Err("--xrefs: not for a PDF".into());

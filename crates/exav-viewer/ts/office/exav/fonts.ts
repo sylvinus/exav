@@ -1,7 +1,7 @@
 /**
  * The faces an Office file is laid out with: the viewer's Latin ones, and from
- * `@exav/fonts` those of the families it names and of the scripts it writes.
- * Which file is which is read from the package's `fonts.json` alone.
+ * the font packages the host serves those of the families it names and of the
+ * scripts it writes. Which file is which is read from their `fonts.json` alone.
  */
 import { FONT_FILES } from "../../cad/renderer/fonts.js";
 import type { FontStore } from "../../pdf/exav/fonts.js";
@@ -50,7 +50,7 @@ function cjk(chars: [number, number][]): string | undefined {
   return undefined;
 }
 
-/** The package's files for `needs`, in the order they are to be tried. */
+/** The packages' files for `needs`, in the order they are to be tried. */
 export function choose(needs: Needs, listed: readonly Listed[]): Chosen[] {
   const out: Chosen[] = [];
   const seen = new Set<string>();

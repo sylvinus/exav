@@ -403,7 +403,7 @@ the text one, not the other (exav gives a text with an HTML tag further in
 both), but the scripts of a page (its `script` elements,
 lowercased and normalised as script) are matched by both; `Target:4` (mail)
 signatures match a mail's raw bytes. The exception is the [visible text](/scanner/reference/feature-flags/) of
-a document (the `visible-text` feature, off under `--clamav-compat`): the words
+a document (the `text` feature, off under `--clamav-compat`): the words
 of an HTML page, a Markdown file or an Office part are also a text view, which
 `Target:7` signatures see. An HTML signature on plain JavaScript is a match clamscan cannot make,
 and one did fire on obfuscated npm code before. Java signatures (`Target:12`)
@@ -469,10 +469,16 @@ The `clamd` protocol itself has oddities:
 
 ## Smaller ones
 
-- **`(B)`, `(L)` and `(W)` are not alternations.** In `.ndb` bodies they look
-  exactly like one-option alternations and are boundary markers (word boundary,
-  line boundary, non-alphanumeric byte). A negated alternation `!(aa|bb)` also requires every branch to be the
-  same length, or the signature is rejected.
+- **`(B)`, `(L)` and `(W)` are not alternations.** In hex bodies they look
+  exactly like one-option alternations and are boundary markers. `(W)` is a byte
+  that is not an ASCII letter or digit, `(L)` a CR or LF (in the middle of a
+  body, CRLF too), and `(B)` a word delimiter: white space, `-`, `/`, `_`, and
+  some punctuation that differs between the two sides (`.`, `<` and `@` not
+  after the match; quotes, `=` and `>` not before it). `!` negates
+  (`!(L)` is any byte but LF). First or last in a body, a marker looks at the
+  byte beside the match without being part of it, and the start and end of the
+  file are boundaries of every kind. Elsewhere it takes one byte. A negated alternation `!(aa|bb)` also requires
+  every branch to be the same length, or the signature is rejected.
 - **Archive member names reach your terminal.** A hostile archive can put ANSI
   escapes (or megabytes of text) in a member name that ends up in the scanner's
   output, so control characters and the marks that reorder text are written as

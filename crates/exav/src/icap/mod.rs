@@ -137,7 +137,7 @@ mod wire;
 
 pub(crate) use self::config::IcapConfig;
 pub(crate) use self::server::Server;
-#[cfg(feature = "fuzzing")]
+#[cfg(feature = "_fuzzing")]
 pub(crate) use self::server::fuzz_exchange;
 
 use self::scans::InProcess;

@@ -1,7 +1,7 @@
 //! The text a reader sees in a document, for a scanner or a search: HTML, the
 //! XML parts of Office and OpenDocument files, the hyperlinks of an Office
-//! Open XML package (feature `zip`), an email's headers (feature `email`) and
-//! (feature `text-pdf`) PDF.
+//! Open XML package (feature `zip`) and an email's headers (feature `email`).
+//! A PDF's is read by exav-render, which works out its pages.
 //!
 //! A signature written against what a document says (a phrase, a link's
 //! address) cannot match it in the bytes when markup, escapes, encodings or
@@ -11,24 +11,16 @@
 //! written after its label, `label (target)`, whatever the target is.
 //!
 //! The parsing is other people's: html5gum's tokenizer for HTML, quick-xml
-//! for XML, hayro for PDF. Each is read in a single pass that builds no tree,
-//! except hayro's page interpretation, and the text made is cut at the `cap`
-//! given, which [`Extracted`] says. Nothing here fetches, runs or follows
-//! anything.
+//! for XML. Each is read in a single pass that builds no tree, and the text
+//! made is cut at the `cap` given, which [`Extracted`] says. Nothing here
+//! fetches, runs or follows anything.
 
 #[cfg(feature = "email")]
 mod email;
 mod html;
 #[cfg(feature = "zip")]
 mod package;
-#[cfg(feature = "text-pdf")]
-mod pdf;
-#[cfg(feature = "text-pdf")]
-mod pdf_screen;
 mod xml;
-
-#[cfg(feature = "text-pdf")]
-pub use pdf::{PageLacks, PdfDraw, PdfPages, PdfUnread};
 
 use std::borrow::Cow;
 
@@ -37,8 +29,6 @@ use std::borrow::Cow;
 pub enum Kind {
     /// An HTML document or fragment.
     Html,
-    /// A PDF document. Feature `text-pdf`: without it, [`kind`] never says so.
-    Pdf,
     /// One XML part of an Office or OpenDocument file.
     Xml(XmlPart),
     /// An Office Open XML package, whose hyperlinks are read: each label with
@@ -97,17 +87,12 @@ pub struct Extracted {
 /// kilobyte, when its text can be read. A ZIP is read to its end for its
 /// members.
 ///
-/// A PDF is known by its signature (with the `text-pdf` feature), HTML by its extension or an `<html>`,
-/// `<body>` or doctype near the start, an XML part by its path in the package,
-/// an Office Open XML package by its name or the members of its ZIP
-/// directory, an email by its headers.
+/// HTML is known by its extension or an `<html>`, `<body>` or doctype near the
+/// start, an XML part by its path in the package, an Office Open XML package
+/// by its name or the members of its ZIP directory, an email by its headers.
 pub fn kind(name: &str, src: &dyn crate::ByteSource) -> Option<Kind> {
     let head = src.window(0, 1024);
     let head = &head[..];
-    #[cfg(feature = "text-pdf")]
-    if find(head, b"%PDF-").is_some() {
-        return Some(Kind::Pdf);
-    }
     #[cfg(feature = "zip")]
     if package::is_package(name, head, src) {
         return Some(Kind::Package);
@@ -201,10 +186,6 @@ fn extract_with(kind: Kind, data: &[u8], cap: usize, access: Access<'_>) -> Extr
     let mut out = Out::new(cap, limits.max_page_links);
     match kind {
         Kind::Html => html::read(&crate::html::decode(data), &mut out),
-        #[cfg(feature = "text-pdf")]
-        Kind::Pdf => pdf::read(data, access, &mut out, None),
-        #[cfg(not(feature = "text-pdf"))]
-        Kind::Pdf => {}
         Kind::Xml(part) => xml::read(&decode(data), part, &mut out),
         #[cfg(feature = "zip")]
         Kind::Package => package::read(data, limits, &mut out),
@@ -223,21 +204,6 @@ fn extract_with(kind: Kind, data: &[u8], cap: usize, access: Access<'_>) -> Extr
         #[cfg(not(all(feature = "zip", feature = "email")))]
         _ => {}
     }
-    out.finish()
-}
-
-/// [`extract`] for a PDF, which also hands what each page paints to
-/// `pages`, from the same interpretation. A `cap` of 0 reads no text.
-#[cfg(feature = "text-pdf")]
-pub fn extract_pdf<'a>(
-    data: &[u8],
-    cap: usize,
-    access: impl Into<Access<'a>>,
-    pages: &mut dyn PdfPages,
-) -> Extracted {
-    let access = access.into();
-    let mut out = Out::new(cap, access.limits.max_page_links);
-    pdf::read(data, access, &mut out, Some(pages));
     out.finish()
 }
 
@@ -455,8 +421,10 @@ fn apply<'a>(data: &'a [u8], reading: &Reading) -> Cow<'a, str> {
 }
 
 /// The text being made: whitespace collapsed to one space, blocks on their
-/// own lines, and a cap.
-pub(crate) struct Out {
+/// own lines, and a cap. Public for exav-render's reader of PDF
+/// (`crate::page_text`).
+#[doc(hidden)]
+pub struct Out {
     s: String,
     cap: usize,
     pub(crate) truncated: bool,
@@ -471,8 +439,10 @@ pub(crate) struct Out {
     cut: Option<String>,
 }
 
+#[allow(clippy::len_without_is_empty)] // nothing asks whether it is empty
 impl Out {
-    pub(crate) fn new(cap: usize, max_links: u64) -> Self {
+    /// Text of at most `cap` bytes and `max_links` links.
+    pub fn new(cap: usize, max_links: u64) -> Self {
         Out {
             s: String::new(),
             cap,
@@ -486,11 +456,12 @@ impl Out {
     }
 
     /// The cap was reached: nothing more is wanted.
-    pub(crate) fn full(&self) -> bool {
+    pub fn full(&self) -> bool {
         self.truncated
     }
 
-    pub(crate) fn len(&self) -> usize {
+    /// The bytes of text made.
+    pub fn len(&self) -> usize {
         self.s.len()
     }
 
@@ -512,7 +483,7 @@ impl Out {
     }
 
     /// Words: any white space is one space, none at the start of a line.
-    pub(crate) fn text(&mut self, t: &str) {
+    pub fn text(&mut self, t: &str) {
         for c in t.chars() {
             if self.truncated {
                 return;
@@ -530,12 +501,12 @@ impl Out {
     }
 
     /// A separator inside a line.
-    pub(crate) fn space(&mut self) {
+    pub fn space(&mut self) {
         self.space = true;
     }
 
     /// The end of a block: the next text starts a line.
-    pub(crate) fn newline(&mut self) {
+    pub fn newline(&mut self) {
         // A row ends its last cell's tab.
         if self.s.ends_with('\t') {
             self.s.pop();
@@ -557,8 +528,8 @@ impl Out {
     /// Mark the text cut short, for a reader that stopped for another reason,
     /// which `why` says: the flag of the limit it reached, that the bound is
     /// fixed, or what happened. The first reason is the one kept.
-    #[cfg(any(feature = "text-pdf", feature = "zip"))]
-    pub(crate) fn cut(&mut self, why: impl Into<String>) {
+    #[cfg(any(feature = "pdf-pages", feature = "zip"))]
+    pub fn cut(&mut self, why: impl Into<String>) {
         self.truncated = true;
         if self.cut.is_none() {
             self.cut = Some(why.into());
@@ -602,15 +573,15 @@ impl Out {
     }
 
     /// Most links the caller keeps, for a reader that keeps its own list.
-    #[cfg(any(feature = "text-pdf", feature = "zip"))]
-    pub(crate) fn max_links(&self) -> usize {
+    #[cfg(any(feature = "pdf-pages", feature = "zip"))]
+    pub fn max_links(&self) -> usize {
         self.max_links
     }
 
     /// A link was left out for `max_links` by a reader that keeps its own
     /// list.
-    #[cfg(any(feature = "text-pdf", feature = "zip"))]
-    pub(crate) fn cut_links(&mut self) {
+    #[cfg(any(feature = "pdf-pages", feature = "zip"))]
+    pub fn cut_links(&mut self) {
         self.links_cut = true;
     }
 
@@ -618,8 +589,8 @@ impl Out {
     /// `label_from` to `label_to`. Nothing is done for a label with no text.
     /// The text after `label_to` moves right, so offsets after it are stale:
     /// insert from the last label to the first.
-    #[cfg(feature = "text-pdf")]
-    pub(crate) fn target_after(&mut self, label_from: usize, label_to: usize, target: &str) {
+    #[cfg(feature = "pdf-pages")]
+    pub fn target_after(&mut self, label_from: usize, label_to: usize, target: &str) {
         let Some(label) = self.s.get(label_from..label_to) else {
             return;
         };
@@ -641,7 +612,8 @@ impl Out {
         }
     }
 
-    fn finish(mut self) -> Extracted {
+    /// The text, with one line end after it.
+    pub fn finish(mut self) -> Extracted {
         while self.s.ends_with(['\n', ' ', '\t']) {
             self.s.pop();
         }
@@ -661,8 +633,9 @@ impl Out {
 /// What stopped the walk of the parts or streams of `what` (a package, a
 /// PDF), as the limit hit says it, with the flag of the limit when those words
 /// do not name one.
-#[cfg(any(feature = "text-pdf", feature = "zip"))]
-fn stopped(what: &str, hit: &crate::LimitHit, limits: &crate::Limits) -> String {
+#[cfg(any(feature = "pdf-pages", feature = "zip"))]
+#[doc(hidden)]
+pub fn stopped(what: &str, hit: &crate::LimitHit, limits: &crate::Limits) -> String {
     use crate::LimitKind;
     let flag = match hit.kind {
         LimitKind::MaxFiles => Some("--max-members"),

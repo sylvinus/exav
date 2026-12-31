@@ -1,4 +1,4 @@
-//! The TIFF decoder exav-office is given: it reads what [`decode_any`] does,
+//! The TIFF decoder the format crates are given: it reads what [`decode_any`] does,
 //! turned as the file's Orientation tag says.
 
 use std::io::Cursor;

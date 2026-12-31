@@ -1,3 +1,5 @@
+//! JPEG 2000 pictures.
+
 use crate::hayro::syntax::bit_reader::{BitWriter, bit_mask};
 use crate::hayro::syntax::object::stream::{ImageColorSpace, ImageData, ImageDecodeParams};
 use crate::jp2::{Headers, esycc_as_sycc};
@@ -7,7 +9,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use hayro_jpeg2000::DecodeSettings;
 
 impl ImageColorSpace {
-    pub(crate) fn num_components(&self) -> u8 {
+    /// The components of a sample.
+    pub fn num_components(&self) -> u8 {
         match self {
             Self::Gray => 1,
             Self::Rgb => 3,
@@ -75,7 +78,7 @@ fn open<'a>(
 
 /// The width and height a decode with `params` would give, and the channels it
 /// would hold, read from the headers alone.
-pub(crate) fn frame(
+pub fn frame(
     data: &[u8],
     headers: &Headers,
     params: &ImageDecodeParams,
@@ -91,11 +94,7 @@ pub(crate) fn frame(
 /// Decodes the picture. The colour channels are as many as `params` asks for,
 /// or the ones the file has when these are a space of their own: grey, RGB or
 /// CMYK.
-pub(crate) fn decode(
-    data: &[u8],
-    headers: &Headers,
-    params: &ImageDecodeParams,
-) -> Option<ImageData> {
+pub fn decode(data: &[u8], headers: &Headers, params: &ImageDecodeParams) -> Option<ImageData> {
     let data = esycc_as_sycc(data);
     let image = open(&data, headers, params)?;
 

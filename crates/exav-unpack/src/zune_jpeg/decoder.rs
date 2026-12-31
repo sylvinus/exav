@@ -2426,6 +2426,35 @@ where
         Some(self.must_buffer_all_coefficients())
     }
 
+    /// The bytes of the coefficients kept for the whole image: 0 when it is
+    /// decoded one MCU row at a time (see
+    /// [`buffers_all_coefficients`](Self::buffers_all_coefficients)).
+    ///
+    /// Returns `None` until headers are decoded.
+    #[must_use]
+    pub fn coefficient_bytes(&self) -> Option<u64> {
+        if !self.buffers_all_coefficients()? {
+            return Some(0);
+        }
+        // `h_max` and `v_max` are set when decoding starts.
+        let most = |factor: fn(&Components) -> usize| {
+            self.components.iter().map(factor).max().unwrap_or(1).max(1)
+        };
+        let across = usize::from(self.info.width).div_ceil(8 * most(|c| c.horizontal_sample));
+        let down = usize::from(self.info.height).div_ceil(8 * most(|c| c.vertical_sample));
+        let blocks = self
+            .components
+            .iter()
+            .map(|c| (c.horizontal_sample * c.vertical_sample) as u64)
+            .sum::<u64>()
+            * across as u64
+            * down as u64;
+        // 64 coefficients of two bytes, and in a progressive file the mask of
+        // those that are not zero.
+        let block = if self.is_progressive { 136 } else { 128 };
+        Some(blocks * block)
+    }
+
     /// Return the number of output bytes currently holding a progressive
     /// preview image.
     ///

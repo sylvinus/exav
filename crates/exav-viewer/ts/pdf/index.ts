@@ -6,7 +6,7 @@
  * an image of a page).
  */
 import { MATCHERS } from "../core/formats.js";
-import type { FormatPlugin } from "../core/types.js";
+import type { BuiltinPlugin } from "../core/types.js";
 import type { PdfFonts } from "./exav/fonts.js";
 import { loadEngine } from "./load.js";
 
@@ -15,8 +15,9 @@ export type { PdfFonts };
 export interface PdfOptions {
   /**
    * The fonts drawn with when a PDF names one it does not hold. The Latin ones
-   * come with this package; `url` adds the `@exav/fonts` package as you serve
-   * it. A character none of them has is drawn with the device's own font.
+   * come with this package; `url` adds the `@exav/fonts` and
+   * `@exav/fonts-cjk` packages as you serve them. A character none of them has
+   * is drawn with the device's own font.
    */
   fonts?: PdfFonts;
   /** Zoom range, as multiples of the page fitted to the width. Defaults 0.25 and 6. */
@@ -44,16 +45,16 @@ export interface PdfOptions {
    */
   maxFindHits?: number;
   /**
-   * The file's notes (sticky notes and the text of highlights and other
-   * markups) are opened on the pages and listed (`controllers.notes`). Default
-   * true; false shows none of it.
+   * The file's comments (sticky notes and the text of highlights and other
+   * markups) are opened on the pages and listed (`controllers.comments`).
+   * Default true; false shows none of it.
    */
-  notes?: boolean;
+  comments?: boolean;
   /**
-   * Most notes and replies listed (past them the list says so), and most note
-   * controls on a page. Default 10,000; 0 lists all.
+   * Most comments and replies listed (past them the list says so), and most
+   * comment controls on a page. Default 10,000; 0 lists all.
    */
-  maxNotes?: number;
+  maxComments?: number;
   /**
    * The files inside the document are listed in the side panel
    * (`controllers.attachments`), to be shown or saved. Nothing is opened by
@@ -72,7 +73,7 @@ export interface PdfOptions {
   maxKeptPictureBytes?: number;
 }
 
-export function pdf(options: PdfOptions = {}): FormatPlugin<PdfOptions> {
+export function pdf(options: PdfOptions = {}): BuiltinPlugin<PdfOptions> {
   return {
     id: "pdf",
     match: MATCHERS.pdf,
@@ -86,12 +87,12 @@ export function pdf(options: PdfOptions = {}): FormatPlugin<PdfOptions> {
       "highlights",
       "find",
       "layers",
-      ...(options.notes !== false ? (["notes"] as const) : []),
+      ...(options.comments !== false ? (["comments"] as const) : []),
       ...(options.attachments !== false ? (["attachments"] as const) : []),
     ],
     options,
     load: () => import("./renderer.js").then((m) => m.renderer),
-    prefetch: async (assetBase) => (await loadEngine()).prefetch(assetBase, options.fonts),
+    prefetch: async () => (await loadEngine()).prefetch(options.fonts),
   };
 }
 

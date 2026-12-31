@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the module tree of crates/exav-office from BetterOffice sources.
+"""Write the module trees of the exav-render Office crates from BetterOffice sources.
 
     office-import.py SOURCE OUT
 
@@ -12,7 +12,7 @@ roots and the other files of exav's own are never touched.
 The changes made here are only mechanical: crate paths become module paths, outside
 crates that are replaced become crate::shim paths, features become constants, and
 test-only and disabled items are left out. Every other change is made by hand and
-listed in crates/exav-office/UPSTREAM.md; re-apply those after an import.
+listed in crates/exav-render-ooxml/UPSTREAM.md; re-apply those after an import.
 """
 
 import argparse
@@ -169,7 +169,7 @@ SUBSTITUTE = {
     # The embedded Carlito face is the caller's fallback instead.
     ("xlsx_raster", "font.rs"): [
         ('const FONT_BYTES: &[u8] = include_bytes!("../assets/Carlito-Regular.ttf");\n', ""),
-        ("FONT_BYTES", "exav_office_base::fallback::sheet()"),
+        ("FONT_BYTES", "exav_render_ooxml::fallback::sheet()"),
     ],
     # All pages of a document from one layout (src/docx_pages.rs).
     ("docx", "lib.rs"): [
@@ -332,8 +332,8 @@ SUBSTITUTE = {
             "        }\n",
         ),
         (
-            "use exav_office_base::shim::yrs::updates::decoder::{Decode, Decoder, DecoderV1};",
-            "use exav_office_base::shim::yrs::updates::decoder::Decode;",
+            "use exav_render_ooxml::shim::yrs::updates::decoder::{Decode, Decoder, DecoderV1};",
+            "use exav_render_ooxml::shim::yrs::updates::decoder::Decode;",
         ),
         (
             "    let mut decoder = DecoderV1::from(bytes);\n"
@@ -511,6 +511,8 @@ SUBSTITUTE = {
     ("ooxml_opc", "source_bytes.rs"): [
         ("bytes: unsafe { self.bytes.assume_init() },", "bytes: vec![0; self.bytes.len()].into(),"),
     ],
+    # Upstream's example names upstream's crates: not one to compile.
+    ("xlsx_calc", "lib.rs"): [("//! ```\n//! use ", "//! ```text\n//! use ")],
     # One more `AsRef` in the build leaves the type open.
     ("xlsx_ops", "remap.rs"): [
         ("element.as_ref().as_ptr()", "element.as_ptr()"),
@@ -604,7 +606,7 @@ REWRITTEN = {
     ("pptx_edit", "undo.rs"): """\
 //! Undo is left out: nothing is edited.
 
-use exav_office_base::shim::yrs::Doc;
+use exav_render_ooxml::shim::yrs::Doc;
 
 use crate::pptx_edit::EditResult;
 
@@ -710,8 +712,8 @@ pub struct UndoSession;
     ("docx_edit", "remote_cleanup.rs"): """\
 //! Updates are applied as they are: there are no peers.
 
-use exav_office_base::shim::yrs::error::UpdateError;
-use exav_office_base::shim::yrs::{IdSet, TransactionMut, Update};
+use exav_render_ooxml::shim::yrs::error::UpdateError;
+use exav_render_ooxml::shim::yrs::{IdSet, TransactionMut, Update};
 
 #[derive(Default)]
 pub(crate) struct RemoteDeletions;
@@ -748,7 +750,7 @@ pub const MAX_TIFF_BYTES: u64 = 32 * 1024 * 1024;
 # Apache-2.0 section 4(b): a changed file says so.
 HEADER = (
     "// From BetterOffice 0.7.1 (Apache-2.0), changed by exav (paths, removed items):"
-    " see exav-office's UPSTREAM.md.\n"
+    " see exav-render-ooxml's UPSTREAM.md.\n"
 )
 
 MODULE_OF = {name: name for name in CRATES}
@@ -763,10 +765,13 @@ MODULE_OF["base_latin"] = "base_latin"
 # memory than a CI runner has.
 def crate_dir(module):
     if module.startswith("docx"):
-        return "exav-office-word"
-    if module.startswith(("pptx", "xlsx")):
-        return "exav-office"
-    return "exav-office-base"
+        return "exav-render-docx"
+    if module.startswith("pptx"):
+        return "exav-render-pptx"
+    if module.startswith("xlsx"):
+        return "exav-render-xlsx"
+    return "exav-render-ooxml"
+
 
 TOKEN = re.compile(
     r"""
@@ -914,6 +919,17 @@ def with_leading(text, start, end, mask=None):
 
 def substitute(text, pairs, path):
     for old, new in pairs:
+        if isinstance(old, tuple):
+            # All from the one place that starts as `old[0]` to the next `old[1]`.
+            first, last = old
+            if text.count(first) != 1:
+                raise SystemExit(f"{path}: not once {first!r}")
+            start = text.index(first)
+            end = text.find(last, start + len(first))
+            if end < 0:
+                raise SystemExit(f"{path}: no {last!r} after {first!r}")
+            text = text[:start] + new + text[end + len(last) :]
+            continue
         if old not in text:
             raise SystemExit(f"{path}: no {old!r}")
         text = text.replace(old, new)
@@ -1078,7 +1094,7 @@ def rewrite(text, module, deps, features):
         if crate_dir(other) == crate_dir(module):
             return "crate"
         # Only the base is depended on.
-        return "exav_office_base"
+        return "exav_render_ooxml"
 
     names = {}
     for dep in deps:

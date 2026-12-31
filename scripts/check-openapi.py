@@ -49,6 +49,8 @@ same("query of /v1/scan", {k for k, _ in taken} | {size[2]}, query("/v1/scan"))
 same("query of /v1/thumbnail", {k for k, no in taken if not no} | {size[1]}, query("/v1/thumbnail"))
 
 answered = re.findall(r"(?:refusal\(|Response::json\(|=> )\s*([2-5]\d\d),", exchange)
+for either in re.findall(r"let code = if .* \{ ([2-5]\d\d) \} else \{ ([2-5]\d\d) \};", exchange):
+    answered += either
 answered += re.findall(r"HTTP/1\.1 ([2-5]\d\d)", exchange)
 answered += re.findall(r"\(([45]\d\d), \"", framing)
 documented = {c for item in paths.values() for op in item.values() for c in op["responses"]}

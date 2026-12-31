@@ -15,7 +15,7 @@
 //! views over every one of them: matches clamscan cannot make.
 //!
 //! The clamscan cases hold under `ScanOptions::clamav_compat()`. With the
-//! `visible-text` feature, the default options add a text view of the words a
+//! `text` feature, the default options add a text view of the words a
 //! reader sees in an HTML file (Markdown, Office XML and drawings too), which
 //! `Target:7` signatures match: a widening on purpose, tested in `visible_text`.
 
@@ -65,7 +65,7 @@ fn text_signatures_match_the_text_view_alone() {
 
 /// The visible-text view is what lets a text signature see an HTML file; its
 /// markup is still not part of it.
-#[cfg(feature = "visible-text")]
+#[cfg(feature = "text")]
 #[test]
 fn text_signatures_see_the_words_of_an_html_file_by_default() {
     let lower = "hello world marker";

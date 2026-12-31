@@ -581,8 +581,8 @@ fn visit_excluded(fmt: Format, len: u64, budget: &mut Budget, visit: Visit<()>) 
     visit(&meta, None, budget)
 }
 
-/// How far into a container the testing-faults marker is looked for.
-#[cfg(feature = "testing-faults")]
+/// How far into a container the _testing-faults marker is looked for.
+#[cfg(feature = "_testing-faults")]
 const PROVOKE_REACH: usize = 64 * 1024 * 1024;
 
 /// Format dispatch for [`walk`], inside its panic boundary. A format whose
@@ -601,7 +601,7 @@ fn dispatch(
     // Fail on demand, to test the containment boundary rather than the
     // decoders. The marker is looked for anywhere in the container's first
     // bytes, so it can be carried inside a well-formed one.
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     crate::provoke(&src.window(0, PROVOKE_REACH));
     #[allow(unused_imports)]
     use crate::formats as f;

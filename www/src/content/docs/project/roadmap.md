@@ -21,7 +21,8 @@ The exceptions are the documented detection gaps: unimplemented
 One engine in Rust that scans, opens and draws files, the same on the server and
 in the browser, safe with files from strangers. 0.0.5 brings the pieces
 together: Word, Excel and PowerPoint drawn by exav's own engine, a verdict over
-HTTP, thumbnails from the daemon, and QR codes read in Office pages too.
+HTTP, thumbnails from the daemon, and, in a build made for it, QR codes read in
+Office pages too.
 
 ## Planned next
 

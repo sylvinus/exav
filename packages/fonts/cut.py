@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Makes the font files of @exav/fonts that are not in the repository, and
-writes fonts.json.
+"""Makes the font files of @exav/fonts (`fonts`) or of @exav/fonts-cjk
+(`fonts-cjk`) that are not in the repository, and writes its fonts.json.
 
 The sources are pinned by commit in this file and checked against their
-sha256. From an empty directory:
+sha256. From an empty directory, for each package:
 
-    python3 cut.py --urls | xargs -n 1 curl -fsSLO
-    python3 cut.py . PACKAGE_DIR
+    python3 cut.py fonts --urls | xargs -n 1 curl -fsSLO
+    python3 cut.py fonts . PACKAGE_DIR
 
 Needs fontTools 4.57 and brotli. Each CJK font becomes two WOFF2 files: the
 common characters, and the rest. Each font of another script, of symbols, of
@@ -186,12 +186,10 @@ def common(language, c):
     return language != "TC" or coded[0] < 0xC9
 
 
-def urls():
+def cjk_urls():
     for language in LANGUAGES:
         for style in ("Sans", "Serif"):
             yield f"{CJK}/{style}/SubsetOTF/{language}/Noto{style}{language}-Regular.otf"
-    for url, *_ in FALLBACKS:
-        yield url
 
 
 def checked(path, sha256):
@@ -284,13 +282,27 @@ def carried(out):
         yield entry(target, family, weight, style, ["Latn", "Grek", "Cyrl"], standsFor=stands_for)
 
 
+# What each package is made from, and how.
+PACKAGES = {
+    "fonts": (
+        lambda: (url for url, *_ in FALLBACKS),
+        lambda source, out: [*carried(out), *fallbacks(source, out)],
+    ),
+    "fonts-cjk": (cjk_urls, lambda source, out: list(cjk(source, out))),
+}
+
+
 def main():
-    if sys.argv[1:] == ["--urls"]:
+    package, *rest = sys.argv[1:] or [None]
+    if package not in PACKAGES or (rest != ["--urls"] and len(rest) != 2):
+        sys.exit("usage: cut.py fonts|fonts-cjk --urls | SOURCES PACKAGE_DIR")
+    urls, make = PACKAGES[package]
+    if rest == ["--urls"]:
         print("\n".join(urls()))
         return
-    source, out = sys.argv[1:3]
+    source, out = rest
     os.makedirs(out, exist_ok=True)
-    fonts = [*cjk(source, out), *carried(out), *fallbacks(source, out)]
+    fonts = make(source, out)
     with open(os.path.join(out, "fonts.json"), "w", encoding="utf-8") as f:
         # One font a line.
         lines = ",\n".join(f" {json.dumps(font, separators=(',', ':'))}" for font in fonts)

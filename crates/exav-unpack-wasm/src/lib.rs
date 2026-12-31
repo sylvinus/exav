@@ -92,7 +92,7 @@ fn entry_to_js(
 }
 
 fn unpack_entry_to_js(e: &UnpackEntry) -> Result<JsValue, JsValue> {
-    #[cfg(feature = "testing-faults")]
+    #[cfg(feature = "_testing-faults")]
     provoke(&e.name);
     entry_to_js(&e.name, &e.data, e.encrypted, e.unsupported.unwrap_or(""))
 }
@@ -107,10 +107,10 @@ fn unpack_entry_to_js(e: &UnpackEntry) -> Result<JsValue, JsValue> {
 ///
 /// Sited here because both `extract` and `extractAll` produce entries through
 /// this function, so one hook covers both.
-#[cfg(feature = "testing-faults")]
+#[cfg(feature = "_testing-faults")]
 fn provoke(name: &str) {
     match name {
-        "__exav_panic__" => panic!("deliberate panic from the testing-faults feature"),
+        "__exav_panic__" => panic!("deliberate panic from the _testing-faults feature"),
         "__exav_oom__" => {
             // Reserved, never written: the point is to exhaust the address
             // space, and writing would only make it slower. wasm32 tops out at
@@ -202,54 +202,62 @@ fn browser_limits() -> Limits {
 }
 
 /// Read a `{ maxExtractedBytes, maxBufferBytes, maxScannedBytes, maxHoleBytes,
-/// maxMembers, maxRecursion }` object from JS. Absent keys keep the browser default; a
-/// caller sets only what it cares about. The compression ratio is not one: it
-/// acts only on a member past `maxBufferBytes`, which is not held.
-fn limits_from_js(v: &JsValue) -> Limits {
+/// maxMembers, maxRecursion, allowedFormats }` object from JS. A key that is
+/// absent, `undefined` or `null` keeps the browser default, and `Infinity`
+/// lifts a limit other than `maxRecursion`. Anything else that is not a whole
+/// number of zero or more, and any other key, is an error. The compression ratio
+/// is not a key: it acts only on a member past `maxBufferBytes`, which is not
+/// held.
+fn limits_from_js(v: &JsValue) -> Result<Limits, JsValue> {
     let mut l = browser_limits();
     if v.is_undefined() || v.is_null() {
-        return l;
+        return Ok(l);
     }
-    let num = |k: &str| -> Option<f64> {
-        Reflect::get(v, &JsValue::from_str(k))
-            .ok()
-            .and_then(|x| x.as_f64())
-            .filter(|n| *n >= 0.0 && n.is_finite())
-    };
-    if let Some(n) = num("maxExtractedBytes") {
-        l.max_extracted_bytes = n as u64;
+    // Not a `RangeError`: the JS side takes one for a trap.
+    let bad = |why: String| JsValue::from(js_sys::Error::new(&why));
+    if !v.is_object() || Array::is_array(v) {
+        return Err(bad("limits must be an object".into()));
     }
-    if let Some(n) = num("maxBufferBytes") {
-        l.max_buffer_bytes = n as u64;
-    }
-    if let Some(n) = num("maxScannedBytes") {
-        l.max_scanned_bytes = n as u64;
-    }
-    if let Some(n) = num("maxHoleBytes") {
-        l.max_hole_bytes = n as u64;
-    }
-    if let Some(n) = num("maxMembers") {
-        l.max_members = n as u64;
-    }
-    if let Some(n) = num("maxRecursion") {
-        l.max_recursion = n as u32;
-    }
-    // `allowedFormats: ["Zip", "Tar"]`, names as `detectFormat` reports them.
-    // An unknown name is ignored rather than rejected: a page pinned to an
-    // older module should not fail outright because it listed a format that
-    // build does not have, and anything not listed is excluded anyway.
-    if let Ok(v) = Reflect::get(v, &JsValue::from_str("allowedFormats"))
-        && let Some(arr) = v.dyn_ref::<Array>()
-    {
-        let mut set = std::collections::BTreeSet::new();
-        for item in arr.iter() {
-            if let Some(f) = item.as_string().and_then(|n| format_by_name(&n)) {
-                set.insert(f);
-            }
+    for key in Object::keys(v.unchecked_ref::<Object>()).iter() {
+        let key = key.as_string().unwrap_or_default();
+        let value = Reflect::get(v, &JsValue::from_str(&key))?;
+        if value.is_undefined() || value.is_null() {
+            continue;
         }
-        l.allowed_formats = Some(set);
+        // `as` saturates, so `Infinity` is the largest value of the field.
+        let count = || match value.as_f64() {
+            Some(n) if n >= 0.0 && (n == f64::INFINITY || n.fract() == 0.0) => Ok(n),
+            _ => Err(bad(format!(
+                "limits.{key} must be a whole number of 0 or more, or Infinity"
+            ))),
+        };
+        match key.as_str() {
+            "maxExtractedBytes" => l.max_extracted_bytes = count()? as u64,
+            "maxBufferBytes" => l.max_buffer_bytes = count()? as u64,
+            "maxScannedBytes" => l.max_scanned_bytes = count()? as u64,
+            "maxHoleBytes" => l.max_hole_bytes = count()? as u64,
+            "maxMembers" => l.max_members = count()? as u64,
+            // Depth costs stack, so it always has an end.
+            "maxRecursion" if value.as_f64() == Some(f64::INFINITY) => {
+                return Err(bad("limits.maxRecursion cannot be Infinity".into()));
+            }
+            "maxRecursion" => l.max_recursion = count()? as u32,
+            // Names as `detectFormat` reports them. An unknown name is ignored:
+            // a page pinned to an older module should not fail because it
+            // listed a format that build does not have.
+            "allowedFormats" => {
+                let names: Option<Vec<String>> = value
+                    .dyn_ref::<Array>()
+                    .and_then(|a| a.iter().map(|x| x.as_string()).collect());
+                let Some(names) = names else {
+                    return Err(bad("limits.allowedFormats must be an array of names".into()));
+                };
+                l.allowed_formats = Some(names.iter().filter_map(|n| format_by_name(n)).collect());
+            }
+            _ => return Err(bad(format!("limits.{key} is not a limit"))),
+        }
     }
-    l
+    Ok(l)
 }
 
 /// Look a `Format` up by the name `format_name` prints, so the JS side names
@@ -326,7 +334,7 @@ impl Archive {
     /// rather than returning an error.
     #[wasm_bindgen(js_name = "open")]
     pub fn open(source: JsValue, limits: Option<JsValue>) -> Result<Archive, JsValue> {
-        let limits = limits_from_js(&limits.unwrap_or(JsValue::UNDEFINED));
+        let limits = limits_from_js(&limits.unwrap_or(JsValue::UNDEFINED))?;
         // A tab has far less memory than the 32 MiB library default of the
         // cache, so the browser keeps 8 MiB.
         let reader = |src: Src| {

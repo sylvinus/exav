@@ -1,14 +1,17 @@
 /**
  * Word and PowerPoint files as the PDF view's `PdfEngine`: the pages are drawn
- * by exav-office in a worker a document.
+ * by the exav-render Office crates in a worker a document.
  */
 import { throwIfAborted } from "../../core/pictures.js";
 import { writable } from "../../core/store.js";
+import type { DocumentComment } from "../../core/types.js";
 import { PdfEngineError, renderDpr, type AskPassword, type LoadedPdf, type PdfEngine, type PdfSource } from "../../pdf/engine.js";
 import { wrap } from "../../pdf/exav/engine.js";
 import { createFontStore } from "../../pdf/exav/fonts.js";
-import { createSession } from "../../pdf/exav/session.js";
+import { RANKS } from "../../pdf/exav/protocol.js";
+import { createSession, type Session } from "../../pdf/exav/session.js";
 import { unsupported } from "../../pdf/exav/support.js";
+import { pageComments, type CommentData } from "./comments.js";
 import { fallbackFaces, officeFonts } from "./fonts.js";
 import { DEFAULT_TIMEOUT_MS, moduleLimits, type OfficeViewOptions } from "./options.js";
 
@@ -32,8 +35,34 @@ async function bytesOf(source: PdfSource, signal: AbortSignal): Promise<Uint8Arr
   return new Uint8Array(await response.arrayBuffer());
 }
 
-/** `early`: the first pages are given first, `LoadedPdf.more` following with all of them. */
-export function createOfficeEngine(start: () => Worker, options: OfficeViewOptions, early = false, createWorker?: () => Worker): PdfEngine {
+/** `LoadedPdf.comments` of a Word file that has some. Each page is asked for once. */
+function commentsOf(session: Session, doc: Pick<LoadedPdf, "pageSize">): NonNullable<LoadedPdf["comments"]> {
+  const pages = new Map<number, Promise<DocumentComment[]>>();
+  const read = async (page: number, ahead: boolean) => {
+    const size = await doc.pageSize(page);
+    const result = await session.request({ type: "comments", page: page - 1, rank: ahead ? RANKS.thumbnail : RANKS.data }).done;
+    return result.dead ? [] : pageComments(page, result.value as unknown as CommentData[], size);
+  };
+  return async (page, signal) => {
+    throwIfAborted(signal);
+    let comments = pages.get(page);
+    if (!comments) {
+      // With a signal it is the list reading ahead, behind what is drawn for the view.
+      comments = read(page, !!signal);
+      pages.set(page, comments);
+      comments.catch(() => pages.delete(page));
+    }
+    const here = await comments;
+    throwIfAborted(signal);
+    return here;
+  };
+}
+
+/**
+ * `early`: the first pages are given first, `LoadedPdf.more` following with all of them.
+ * `onLost` hears once when an open document can no longer be drawn.
+ */
+export function createOfficeEngine(start: () => Worker, options: OfficeViewOptions, early = false, createWorker?: () => Worker, onLost: (error: Error) => void = () => {}): PdfEngine {
   const fonts = createFontStore(options.fonts);
   return {
     renderDpr,
@@ -52,7 +81,7 @@ export function createOfficeEngine(start: () => Worker, options: OfficeViewOptio
       const ask: AskPassword | undefined = password && ((wrong) => (given !== undefined && !wrong ? Promise.resolve(given) : password(wrong).then((p) => (given = p))));
 
       const run = async (bytes: Uint8Array, pages: number | undefined, stop: AbortSignal) => {
-        const session = createSession(createWorker ?? start, bytes, () => {}, () => {}, undefined, ask, false, undefined, {
+        const session = createSession(createWorker ?? start, bytes, onLost, () => {}, undefined, ask, false, undefined, {
           open: { fallback, limits: moduleLimits(options), ...(pages !== undefined && { early: pages }) },
           supply: (needs) => officeFonts(fonts, needs),
           timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -61,8 +90,16 @@ export function createOfficeEngine(start: () => Worker, options: OfficeViewOptio
         stop.addEventListener("abort", abort, { once: true });
         try {
           const opened = await session.opened;
-          const doc = wrap(session, opened, false, writable(false), writable(false), true);
-          return { session, opened, doc: opened.speakerNotes ? { ...doc, speakerNotes: opened.speakerNotes } : doc };
+          const { comments: _, ...doc } = wrap(session, opened, false, writable(false), writable(false), true);
+          return {
+            session,
+            opened,
+            doc: {
+              ...doc,
+              ...(opened.speakerNotes && { speakerNotes: opened.speakerNotes }),
+              ...(opened.comments && { comments: commentsOf(session, doc), commentsKnown: opened.comments }),
+            } satisfies LoadedPdf as LoadedPdf,
+          };
         } catch (error) {
           session.destroy();
           throwIfAborted(stop);

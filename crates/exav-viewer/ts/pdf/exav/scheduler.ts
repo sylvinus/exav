@@ -5,7 +5,7 @@
  * module, and nothing is heard during it.
  */
 import { MAX_LINK_AREAS, type PdfLayers } from "../engine.js";
-import { TILE, type Answer, type DataJob, type DrawJob, type FilesData, type FromWorker,type Job, type LinkData, type NoteData, type OutlineData, type Place, type Rank, type StructureData } from "./protocol.js";
+import { TILE, type Answer, type DataJob, type DrawJob, type FilesData, type FromWorker,type Job, type LinkData, type NoteData, type OutlineEntryData,type Place, type Rank, type StructureData } from "./protocol.js";
 
 /** What is used of the module `exav_viewer_pdf`. */
 export interface PdfModule {
@@ -154,7 +154,7 @@ export function createScheduler(pdf: PdfModule, host: SchedulerHost): Scheduler 
       }
       return { value, transfer: [] };
     }
-    if (job.type === "notes") return { value: (JSON.parse(pdf.notes(job.page)) as { notes: NoteData[] }).notes, transfer: [] };
+    if (job.type === "comments") return { value: (JSON.parse(pdf.notes(job.page)) as { notes: NoteData[] }).notes, transfer: [] };
     if (job.type === "files") return { value: JSON.parse(pdf.attachments(job.page, job.maxFiles!)) as FilesData, transfer: [] };
     if (job.type === "file") {
       const value = pdf.attachment(job.file!, job.maxBytes!);
@@ -168,15 +168,15 @@ export function createScheduler(pdf: PdfModule, host: SchedulerHost): Scheduler 
     }
     // Entries with no title or destination are dropped here and must not count
     // against the limit, which the module's would.
-    const entries = (JSON.parse(pdf.outline(job.maxDepth!, Infinity)) as { entries: { level: number; title: string; dest?: string }[] }).entries;
-    const value: OutlineData[] = [];
-    for (const e of entries) {
-      if (value.length >= job.maxEntries!) break;
+    const found = JSON.parse(pdf.outline(job.maxDepth!, Infinity)) as { entries: { level: number; title: string; dest?: string }[]; gaps?: string };
+    const entries: OutlineEntryData[] = [];
+    for (const e of found.entries) {
+      if (entries.length >= job.maxEntries!) break;
       const title = e.title.trim();
       const to = title && e.dest !== undefined ? place(e.dest) : null;
-      if (to) value.push({ title, level: e.level, to });
+      if (to) entries.push({ title, level: e.level, to });
     }
-    return { value, transfer: [] };
+    return { value: { entries, gaps: found.gaps ?? "" }, transfer: [] };
   };
 
   /** Parks `job` until `ranges` have been fed. */

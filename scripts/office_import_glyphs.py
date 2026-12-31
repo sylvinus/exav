@@ -62,7 +62,7 @@ PAIRS = {
             "            .get_mut()\n"
             "            .unwrap_or_else(PoisonError::into_inner)\n"
             "            .store\n"
-            "            .add_glyph_fallback(bold, italic, exav_office_base::ooxml_text::FontId::from_u32(id));\n"
+            "            .add_glyph_fallback(bold, italic, exav_render_ooxml::ooxml_text::FontId::from_u32(id));\n"
             "    }\n"
             "\n"
             "    pub fn register_font(\n",
@@ -74,7 +74,7 @@ PAIRS = {
             "                _ => {\n"
             "                    let found = self.coverage_face(face, character, bold, italic);\n"
             "                    if found.is_none() {\n"
-            "                        exav_office_base::shim::guard::missing_glyph(character);\n"
+            "                        exav_render_ooxml::shim::guard::missing_glyph(character);\n"
             "                    }\n"
             "                    found\n"
             "                }\n",
@@ -150,7 +150,7 @@ PAIRS = {
             "        None => {\n"
             "            cluster\n"
             "                .chars()\n"
-            "                .for_each(exav_office_base::shim::guard::missing_glyph);\n"
+            "                .for_each(exav_render_ooxml::shim::guard::missing_glyph);\n"
             "            usize::MAX\n"
             "        }\n"
             "    }\n"

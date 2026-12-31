@@ -145,7 +145,7 @@ fn image_hash(_: &dyn ByteSource, _: WholeLimits) -> Option<[u8; 8]> {
 mod logic;
 mod parse;
 mod pcre;
-#[cfg(feature = "unstable-internals")]
+#[cfg(feature = "_unstable-internals")]
 #[doc(hidden)]
 pub use pcre::{compare_engines, Compared};
 mod pins;
@@ -1018,6 +1018,64 @@ enum Elem {
     /// Never negated: a negated masked alternation does not occur in any
     /// database tracked here, and refusing it stays counted rather than guessed.
     AltMasked { opts: Vec<Vec<(u8, u8)>> },
+    /// `(B)`, `(L)`, `(W)` or their negation, as a condition on one byte: the
+    /// one before the position for [`Side::Before`], the one at it otherwise.
+    /// It consumes nothing. An end of the object is every kind of boundary.
+    Edge { mark: Mark, side: Side, neg: bool },
+}
+
+/// The kind of boundary of a marker.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum Mark {
+    /// `(B)`
+    Word,
+    /// `(L)`
+    Line,
+    /// `(W)`
+    NonAlnum,
+}
+
+/// Where in its body a marker stands.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum Side {
+    /// First: not part of the match.
+    Before,
+    /// Last: not part of the match.
+    After,
+    /// Between two elements: the byte is consumed by the element that follows.
+    Mid,
+}
+
+impl Mark {
+    /// Whether the byte `b` satisfies the marker, negation applied.
+    fn holds(self, b: u8, side: Side, neg: bool) -> bool {
+        let is = match self {
+            // The word delimiters clamscan takes, which depend on the side.
+            Mark::Word => match b {
+                b'\t'..=b'\r' | b' ' | b'-' | b'/' | b'_' => true,
+                b'.' | b'<' | b'@' => side != Side::After,
+                b'"' | b'\'' | b'=' | b'>' => side != Side::Before || neg,
+                _ => false,
+            },
+            // clamscan takes LF alone. A CR is a line's end too, but does not
+            // fail a negated marker, which would lose what clamscan finds.
+            Mark::Line => b == b'\n' || (b == b'\r' && !neg),
+            Mark::NonAlnum => !b.is_ascii_alphanumeric(),
+        };
+        is != neg
+    }
+}
+
+/// Whether a marker holds at `pos`.
+fn edge_holds<B: ByteSource + ?Sized>(buf: &B, pos: usize, mark: Mark, side: Side, neg: bool) -> bool {
+    let at = match side {
+        Side::Before => pos.checked_sub(1),
+        Side::After | Side::Mid => (pos < buf.len()).then_some(pos),
+    };
+    match at {
+        Some(i) => mark.holds(byte_at(buf, i), side, neg),
+        None => !neg,
+    }
 }
 
 /// Whether a masked branch matches the window at `hay`, which must be the
@@ -1041,6 +1099,7 @@ impl Elem {
         match self {
             Elem::Bytes(b) => Some(b.len()),
             Elem::AnyByte | Elem::HiNibble(_) | Elem::LoNibble(_) => Some(1),
+            Elem::Edge { .. } => Some(0),
             Elem::Gap { min, max } => match max {
                 Some(m) if m == min => Some(*min),
                 _ => None,
@@ -3358,6 +3417,7 @@ impl SigEngine {
                 Elem::AnyByte => "?".to_string(),
                 Elem::HiNibble(_) | Elem::LoNibble(_) => "n".to_string(),
                 Elem::Gap { min, max } => format!("G{{{min},{max:?}}}"),
+                Elem::Edge { .. } => "E".to_string(),
                 Elem::Alt { opts, neg } => {
                     format!("A{}{}", if *neg { "!" } else { "" }, opts.len())
                 }
@@ -3383,6 +3443,7 @@ impl SigEngine {
                     Elem::AnyByte => "?".to_string(),
                     Elem::HiNibble(_) | Elem::LoNibble(_) => "n".to_string(),
                     Elem::Gap { min, max } => format!("G{{{},{:?}}}", min, max),
+                    Elem::Edge { .. } => "E".to_string(),
                     Elem::Alt { opts, neg } => {
                         format!("A{}{}", if *neg { "!" } else { "" }, opts.len())
                     }
@@ -5250,6 +5311,14 @@ fn reach(body: &Body) -> Option<(usize, usize)> {
             ),
         },
     };
+    // A marker at either end reads one byte outside the match.
+    for e in body.elems.iter().flatten() {
+        match e {
+            Elem::Edge { side: Side::Before, .. } => back = back.saturating_add(1),
+            Elem::Edge { side: Side::After, .. } => fwd = fwd.saturating_add(1),
+            _ => {}
+        }
+    }
     // `::f` reads the character before the match and the one after its end.
     if let Some((len, wide)) = body.word() {
         let char_len = 1 + usize::from(wide);
@@ -5575,6 +5644,9 @@ fn match_forward<B: ByteSource + ?Sized>(
                 && byte_at(buf, pos) & 0x0f == *l
                 && match_forward(rest, buf, pos + 1, nocase, budget)
         }
+        &Elem::Edge { mark, side, neg } => {
+            edge_holds(buf, pos, mark, side, neg) && match_forward(rest, buf, pos, nocase, budget)
+        }
         Elem::Gap { min, max } => {
             let avail = buf.len().saturating_sub(pos);
             let hi = max.unwrap_or(avail).min(avail);
@@ -5706,6 +5778,12 @@ fn match_backward<B: ByteSource + ?Sized>(
                 return None;
             }
             match_backward(rest, buf, end - 1, nocase, budget)
+        }
+        &Elem::Edge { mark, side, neg } => {
+            if !edge_holds(buf, end, mark, side, neg) {
+                return None;
+            }
+            match_backward(rest, buf, end, nocase, budget)
         }
         Elem::Gap { min, max } => {
             let hi = max.unwrap_or(end).min(end);
@@ -6749,6 +6827,49 @@ fn advance_neg_alt<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
 /// `max` is `None`). Each interval `[lo,hi]` expands to `[lo+min,
 /// min(hi+max, n)]` (the union over every start position of its reachable gap
 /// window), clamped to the buffer length `n`.
+/// The positions of `cur` at which the marker holds.
+fn advance_edge<B: ByteSource + ?Sized>(
+    cur: &[(usize, usize)],
+    buf: &B,
+    (mark, side, neg): (Mark, Side, bool),
+    out: &mut Vec<(usize, usize)>,
+    budget: &mut u64,
+    max_reach: usize,
+) {
+    let n = buf.len();
+    // How far a position is past the byte it looks at.
+    let past = usize::from(side == Side::Before);
+    for &(lo, hi) in cur {
+        if *budget == 0 {
+            mark_pool_spent();
+            return;
+        }
+        *budget -= 1;
+        // The end of the object, where there is no byte to look at.
+        if past == 1 && lo == 0 && !neg && !reach_push(out, 0, 0, max_reach) {
+            return;
+        }
+        let (from, to) = (lo.max(past) - past, (hi + 1).saturating_sub(past).min(n));
+        let mut full = false;
+        if from < to {
+            buf.chunks(from, to, &mut |at, chunk| {
+                for (k, &b) in chunk.iter().enumerate() {
+                    let p = at + k + past;
+                    if mark.holds(b, side, neg) && !reach_push(out, p, p, max_reach) {
+                        full = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            *budget = budget.saturating_sub((to - from) as u64);
+        }
+        if full || (past == 0 && hi >= n && !neg && !reach_push(out, n, n, max_reach)) {
+            return;
+        }
+    }
+}
+
 fn advance_gap(cur: &[(usize, usize)], min: usize, max: Option<usize>, n: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::with_capacity(cur.len());
     for &(lo, hi) in cur {
@@ -6837,6 +6958,12 @@ fn gap_split_match<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             Elem::Gap { min, max } => {
                 cur = advance_gap(&cur, *min, *max, buf.len());
             }
+            &Elem::Edge { mark, side, neg } => {
+                next.clear();
+                advance_edge(&cur, buf, (mark, side, neg), &mut next, budget, occ.reach);
+                coalesce(&mut next);
+                std::mem::swap(&mut cur, &mut next);
+            }
         }
     }
     !cur.is_empty()
@@ -6852,6 +6979,7 @@ fn max_total_width(toks: &[Elem]) -> Option<usize> {
             Elem::AnyByte | Elem::HiNibble(_) | Elem::LoNibble(_) => 1,
             Elem::Gap { max: Some(m), .. } => *m,
             Elem::Gap { max: None, .. } => return None,
+            Elem::Edge { .. } => 0,
             Elem::Alt { opts, .. } => opts.iter().map(|o| o.len()).max().unwrap_or(0),
             Elem::AltMasked { opts } => opts.iter().map(|o| o.len()).max().unwrap_or(0),
         };
@@ -6962,6 +7090,10 @@ fn gap_split_match_backward<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             Elem::Gap { min, max } => {
                 next = advance_gap(cur, *min, *max, buf.len());
             }
+            &Elem::Edge { mark, side, neg } => {
+                advance_edge(cur, buf, (mark, side, neg), &mut next, budget, occ.reach);
+                coalesce(&mut next);
+            }
         }
         reach.push(next);
     }
@@ -7015,6 +7147,12 @@ fn gap_split_match_backward<B: ByteSource + ?Sized, L: ByteSource + ?Sized>(
             // takes the shortest gap that still admits a full match, i.e. the
             // *greatest* reachable position in `[cur - hi, cur - min]`. One
             // binary search replaces that loop.
+            &Elem::Edge { mark, side, neg } => {
+                if !edge_holds(buf, cur, mark, side, neg) {
+                    return None;
+                }
+                cur
+            }
             Elem::Gap { min, max } => {
                 let hi = max.unwrap_or(cur).min(cur);
                 if *min > hi {
@@ -8856,6 +8994,57 @@ mod tests {
     }
 
     #[test]
+    fn boundary_markers_hold_only_at_their_boundary() {
+        use crate::byte_source::BlockCache;
+        // The body or sub-signature, what it matches, what it does not.
+        type Case = (&'static str, &'static [&'static str], &'static [&'static str]);
+        let cases: &[Case] = &[
+            ("(B)72756e", &["run", "a run", "a_run", "a.run", "<run"], &["trunk", "a\"run"]),
+            ("72756e(B)", &["run", "run ", "run=", "run\""], &["runk", "run."]),
+            ("(L)72756e(L)", &["run", "a\r\nrun\r\nb", "\nrun\r"], &[" run", "run "]),
+            ("(W)72756e(W)", &["run", "=run.", "_run_"], &["trun", "runk", "1run"]),
+            ("!(B)72756e", &["trun"], &["run", " run", "\"run"]),
+            ("72756e!(L)", &["run ", "run\r\n"], &["run", "run\n"]),
+            ("6162!(L)6364", &["ab cd", "ab\rcd"], &["ab\ncd", "abcd"]),
+            ("!(W)72756e!(W)", &["trunk"], &["run", " runk", "trun "]),
+            ("6162(B)6364", &["ab cd", "ab.cd", "ab\"cd"], &["abcd", "abzcd", "ab  cd"]),
+            ("6162(L)6364", &["ab\ncd", "ab\r\ncd", "ab\rcd"], &["abcd", "ab cd"]),
+            ("6162!(W)6364", &["abzcd"], &["ab cd", "abcd"]),
+            // The anchor past a gap: the marker is checked going backward.
+            ("(B)61*6263646566", &["a..bcdef", " a bcdef"], &["za..bcdef"]),
+            ("72756e{0-2}(B)", &["run", "runny"], &["runnings"]),
+            ("1:(B)72756e", &[" run"], &["run", "  run", "xrun"]),
+            ("EOF-3:72756e(B)", &["a run"], &["run "]),
+            ("(B)72756e::i", &[" RUN"], &["TRUN"]),
+            ("(B)72756e::w", &[" r\0u\0n\0"], &["tr\0u\0n\0"]),
+            ("6162(B)6364::w", &["a\0b\0 \0c\0d\0"], &["a\0b\0z\0c\0d\0"]),
+            ("(B)72756e::f", &[" run"], &["a.runs"]),
+        ];
+        for &(sig, yes, no) in cases {
+            let mut b = EngineBuilder::new();
+            b.add_ldb(&format!("T;Target:0;0;{sig}"), false);
+            assert_eq!(b.unsupported(), 0, "{sig}");
+            let e = b.build();
+            for (object, want) in yes.iter().map(|o| (o, true)).chain(no.iter().map(|o| (o, false))) {
+                let found = e.scan(object.as_bytes(), FileType::Unknown).is_some();
+                assert_eq!(found, want, "{sig} on {object:?}");
+                // Read in blocks, with the boundary on either side of an edge.
+                if sig.contains("::w") || sig.starts_with("1:") {
+                    continue;
+                }
+                for pad in 56..66 {
+                    let mut file = vec![b'\n'; pad];
+                    file.extend(object.as_bytes());
+                    let src = BlockCache::with_sizes(std::io::Cursor::new(file.clone()), 64, 256).unwrap();
+                    let streamed = e.scan_first_source(&src, FileType::Unknown, None, None, None, &|_, _| false, WholeLimits::NONE, None);
+                    let whole = e.scan(&file, FileType::Unknown);
+                    assert_eq!(streamed, whole, "{sig} on {object:?} after {pad} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ldb_subsig_offset_prefix() {
         // Subsignature with a numeric offset prefix: must match at offset 2.
         let mut b = EngineBuilder::new();
@@ -9051,6 +9240,9 @@ mod tests {
             }
             Elem::LoNibble(l) => {
                 pos < buf.len() && buf[pos] & 0x0f == *l && bt_match(rest, buf, pos + 1, nocase)
+            }
+            &Elem::Edge { mark, side, neg } => {
+                edge_holds(buf, pos, mark, side, neg) && bt_match(rest, buf, pos, nocase)
             }
             Elem::Gap { min, max } => {
                 let avail = buf.len().saturating_sub(pos);

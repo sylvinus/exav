@@ -256,7 +256,7 @@ gives the flag or environment variable that does the same job, or "none".
 
 | Directive | What it does | exav equivalent | Notes |
 |---|---|---|---|
-| `LogFile` | Scan/status log path | `--log FILE` | Scan results only, one line per scan the daemon answers, under the daemon's own view of the target (`stream:` for `INSTREAM`, `fd:` for `FILDES`); a name that is not UTF-8 is written as its bytes, as clamd writes it. clamd's log also carries startup, connection and reload lines; exav writes those to stderr for the supervisor to route. Reopened on `SIGHUP`, as clamd does. |
+| `LogFile` | Scan/status log path | `--log FILE` | Scan results only, one line per scan a clamd listener answers, under the daemon's own view of the target (`stream:` for `INSTREAM`, `fd:` for `FILDES`), and over ICAP and HTTP one per object that was not clean; a name that is not UTF-8 is written as its bytes, as clamd writes it. clamd's log also carries startup, connection and reload lines; exav writes those to stderr for the supervisor to route. Reopened on `SIGHUP`, as clamd does. |
 | `LogFileMaxSize` | Rotate at this size | none | |
 | `LogFileUnlock` | Do not lock the log | none | |
 | `LogRotate` | Rotate the log | none | Rotate with logrotate: exav reopens `--log` on `SIGHUP`. |
@@ -348,7 +348,7 @@ exav acts as a daemon client when given `--connect` together with paths.
 | `--stdout` | Write to stdout instead of stderr | none | absent | exav already writes results to stdout. |
 | `--log=FILE`, `-l` | Save scan report to FILE | `--log` | same | Client replies are mirrored into the log. **`-l` is absent.** |
 | `--file-list=FILE`, `-f` | Scan files listed in FILE | `--files-from` | renamed | **`-f` is absent.** |
-| `--ping`, `-p A[:I]` | Ping the daemon until it answers | `--ping` | differs | One probe, not `A` attempts at `I` seconds; a supervisor or `HEALTHCHECK` owns the retrying. With no `--connect` it probes the listener this configuration serves, so a container health check needs no address, and it speaks the protocol it finds there: `PING` on clamd, `OPTIONS` on ICAP. |
+| `--ping`, `-p A[:I]` | Ping the daemon until it answers | `--ping` | differs | One probe, not `A` attempts at `I` seconds; a supervisor or `HEALTHCHECK` owns the retrying. With no `--connect` it probes the listener this configuration serves, so a container health check needs no address, and it speaks the protocol it finds there: `PING` on clamd, `OPTIONS` on ICAP, a `GET` on HTTP. |
 | `--wait`, `-w` | Wait for the daemon to start | none | absent | |
 | `--remove` | Delete infected files | none | absent | Out of scope by design. |
 | `--move=DIRECTORY` | Move infected files | none | absent | Same. |
@@ -382,7 +382,7 @@ Two client-mode behaviours have no flag:
 | `--sig-sources <URL\|FILE>` | Where `--auto-update` fetches from: exact URLs, mirror bases (trailing `/`), or a file of either, which may be a `freshclam.conf`. |
 | `--db-url <URL>` | A prebuilt `.exavdb` to pull and serve instead of signature files. |
 | `--build-db <FILE>` | Compile the loaded signatures into a prebuilt `.exavdb` and exit. |
-| `--listen <ADDR>` | Serve on this address. `clamd://` and `icap://`; naming both serves both from one process over one database, and a protocol can be named several times. The address carries its listener's settings: for ICAP the service names, preview, keep-alive and the `X-Infection-Found` policy (see the [ICAP guide](/scanner/guides/icap/)). |
+| `--listen <ADDR>` | Serve on this address: `clamd://`, `icap://` or [`http://`](/scanner/guides/http/). Naming several serves them from one process over one database, and a protocol can be named several times. The address carries its listener's settings: for ICAP the service names, preview, keep-alive and the `X-Infection-Found` policy (see the [ICAP guide](/scanner/guides/icap/)). |
 | `--listen-health <ADDR>` | Also answer "are you there?" on this address and scan nothing, so a busy daemon is not restarted by its health check. `http://` serves `GET /healthz` and a Prometheus `GET /metrics`; repeatable (see [Health listener](/scanner/reference/cli/#health-listener)). |
 | `--connect <ADDR>` | Scan by handing each file to a daemon already running here. |
 | `--send-as <WHAT>` | What that client hands over: `path`, `contents` or `fd`. |
@@ -399,6 +399,7 @@ Two client-mode behaviours have no flag:
 | `--max-process-bytes <SIZE\|off>` | Address-space cap (`RLIMIT_AS`): per worker in the pool, the whole process otherwise. |
 | `--allow-shutdown` | Honour the clamd `SHUTDOWN` command. Off by default. |
 | `--shutdown-wait-secs <SECS\|off>` | The longest a stopping daemon waits for the scans in progress (8 by default). |
+| `--thumbnail`, `--thumbnail-secs`, `--thumbnail-max-edge`, `--thumbnail-max-bytes`, `--thumbnail-max-pixels`, `--thumbnail-fonts` | Small pictures of files from the daemon, in a build with the `thumbnail` feature, and their limits (see [Thumbnails](/scanner/guides/daemon/#thumbnails)). |
 | `--allow-http-scan` | Fetch `http(s)://` scan targets, one-shot or through `SCANURL`. Off by default. |
 | `--http-timeout-secs`, `--http-max-redirects`, `--http-redirect-private`, `--http-request-bytes`, `--http-spill` | How those targets are fetched. |
 | `--object-cache-bytes <SIZE>`, `--object-cache-block-bytes <SIZE>` | The memory of the block cache an object read in place is scanned through, and its unit. |

@@ -150,10 +150,11 @@ One edit of each, all to the same number:
 - The snippets in the docs that show a version:
   `grep -rn "<old version>" --exclude-dir=target --exclude-dir=node_modules .`
   (`crates/exav/src/main.rs`, `docs/DATABASE.md`, `www/src/content/docs`...).
-- `@exav/fonts` (`packages/fonts`) is apart: it has its own version, raised
-  only when what it ships changes (`cut.py`, its sources, `fonts.json`, the
-  licence or the README). Raise the patch number for the same files under the
-  same names; raise the minor number when a file name or the shape of
+- `@exav/fonts` (`packages/fonts`) and `@exav/fonts-cjk` (`packages/fonts-cjk`)
+  are apart: each has its own version, raised only when what it ships changes
+  (what `packages/fonts/cut.py` makes of it, `fonts.json`, the licence or the
+  README; `@exav/fonts` ships `cut.py` too). Raise the patch number for the same
+  files under the same names; raise the minor number when a file name or the shape of
   `fonts.json` changes, and then the range the viewer documents
   (`crates/exav-viewer/README.md`, the site's `viewer/api.md`).
 - The Helm chart (`deploy/helm`, version 0.0.0 in the repository) takes the
@@ -210,9 +211,12 @@ plugged in (a laptop on battery runs slower) and doing nothing else:
 
 ## 9. Gate and publish
 
-The Office crates (`exav-office-base`, `exav-office-word`, `exav-office`) are
-published in that order, after `exav-unpack` and before `exav-render`, as the
-`CRATES` list of `scripts/release.sh` has them.
+The `exav-render-*` crates are published after `exav-unpack` and before
+`exav-render`, `exav-render-ooxml` before the three Office formats and
+`exav-render-shared` before PDF and CAD, as the `CRATES` list of
+`scripts/release.sh` has them. crates.io takes five crates it does not know yet,
+then one every ten minutes: the script waits and tries again, so a release with
+several new crates takes longer.
 
 - `scripts/release.sh --gate-only`, then `make publish-check` (the gate and
   `cargo publish --dry-run` of every crate), then `make publish`.
@@ -246,12 +250,13 @@ published in that order, after `exav-unpack` and before `exav-render`, as the
 - If a job of the release fails, use "Re-run failed jobs". Running all jobs
   again builds and replaces the files of the release, and once the npm packages
   are published the two no longer carry the same bytes.
-- `@exav/fonts` needs nothing by hand: the `fonts-pack` and `fonts` jobs of
-  `release.yml` cut the files and publish them when the version of `packages/fonts/package.json`
-  is not on npm. It uses npm's trusted publishing, which is set in the
-  package's settings on npmjs.com (repository `sylvinus/exav`, workflow
-  `release.yml`) and can only be set once the package exists: the first version
-  is published by hand, from a tarball cut as `cut.py`'s header says. Do it
+- `@exav/fonts` and `@exav/fonts-cjk` need nothing by hand: the `fonts-pack` and
+  `fonts` jobs of `release.yml` cut the files of each one whose version (in its
+  `package.json`) is not on npm, and publish it. They use npm's trusted
+  publishing, which is set in the settings of each package on npmjs.com
+  (repository `sylvinus/exav`, workflow `release.yml`) and can only be set once
+  the package exists: the first version of each is published by hand, from a
+  tarball cut as the header of `packages/fonts/cut.py` says. Do it for both
   before the tag is pushed, or the `fonts` job fails.
 - After: install from the registry in a clean directory (`cargo install exav --locked`,
   `npm install @exav/viewer`), run `exav --version` and scan the EICAR test
