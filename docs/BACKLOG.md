@@ -287,6 +287,12 @@ scanner's, and are not part of this aim.
   is 944 bytes. A smaller `Block` (the rare large parts of a paragraph behind
   a pointer) makes such a document, and every large one, cheaper.
 
+- **Word documents of thousands of pages**: pages are drawn 32 at a time, and
+  each batch goes over the list of all the pages (`retained_pages_display_list`
+  in `exav-render-docx`), so the time grows faster than the pages: 4.2 s for
+  5,000 empty pages and 14.5 s for 10,000 in a debug build. This is not counted
+  as work. Larger batches in such documents would do it, for more memory.
+
 - **RAR**: a single archive is read in place, keeping only the window, and a
   multi-volume set past `--max-object-bytes` is read across its volumes, and
   so are encrypted archives and RAR5 links. RAR5 output could be drained from
@@ -1524,7 +1530,7 @@ Open:
     proportions and fits inside, with no cropping and no bars.
     A second command (such as `EXTHUMBNAIL 256`) draws without scanning: its
     answer has no `status`, so it cannot be read as a clean verdict. Over HTTP
-    the same is `POST /v1/thumbnail`, whose answer is the PNG itself, or a code
+    the same is `POST /api/v1.0/thumbnail`, whose answer is the PNG itself, or a code
     and a reason when there is none.
     First PDF, DWG, DXF, images and camera RAW; then Word, Excel and PowerPoint,
     and DOC, XLS, PPT, RTF and OpenDocument through their converters.
@@ -1534,14 +1540,39 @@ Open:
   - More pages on the site, later: Nextcloud, S3, a nightly scan in Kubernetes,
     a list of programs known to work.
 - **An HTTP address that scans the file it is sent: decided on 28 December for
-  0.0.5.** `POST /v1/scan`, the connection open until the answer, no queue, no
-  scan of an address given by the client. 200 is clean, 406 infected, 422
+  0.0.5.** `POST /api/v1.0/scan`, the connection open until the answer, no queue,
+  no scan of an address given by the client. 200 is clean, 406 infected, 422
   partial, 500 an error; a client that asks for signs of life gets 202 at once
   and reads the verdict in the body. No password, any web page may call it, no
   `clamav-rest` path: a token and that path can come when someone asks. Later,
   for several instances that talk
   to each other: jobs asked for by id and results by hash; their paths are kept
   free.
+- **The HTTP API of [file-scanner](https://github.com/suitenumerique/file-scanner)
+  (after 0.0.5)**, so that exav can take its place. exav's paths have its
+  `/api/v1.0/` prefix since 1 January; its client is django-lasuite. Off unless
+  the keys of callers are configured. Its other paths answer `501` in 0.0.5
+  (`Route::Planned`). To add:
+  - `POST /api/v1.0/scan-async`: `url`, `filename`, `webhook_url`, `metadata`
+    and `encryption` in JSON, answered `202` with `job_id` and `status`
+    `pending`. The queue is in memory: a caller sends a lost job again.
+  - Callers' requests signed with Ed25519 (JWT bound to the method, the target
+    and the body), with the key settings of file-scanner.
+  - The result posted to `webhook_url`, signed and tried again, and the public
+    key at `/.well-known/jwks.json`.
+  - Files encrypted by the caller (`aes-256-gcm-chunked-v1`), decrypted before
+    the scan.
+  - The hosts a file may be fetched from and a result posted to, as a list;
+    private addresses refused unless listed.
+  - In the answer of `/scan`, beside the members it has: `malware` (`true`,
+    `false`, or `null` when not known), `scanners`, `error_kind`, `error` and
+    `api_version`. The `categories` and `scanners` parameters, `400` today.
+  - `/api/v2.0/`, whose `verdicts` has a word for a file not fully examined.
+  - Two differences to settle: file-scanner answers `200` whatever the verdict
+    and `503` when no engine ran, where exav has `406`, `422` and `500`; and in
+    a posted result `status` is that of the job (`done`, `error`), not the
+    verdict.
+  - Last, as no client uses it: `GET /jobs/{job_id}`.
 - **Word, Excel and PowerPoint drawn natively: decided on 28 December for 0.0.5.**
   A render-only copy of BetterOffice (Rust, Apache-2.0) in the tree, all three
   formats. The outside crates it calls are replaced by modules with the same

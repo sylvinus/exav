@@ -1,6 +1,6 @@
-//! The HTTP scan listener: `POST /v1/scan` with the file as the body, answered
-//! on the same connection with the JSON of `EXINSTREAM`, and `GET /v1/version`.
-//! One request to a connection.
+//! The HTTP scan listener: `POST /api/v1.0/scan` with the file as the body,
+//! answered on the same connection with the JSON of `EXINSTREAM`, and
+//! `GET /api/v1.0/version`. One request to a connection.
 //!
 //! The listener receives the object and answers; the scan is done by a worker
 //! of the pool, or in this process under `--workers threads`. A worker whose

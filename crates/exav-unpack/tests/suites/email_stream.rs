@@ -1315,6 +1315,47 @@ fn attached_messages_are_read_as_they_are_in_memory() {
     }
 }
 
+/// Messages that are each the whole body of the one around it end at one
+/// delimiter. The parts of the multiparts they are in, before them and after
+/// them, are all read.
+#[test]
+fn the_parts_around_messages_that_end_together_are_all_read() {
+    let part = |s: &str| format!("Content-Type: text/plain\r\n\r\n{s}\r\n");
+    let filler = part(&"x".repeat(100_000));
+    for levels in 1..=4usize {
+        for kind in ["rfc822", "Global"] {
+            for inner in ["From: c@example.com\r\n\r\ninnermost", ""] {
+                let chain = format!("Content-Type: message/{kind}\r\n\r\n").repeat(levels) + inner;
+                let inn = format!(
+                    "--INN\r\n{}--INN\r\n{chain}\r\n--INN\r\n{}--INN--\r\n",
+                    part("first"),
+                    part("second")
+                );
+                // Alone in its multipart, where nothing tells its end but the
+                // closing delimiter.
+                let alone = format!("--INN\r\n{chain}\r\n--INN--\r\n");
+                for (inn, marks) in [(inn, &["first", "second"][..]), (alone, &[])] {
+                    let parts = format!(
+                        "--OUT\r\n{}--OUT\r\nContent-Type: multipart/mixed; boundary=\"INN\"\r\n\r\n\
+                         {inn}--OUT\r\n{}--OUT\r\n{filler}--OUT--\r\n",
+                        part("before"),
+                        part("after")
+                    );
+                    let blob = mime("multipart/mixed; boundary=\"OUT\"", &parts);
+                    let what = format!("{levels} {kind} {} {marks:?}", inner.len());
+                    let got = in_memory(&blob);
+                    for mark in marks.iter().chain(&["before", "after"]) {
+                        let n = got.iter().filter(|m| m.2 == mark.as_bytes()).count();
+                        assert_eq!(n, 1, "{what}: {mark}, {:?}", brief(&got));
+                    }
+                    assert_eq!(has(&got, b"innermost"), !inner.is_empty(), "{what}");
+                    assert_read_alike(&what, &blob);
+                }
+            }
+        }
+    }
+}
+
 /// An attached message whose headers never end before the next delimiter has
 /// no headers to take apart: its lines are a text part, with the signature.
 /// (The parser in memory reads them as header lines and drops the ones that

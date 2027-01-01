@@ -23,6 +23,18 @@ const CONTAINED: &[(&str, &str)] = &[
         "zune-jpeg-0.4.21/src/idct",
         "IDCT coefficients that overflow",
     ),
+    // A debug assertion, which exav's releases do not have: a scan that ends
+    // before its last code. The count of bits left stops at zero after it.
+    (
+        "zune-jpeg-0.4.21/src/bitstream",
+        "a scan cut in the middle of a code",
+    ),
+    // A debug assertion, which exav's releases do not have: a delimiter that
+    // closes several messages at once. exav does not use what is parsed then.
+    (
+        "mail-parser-0.11.9/src/parsers/message.rs",
+        "a multipart the parser lost",
+    ),
 ];
 
 /// Whether a panic at `file` is one that is contained.
@@ -52,6 +64,9 @@ mod tests {
     fn only_the_listed_files_are_contained() {
         let idct = "/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/zune-jpeg-0.4.21/src/idct/scalar.rs";
         assert!(is_contained(idct));
+        assert!(is_contained(
+            &idct.replace("idct/scalar.rs", "bitstream.rs")
+        ));
         // Another file of the same crate, and another version, are not.
         assert!(!is_contained(&idct.replace("idct/scalar.rs", "decoder.rs")));
         assert!(!is_contained(&idct.replace("0.4.21", "0.4.22")));

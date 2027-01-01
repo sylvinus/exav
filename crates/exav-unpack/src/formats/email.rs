@@ -423,6 +423,34 @@ fn boundaries(msg: &Message<'_>) -> Vec<String> {
     out
 }
 
+/// Whether the whole body of `msg`, or of a message attached to it, is an
+/// attached message as it lies. The delimiter that ends several messages at
+/// once ends only the innermost for the parser (mail-parser 0.11.9), which
+/// then takes the parts of one message for those of another and drops some.
+fn is_message_in_message(msg: &Message<'_>) -> bool {
+    let mut pending = vec![msg];
+    while let Some(m) = pending.pop() {
+        // By its headers: an empty one is given as a text.
+        let attached = m.parts.first().is_some_and(|p| {
+            matches!(p.encoding, Encoding::None)
+                && p.content_type().is_some_and(|ct| {
+                    ct.ctype().eq_ignore_ascii_case("message")
+                        && ct.subtype().is_some_and(|s| {
+                            s.eq_ignore_ascii_case("rfc822") || s.eq_ignore_ascii_case("global")
+                        })
+                })
+        });
+        if attached {
+            return true;
+        }
+        pending.extend(m.parts.iter().filter_map(|p| match &p.body {
+            PartType::Message(inner) => Some(inner),
+            _ => None,
+        }));
+    }
+    false
+}
+
 /// The closing delimiters a message lacks: a multipart that is cut short, or
 /// that its writer never closed, has its last part dropped by the parser, and
 /// a mail reader shows that part. Inner multiparts are closed first.
@@ -739,19 +767,17 @@ fn unheld_bytes(
 ///
 /// With [`Budget::set_unheld_lines`] the lines of each message that none of
 /// its parts holds follow the parts, as members of their own.
-pub(crate) fn extract_email(data: &[u8], budget: &mut Budget, visit: Sink) -> crate::Extracted {
-    extract_email_with(data, &[], budget, visit)
-}
-
-/// [`extract_email`] for a message that follows `lead`: the line that starts a
-/// message of a mailbox, which the parser is not given, and with which the
-/// lines no part holds start.
-pub(super) fn extract_email_with(
+///
+/// `lead` is the line that starts a message of a mailbox, which the parser is
+/// not given, and with which the lines no part holds start. `Ok(None)`, with
+/// nothing handed over, for a message the parser may have lost parts of (see
+/// [`is_message_in_message`]).
+pub(super) fn extract_email(
     file: &[u8],
     lead: &[u8],
     budget: &mut Budget,
     visit: Sink,
-) -> crate::Extracted {
+) -> Result<Option<Option<Stop>>, LimitHit> {
     fn parse(bytes: &[u8]) -> Result<Message<'_>, LimitHit> {
         MessageParser::default()
             .parse(bytes)
@@ -795,6 +821,9 @@ pub(super) fn extract_email_with(
         bool,
     );
     let mut entries: Vec<Held<'_>> = Vec::new();
+    if is_message_in_message(&msg) {
+        return Ok(None);
+    }
     let (found, seen) = leaves(&msg, depth)?;
     let mut yenc = super::yenc::Collector::default();
     for (name, part, bytes, raw) in found {
@@ -864,7 +893,7 @@ pub(super) fn extract_email_with(
         entry.unheld_lines = unheld_lines;
         entry.same_member = same_member;
         if let Some(r) = visit(entry, budget) {
-            return Ok(Some(r));
+            return Ok(Some(Some(r)));
         }
         // A file uuencoded into the text, as old mailers sent attachments.
         #[cfg(feature = "uuencode")]
@@ -873,13 +902,13 @@ pub(super) fn extract_email_with(
             && let Some(r) =
                 super::uuencode::extract_uuencode(&mut &bytes[..], budget, &mut *visit)?
         {
-            return Ok(Some(r));
+            return Ok(Some(Some(r)));
         }
     }
     for entry in yenc.finish(budget)? {
         if let Some(r) = visit(entry, budget) {
-            return Ok(Some(r));
+            return Ok(Some(Some(r)));
         }
     }
-    Ok(None)
+    Ok(Some(None))
 }

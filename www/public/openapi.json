@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "exav HTTP API",
-    "version": "1",
-    "description": "The API of an exav `http://` listener: the body of a request is the file, the answer is its verdict in JSON. Every connection carries one request and is closed after its answer. There is no password: keep the address on a private network or a Unix socket, or put it behind a proxy that authenticates. Guide: https://exav.org/scanner/guides/http/",
+    "version": "1.0",
+    "description": "The API of an exav `http://` listener: the body of a request is the file, the answer is its verdict in JSON. A later exav may add members to an answer: ignore the ones you do not know.Every connection carries one request and is closed after its answer. There is no password: keep the address on a private network or a Unix socket, or put it behind a proxy that authenticates. Guide: https://exav.org/scanner/guides/http/",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -17,7 +17,7 @@
   ],
   "security": [],
   "paths": {
-    "/v1/scan": {
+    "/api/v1.0/scan": {
       "post": {
         "operationId": "scan",
         "summary": "Scan a file",
@@ -84,7 +84,7 @@
         }
       }
     },
-    "/v1/version": {
+    "/api/v1.0/version": {
       "get": {
         "operationId": "version",
         "summary": "The versions of exav and of its signature database",
@@ -120,7 +120,7 @@
         }
       }
     },
-    "/v1/thumbnail": {
+    "/api/v1.0/thumbnail": {
       "post": {
         "operationId": "thumbnail",
         "summary": "Draw a picture of a file",
@@ -168,10 +168,60 @@
           }
         }
       }
+    },
+    "/api/v1.0/scan-async": {
+      "post": {
+        "operationId": "scanAsync",
+        "summary": "Not implemented yet",
+        "responses": { "501": { "$ref": "#/components/responses/Planned" } }
+      }
+    },
+    "/api/v1.0/jobs/{job_id}": {
+      "get": {
+        "operationId": "job",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "summary": "Not implemented yet",
+        "responses": { "501": { "$ref": "#/components/responses/Planned" } }
+      }
+    },
+    "/api/v2.0/scan": {
+      "post": {
+        "operationId": "scanV2",
+        "summary": "Not implemented yet",
+        "responses": { "501": { "$ref": "#/components/responses/Planned" } }
+      }
+    },
+    "/api/v2.0/scan-async": {
+      "post": {
+        "operationId": "scanAsyncV2",
+        "summary": "Not implemented yet",
+        "responses": { "501": { "$ref": "#/components/responses/Planned" } }
+      }
+    },
+    "/api/v2.0/jobs/{job_id}": {
+      "get": {
+        "operationId": "jobV2",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "summary": "Not implemented yet",
+        "responses": { "501": { "$ref": "#/components/responses/Planned" } }
+      }
+    },
+    "/.well-known/jwks.json": {
+      "get": {
+        "operationId": "jwks",
+        "summary": "Not implemented yet",
+        "responses": { "501": { "$ref": "#/components/responses/Planned" } }
+      }
     }
   },
   "components": {
     "parameters": {
+      "JobId": {
+        "name": "job_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" }
+      },
       "Name": {
         "name": "name",
         "in": "query",
@@ -308,6 +358,14 @@
           }
         }
       },
+      "Planned": {
+        "description": "This version of exav does not have the path yet (`code` `not-implemented`).",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Refusal" }
+          }
+        }
+      },
       "NotImplemented": {
         "description": "A transfer coding other than `chunked`.",
         "content": {
@@ -396,7 +454,7 @@
         "properties": {
           "v": { "const": 1 },
           "status": { "const": "ERROR" },
-          "code": { "type": "string", "enum": ["bad-request", "too-slow", "scan-failed", "busy", "stopping"] },
+          "code": { "type": "string", "enum": ["bad-request", "too-slow", "scan-failed", "not-implemented", "busy", "stopping"] },
           "reason": { "type": "string" }
         }
       },

@@ -34,7 +34,7 @@ fn options() -> ScanOptions {
     o
 }
 
-const HEAD: &str = "POST /v1/scan HTTP/1.1\r\nHost: h\r\n";
+const HEAD: &str = "POST /api/v1.0/scan HTTP/1.1\r\nHost: h\r\n";
 
 fuzz_target!(|input: Input| {
     let opts = options();

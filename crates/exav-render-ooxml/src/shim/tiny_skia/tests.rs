@@ -492,6 +492,40 @@ fn the_limits_of_a_path_are_settings() {
 }
 
 #[test]
+fn a_curve_longer_than_can_be_searched_is_dashed() {
+    let mut b = PathBuilder::new();
+    b.move_to(0.0, 5.0);
+    b.quad_to(5e14, 1e15, 1e15, 5.0);
+    b.cubic_to(1e38, -1e38, -1e38, 1e38, 30.0, 5.0);
+    let long = b.finish().unwrap();
+    let dash = StrokeDash::new(vec![1e14, 1e14], 0.0);
+    guard::file(guard::Limits::OFF, || {
+        let quad = {
+            let mut b = PathBuilder::new();
+            b.move_to(0.0, 5.0);
+            b.quad_to(5e14, 1e15, 1e15, 5.0);
+            b.finish().unwrap()
+        };
+        // About 1.5e15 long.
+        let cut = quad.dash(dash.as_ref().unwrap(), 1.0).unwrap();
+        let moves = |p: &Path| {
+            p.segments()
+                .filter(|s| matches!(s, PathSegment::MoveTo(_)))
+                .count()
+        };
+        assert!((6..=9).contains(&moves(&cut)), "{}", moves(&cut));
+    });
+    let dashed = Stroke {
+        width: 2.0,
+        dash,
+        ..Stroke::default()
+    };
+    guard::file(guard::Limits::default(), || {
+        white(60, 10).stroke_path(&long, &black(), &dashed, id(), None);
+    });
+}
+
+#[test]
 fn painted_pixels_are_work() {
     let mut p = white(100, 100);
     let mut used = |side: f32| {

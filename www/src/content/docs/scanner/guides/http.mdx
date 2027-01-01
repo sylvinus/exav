@@ -10,7 +10,7 @@ request is the file, and the answer is its verdict in JSON.
 
 ```sh
 exav --listen http://127.0.0.1:8080 -d /var/lib/exav
-curl --data-binary @invoice.pdf http://127.0.0.1:8080/v1/scan
+curl --data-binary @invoice.pdf http://127.0.0.1:8080/api/v1.0/scan
 ```
 
 <Aside type="caution" title="There is no password">
@@ -25,7 +25,7 @@ A Unix socket works too, with `?mode=660` for its permissions:
 
 ```sh
 exav --listen 'http:///run/exav/http.sock?mode=660' -d /var/lib/exav
-curl --unix-socket /run/exav/http.sock -T invoice.pdf -X POST http://localhost/v1/scan
+curl --unix-socket /run/exav/http.sock -T invoice.pdf -X POST http://localhost/api/v1.0/scan
 ```
 
 ## Paths
@@ -34,10 +34,23 @@ The same is described in [OpenAPI 3.1](/openapi.json).
 
 | Request | Answer |
 |---|---|
-| `POST /v1/scan` | The verdict on the body |
-| `POST /v1/thumbnail` | A small picture of the body, with no scan: see [Thumbnails](#thumbnails) |
-| `GET /v1/version` | `{"v":1,"exav":"…","database":"…"}`; also what `exav --ping` asks |
+| `POST /api/v1.0/scan` | The verdict on the body |
+| `POST /api/v1.0/thumbnail` | A small picture of the body, with no scan: see [Thumbnails](#thumbnails) |
+| `GET /api/v1.0/version` | `{"v":1,"exav":"…","database":"…"}`; also what `exav --ping` asks |
 | `OPTIONS` on any of them | What a browser asks before a request from another origin |
+
+`v1.0` is the version of the API. A later exav may add paths, parameters and
+members of an answer to it: ignore the members you do not know. Only an answer
+whose `status` is `OK` says that a file is clean.
+
+The API is meant to grow into the one of
+[file-scanner](https://github.com/suitenumerique/file-scanner). These paths of
+it are answered `501`, with the `code` `not-implemented`, until exav has them:
+
+- `POST /api/v1.0/scan-async` and `GET /api/v1.0/jobs/{job_id}`
+- `POST /api/v2.0/scan`, `POST /api/v2.0/scan-async` and
+  `GET /api/v2.0/jobs/{job_id}`
+- `GET /.well-known/jwks.json`
 
 Any other path is `404`.
 
@@ -88,6 +101,7 @@ A request that gets no verdict is answered with `status` `ERROR` and a `code`:
 | `400`, `404`, `405`, `417`, `501`, `505` | `bad-request` | The request is not one the listener takes, or its body ended early |
 | `408` | `too-slow` | It did not arrive within `?idle-secs=` or `?request-secs=` |
 | `500` | `scan-failed` | The body could not be held |
+| `501` | `not-implemented` | The path is one exav does not have [yet](#paths) |
 | `503` | `busy` | No scan worker was free within `?queue-secs=`, or `?max-connections=` are open. `Retry-After` is set |
 | `503` | `stopping` | The daemon is stopping |
 
@@ -110,10 +124,10 @@ first page, of the first page, sheet or slide of a Word, Excel, PowerPoint,
 RTF or OpenDocument file, or of a DWG or DXF drawing. A size is `N` or `WxH`;
 the picture keeps its proportions inside that box.
 
-- `POST /v1/scan?thumbnail=256` adds a `thumbnail` member to the answer: `type`,
+- `POST /api/v1.0/scan?thumbnail=256` adds a `thumbnail` member to the answer: `type`,
   `width`, `height`, `data` (base64) and `gaps` when something is missing, or
   `reason`.
-- `POST /v1/thumbnail?size=256` answers the PNG itself and scans nothing.
+- `POST /api/v1.0/thumbnail?size=256` answers the PNG itself and scans nothing.
   Without one, it answers `415` when this kind of file is not drawn
   (`unsupported`), and `422` with the reason for any other.
 - On clamd, `zEXINSTREAM THUMBNAIL=256` and `zEXTHUMBNAIL 256`, the latter with

@@ -42,11 +42,11 @@ def query(path):
     return {p["name"] for p in found if p["in"] == "query"}
 
 
-# `"key" if` with `!picture_only` where /v1/thumbnail does not take the key.
+# `"key" if` with `!picture_only` where /api/v1.0/thumbnail does not take the key.
 taken = re.findall(r'^ *"(\w+)" if (!picture_only && )?asked\.', exchange, re.M)
 size = re.search(r'let size_key = if picture_only \{ "(\w+)" \} else \{ "(\w+)" \}', exchange)
-same("query of /v1/scan", {k for k, _ in taken} | {size[2]}, query("/v1/scan"))
-same("query of /v1/thumbnail", {k for k, no in taken if not no} | {size[1]}, query("/v1/thumbnail"))
+same("query of /api/v1.0/scan", {k for k, _ in taken} | {size[2]}, query("/api/v1.0/scan"))
+same("query of /api/v1.0/thumbnail", {k for k, no in taken if not no} | {size[1]}, query("/api/v1.0/thumbnail"))
 
 answered = re.findall(r"(?:refusal\(|Response::json\(|=> )\s*([2-5]\d\d),", exchange)
 for either in re.findall(r"let code = if .* \{ ([2-5]\d\d) \} else \{ ([2-5]\d\d) \};", exchange):

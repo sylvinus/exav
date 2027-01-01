@@ -374,8 +374,6 @@ pub(crate) use binhex::{
 pub(crate) use dmg::is_dmg;
 #[cfg(feature = "email")]
 pub use email::MULTIPART_NOT_FOUND;
-#[cfg(feature = "email")]
-pub(crate) use email::extract_email;
 #[cfg(all(feature = "email", feature = "text"))]
 pub(crate) use email::{ParseCost, parse_room};
 #[cfg(feature = "javaclass")]

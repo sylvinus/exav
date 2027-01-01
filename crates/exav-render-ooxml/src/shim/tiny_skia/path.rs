@@ -25,6 +25,10 @@ const WIDE: f64 = 1_048_576.0;
 const WIDE_CURVE_LINES: u32 = 256;
 const WIDE_LINES: u32 = 65_536;
 
+/// A path longer than this has its curves cut into lines before it is dashed:
+/// `kurbo` overflows when it looks for a place on a curve of about 9e12.
+const LONG: f64 = 1e12;
+
 /// Curve halves in a quarter circle.
 const KAPPA: f32 = 0.552_284_8;
 
@@ -163,6 +167,15 @@ impl Path {
         total
     }
 
+    /// The path as `kurbo` can dash it.
+    fn to_dash(&self) -> BezPath {
+        let path = self.to_bez();
+        if self.control_length() > LONG {
+            return chords(&path);
+        }
+        path
+    }
+
     /// The "on" parts of the path. `None` when there are none, or more than the
     /// limits allow.
     pub fn dash(&self, dash: &StrokeDash, _resolution_scale: f32) -> Option<Path> {
@@ -177,7 +190,7 @@ impl Path {
             return None;
         }
         Path::from_bez(kurbo::dash(
-            self.to_bez().into_iter(),
+            self.to_dash().into_iter(),
             dash.offset,
             &dash.array,
         ))
@@ -217,7 +230,7 @@ impl Path {
             limit.is_none_or(|limit| dashes <= limit)
         };
         for (made, element) in
-            kurbo::dash(self.to_bez().into_iter(), dash.offset, &dash.array).enumerate()
+            kurbo::dash(self.to_dash().into_iter(), dash.offset, &dash.array).enumerate()
         {
             if matches!(element, PathEl::MoveTo(_)) && !keep(&mut one) || made >= MADE {
                 guard::left_out(Reason::PathDashes);

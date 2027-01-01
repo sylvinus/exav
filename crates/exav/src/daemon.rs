@@ -4567,7 +4567,7 @@ fn draw_in_worker(
     if let Some(time) = settings.time {
         set_timer(time.saturating_add(thumbnail::GRACE));
     }
-    // The scan has taken its own hold by now; `/v1/thumbnail` has none.
+    // The scan has taken its own hold by now; `/api/v1.0/thumbnail` has none.
     #[cfg(feature = "_testing-faults")]
     {
         ask_hold_for_tests(job.name.as_deref());

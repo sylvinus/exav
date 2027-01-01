@@ -108,14 +108,15 @@ server draws with.
 ### Added
 
 - **HTTP scanning**: `--listen http://…` (TCP or a Unix socket) takes a file as
-  the body of `POST /v1/scan` and answers with its verdict as JSON: `200` clean,
-  `406` found, `422` partial, `500` error, with its SHA-256. `?keepalive=SECS`
-  for long scans. It has no password; keep it on a private network or behind a
+  the body of `POST /api/v1.0/scan` and answers with its verdict as JSON: `200`
+  clean, `406` found, `422` partial, `500` error, with its SHA-256.
+  `?keepalive=SECS` for long scans. It has no password; keep it on a private network or behind a
   proxy. It is described in OpenAPI 3.1, at `exav.org/openapi.json`.
 - **Thumbnails from the daemon** (`--thumbnail`, build feature `thumbnail`; off
   by default): `EXINSTREAM THUMBNAIL=256` adds a small PNG to the verdict,
-  `EXTHUMBNAIL` draws without scanning, and HTTP has `POST /v1/thumbnail`. They
-  are drawn in the pool's workers, and never for a detection.
+  `EXTHUMBNAIL` draws without scanning, and HTTP has
+  `POST /api/v1.0/thumbnail`. They are drawn in the pool's workers, and never
+  for a detection.
 - **The parts of `exav-render` are crates of their own**, for a program that
   wants one format: `exav-render-pdf`, `exav-render-cad`, `exav-render-docx`,
   `exav-render-xlsx` and `exav-render-pptx`. `exav-render` keeps its paths and
@@ -335,7 +336,8 @@ server draws with.
 - **Mail**: yEnc attachments, uuencoded files in a large mail, the compressed RTF
   bodies of Outlook messages and the objects in TNEF properties are scanned. A
   binary file sent as text is scanned with its own bytes. A multipart whose
-  `boundary` has no `;` before it is taken apart.
+  `boundary` has no `;` before it is taken apart, and so are all the parts of a
+  mail with forwarded mails inside each other.
 - **Web pages and scripts**: every `data:` URI and more base64 runs are decoded,
   and signatures match pages in UTF-16, padded with NUL bytes or with bytes above
   0x7F as they match others.

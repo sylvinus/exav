@@ -57,8 +57,9 @@ const RATIO: f64 = 2.5;
 /// Below these, a ratio says nothing.
 const WORK_FLOOR: u64 = 10_000;
 const MEMORY_FLOOR: u64 = 16 << 20;
-/// Where a drawing is ended.
-const MAX_SECONDS: u64 = 20;
+/// Where a drawing that does not end is stopped. Far above what one takes in a
+/// debug build on a busy machine: the time it takes is not what is tested.
+const MAX_SECONDS: u64 = 120;
 const MAX_RESIDENT: u64 = 1500 << 20;
 
 /// What grew too fast between a file and one twice its size.

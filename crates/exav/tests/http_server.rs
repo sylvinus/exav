@@ -120,8 +120,10 @@ fn answer(mut s: impl Read) -> String {
 
 /// A scan request for a body of `length` bytes, its head alone.
 fn head(query: &str, fields: &str, length: usize) -> Vec<u8> {
-    format!("POST /v1/scan{query} HTTP/1.1\r\nHost: h\r\n{fields}Content-Length: {length}\r\n\r\n")
-        .into_bytes()
+    format!(
+        "POST /api/v1.0/scan{query} HTTP/1.1\r\nHost: h\r\n{fields}Content-Length: {length}\r\n\r\n"
+    )
+    .into_bytes()
 }
 
 fn scan(query: &str, fields: &str, body: &[u8]) -> Vec<u8> {
@@ -148,7 +150,7 @@ fn both_models_scan_over_tcp() {
         assert!(found.contains("\"sha256\":\""), "{model}: {found}");
         server.announced("exav: http: 'a\\nb' FOUND");
 
-        let version = server.exchange(b"GET /v1/version HTTP/1.1\r\nHost: h\r\n\r\n");
+        let version = server.exchange(b"GET /api/v1.0/version HTTP/1.1\r\nHost: h\r\n\r\n");
         assert!(version.contains(env!("CARGO_PKG_VERSION")), "{version}");
         assert!(
             !server.log().contains("has no password"),
@@ -374,7 +376,7 @@ mod busy {
         assert_free(|| answer(u.send(&scan("", "", b"abc"))), &u.server);
     }
 
-    /// `/v1/thumbnail` scans nothing, so the hold is taken by the drawing.
+    /// `/api/v1.0/thumbnail` scans nothing, so the hold is taken by the drawing.
     #[cfg(feature = "thumbnail")]
     #[test]
     fn a_client_that_closes_while_its_picture_is_drawn_frees_the_worker() {
@@ -395,7 +397,7 @@ mod busy {
         };
 
         let mut request = format!(
-            "POST /v1/thumbnail?size=32&name=__exav_hold_30__ HTTP/1.1\r\nHost: h\r\n\
+            "POST /api/v1.0/thumbnail?size=32&name=__exav_hold_30__ HTTP/1.1\r\nHost: h\r\n\
              Content-Length: {}\r\n\r\n",
             PICTURE.len()
         )
@@ -565,11 +567,11 @@ mod thumbnails {
         ),
     ];
 
-    /// `data` posted to `/v1/thumbnail`: the answer is a PNG of 32 pixels.
+    /// `data` posted to `/api/v1.0/thumbnail`: the answer is a PNG of 32 pixels.
     fn assert_http_picture(server: &Server, name: &str, data: &[u8]) {
         let mut s = server.connect();
         let mut request = format!(
-            "POST /v1/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
+            "POST /api/v1.0/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
              Content-Length: {}\r\n\r\n",
             data.len()
         )
@@ -601,7 +603,7 @@ mod thumbnails {
             (&PICTURE[..40], "422 Unprocessable Content", "failed"),
         ] {
             let mut request = format!(
-                "POST /v1/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
+                "POST /api/v1.0/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
                  Content-Length: {}\r\n\r\n",
                 data.len()
             )

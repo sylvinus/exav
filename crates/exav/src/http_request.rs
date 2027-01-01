@@ -251,11 +251,12 @@ mod tests {
 
     #[test]
     fn a_head_is_read_to_its_blank_line() {
-        let mut bytes: &[u8] = b"POST /v1/scan?name=a HTTP/1.1\r\nHost: h\r\nX-A:\t b \r\n\r\nbody";
+        let mut bytes: &[u8] =
+            b"POST /api/v1.0/scan?name=a HTTP/1.1\r\nHost: h\r\nX-A:\t b \r\n\r\nbody";
         let head = read_head(&mut bytes).unwrap();
         assert_eq!(
             (head.method.as_str(), head.target.as_str()),
-            ("POST", "/v1/scan?name=a")
+            ("POST", "/api/v1.0/scan?name=a")
         );
         assert!(!head.http10);
         assert_eq!(head.values("x-a").collect::<Vec<_>>(), ["b"]);

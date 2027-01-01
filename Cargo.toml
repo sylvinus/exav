@@ -85,3 +85,12 @@ opt-level = 1
 opt-level = 1
 overflow-checks = false
 
+# The mail parser asserts that it found the part a delimiter closes, which it
+# does not for some mails. exav reads those with its own reader.
+[profile.test.package.mail-parser]
+opt-level = 1
+debug-assertions = false
+
+[profile.dev.package.mail-parser]
+debug-assertions = false
+

@@ -505,8 +505,8 @@ struct Cli {
     ///   clamd:///var/run/exav.sock  the clamd protocol over a Unix socket
     ///   icap://0.0.0.0:1344         ICAP (RFC 3507), for a proxy's hook
     ///   icap://0.0.0.0:1344/avscan  ICAP answering on that service only
-    ///   http://127.0.0.1:8080       HTTP: `POST /v1/scan` with the file as the
-    ///                               body, answered with its verdict in JSON
+    ///   http://127.0.0.1:8080       HTTP: `POST /api/v1.0/scan` with the file
+    ///                               as the body, answered with its verdict in JSON
     ///   http:///run/exav/http.sock  HTTP over a Unix socket
     ///   0.0.0.0:3310                no scheme: clamd
     ///   /var/run/exav.sock          no scheme, a path: clamd over a socket
@@ -697,7 +697,7 @@ struct Cli {
     allow_shutdown: bool,
 
     /// Offer thumbnails: `EXINSTREAM THUMBNAIL=N|WxH` and `EXTHUMBNAIL N|WxH`
-    /// on clamd, `?thumbnail=` and `/v1/thumbnail` on HTTP. A picture is drawn
+    /// on clamd, `?thumbnail=` and `/api/v1.0/thumbnail` on HTTP. A picture is drawn
     /// in the worker that scanned, after its verdict, and never for a
     /// detection. Needs the worker pool and a build with `--features
     /// thumbnail`. Off by default.
@@ -5032,7 +5032,7 @@ fn ping_once(target: &endpoint::Endpoint, scans: bool) -> io::Result<String> {
             "ICAP/1.0 200",
         ),
         endpoint::Proto::Http if scans => (
-            b"GET /v1/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            b"GET /api/v1.0/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             "HTTP/1.1 200",
         ),
         endpoint::Proto::Http => (

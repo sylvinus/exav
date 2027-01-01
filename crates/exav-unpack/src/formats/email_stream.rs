@@ -1,9 +1,9 @@
 //! Email read from its place in the source: a mailbox split message by message
 //! at the `From ` lines that a message follows, whatever its size, a message
 //! within the buffer limit read whole by [`super::email::extract_email`] as
-//! one in memory is, and a larger one read part by part, each leaf's body
-//! decoded (base64, quoted-printable) as it is read and handed over as it
-//! goes.
+//! one in memory is, and a larger one, or one that parser may lose parts of,
+//! read part by part, each leaf's body decoded (base64, quoted-printable) as
+//! it is read and handed over as it goes.
 //!
 //! What a message read part by part holds is one header block at a time,
 //! under the buffer limit, the boundaries of the multiparts it is in, and a
@@ -18,12 +18,12 @@
 //! depth of the nesting setting, and so are the multiparts nested in a message.
 
 use super::email::{
-    MULTIPART_NOT_FOUND, ParseCost, PartHead, TransferEncodings, delimiter_of, extract_email_with,
+    MULTIPART_NOT_FOUND, ParseCost, PartHead, TransferEncodings, delimiter_of, extract_email,
     parse_room, part_head, too_deep, too_nested,
 };
 use super::email_lines::{Rest, Unheld};
 use crate::source::{ByteSource, Reader};
-use crate::stream::{MemberMeta, Visit, emit_entry, emit_range, emit_stream, whole};
+use crate::stream::{MemberMeta, Visit, emit_entry, emit_range, emit_stream, read_whole};
 use crate::text_kind::{EMAIL_HEAD, is_message};
 use crate::{Budget, Entry, Format, LimitHit};
 use memchr::memmem::Finder;
@@ -50,7 +50,8 @@ pub(crate) fn walk(
         && in_memory(budget, src.len())
         && ParseCost::within(src, 0, src.len(), parse_room(max))
     {
-        return whole(Format::Email, src, budget, visit);
+        let data = read_whole(Format::Email, src, budget)?;
+        return whole_message(src, &data, 0, 0, "", budget, visit);
     }
     let len = src.len();
     let mut at = 0usize;
@@ -61,7 +62,8 @@ pub(crate) fn walk(
             && in_memory(budget, to - from)
             && ParseCost::within(src, from, to, parse_room(max))
         {
-            whole_message(src, at, from, to, &prefix, budget, visit)?
+            let data = src.window(from, to - from);
+            whole_message(src, &data, at, from, &prefix, budget, visit)?
         } else {
             by_parts(src, at, from, to, &prefix, budget, visit)?
         };
@@ -129,26 +131,28 @@ fn next_message(src: &dyn ByteSource, from: usize) -> usize {
     len
 }
 
-/// A message within the buffer limit, read into memory and taken apart as
-/// one in memory is, its members' names after `prefix`. `at` is where it starts
-/// in `src` and `from` where the parser starts: the line of a mailbox that
-/// starts the message is between them.
+/// A message read into memory, `data`, taken apart there, its members' names
+/// after `prefix`, or part by part when its parser may lose parts of it. `at`
+/// is where it starts in `src` and `from` where `data` does: the line of a
+/// mailbox that starts the message is between them.
 fn whole_message(
     src: &dyn ByteSource,
+    data: &[u8],
     at: usize,
     from: usize,
-    to: usize,
     prefix: &str,
     budget: &mut Budget,
     visit: Visit<()>,
 ) -> Result<Option<()>, LimitHit> {
     let lead = src.window(at, from - at);
-    let data = src.window(from, to - from);
-    let stopped = extract_email_with(&data, &lead, budget, &mut |mut e: Entry, budget| {
+    let read = extract_email(data, &lead, budget, &mut |mut e: Entry, budget| {
         e.name = format!("{prefix}{}", e.name);
         emit_entry(e, budget, visit).transpose()
     })?;
-    stopped.transpose()
+    match read {
+        Some(stopped) => stopped.transpose(),
+        None => by_parts(src, at, from, from + data.len(), prefix, budget, visit),
+    }
 }
 
 /// A line break, or none where a piece of a long line or the input ends.

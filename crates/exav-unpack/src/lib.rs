@@ -3957,8 +3957,6 @@ pub(crate) fn dispatch_extract(
         Format::Ole => emit_collected(extract_ole(data, budget)?, budget, visit),
         #[cfg(feature = "pdf")]
         Format::Pdf => extract_pdf(data, budget, visit),
-        #[cfg(feature = "email")]
-        Format::Email => extract_email(data, budget, visit),
         #[cfg(feature = "arj")]
         Format::Arj => extract_arj(data, budget, visit),
         #[cfg(feature = "arc")]

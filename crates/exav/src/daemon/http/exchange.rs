@@ -135,15 +135,32 @@ enum Route {
     Scan,
     Thumbnail,
     Version,
+    /// Of file-scanner's API, which this one is to grow into: `501`.
+    Planned,
 }
 
 /// Every path that is answered, with its methods besides `OPTIONS`. Any other
-/// is `404`.
+/// is `404`. A last segment in braces is any one segment.
 const ROUTES: &[(&str, &[&str], Route)] = &[
-    ("/v1/scan", &["POST"], Route::Scan),
-    ("/v1/thumbnail", &["POST"], Route::Thumbnail),
-    ("/v1/version", &["GET", "HEAD"], Route::Version),
+    ("/api/v1.0/scan", &["POST"], Route::Scan),
+    ("/api/v1.0/thumbnail", &["POST"], Route::Thumbnail),
+    ("/api/v1.0/version", &["GET", "HEAD"], Route::Version),
+    ("/api/v1.0/scan-async", &["POST"], Route::Planned),
+    ("/api/v1.0/jobs/{job_id}", &["GET"], Route::Planned),
+    ("/api/v2.0/scan", &["POST"], Route::Planned),
+    ("/api/v2.0/scan-async", &["POST"], Route::Planned),
+    ("/api/v2.0/jobs/{job_id}", &["GET"], Route::Planned),
+    ("/.well-known/jwks.json", &["GET"], Route::Planned),
 ];
+
+fn is_route(route: &str, path: &str) -> bool {
+    match route.split_once('{') {
+        Some((before, _)) => path
+            .strip_prefix(before)
+            .is_some_and(|last| !last.is_empty() && !last.contains('/')),
+        None => route == path,
+    }
+}
 
 /// Read one request from `reader` and answer it on `writer`.
 pub(super) fn exchange<R: BufRead, W: Write + Send>(
@@ -235,7 +252,7 @@ fn answer<R: BufRead, W: Write + Send>(
     if hosts > 1 || (hosts == 0 && !head.http10) {
         return Ok(Err(refusal(400, "an HTTP/1.1 request has one Host")));
     }
-    let Some(&(_, methods, route)) = ROUTES.iter().find(|(p, ..)| *p == path) else {
+    let Some(&(_, methods, route)) = ROUTES.iter().find(|(r, ..)| is_route(r, path)) else {
         return Ok(Err(refusal(404, "no such path")));
     };
     let allow = format!("{}, OPTIONS", methods.join(", "));
@@ -260,6 +277,11 @@ fn answer<R: BufRead, W: Write + Send>(
     match route {
         Route::Version if params.is_empty() => Ok(Ok(Some(version(ctx.scanner)))),
         Route::Version => Ok(Err(refusal(400, "unknown parameter"))),
+        Route::Planned => {
+            let why = "not implemented in this version of exav";
+            let response = Response::refusal(501, "not-implemented", why);
+            Ok(Err((response, why.to_string())))
+        }
         Route::Scan | Route::Thumbnail => {
             let picture_only = matches!(route, Route::Thumbnail);
             let mut asked = Asked {
@@ -344,7 +366,7 @@ struct Object {
     cut: bool,
     /// The size of the picture asked for.
     thumbnail: Option<Size>,
-    /// `/v1/thumbnail`: no scan.
+    /// `/api/v1.0/thumbnail`: no scan.
     picture_only: bool,
 }
 
@@ -454,7 +476,8 @@ fn scan<R: BufRead, W: Write + Send>(
     match asked.keepalive {
         None => Ok(scanned().map(Some)),
         Some(every) => {
-            let verdict = || scanned().unwrap_or_else(|refused| logged("POST /v1/scan", refused));
+            let verdict =
+                || scanned().unwrap_or_else(|refused| logged("POST /api/v1.0/scan", refused));
             kept_alive(writer, ctx, every, verdict)?;
             Ok(Ok(None))
         }
@@ -668,7 +691,7 @@ fn status_code(status: &str) -> u16 {
     }
 }
 
-/// The answer of `/v1/thumbnail`: the PNG, or the reason there is none, with
+/// The answer of `/api/v1.0/thumbnail`: the PNG, or the reason there is none, with
 /// `415` for what is not drawn and `422` for a file that could not be.
 fn picture_response(picture: Picture) -> Response {
     match picture {

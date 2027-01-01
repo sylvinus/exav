@@ -12,6 +12,11 @@ const FEW: f64 = 4096.0;
 /// A path with more dashes in sight than this is drawn as a solid line.
 const MOST: f64 = 1_000_000.0;
 
+/// In an area larger than this, a path with curves is drawn as a solid line:
+/// `kurbo` overflows when it looks for a place on a curve of about 9e12, and
+/// one that shows may be some hundred times as long as its area.
+const WIDEST: f64 = 1e10;
+
 /// The elements of a piece of [`Runs::each`].
 const PIECE: usize = 16_384;
 
@@ -41,6 +46,13 @@ pub(super) fn dashes(path: &BezPath, stroke: &Stroke, area: Rect) -> Dashes {
     let period: f64 = stroke.dash_pattern.iter().sum();
     if stroke.dash_pattern.is_empty() {
         return Dashes::Few;
+    }
+    let curved = || {
+        let curve = |e: &PathEl| matches!(e, PathEl::QuadTo(..) | PathEl::CurveTo(..));
+        path.elements().iter().any(curve)
+    };
+    if area.width().max(area.height()) > WIDEST && curved() {
+        return Dashes::Solid;
     }
     let many = |length: f64| length / period * stroke.dash_pattern.len() as f64 / 2.0;
     // No path is longer than its control points make it.
@@ -227,6 +239,19 @@ mod tests {
             assert!(compared > 300);
             assert!(found.len() < compared * 2, "{} {compared}", found.len());
         }
+    }
+
+    #[test]
+    fn a_curve_too_long_to_search_is_solid() {
+        let path = BezPath::from_svg("M0 0 C3e14 9e14 6e14 -9e14 9e14 0").unwrap();
+        let stroke = Stroke::new(1e12).with_dashes(0.0, [1e14]);
+        let area = Rect::new(-1e15, -1e15, 1e15, 1e15);
+        assert!(matches!(dashes(&path, &stroke, area), Dashes::Solid));
+        // What of it is in a small area is dashed.
+        let Dashes::Cut(runs) = dashes(&path, &stroke, Rect::new(-9.0, -9.0, 9.0, 9.0)) else {
+            panic!("not cut");
+        };
+        runs.each(&stroke, |_| {});
     }
 
     #[test]

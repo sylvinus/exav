@@ -154,7 +154,7 @@ build with thumbnails and with its thumbnail flag on. It is off by default.
 |---|---|
 | `EXINSTREAM THUMBNAIL=256` | The JSON verdict, with the picture added to it |
 | `EXTHUMBNAIL 256` | The picture alone, with no scan. The answer has no `status`, so it cannot be read as a clean verdict |
-| `POST /v1/thumbnail` on the [HTTP address](/scanner/guides/http/) | The PNG, or a code and a reason when there is none |
+| `POST /api/v1.0/thumbnail` on the [HTTP address](/scanner/guides/http/) | The PNG, or a code and a reason when there is none |
 
 The size is one number, or a box such as `320x180`: the picture keeps its
 proportions and fits inside, with no cropping and no bars.

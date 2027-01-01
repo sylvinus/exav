@@ -176,7 +176,7 @@ infection would be false and would make those clients block it anyway.
 
 ### HTTP
 
-`POST /v1/scan` answers the `EXINSTREAM` object; the code is `422` for
+`POST /api/v1.0/scan` answers the `EXINSTREAM` object; the code is `422` for
 `PARTIAL`, `200` for `OK`, `406` for `FOUND` and `500` for `ERROR`, so
 `--partial-as` changes the code with the status. With `?keepalive=` the code is
 `202` and the body alone says it. A body a gateway cut
