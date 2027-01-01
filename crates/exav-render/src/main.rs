@@ -664,7 +664,7 @@ fn hidden_layers(pdf: &Pdf<'_>, asked: &view::View) -> Result<Option<HashSet<Lay
 /// Writes one picture with `draw` to `target`, or to standard output.
 fn write_picture(
     target: Option<&Path>,
-    draw: impl FnOnce(&mut dyn Write) -> Result<bool, String>,
+    draw: &mut dyn FnMut(&mut dyn Write) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let Some(target) = target else {
         let mut out = BufWriter::new(io::stdout().lock());
@@ -708,7 +708,7 @@ fn run_thumbnail(cli: &Cli, size: thumbnail::Size) -> Result<u8, String> {
     let passwords = passwords(cli, &drawing)?;
     let made = thumbnail::render(&data, size, &limits, &mut fonts, &passwords)
         .map_err(|reason| format!("{}: no thumbnail: {reason}", cli.file.display()))?;
-    write_picture(target, |out| {
+    write_picture(target, &mut |out| {
         out.write_all(&made.png).map_err(not_written)?;
         Ok(true)
     })?;
@@ -943,7 +943,7 @@ fn run_drawing(cli: &Cli, data: &[u8], limits: &DrawLimits) -> Result<u8, String
     };
     let targets = targets(cli, &[1])?;
     let target = targets.first().and_then(Option::as_deref);
-    let whole = write_picture(target, |out| {
+    let whole = write_picture(target, &mut |out| {
         let gaps = write_png(cli, &scene, &part, limits, deadline, out)?;
         for gap in &gaps {
             eprintln!("exav-render: {gap}");
@@ -1059,7 +1059,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
     let targets = targets(cli, &pages)?;
     let mut status = WHOLE;
     for (&number, target) in pages.iter().zip(&targets) {
-        let written = write_picture(target.as_deref(), |out| {
+        let written = write_picture(target.as_deref(), &mut |out| {
             draw_page(cli, &asked, &document, number, &hidden, out)
         });
         match written {

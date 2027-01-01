@@ -95,6 +95,12 @@ ALLOWED = {
         "the reader of a value, one per type of object it is read as; the search "
         "for the key is in `offset`, compiled once"
     ),
+    "exav_unpack::zune_jpeg::color_convert::scalar::ycbcr_to_rgb_row_scalar": (
+        "one per order of the bytes of a pixel: the loop over the pixels"
+    ),
+    "<exav_render_ooxml::ooxml_drawingml::shape::ShapeOutline as core::clone::Clone>": (
+        "written by the compiler, and copied into the codegen units that use it"
+    ),
     "<exav_core::yara::parser::parser::Alt>::alt": (
         "one per alternative of the YARA grammar, with its rule inlined into it"
     ),

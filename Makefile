@@ -9,7 +9,7 @@ CARGO   ?= cargo
 EXAV    ?= ./target/release/exav
 DBDIR   ?= exav-db
 EXAVDB  ?= exav.exavdb
-NEXTEST  = $(CARGO) nextest run --config-file scripts/nextest.toml
+NEXTEST  = $(CARGO) nextest run --config-file scripts/nextest.toml $(NEXTEST_ARGS)
 
 .DEFAULT_GOAL := build
 .PHONY: build release test test-native need-nextest test-yara-diff test-yara-diff-rules need-yr test-oracles test-inno test-packers test-wasm test-js test-viewer test-www test-formats formats test-helm wasm-sizes lint fmt msrv stack-frames release-binaries exec-check compiled-once deps-review stats stats-full av-audit miri publish-check publish npm-publish-check fuzz db exavdb cache daily clean www-dev www-build help

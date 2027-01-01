@@ -151,8 +151,8 @@ without `x`, and the run reports green having checked nothing. Run `make test`
 before you push.
 
 CI additionally runs the lints, the MSRV build, the WASM builds, the stack-frame
-check, `cargo audit`, `cargo deny check`, and a `cargo-fuzz` smoke pass of the
-targets its workflow lists.
+check, `cargo audit`, `cargo deny check`, and a `cargo-fuzz` smoke pass of
+every fuzz target.
 
 **Run the wasm32 tests if you touch a decoder or byte-parsing path.** `usize` is
 32-bit on the `wasm32` build exav ships, so integer- and capacity-overflow bugs on

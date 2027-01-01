@@ -1,6 +1,6 @@
 //! Lowering of the borrowed parser AST into the owned, `'static` IR.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -221,10 +221,18 @@ impl Compiler {
         );
         let mut rejected = Vec::new();
         let mut bad = bad.into_iter().peekable();
+        // One rule left out can take every later one with it.
+        let newlines = LazyCell::new(|| {
+            let bytes = src.bytes().enumerate();
+            bytes
+                .filter_map(|(i, b)| (b == b'\n').then_some(i))
+                .collect::<Vec<_>>()
+        });
+        let line_of = |at: usize| newlines.partition_point(|&n| n < at) + 1;
         let leave_out = |c: &mut Self, rejected: &mut Vec<(String, Error)>, b: cut::BadRule<'_>| {
             let (at, why) = b.error;
             c.left_out.insert(b.name.to_string());
-            let why = format!("line {}: {}", line_of(src, at), printable(&why));
+            let why = format!("line {}: {}", line_of(at), printable(&why));
             rejected.push((b.name.to_string(), Error::new(why)));
         };
 
@@ -269,7 +277,7 @@ impl Compiler {
                     self.atom_gates.truncate(pat_len);
                     self.pattern_names.truncate(name_len);
                     self.rules.truncate(rules_len);
-                    let e = Error::new(format!("line {}: {e}", line_of(src, at)));
+                    let e = Error::new(format!("line {}: {e}", line_of(at)));
                     if rule.flags.contains(RuleFlags::Global) {
                         self.take_back(marks);
                         return whole(Error::new(format!("global rule {name}: {e}")));

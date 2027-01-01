@@ -204,7 +204,7 @@ pub(super) fn run(cli: &Cli, data: &[u8], kind: Kind, limits: &DrawLimits) -> Re
                 Ok(plan) if plan.scale != scale => return,
                 Ok(plan) => targets(cli, &[number]).and_then(|target| {
                     let target = target.first().and_then(Option::as_deref);
-                    write_picture(target, |out| {
+                    write_picture(target, &mut |out| {
                         write_part(cli, &page, &plan, background, out).map(|()| true)
                     })
                 }),

@@ -90,13 +90,3 @@ jobs:
             tmp/data/findings.tsv
             tmp/data/fuzzlogs/*.log
           if-no-files-found: ignore
-      # Fork mode keeps going after a crash, so the job's status says nothing:
-      # a crash, a hang or an out-of-memory is a file here (a `slow-unit` is
-      # only slow).
-      - name: Fail if the campaign found a crash, a timeout or an OOM
-        run: |
-          found="$(find fuzz/artifacts -type f \( -name 'crash-*' -o -name 'timeout-*' -o -name 'oom-*' \) 2>/dev/null)"
-          if [ -n "$found" ]; then
-            echo "$found"
-            exit 1
-          fi

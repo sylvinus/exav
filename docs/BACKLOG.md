@@ -917,9 +917,6 @@ scanner's, and are not part of this aim.
   line), which removed a race a narrowed port range reproduces at once, and a
   wait that gives up now says whether the server exited and what it wrote: if
   that test fails again, read that first.
-- **Fuzz smoke run**: CI's `fuzz-smoke` runs 34 of the 59 fuzz targets for 60 s
-  each (the two that draw PDF pages, 30 s); `make lint` and CI compile all of
-  them.
 - **A fuzz target for wrong pictures**: draw one PDF page written two ways (a
   rectangle as `re` and as lines, the same drawing under another scale, content
   inline and in a form, whole and in tiles) and compare the pixels. A fuzzer that

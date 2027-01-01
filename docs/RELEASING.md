@@ -93,7 +93,7 @@ rewritten at the end of this step.
 
 ## 4. Fuzzing
 
-- CI's `fuzz-smoke` (60 seconds a target) and the nightly campaign
+- CI's `fuzz-smoke` (every target, 20 to 60 seconds) and the nightly campaign
   (`fuzz-nightly`) must be green on the commit to release.
 - A longer round before a release that touched a reader:
   `TOTAL=14400 scripts/fuzz-campaign.sh`, or `TARGETS="..."` for the targets of

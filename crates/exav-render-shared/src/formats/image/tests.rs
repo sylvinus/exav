@@ -408,6 +408,32 @@ fn tiff_with(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
     tiff
 }
 
+/// Room is made for the values of a tag only if the file is long enough to hold
+/// them: with more than the decoder's limit, the answer says which came first.
+#[test]
+fn a_tiff_tag_longer_than_the_file_is_refused_before_it_is_held() {
+    use crate::image_codecs::tiff::TiffError;
+    use crate::image_codecs::tiff::decoder::Decoder;
+    use crate::image_codecs::tiff::tags::Tag;
+    // BYTE, ASCII, SHORT and LONG, from the offset 8.
+    for kind in [1, 2, 3, 4] {
+        let file = tiff_with(&[
+            (256, 4, 1, 1),
+            (257, 4, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, 8),
+            (274, kind, 300_000_000, 8),
+            (279, 4, 1, 1),
+        ]);
+        let mut d = Decoder::new(std::io::Cursor::new(&file[..])).unwrap();
+        let read = d.find_tag(Tag::Orientation);
+        assert!(
+            matches!(read, Err(TiffError::IoError(_))),
+            "{kind}: {read:?}"
+        );
+    }
+}
+
 #[test]
 fn the_size_of_a_tiff_is_the_one_it_is_shown_in() {
     for orientation in 1..=8 {

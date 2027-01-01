@@ -139,7 +139,7 @@ mutator and the input framing, so that their tests run on their own:
 `make lint` and CI's `test` job compile every target with `cargo check
 --manifest-path fuzz/Cargo.toml --bins` (the stable toolchain is enough, and no
 sanitizer is built), so a change to a library that breaks a target is seen
-without a fuzz build. `fuzz-smoke` builds and runs only the targets it lists.
+without a fuzz build. `fuzz-smoke` builds and runs every target.
 
 ## The signature files, and what the input chooses
 
@@ -437,13 +437,15 @@ only the clock bounds shows.
 
 ## Running a campaign
 
-CI's `fuzz-smoke` job runs the targets listed in `.github/workflows/ci.yml` for
-60 seconds each on each push, from the seeds and from the corpus the last run
-left (`actions/cache`), and runs the tests of `fuzz/support`. The `fuzz-nightly` workflow runs the campaign below
-for five hours every night, three targets at a time, and fails if it finds a
-crash, a timeout or an OOM. Its summary page has one line for each distinct
-finding; the inputs, `findings.tsv` and the logs are in its `fuzz-artifacts`.
-The corpora are kept for the next night whether it fails or not.
+CI's `fuzz-smoke` job runs the campaign below with `SMOKE=1` on each push: every
+target for 20 to 60 seconds (`smoke_secs`), from the seeds and from the corpus
+the last run left (`actions/cache`). It runs the tests of `fuzz/support` too.
+The `fuzz-nightly` workflow runs the campaign for five hours every night, three
+targets at a time. Both fail on a finding, and on a target that was not fuzzed
+whole. Their summary page has one line for each of them; the inputs,
+`findings.tsv` and the logs are in the `fuzz-smoke` and `fuzz-artifacts`
+artifacts. The nightly corpora are kept for the next night whether it fails or
+not.
 
 `scripts/fuzz-campaign.sh` splits a wall-clock budget across every target, in
 fork mode, and reports what each one found:
@@ -463,11 +465,14 @@ is one CI would have made, and a unit over `SLOW` seconds (6) is kept as a
 is deleted once it has run (`KEEP_BINARIES=1` keeps them); each is hundreds of
 megabytes.
 
-A target that does not build is reported with its log, and the script exits
-non-zero: a compile error must not read as a target that "ran" and found
-nothing, which is the worst possible way to be wrong about test coverage. It
-reports only the artifacts *this* campaign produced, so a stale directory does
-not read as new findings. The first `REPLAYS` (20) of what each target found
+A target counts as fuzzed whole when its log shows that its seeds were all run,
+that fuzzing lasted its whole slice, and that it ended by itself. Any other is
+listed with the reason (it did not build, was skipped for lack of time, was
+interrupted, crashed on every seed), and the script exits non-zero: such a
+target must not read as one that ran and found nothing. The targets are those of
+`fuzz/Cargo.toml`, so a new one cannot be forgotten. The script also exits
+non-zero when it found something. It reports only the artifacts *this* campaign
+produced, so a stale directory does not read as new findings. The first `REPLAYS` (20) of what each target found
 are run again alone, as fork mode's log does not have their messages: the panic
 or the sanitizer's line is in `tmp/data/findings.tsv`, the whole output in
 `tmp/data/fuzzlogs/findings_TARGET.log`, beside the other logs.
@@ -618,6 +623,7 @@ boundary is a backstop, not an excuse to leave our own parsers panicky.
 | 174 inputs of `pdf_readers` (0.0.4 release round, eight hours on the 53 targets, two at a time; the other 52 found nothing) | `formats/pdf.rs` `detect_encryption`, `walk_for_encryption`, `extract_pdf`; `tests/pdf_readers/mod.rs` | a damaged object that took the objects after it hid the encryption dictionary from the walk, so a file pdf.js decrypts was read as plain and its script was cipher text. The rest: 159 of the classes of the round before, a comment between a header's number and generation, a header number glued to the text before it, a CR in a string (the comparison's, hayro reads it as LF), and repairs only hayro makes in files pdf.js does not open | a second walk, each object read up to the next header; a file only that walk finds encrypted is read both ways, decrypted and plain, with one budget; the `/ID` of the dictionary that names the encryption; a trailer read within its gap (it was read to the end of the file once per gap); the comparison turns each end of line to LF. The rest: BACKLOG ("One PDF parser") |
 | OpenDocument text with an indent past what an `i32` of twips holds (`docs_odt`, nightly campaign, overflow panic) | `office/common/odf.rs` `twips` | the length was cut to the bounds of `i32`, whose lowest value has no opposite, and an indent is negated and added to another | cut to 10^8 either way (`an_indent_of_any_size_is_read`, `a_list_indent_of_any_size_is_read`) |
 | three of the 131 inputs of `pdf_readers` from six nightly campaigns, the others read since the scanner has one PDF reader | `tests/pdf_readers/mod.rs` | the comparison's: a script hayro gives as cipher text, as no `/Encrypt` names the encryption dictionary; `590.219 0 obj`, which hayro numbers 590 and exav-unpack 219; a dictionary that opens with `<<` twice, which pdf.js ends at the first `>>` | the comparison allows for the three |
+| 987-byte TIFF with a tag of 7,995,393 values (`imagehash`, smoke run, 256 MB held) | `image_codecs/tiff/decoder/ifd.rs` `val` | room was made for the values a tag says it has before any was read | a tag that runs past the end of the file is refused first (`a_tiff_tag_longer_than_the_file_is_refused_before_it_is_held`) |
 
 Header numbers at the top of their range are what unchecked sums overflow on,
 and libFuzzer's stock mutations seldom put one in a chosen field. Two things

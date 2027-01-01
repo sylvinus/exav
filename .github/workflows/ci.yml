@@ -69,7 +69,7 @@ jobs:
       - run: cargo clippy -p exav-grep --all-targets --features text-pdf -- -D warnings
       - run: cargo clippy -p exav --all-targets --features text-pdf -- -D warnings
       - run: cargo clippy -p exav --all-targets --features thumbnail,_testing-faults -- -D warnings
-      # Every fuzz target compiles (the fuzz-smoke job builds only those it runs).
+      # Every fuzz target compiles.
       - run: cargo check --manifest-path fuzz/Cargo.toml --bins
       # The full native test matrix, every feature pass. Defined once in the
       # Makefile so this and a local `make test` can't drift.
@@ -77,7 +77,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.154
-      - run: make test-native
+      # Every failure of a pass is told, not the first alone.
+      - run: make test-native NEXTEST_ARGS=--no-fail-fast
 
   # The promised floor is `rust-version` in Cargo.toml (1.95, imposed by
   # delharc, the LHA oracle of the tests). `make msrv` reads it there and
@@ -290,45 +291,22 @@ jobs:
       # where the last one stopped. A new key each run, the newest restored.
       - uses: actions/cache@v4
         with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
-          restore-keys: fuzz-corpus-
+          path: tmp/data/fuzzwork_*
+          key: fuzz-smoke-${{ github.run_id }}
+          restore-keys: fuzz-smoke-
       - name: The fuzz crate's own tests (the mutator and the input framing)
         run: cargo test --manifest-path fuzz/Cargo.toml -p exav-fuzz-support
+      # Every target of fuzz/Cargo.toml. Fails unless each one was fuzzed whole.
       - name: cargo-fuzz smoke run
         run: |
           cargo install cargo-fuzz --locked
-          # Seeded from the test fixtures where they match a target's input:
-          # random bytes rarely get past a header. Outside the checkout, as
-          # the masked fixtures are unmasked.
-          seeds="$RUNNER_TEMP/fuzz-seeds"
-          scripts/fuzz-seeds.sh "$seeds"
-          for t in filetype sigs cvd pe unpack analyze bytecode full_pipeline seekable yara pcre clamd icap http volumes authenticode database ndb_compile rar3_ppmd pe_emulator x86_decode parser_recursion imagehash drawing cad_dxf cad_dwg ifc step invoice dicom mesh qr_drawn pdf_draw pdf_ops woff2 office_docx office_xlsx office_pptx office_package office_shims; do
-            mkdir -p "fuzz/corpus/$t"
-            extra=""
-            [ -d "$seeds/$t" ] && extra="$seeds/$t"
-            # Strings for the targets whose input is text or a protocol.
-            dict=""
-            case "$t" in
-              yara|pcre|icap|clamd) dict="-dict=fuzz/dicts/$t.dict" ;;
-              full_pipeline|ndb_compile|sigs|cvd) dict="-dict=fuzz/dicts/signatures.dict" ;;
-              pdf_draw|qr_drawn) dict="-dict=fuzz/dicts/pdf.dict" ;;
-              office_docx|office_xlsx|office_pptx) dict="-dict=fuzz/dicts/office.dict" ;;
-            esac
-            # The targets that draw PDF pages, and those that draw Office
-            # files, share one target's time or two.
-            secs=60
-            case "$t" in
-              pdf_draw|pdf_ops) secs=30 ;;
-              office_*) secs=20 ;;
-            esac
-            # iced-x86, the oracle x86_decode compares against, builds its
-            # decoder tables in a `lazy_static` it never frees: the newest
-            # nightly's LeakSanitizer reports them at exit (552 bytes, whatever
-            # the input), which is not a leak of exav's. The other targets keep
-            # the check.
-            asan=""
-            [ "$t" = x86_decode ] && asan="detect_leaks=0"
-            ASAN_OPTIONS="$asan" cargo +nightly fuzz run "$t" "fuzz/corpus/$t" $extra \
-              -- $dict -max_total_time="$secs" -rss_limit_mb=2048 -timeout=10
-          done
+          SMOKE=1 WORKERS=2 REPLAYS=3 scripts/fuzz-campaign.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-smoke
+          path: |
+            fuzz/artifacts
+            tmp/data/findings.tsv
+            tmp/data/fuzzlogs/*.log
+          if-no-files-found: ignore
