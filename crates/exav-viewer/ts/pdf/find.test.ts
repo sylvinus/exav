@@ -61,6 +61,28 @@ describe("a PDF's find", () => {
     expect([t.state().current, t.revealed.at(-1)]).toEqual([1, 3]);
   });
 
+  it("keeps a step past the matches found so far until a page has one, or until all are read", async () => {
+    const t = setup([1, 0, 1, 1]);
+    t.hold();
+    const read = async (page: number) => {
+      await vi.waitFor(() => expect(t.asked.at(-1)).toBe(page));
+      t.release();
+    };
+    t.find.controller.setQuery("a");
+    await read(3);
+    await vi.waitFor(() => expect(t.revealed).toEqual([3]));
+    t.find.controller.next();
+    expect([t.state().current, t.revealed]).toEqual([0, [3]]);
+    await read(4);
+    await vi.waitFor(() => expect(t.revealed).toEqual([3, 4]));
+    // No page follows the last: round to the first, which is read last.
+    t.find.controller.next();
+    await read(2);
+    await read(1);
+    await t.settled();
+    expect([t.state().count, t.state().current, t.revealed]).toEqual([3, 0, [3, 4, 1]]);
+  });
+
   it("stops at the most matches looked for, and says there are more", async () => {
     const t = setup([1, 1, 2, 2], 3);
     t.find.controller.setQuery("a");

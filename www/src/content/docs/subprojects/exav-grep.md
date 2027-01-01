@@ -187,9 +187,11 @@ for the kinds of file that have some, in an archive too:
   their `.rels` parts give, an email's headers (RFC 2047 words decoded), the
   targets of a PDF's links, IFC models (names, descriptions and property
   values) and DXF and DWG drawings, in the default build;
-- PDF, with the `text-pdf` feature, which is not a default;
-- the legacy and flat office formats, with the `text-office` feature, which is
-  not a default either.
+- PDF, with the `text-pdf` feature;
+- the legacy and flat office formats, with the `text-office` feature.
+
+The release binaries have both features. A plain `cargo install exav-grep` has
+neither; add `--features full` for everything the release binaries have.
 
 [The scanner's page](/scanner/reference/formats/#the-text-a-reader-sees) lists
 the formats of each.
@@ -235,11 +237,11 @@ as well. An image past `--max-qr-pixels`, whose reading takes longer than
 reported unreadable. Every frame of an animation and every entry of an icon file
 is read, up to `--max-qr-frames`, and so is every picture a file stores beside
 its own (the thumbnail of a JPEG, the previews of a camera file, the pages of a
-TIFF), which are members of the file. A build with the `text-pdf` feature also
-reads the pages of a PDF for the codes they draw (shapes, glyphs, pictures
-inline in the content), searched under `file.pdf!qr`, up to `--max-qr-pages`
-pages, `--max-qr-draw-ops` shapes to a page and `--max-qr-grid-cells` cells to
-a grid. A DWG or DXF drawing is read the same way, each layout counting as a
+TIFF), which are members of the file. A camera file is also searched in the
+photograph developed from its sensor data. A build with the `text-pdf` feature
+draws each page of a PDF and searches it whole, under `file.pdf!qr`, up to
+`--max-qr-pages` pages, `--max-qr-draw-ops` shapes to a page and
+`--max-qr-grid-cells` cells to a grid. This [takes time](/scanner/reference/limits/#what-qr-costs). A DWG or DXF drawing is read the same way, each layout counting as a
 page, and so are, in a build with the `docx`, `xlsx` or `pptx` feature
 (`office-draw` is all three), the pages, sheets or slides of Office files of
 that kind. None of these features is a default. An image that does not decode,

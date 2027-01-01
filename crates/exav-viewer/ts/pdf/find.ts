@@ -51,6 +51,8 @@ export function createFind(host: FindHost, maxHits: number): Find {
   let count = 0;
   let capped = false;
   let searching = false;
+  /** A step asked for past the matches found so far, taken once there is one to go to, or at the end. */
+  let waiting: 1 | -1 | 0 = 0;
   let reading: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -105,11 +107,13 @@ export function createFind(host: FindHost, maxHits: number): Find {
         current = { page, index: 0 };
         publish();
         if (!stay) reveal();
-      } else publishSoon();
+      } else if (waiting) go(waiting);
+      else publishSoon();
       if (capped) break;
     }
     searching = false;
-    publish();
+    if (waiting) go(waiting);
+    else publish();
   };
 
   const stop = () => {
@@ -118,6 +122,7 @@ export function createFind(host: FindHost, maxHits: number): Find {
     matches.clear();
     current = null;
     count = 0;
+    waiting = 0;
     capped = searching = false;
   };
 
@@ -131,10 +136,13 @@ export function createFind(host: FindHost, maxHits: number): Find {
     publish();
   };
 
-  /** `by` matches on from the current one, round the matches found so far. */
+  /** `by` matches on from the current one, round them all once every page is read. */
   const go = (by: 1 | -1) => {
     if (count === 0) return;
     const at = position();
+    const past = at >= 0 && (at + by < 0 || at + by >= count);
+    waiting = past && searching ? by : 0;
+    if (waiting) return publishSoon();
     let n = at < 0 ? 0 : (at + by + count) % count;
     for (const page of found()) {
       const length = matches.get(page)!.length;

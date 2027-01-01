@@ -92,9 +92,9 @@ an emptied volume keeps the database already loaded.
 | `--sig-sources <URL\|FILE>` | none | Where to fetch from. Repeatable (comma-separated in the environment); the sources merge. |
 | `--db-url <URL>` | none | A prebuilt `.exavdb` to pull and serve instead of signature files, saved to `-d` when given, else `<--sig-dir>/remote.exavdb`. Basic auth via `user:pass@`. Refused for an updater (no listener, no paths): it is served, not written for another process. |
 | `--startup-wait-secs <SECS\|off>` | `1800` | With `--auto-update` and no source to fetch: how long to wait for a sidecar to populate an empty signature directory. `0` or `off` does not wait. Does nothing otherwise. |
-| `--update-interval-secs <SECS\|off>` | `7200`, or `300` with `--db-url` | Seconds between source re-checks, at least 60; `off` fetches at startup only (refused for an updater with no listener, which would then do nothing). A server that answers `429`, `403` or with `Retry-After` is left alone for as long as it asks, or longer at each refusal, `--update-max-backoff-secs` at most. |
-| `--update-max-backoff-secs <SECS\|off>` | `86400` | The longest a server that refused a check is left alone, whatever its `Retry-After` asks. |
-| `--update-max-bytes <SIZE\|off>` | `4G` | The largest file the updater downloads, counted after gzip is decoded; a larger one is refused and the copy on disk is kept. The download is held in memory. |
+| `--update-interval-secs <SECS\|off>` | `7200`, or `300` with `--db-url` | Seconds between source re-checks, at least 60; `off` fetches at startup only (refused for an updater with no listener, which would then do nothing). A server that answers `429`, `403` or with `Retry-After` is left alone for as long as it asks, or longer at each refusal, `--max-update-backoff-secs` at most. |
+| `--max-update-backoff-secs <SECS\|off>` | `86400` | The longest a server that refused a check is left alone, whatever its `Retry-After` asks. |
+| `--max-update-bytes <SIZE\|off>` | `4G` | The largest file the updater downloads, counted after gzip is decoded; a larger one is refused and the copy on disk is kept. The download is held in memory. |
 | `--update-timeout-secs <SECS\|off>` | `300` | Seconds one request of the updater may take, from connecting to the last byte; a name lookup is bounded by the system's resolver instead. |
 
 `--auto-update` with no `--listen` and no paths is the updater half of a
@@ -186,7 +186,7 @@ The mapping is in the [ClamAV flag matrix](/scanner/reference/clamav-flag-matrix
 ### Buffering a stream (spill)
 
 Container-aware scanning needs to seek (a ZIP's directory is at its end), so
-every stream (`INSTREAM`/`EXINSTREAM`, stdin, an ICAP body) is held before it is
+every stream (`INSTREAM`/`EXINSTREAM`, stdin, an ICAP or HTTP body) is held before it is
 scanned: small ones in RAM, larger ones in a temp file. A local scan spills too:
 an archive member that decodes past `--max-object-bytes` goes to a temp file
 under the same budgets, and past them (or with `--spill-dir off`) is
@@ -200,7 +200,7 @@ on past what exav reads of it beyond `--max-input-bytes`, the size in its
 | `--spill-dir <DIR\|off>` | platform temp dir (`$TMPDIR`) | Where the temp files go, or `off` to never write one. Use a filesystem with room, and one you are willing to see fill up. |
 | `--spill-threshold-bytes <SIZE>` | `16M` | Bytes held in RAM before an object spills; `0` spills every object at once. This bounds a listener's memory: a connection costs this much whatever the object weighs. A size, not a limit, so it has no `off`. |
 | `--max-spill-bytes <SIZE\|off>` | `2G` | The most temp space one object may occupy (clamd's `StreamMaxLength`). An archive member past it is decoded again, not cut. |
-| `--max-total-spill-bytes <SIZE\|off>` | `8G` | The most temp space every in-flight object may occupy together within one process. Under the worker pool each worker, the clamd front and the ICAP child count separately; the two fronts hold the uploads. An archive member that does not fit is decoded again. |
+| `--max-total-spill-bytes <SIZE\|off>` | `8G` | The most temp space every in-flight object may occupy together within one process. Under the worker pool each worker, the clamd front and the child of each ICAP or HTTP address count separately; the fronts hold the uploads. An archive member that does not fit is decoded again. |
 | `--max-request-files <N\|off>` | `1024` | The most files one `EXINSTREAM MULTI` request may carry; a request with more is answered with an error and none of its files is scanned. Its files share `--spill-threshold-bytes` of memory and the rest spills (see [the clamd protocol](/scanner/guides/daemon/)). |
 
 A per-object cap does not bound the total: a hundred connections at `2G` each is
@@ -236,7 +236,7 @@ writable temp directory, and budget memory as threshold times concurrent scans. 
 | `--no-detect <LIST>` | none | Detectors to leave off, subtracted from `--detect` (for `--detect all` minus a noisy one). |
 | `--decode <LIST>` | `all` | Encodings to recover a payload from before scanning: `all`, `none`, or a list; today the list is `base64`. On by default, unlike `--detect`, because a carrier hiding its payload is the ordinary case. `--clamav-compat` sets `none`. |
 | `--no-decode <LIST>` | none | Encodings to leave alone, subtracted from `--decode`. |
-| `--qr` | off | Read the [QR codes](/scanner/reference/formats/#qr-codes) in images, every frame of an animation and every picture a file stores (a thumbnail, a preview, a page): each payload is matched as text, and a link in one is judged by `--detect phishing`. A build that also has the `text-pdf` [feature](/scanner/reference/feature-flags/) reads the codes the pages of a PDF draw (shapes, glyphs, inline pictures) and those drawn in the layouts of a DWG or DXF file; one with the `office-draw` feature, those drawn in the pages, sheets and slides of Office files. A default build has neither. What it cannot examine of them (an encrypted PDF that no password tried opens, a PDF it cannot open, page content it cannot read, a page past a limit, a soft mask or a shading over what may be a code, Type 3 glyphs or tiling patterns drawn inside each other more than 16 deep, an inline picture whose filter is not decoded) makes the scan `PARTIAL`, as does what an animation or a JBIG2 file holds past its first picture, and, in a build without `text-pdf`, an inline image of a PDF. The `qr` feature is a default; a build made without it refuses the flag. Off under `--clamav-compat`. |
+| `--qr` | off | Read the [QR codes](/scanner/reference/formats/#qr-codes) in images, every frame of an animation and every picture a file stores (a thumbnail, a preview, a page): each payload is matched as text, and a link in one is judged by `--detect phishing`. It [slows a scan down](/scanner/reference/limits/#what-qr-costs), most of all for documents. A build with the `text-pdf` [feature](/scanner/reference/feature-flags/) also draws each page of a PDF and each layout of a DWG or DXF file and searches it whole; one with the `office-draw` feature does the same for the pages, sheets and slides of Office files. The Docker image has both, and a default build has neither. What it cannot examine of them (an encrypted PDF that no password tried opens, a PDF it cannot open, page content it cannot read, a page past a limit, a soft mask or a shading over what may be a code, Type 3 glyphs or tiling patterns drawn inside each other more than 16 deep, an inline picture whose filter is not decoded) makes the scan `PARTIAL`, as does what an animation or a JBIG2 file holds past its first picture, and, in a build without `text-pdf`, an inline image of a PDF. The `qr` feature is a default; a build made without it refuses the flag. Off under `--clamav-compat`. |
 | `--max-qr-pixels <N\|off>` | `50000000` | Pixels an image may have for `--qr` to read it; a larger one makes the scan `PARTIAL`. `off` or `0`: no limit. |
 | `--max-qr-millis <MS\|off>` | `5000` | Milliseconds `--qr` may spend on one frame of an image (a picture has one; each frame of an animation or an icon file has its own time); a reading cut short makes the scan `PARTIAL`. `off` or `0`: no limit. |
 | `--max-qr-codes <N\|off>` | `64` | QR codes `--qr` may read in one image; an image with more makes the scan `PARTIAL`. `off` or `0`: all. |
@@ -244,7 +244,7 @@ writable temp directory, and budget memory as threshold times concurrent scans. 
 | `--max-qr-grids <N\|off>` | `256` | Groups of three finder patterns `--qr` may try as a QR code in one image; an image with more makes the scan `PARTIAL`. `off` or `0`: all. Also `EXAV_MAX_QR_GRIDS`. |
 | `--max-qr-frames <N\|off>` | `64` | Frames or entries `--qr` may read from one image file that holds several (a GIF, an animated PNG or WebP, an ICO), each under the limits above; a file with more makes the scan `PARTIAL`. `off` or `0`: all. Also `EXAV_MAX_QR_FRAMES`. |
 | `--max-qr-draw-ops <N\|off>` | `2000000` | Shapes (each polygon a shape is made of counts) `--qr` may keep of one page of a PDF, or one layout of a DWG or DXF, it reads for the codes drawn there; a page with more makes the scan `PARTIAL`. `off` or `0`: all. Also `EXAV_MAX_QR_DRAW_OPS`. |
-| `--max-qr-pages <N\|off>` | `32` | Pages of one PDF, or layouts of one DWG or DXF, whose drawing `--qr` reads; a file with more makes the scan `PARTIAL`. `off` or `0`: all. Also `EXAV_MAX_QR_PAGES`. |
+| `--max-qr-pages <N\|off>` | `32` | Pages of one PDF or Office file, or layouts of one DWG or DXF, that `--qr` draws and reads; a file with more makes the scan `PARTIAL`. `off` or `0`: all. Also `EXAV_MAX_QR_PAGES`. |
 | `--max-qr-grid-cells <N\|off>` | `4000000` | Cells (squares of one module's size) of the grid a drawn code is read in; a larger one makes the scan `PARTIAL`. `off` or `0`: any. Also `EXAV_MAX_QR_GRID_CELLS`. |
 | `--passwords <PW>` | none | Password to try on encrypted archive members. Repeatable (comma-separated in the environment), tried in order, together with any `.pwdb` databases. A password containing a comma goes in `--passwords-from`. |
 | `--passwords-from <FILE>` | none | Read passwords from a file, one per line, after `--passwords`. Lines are kept verbatim apart from the line ending. The contents stay out of process listings, though the path does not; `chmod 0600` it. |
@@ -269,8 +269,8 @@ status has one exit code:
 
 | Value | Status | Exit | Effect |
 |---|---|---|---|
-| `partial` *(default)* | `PARTIAL` | 3 | The verdict stands, under its category. A clamd `ERROR` reply, an ICAP block. |
-| `ok` | `OK` | 0 | Deliver it as clean. An ICAP `204`. |
+| `partial` *(default)* | `PARTIAL` | 3 | The verdict stands, under its category. A clamd `ERROR` reply, an ICAP block, an HTTP `422`. |
+| `ok` | `OK` | 0 | Deliver it as clean. An ICAP `204`, an HTTP `200`. |
 | `found` | `FOUND` | 1 | Report it as a detection named `Heuristics.*`, what ClamAV's `--alert-exceeds-max` / `--alert-encrypted` produce. |
 | `error` | `ERROR` | 2 | Report it as an operational failure, for a caller that does not want a fourth exit code. |
 
@@ -334,13 +334,13 @@ $ printf 'zSTATS\0' | nc 127.0.0.1 3310
 …
 SCANSTATS: scans 3 bytes 20135159 scan-seconds 5.435 mean-ms 1811.617
   slowest-ms 5382.013 throughput-MBps 3.7 in-flight 0 slow 0 infected 1 partial 0
-  waiting 0 refused 0 clamd-refused 0
+  waiting 0 refused 0 clamd-refused 0 http-refused 0
 MATCHERSTATS: engine=2278.692ms/7calls/60405341b normalize=566.013ms/4calls/40270182b
 END
 ```
 
 **In the log**, every `--metrics-secs`, as `exav: daemon: SCANSTATS: ...` and
-the matchers' line. An ICAP-only deployment has no clamd port to ask `STATS` on,
+the matchers' line. A deployment with no clamd address has no port to ask `STATS` on,
 so for a container `docker logs` is the answer, or a `--listen-health http://…`
 address's `/metrics`.
 
@@ -367,7 +367,7 @@ clamd://0.0.0.0:3310         the clamd protocol over TCP
 clamd:///var/run/exav.sock   the clamd protocol over a Unix socket
 icap://0.0.0.0:1344          ICAP (RFC 3507), for a proxy's adaptation hook
 icap://0.0.0.0:1344/avscan   ICAP answering on that service only
-http://127.0.0.1:8080        HTTP, see the HTTP scanning guide
+http://127.0.0.1:8080        HTTP, for an application or a gateway
 http:///run/exav/http.sock   HTTP over a Unix socket
 0.0.0.0:3310                 no scheme: clamd
 /var/run/exav.sock           no scheme, a path: clamd over a Unix socket
@@ -381,7 +381,7 @@ An `http://` address takes `max-connections` (default `100`), `idle-secs`
 (`120`), `request-secs`, `reply-secs`, `queue-secs` and, on a Unix socket,
 `mode`; `session-secs` is refused. Its connections carry one request each, and a
 connection past `max-connections` is answered `503`. It has no password: see
-[HTTP scanning](/scanner/guides/http/).
+the [HTTP guide](/scanner/guides/http/).
 
 ### What belongs to one listener
 
@@ -428,19 +428,19 @@ stderr, so an image that sets it for its daemon can still run a one-shot scan
 |---|---|---|
 | `--listen <ADDR>` | none | Serve on this address. Repeatable (comma-separated in the environment); a protocol can be given several addresses. |
 | `--listen-health <ADDR>` | none | Also answer "are you there?" on this address, and scan nothing (an `http://` address also serves `/metrics`). Repeatable (comma-separated in the environment). Needs `--listen`. See [Health listener](#health-listener). |
-| `--connect <ADDR>` | none | Scan by handing each file to a daemon already running there, instead of loading a database. Listener options (`?mode=`, `?idle-secs=` and the others above) are refused here. |
+| `--connect <ADDR>` | none | Scan by handing each file to a daemon already running there, instead of loading a database. Files go over the clamd protocol, so give the daemon's clamd address; only `--ping` takes an `icap://` or `http://` one. Listener options (`?mode=`, `?idle-secs=` and the others above) are refused here. |
 | `--send-as <WHAT>` | `path` | What a `--connect` client hands the daemon: `path`, `contents` or `fd`. |
 | `--ping` | off | Ask a daemon whether it is answering, and exit `0` or `2`. Probes `--connect` when given, otherwise the listener this configuration would serve (so a container health check needs no address of its own), with `PING` on clamd, `OPTIONS` on ICAP and `GET /api/v1.0/version` on HTTP. One probe; retrying is up to the caller. |
-| `--workers <N\|threads>` | CPU cores for a listener, `1` for a folder | Worker model of the scan listeners, clamd, ICAP and HTTP (Unix): a count runs a prefork pool, which scans for both, and `threads` runs the listeners in one process. In a one-shot run, how many files are scanned at once: the output and the exit code are those of one, `--max-process-bytes` counts for each, and `threads` is refused. `0` is refused. |
-| `--max-scan-secs <SECS\|off>` | `120` in the pool, unset otherwise | Unix. Per job in the pool (wall clock, plus CPU time via `RLIMIT_CPU`): a job past it is answered `LIMITS-EXCEEDED` and its worker replaced. The clock starts when a worker takes the job. A clamd command and its data, and an ICAP object, are received first, so the time a client takes to send them does not count (`?request-secs=` bounds it); neither does the wait for a free worker. In a one-shot run it bounds the whole run, which exits 1 if it found something, else 2 on an error, else as `--partial-as` says (3 by default). A folder scan of several files at once (`--workers`) first prints the results that are done and [names the files not scanned](/scanner/reference/verdicts/). Refused under `--workers threads`, which can only stop the whole daemon. |
+| `--workers <N\|threads>` | CPU cores for a listener, `1` for a folder | Worker model of the scan listeners, clamd, ICAP and HTTP (Unix): a count runs a prefork pool, which scans for all of them, and `threads` runs the listeners in one process. In a one-shot run, how many files are scanned at once: the output and the exit code are those of one, `--max-process-bytes` counts for each, and `threads` is refused. `0` is refused. |
+| `--max-scan-secs <SECS\|off>` | `120` in the pool, unset otherwise | Unix. Per job in the pool (wall clock, plus CPU time via `RLIMIT_CPU`): a job past it is answered `LIMITS-EXCEEDED` and its worker replaced. The clock starts when a worker takes the job. A clamd command and its data, and an ICAP or HTTP object, are received first, so the time a client takes to send them does not count (`?request-secs=` bounds it); neither does the wait for a free worker. In a one-shot run it bounds the whole run, which exits 1 if it found something, else 2 on an error, else as `--partial-as` says (3 by default). A folder scan of several files at once (`--workers`) first prints the results that are done and [names the files not scanned](/scanner/reference/verdicts/). Refused under `--workers threads`, which can only stop the whole daemon. |
 | `--max-process-bytes <SIZE\|off>` | `2G` in the pool (lowered to what the host can back), unset otherwise | Unix. The memory a scan may use, as an address-space cap (`RLIMIT_AS`): per worker in the pool, the whole process in a one-shot run or under `--workers threads`. What a scan holds is kept inside it, with room for matching copies, so a scan reports a limit rather than being killed. In the pool the same size also bounds what the clamd front holds in memory of the uploads being received, over all its connections: past it they spill to disk, or are `LIMITS-EXCEEDED` with `--spill-dir off`. See [Limits](/scanner/reference/limits/#the-kernel-backstops) and [sizing a server](/scanner/guides/sizing/). |
-| `--max-jobs-per-worker <N\|off>` | `1000` | Prefork only: recycle a worker after this many jobs (a clamd command that scans, or one ICAP scan); `0` or `off` never does. |
+| `--max-jobs-per-worker <N\|off>` | `1000` | Prefork only: recycle a worker after this many jobs (a clamd command that scans, or one ICAP or HTTP scan); `0` or `off` never does. |
 | `--allow-shutdown` | off | Honour the clamd `SHUTDOWN` command, letting any client that can reach the daemon stop it. Refused without a `clamd://` listener. |
-| `--thumbnail` | off | Offer thumbnails: `EXINSTREAM THUMBNAIL=N\|WxH` and `EXTHUMBNAIL N\|WxH` on clamd, `?thumbnail=` and `POST /api/v1.0/thumbnail?size=` on HTTP. Needs the worker pool and a build with `--features thumbnail`. Never drawn for a detection. |
-| `--thumbnail-secs` | `10` | The time one drawing may take; past it the reason is `timeout`. `off` for none. |
-| `--thumbnail-max-edge` | `512` | The longest side of a thumbnail; a larger box is reduced. `off` for none. |
-| `--thumbnail-max-bytes` | `512M` | The address space a drawing may add to its worker, and the largest object drawn. `off` for none. |
-| `--thumbnail-max-pixels` | `50000000` | The pixels of a picture decoded for drawing. `off` for none. |
+| `--thumbnail` | off | Offer thumbnails: `EXINSTREAM THUMBNAIL=N\|WxH` and `EXTHUMBNAIL N\|WxH` on clamd, `?thumbnail_size=` on `/api/v1.0/scan` and `/api/v1.0/thumbnail` on HTTP. Needs the worker pool and a build with `--features thumbnail`. Never drawn for a detection. |
+| `--max-thumbnail-secs` | `10` | The time one drawing may take; past it the reason is `timeout`. `off` for none. |
+| `--max-thumbnail-edge` | `512` | The longest side of a thumbnail; a larger box is reduced. `off` for none. |
+| `--max-thumbnail-bytes` | `512M` | The address space a drawing may add to its worker, and the largest object drawn. `off` for none. |
+| `--max-thumbnail-pixels` | `50000000` | The pixels of a picture decoded for drawing. `off` for none. |
 | `--thumbnail-fonts` | none | Folders of fonts for thumbnails, beside the built-in ones. |
 | `--allow-reload <on\|off>` | `on` | Honour the clamd `RELOAD` command; off, it is answered `COMMAND UNAVAILABLE`, as clamd does with `EnableReloadCommand no`. A signal, the watch on the database and the updater reload either way. Refused without a `clamd://` listener. |
 | `--allow-http-scan` | off | Fetch `http(s)://` scan targets (`exav URL` one-shot, the daemon's `SCANURL`). Needs an `http-scan` build. |
@@ -449,11 +449,12 @@ stderr, so an image that sets it for its daemon can still run a one-shot scan
 `SHUTDOWN` is off by default because a scanner that is not running reports
 nothing, and a pipeline that reads no answer as "fine" passes everything.
 
-Naming both protocols serves both over one loaded database, and under the
+Naming several protocols serves them all over one loaded database, and under the
 worker pool by the same workers:
 
 ```sh
-exav --listen clamd://0.0.0.0:3310 --listen icap://0.0.0.0:1344
+exav --listen clamd://0.0.0.0:3310 --listen icap://0.0.0.0:1344 \
+     --listen http://127.0.0.1:8080
 ```
 
 A protocol can be named more than once: a Unix socket and a TCP port for
@@ -461,7 +462,7 @@ clamd, as `clamd.conf`'s `LocalSocket` with `TCPSocket`, or two ICAP ports with
 their own services. Each address is served with the options on it, and the
 same socket given twice (the same `host:port`, or one path spelled two ways) is
 refused. Under the worker pool the connections are held by child processes, one
-for all the clamd addresses and one for each ICAP address, which hand each scan
+for all the clamd addresses and one for each ICAP or HTTP address, which hand each scan
 to a worker over a private socket (see the
 [daemon guide](/scanner/guides/daemon/#worker-pool-and-per-job-limits)).
 
@@ -492,8 +493,8 @@ either report the same totals. Without the pool (`--workers threads`) there is
 one process and the totals are its own.
 
 On `--listen-health`, an `http://` address takes a `host:port` (no Unix socket,
-no path, no `service=`); on `--listen` it is the [HTTP scan
-listener](/scanner/guides/http/). `/healthz` answers as long as the
+no path, no `service=`); on `--listen` it is the [HTTP
+server](/scanner/guides/http/). `/healthz` answers as long as the
 health listener does, like a `PING`, so it serves a Kubernetes `httpGet`
 liveness probe. `/readyz` fails from the first stop signal, for a readiness
 probe or a load balancer; `PING` and `OPTIONS` keep answering.
@@ -513,6 +514,7 @@ it to a loopback or private address.
 | `exav_scans_waiting` | gauge | Scans handed to the worker pool that no worker has taken yet. |
 | `exav_icap_refused_total` | counter | ICAP requests answered `503`: no scan worker free within `?queue-secs=`, or a connection past `?max-connections=`. |
 | `exav_clamd_refused_total` | counter | clamd connections turned away past `?max-connections=`, and commands no worker took, both after `?queue-secs=`. |
+| `exav_http_refused_total` | counter | HTTP requests answered `503`: no scan worker free within `?queue-secs=`, or a connection past `?max-connections=`. |
 | `exav_scan_slowest_seconds` | gauge | The longest scan since the daemon started. |
 | `exav_workers_max` | gauge | The most scans the daemon runs at once. |
 | `exav_matcher_seconds_total{matcher}` | counter | Seconds spent in a matcher. Only with `--profile`. |
@@ -614,6 +616,13 @@ took any value; the key takes `*` or `off`.
 There is no ICAP-specific size ceiling: the same `--max-input-bytes` and spill
 budgets apply as for a clamd client, so a file gets the same verdict on either
 port.
+
+### HTTP server
+
+An `http://` address takes a file as the body of a `POST` and answers with its
+verdict in JSON, or with a picture of it; see the
+[HTTP guide](/scanner/guides/http/). Its [options](#serving-and-connecting) go on
+the address, and the limits are those of every other listener.
 
 ## ClamAV compatibility
 

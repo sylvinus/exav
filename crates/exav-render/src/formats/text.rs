@@ -43,7 +43,7 @@ use exav_render_pdf::formats::text::pdf;
 pub use pdf::{PageLacks, PdfDraw, PdfPages, PdfUnread};
 
 /// A Markdown file is known by its name, and by being text.
-fn is_markdown(name: &str, head: &[u8]) -> bool {
+pub(crate) fn is_markdown(name: &str, head: &[u8]) -> bool {
     let lower = name.to_ascii_lowercase();
     (lower.ends_with(".md") || lower.ends_with(".markdown")) && exav_unpack::text::looks_text(head)
 }
@@ -57,9 +57,7 @@ pub fn wants(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
     is_markdown(name, head)
         || has_pdf_header(head)
         || exav_unpack::text::kind(name, src).is_some()
-        || cad::looks_like_dwg(head)
-        || is_r2007_dwg(head)
-        || cad::looks_like_dxf(head)
+        || cad::may_be_drawing(head)
         || is_step(head)
         || office_wants(name, head)
 }
@@ -68,13 +66,6 @@ pub fn wants(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
 /// Never without the `text-pdf` feature, whose build reads no PDF.
 fn has_pdf_header(head: &[u8]) -> bool {
     cfg!(feature = "text-pdf") && head.windows(5).any(|w| w == b"%PDF-")
-}
-
-/// An R2007 DWG (`AC1021` and five zero bytes), whose file header ends at
-/// 0x480: more than the kilobyte `wants` is given, so [`cad::looks_like_dwg`]
-/// cannot tell. The whole file is checked when it is read.
-fn is_r2007_dwg(head: &[u8]) -> bool {
-    head.starts_with(b"AC1021") && head.get(6..11) == Some(&[0u8; 5][..])
 }
 
 #[cfg(feature = "text-office")]
@@ -185,8 +176,7 @@ pub(crate) fn is_pdf(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
 #[cfg(all(feature = "text-pdf", feature = "qr"))]
 pub(crate) fn is_drawing(name: &str, src: &dyn exav_unpack::ByteSource) -> bool {
     let window = src.window(0, 1024);
-    !is_markdown(name, &window)
-        && (cad::looks_like_dwg(&window) || is_r2007_dwg(&window) || cad::looks_like_dxf(&window))
+    !is_markdown(name, &window) && cad::may_be_drawing(&window)
 }
 
 /// The drawing `data` read, when it is one ([`is_drawing`]).

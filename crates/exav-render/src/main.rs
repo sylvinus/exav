@@ -12,8 +12,8 @@
 //!
 //! Exit codes:
 //!   0  every page asked for, or the drawing, is drawn whole
-//!   1  drawn, but something is missing or approximated, said on stderr
 //!   2  a page or the file is not drawn, or a usage or IO error
+//!   3  drawn, but something is missing or approximated, said on stderr
 
 #![forbid(unsafe_code)]
 
@@ -35,7 +35,8 @@ use clap::Parser;
 use exav_render::cad::draw::{self, Lineweight, Picture};
 use exav_render::draw::scene::Scene;
 use exav_render::draw::{DrawLimits, Gap, LayerId, PageView, draw_bands};
-use exav_render::dwg::{Document as DwgDocument, Drawing, Kind};
+use exav_render::dwg::{Document as DwgDocument, Drawing};
+use exav_render::formats::drawable::{self, Drawable};
 use exav_render::pdf::{Document, OpenError, Use, load};
 use exav_render::pdf_model::{Bounds, Model};
 use exav_render::view::{self, Size};
@@ -43,8 +44,8 @@ use exav_render::{fonts, thumbnail};
 use exav_unpack::hayro::syntax::Pdf;
 
 const WHOLE: u8 = 0;
-const WITH_GAPS: u8 = 1;
 const NOT_DRAWN: u8 = 2;
+const WITH_GAPS: u8 = 3;
 
 /// Sets the effort spent making a PNG file small, from 0 to 9; the pixels are
 /// the same at each. 6 and 9 are png's `Balanced` and `High`.
@@ -106,11 +107,7 @@ struct Cli {
 
     /// Most drawings read from `--xrefs`, those that are referred to in turn
     /// included (default 64). `off` or `0` sets no limit.
-    #[arg(
-        long = "max-xrefs",
-        env = "EXAV_RENDER_MAX_XREFS",
-        value_name = "N|off"
-    )]
+    #[arg(long = "max-xrefs", env = "EXAV_MAX_XREFS", value_name = "N|off")]
     max_xrefs: Option<String>,
 
     /// Pixels a point; 1 is 72 pixels an inch (the default). A drawing has
@@ -131,7 +128,7 @@ struct Cli {
     /// 40% less time than 6 for files about 16% larger.
     #[arg(
         long,
-        env = "EXAV_RENDER_COMPRESSION",
+        env = "EXAV_COMPRESSION",
         value_name = "LEVEL",
         value_parser = clap::value_parser!(u8).range(0..=9),
         default_value_t = 1
@@ -151,7 +148,7 @@ struct Cli {
     #[arg(
         long = "fonts",
         value_name = "DIR",
-        env = "EXAV_RENDER_FONTS",
+        env = "EXAV_FONTS",
         value_delimiter = if cfg!(windows) { ';' } else { ':' }
     )]
     fonts: Vec<PathBuf>,
@@ -169,7 +166,7 @@ struct Cli {
     /// drawn. `off` or `0` sets no limit.
     #[arg(
         long = "max-output-pixels",
-        env = "EXAV_RENDER_MAX_OUTPUT_PIXELS",
+        env = "EXAV_MAX_OUTPUT_PIXELS",
         value_name = "N|off"
     )]
     max_output_pixels: Option<String>,
@@ -178,7 +175,7 @@ struct Cli {
     /// larger one is left out. `off` or `0` sets no limit.
     #[arg(
         long = "max-picture-pixels",
-        env = "EXAV_RENDER_MAX_PICTURE_PIXELS",
+        env = "EXAV_MAX_PICTURE_PIXELS",
         value_name = "N|off"
     )]
     max_picture_pixels: Option<String>,
@@ -187,7 +184,7 @@ struct Cli {
     /// (default 256M). A longer one is cut. `off` or `0` sets no limit.
     #[arg(
         long = "max-object-bytes",
-        env = "EXAV_RENDER_MAX_OBJECT_BYTES",
+        env = "EXAV_MAX_OBJECT_BYTES",
         value_name = "SIZE|off"
     )]
     max_object_bytes: Option<String>,
@@ -197,7 +194,7 @@ struct Cli {
     /// `0` sets no limit.
     #[arg(
         long = "max-scene-bytes",
-        env = "EXAV_RENDER_MAX_SCENE_BYTES",
+        env = "EXAV_MAX_SCENE_BYTES",
         value_name = "SIZE|off"
     )]
     max_scene_bytes: Option<String>,
@@ -207,34 +204,30 @@ struct Cli {
     /// the time. `off` or `0` sets no limit on either.
     #[arg(
         long = "max-page-secs",
-        env = "EXAV_RENDER_MAX_PAGE_SECS",
+        env = "EXAV_MAX_PAGE_SECS",
         value_name = "SECS|off"
     )]
     max_page_secs: Option<String>,
 
-    /// Largest file read, with K/M/G/T suffixes (default 1G). `off` or `0`
-    /// sets no limit.
+    /// Largest input file, and largest drawing read from `--xrefs`, with
+    /// K/M/G/T suffixes (default 1G). `off` or `0` sets no limit.
     #[arg(
-        long = "max-extracted-bytes",
-        env = "EXAV_RENDER_MAX_EXTRACTED_BYTES",
+        long = "max-input-bytes",
+        env = "EXAV_MAX_INPUT_BYTES",
         value_name = "SIZE|off"
     )]
-    max_extracted_bytes: Option<String>,
+    max_input_bytes: Option<String>,
 
     /// Most entities read from a drawing, block contents included (default
     /// 1000000). The rest are left out. `off` or `0` sets no limit.
-    #[arg(
-        long = "max-entities",
-        env = "EXAV_RENDER_MAX_ENTITIES",
-        value_name = "N|off"
-    )]
+    #[arg(long = "max-entities", env = "EXAV_MAX_ENTITIES", value_name = "N|off")]
     max_entities: Option<String>,
 
     /// Most strokes and fill corners one layout of a drawing makes (default
     /// 8000000). The rest is left out. `off` or `0` sets no limit.
     #[arg(
         long = "max-primitives",
-        env = "EXAV_RENDER_MAX_PRIMITIVES",
+        env = "EXAV_MAX_PRIMITIVES",
         value_name = "N|off"
     )]
     max_primitives: Option<String>,
@@ -244,7 +237,7 @@ struct Cli {
     /// no limit.
     #[arg(
         long = "max-decompressed-bytes",
-        env = "EXAV_RENDER_MAX_DECOMPRESSED_BYTES",
+        env = "EXAV_MAX_DECOMPRESSED_BYTES",
         value_name = "SIZE|off"
     )]
     max_decompressed_bytes: Option<String>,
@@ -253,7 +246,7 @@ struct Cli {
     /// is an error. `off` or `0` sets no limit.
     #[arg(
         long = "max-font-files",
-        env = "EXAV_RENDER_MAX_FONT_FILES",
+        env = "EXAV_MAX_FONT_FILES",
         value_name = "N|off"
     )]
     max_font_files: Option<String>,
@@ -356,8 +349,8 @@ impl Cli {
         )?;
         set(
             &mut limits.max_extracted_bytes,
-            "--max-extracted-bytes",
-            &self.max_extracted_bytes,
+            "--max-input-bytes",
+            &self.max_input_bytes,
             true,
         )?;
         if let Some(v) = &self.max_page_secs {
@@ -396,15 +389,9 @@ fn read_all(cli: &Cli, limits: &DrawLimits) -> Result<Vec<u8>, String> {
         .read_to_end(&mut data)
         .map_err(|e| format!("{shown}: {e}"))?;
     if data.len() as u64 > max {
-        return Err(format!("{shown}: over --max-extracted-bytes"));
+        return Err(format!("{shown}: over --max-input-bytes"));
     }
     Ok(data)
-}
-
-fn is_pdf(data: &[u8]) -> bool {
-    data[..data.len().min(1024)]
-        .windows(5)
-        .any(|w| w == b"%PDF-")
 }
 
 /// The passwords of `--passwords-from`.
@@ -754,7 +741,7 @@ fn read_within(root: &Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
         .and_then(|f| f.take(max.saturating_add(1)).read_to_end(&mut data))
         .map_err(|e| e.to_string())?;
     if data.len() as u64 > max {
-        return Err("over --max-extracted-bytes".into());
+        return Err("over --max-input-bytes".into());
     }
     Ok(data)
 }
@@ -1018,17 +1005,16 @@ fn run(cli: &Cli) -> Result<u8, String> {
     }
     let limits = cli.limits()?;
     let data = read_all(cli, &limits)?;
-    if Kind::detect(&data).is_some() {
-        return run_drawing(cli, &data, &limits);
-    }
-    if let Some(kind) = office::kind(&data) {
-        return office::run(cli, &data, kind, &limits);
-    }
-    if !is_pdf(&data) {
-        return Err(format!(
-            "{}: not a PDF, DWG, DXF or Office file",
-            cli.file.display()
-        ));
+    match drawable::pages(&data.as_slice()) {
+        Some(Drawable::Drawing) => return run_drawing(cli, &data, &limits),
+        Some(Drawable::Office(kind)) => return office::run(cli, &data, kind, &limits),
+        Some(Drawable::Pdf) => {}
+        Some(Drawable::Picture) | None => {
+            return Err(format!(
+                "{}: not a PDF, DWG, DXF or Office file",
+                cli.file.display()
+            ));
+        }
     }
     if cli.xrefs.is_some() {
         return Err("--xrefs: not for a PDF".into());
@@ -1064,7 +1050,9 @@ fn run(cli: &Cli) -> Result<u8, String> {
         });
         match written {
             Ok(true) => {}
-            Ok(false) => status = status.max(WITH_GAPS),
+            // A page not drawn decides the status over one with gaps.
+            Ok(false) if status == WHOLE => status = WITH_GAPS,
+            Ok(false) => {}
             Err(e) => {
                 eprintln!("exav-render: page {number}: not drawn: {e}");
                 status = NOT_DRAWN;

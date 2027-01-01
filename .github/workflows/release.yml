@@ -120,13 +120,20 @@ jobs:
       # The builds once without uploading, then the gate, then the same ones
       # with the upload (cargo finds the build fresh and only archives it
       # again): nothing is uploaded that holds a path of the runner.
+      # Those that draw are built with thin LTO on macOS: fat LTO takes more
+      # memory than its runner may have.
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav
           locked: true
+          package: exav
+          features: full
           target: ${{ matrix.target }}
           archive: exav-$tag-$target
-          include: LICENSE,NOTICE
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           dry-run: true
           dry-run-intended: true
       - uses: taiki-e/upload-rust-binary-action@v1
@@ -139,21 +146,31 @@ jobs:
           dry-run: true
           dry-run-intended: true
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav-grep
           locked: true
+          package: exav-grep
+          features: full
           target: ${{ matrix.target }}
           archive: exav-grep-$tag-$target
-          include: LICENSE,NOTICE
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           dry-run: true
           dry-run-intended: true
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav-qr
           locked: true
+          package: exav-grep
+          features: full
           target: ${{ matrix.target }}
           archive: exav-qr-$tag-$target
-          include: LICENSE,NOTICE
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           dry-run: true
           dry-run-intended: true
       - uses: taiki-e/upload-rust-binary-action@v1
@@ -174,11 +191,10 @@ jobs:
           include: LICENSE,NOTICE
           dry-run: true
           dry-run-intended: true
-      # Fat LTO of this one takes more memory than the macOS runner may have.
       - uses: taiki-e/upload-rust-binary-action@v1
         env:
-          CARGO_PROFILE_RELEASE_LTO: thin
-          CARGO_BUILD_JOBS: "1"
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav-render
           locked: true
@@ -206,15 +222,18 @@ jobs:
       # via `cross` as needed, archives it as `exav-<target>.tar.gz`/`.zip`, and
       # uploads it to the Release for the pushed tag.
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav
           locked: true
+          package: exav
+          features: full
           target: ${{ matrix.target }}
           archive: exav-$tag-$target
-          # YARA rule support is on by default; keep it for full parity.
-          # For a smaller binary, add: features: "" / no-default-features.
           # The licenses of everything linked go with every binary (NOTICE).
-          include: LICENSE,NOTICE
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
       # The standalone tools, each in an archive of its own: most people
@@ -229,22 +248,32 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav-grep
           locked: true
+          package: exav-grep
+          features: full
           target: ${{ matrix.target }}
           archive: exav-grep-$tag-$target
-          include: LICENSE,NOTICE
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
-      # In the exav-grep package, built with its default features (`qr`).
+      # In the exav-grep package.
       - uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav-qr
           locked: true
+          package: exav-grep
+          features: full
           target: ${{ matrix.target }}
           archive: exav-qr-$tag-$target
-          include: LICENSE,NOTICE
+          include: LICENSE,NOTICE,crates/exav-viewer/assets/fonts/OFL-1.1.txt
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
       - uses: taiki-e/upload-rust-binary-action@v1
@@ -268,8 +297,8 @@ jobs:
       # Its command is behind the `cli` feature. Built as in the dry run above.
       - uses: taiki-e/upload-rust-binary-action@v1
         env:
-          CARGO_PROFILE_RELEASE_LTO: thin
-          CARGO_BUILD_JOBS: "1"
+          CARGO_PROFILE_RELEASE_LTO: ${{ runner.os == 'macOS' && 'thin' || 'fat' }}
+          CARGO_BUILD_JOBS: ${{ runner.os == 'macOS' && '1' || '4' }}
         with:
           bin: exav-render
           locked: true

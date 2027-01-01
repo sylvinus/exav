@@ -208,7 +208,7 @@ fn referred(name: &str) -> PathBuf {
 fn with_references(dir: &Path, paths: &[&str], args: &[&str]) -> (i32, usize, String) {
     let out = run(dir, &refers(paths), args);
     let said = stderr(&out);
-    assert!(status(&out) < 2, "{said}");
+    assert!(matches!(status(&out), 0 | 3), "{said}");
     (status(&out), picture(dir).red(), said)
 }
 
@@ -217,7 +217,7 @@ fn a_reference_is_read_from_the_folder_by_its_last_part() {
     let dir = referred("xref-found");
     let written = r"C:\Projects\old\PART.DXF";
     let (code, red, said) = with_references(&dir, &[written], &[]);
-    assert_eq!((code, red), (1, 0), "{said}");
+    assert_eq!((code, red), (3, 0), "{said}");
     assert!(said.contains("content in files not read: 1"), "{said}");
     for written in [
         written,
@@ -242,14 +242,14 @@ fn nothing_outside_the_folder_of_references_is_read() {
         "refs/..",
     ] {
         let (code, red, said) = with_references(&dir, &[written], &["--xrefs", "refs"]);
-        assert_eq!((code, red), (1, 0), "{written}: {said}");
+        assert_eq!((code, red), (3, 0), "{written}: {said}");
     }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("../secret.dxf", dir.join("refs/link.dxf")).unwrap();
         std::os::unix::fs::symlink("part.dxf", dir.join("refs/within.dxf")).unwrap();
         let (code, red, said) = with_references(&dir, &["link.dxf"], &["--xrefs", "refs"]);
-        assert_eq!((code, red), (1, 0), "{said}");
+        assert_eq!((code, red), (3, 0), "{said}");
         assert!(said.contains("a link out of the folder"), "{said}");
         let (code, _, said) = with_references(&dir, &["within.dxf"], &["--xrefs", "refs"]);
         assert_eq!(code, 0, "{said}");
@@ -275,7 +275,7 @@ fn references_that_never_end_or_have_nothing_in_them_stop() {
     for path in ["loop.dxf", "empty.dxf"] {
         let args = ["--xrefs", "refs", "--max-xrefs", "off"];
         let (code, _, said) = with_references(&dir, &[path], &args);
-        assert_eq!(code, 1, "{path}: {said}");
+        assert_eq!(code, 3, "{path}: {said}");
     }
 }
 
@@ -288,7 +288,22 @@ fn a_reference_cut_at_the_entity_limit_is_told() {
     assert_eq!(with_references(&dir, &["many.dxf"], &whole).0, 0);
     let cut = ["--xrefs", "refs", "--max-entities", "20"];
     let (code, red, said) = with_references(&dir, &["many.dxf"], &cut);
-    assert!(code == 1 && red > 100, "{code} {red} {said}");
+    assert!(code == 3 && red > 100, "{code} {red} {said}");
+}
+
+#[test]
+fn a_reference_over_the_input_limit_is_left_out() {
+    let dir = referred("xref-big");
+    let many = line("0", "1", ["0", "40"], ["100", "0"]).repeat(400);
+    let big = dxf(&many);
+    let max = refers(&["many.dxf"]).len();
+    assert!(big.len() > max);
+    std::fs::write(dir.join("refs/many.dxf"), big).unwrap();
+    let max = max.to_string();
+    let args = ["--xrefs", "refs", "--max-input-bytes", &max];
+    let (code, red, said) = with_references(&dir, &["many.dxf"], &args);
+    assert_eq!((code, red), (3, 0), "{said}");
+    assert!(said.contains("over --max-input-bytes"), "{said}");
 }
 
 #[test]
@@ -299,7 +314,7 @@ fn max_xrefs_bounds_the_drawings_read_nested_ones_included() {
     assert!(code == 0 && red > 100, "{code} {red} {said}");
     let args = ["--xrefs", "refs", "--max-xrefs", "1"];
     let (code, red, said) = with_references(&dir, &["outer.dxf"], &args);
-    assert_eq!((code, red), (1, 0), "{said}");
+    assert_eq!((code, red), (3, 0), "{said}");
     assert!(said.contains("--max-xrefs"), "{said}");
     let args = ["--xrefs", "refs", "--max-xrefs", "off"];
     assert_eq!(with_references(&dir, &["outer.dxf"], &args).0, 0);
@@ -393,7 +408,7 @@ fn a_named_font_has_outlines_and_a_stroke_font_its_strokes() {
 fn a_character_no_font_has_is_said() {
     let dir = scratch("missing");
     let out = run(&dir, &dxf(&text("ARIAL", "A\\U+4E2D")), &["--width", "200"]);
-    assert_eq!(status(&out), 1);
+    assert_eq!(status(&out), 3);
     assert!(
         stderr(&out).contains("no font has U+4E2D"),
         "{}",
@@ -427,7 +442,7 @@ fn each_limit_is_an_option() {
     ] {
         let dir = scratch(name);
         let out = run(&dir, &data, &args);
-        assert_eq!(status(&out), 1, "{name}: {}", stderr(&out));
+        assert_eq!(status(&out), 3, "{name}: {}", stderr(&out));
         assert!(stderr(&out).contains(part), "{name}: {}", stderr(&out));
         let off = [args[0], "off", "--width", "100"];
         assert_eq!(status(&run(&dir, &data, &off)), 0, "{name}");
@@ -441,7 +456,8 @@ fn each_limit_is_an_option() {
     // A size taken from the longer side is brought down to the limit instead.
     let p = drawn("fewer-pixels", &data, &["--max-output-pixels", "1000"]);
     assert!(p.width * p.height <= 1000);
-    refused("file", &data, &["--max-extracted-bytes", "10"]);
+    let said = refused("file", &data, &["--max-input-bytes", "10"]);
+    assert!(said.contains("over --max-input-bytes"), "{said}");
     let dwg = fixture("plan.dwg");
     refused("sections", &dwg, &["--max-decompressed-bytes", "100"]);
     drawn("sections-off", &dwg, &["--max-decompressed-bytes", "off"]);

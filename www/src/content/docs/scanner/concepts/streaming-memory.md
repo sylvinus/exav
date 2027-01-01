@@ -35,7 +35,7 @@ What happens past `--max-object-bytes` (256 MiB), by kind of input:
 | ZIP, tar, CAB, ISO, LHA, `ar`, cpio, 7z, WIM, xar, RAR (and RAR volume sets), CHM, OLE (MSI included), email and mailboxes, the single-stream compressors, self-extracting executables, and the formats built on them | One member, up to 256 MiB | Only for a compressed member over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Scanned member by member. A [stored member](#archive-members) over 256 MiB is read where it lies, with no copy, no disk and no spill ceiling (`--max-matcher-bytes` counts it). A compressed member past the spill ceiling, or with `--spill-dir off`, is scanned whole without being written anywhere: it is [decoded again](#decoded-again) from its start for each read that goes back, and what is decoded again counts toward `--max-matcher-bytes`, past which the file is `LIMITS-EXCEEDED`. A RAR with encrypted headers, encrypted members or RAR5 links is read in place too: decrypted as it goes, a link decoded again from the member it names |
 | Disk images (VHD, VHDX, QCOW2, VMDK, VDI, Android sparse, DMG) and the filesystems inside them or on their own: FAT, exFAT, NTFS, ext, SquashFS, cramfs, romfs, EROFS, HFS+, APFS | A cache of up to 32 MiB, and one file up to 256 MiB | Only for a file over 256 MiB, up to `--max-spill-bytes` (2 GiB) | Walked in place, each file read from where the volume has it, and one past 256 MiB goes to a spill file as a ZIP member does. A file stored compressed is read a unit at a time: a block of HFS+ and APFS (decmpfs), an extent of EROFS, a compression unit of NTFS. A raw image's own bytes are matched as part of the image |
 | PDF, ARJ and the other formats [read whole](/scanner/reference/formats/#size-what-is-read-as-it-goes-and-what-is-read-whole) | Not held: the container is not opened | No | The file's own bytes are scanned, its members are not unpacked, and the result is `LIMITS-EXCEEDED` unless something is found. Raising `--max-object-bytes` to cover it takes that much RAM |
-| Stdin, `INSTREAM`, an ICAP body | 16 MiB | Yes: the stream is written to a temporary file to make it seekable | The first 2 GiB is scanned and the result is `LIMITS-EXCEEDED PARTIAL`. With `--spill-dir off`, the first 16 MiB. Raise `--max-spill-bytes` and give it the disk, or hand the daemon a path instead |
+| Stdin, `INSTREAM`, an ICAP or HTTP body | 16 MiB | Yes: the stream is written to a temporary file to make it seekable | The first 2 GiB is scanned and the result is `LIMITS-EXCEEDED PARTIAL`. With `--spill-dir off`, the first 16 MiB. Raise `--max-spill-bytes` and give it the disk, or hand the daemon a path instead |
 | An `http(s)://` URL | See [HTTP sources](#http-sources) | No, unless the server does not answer range requests | Scanned in full, for at least its size in transfer |
 
 Two other limits apply whatever the memory. `--max-scan-secs` stops a daemon
@@ -363,7 +363,7 @@ APFS keeps compressed in its attribute, a member of a format read whole) is
 left out past `--max-object-bytes`, and the other members of its container are
 still scanned; the file is `LIMITS-EXCEEDED` unless something is found.
 
-## Stdin, `INSTREAM` and ICAP bodies
+## Stdin, `INSTREAM`, ICAP and HTTP bodies
 
 Container formats need to seek (a ZIP's directory is at its end), so a stream is
 buffered before it is scanned: in memory up to `--spill-threshold-bytes`
@@ -379,7 +379,7 @@ buffered stream then goes through the same scan as a file. A stream past
 <div class="diagram">
 <svg viewBox="0 0 790 330" role="img" aria-labelledby="spn spd" style="width:100%;height:auto;max-width:790px">
   <title id="spn">The two uses of spill files</title>
-  <desc id="spd">Before a scan, a stream (stdin, INSTREAM, ICAP) is held in
+  <desc id="spd">Before a scan, a stream (stdin, INSTREAM, ICAP, HTTP) is held in
   memory up to --spill-threshold-bytes and then in a temporary file up to
   --max-spill-bytes, and becomes a seekable source for the scan. Inside a scan,
   a streamed archive member that decodes past --max-object-bytes, and the normalised
@@ -419,7 +419,7 @@ buffered stream then goes through the same scan as a file. A stream past
     <text x="667" y="246">scanned from there</text>
   </g>
   <g fill="currentColor" font-family="system-ui, sans-serif" font-size="11.5" opacity="0.72" text-anchor="middle">
-    <text x="93" y="72">ICAP bodies</text>
+    <text x="93" y="72">ICAP, HTTP bodies</text>
     <text x="299" y="72">--spill-threshold-bytes</text>
     <text x="505" y="72">--max-spill-bytes</text>
     <text x="704" y="72">a seekable source</text>

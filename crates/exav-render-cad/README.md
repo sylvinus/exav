@@ -18,7 +18,7 @@ let model_space = drawing.tessellate(None, None);
 
 Features, each the one of the same name of exav-render:
 
-- `dwg`: DWG (R13 to 2018) and DXF (R12 to 2018).
+- `dwg`: DWG (AutoCAD 2.1 to 2018) and DXF (R12 to 2018).
 - `ifc`, `step`, `stl`, `obj`, `ply`, `gltf`, `threemf`: models into the
   triangle batches of `mesh::Scene`.
 - `cad-draw` (not a default): a layout of a drawing into pixels (`cad::draw`

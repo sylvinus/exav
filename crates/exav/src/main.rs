@@ -434,12 +434,12 @@ struct Cli {
     /// The download is held in memory. K/M/G/T suffixes; `off` or `0` means
     /// no limit. [default: 4G]
     #[arg(
-        long = "update-max-bytes",
+        long = "max-update-bytes",
         value_name = "SIZE|off",
-        env = "EXAV_UPDATE_MAX_BYTES",
+        env = "EXAV_MAX_UPDATE_BYTES",
         value_parser = parse_size
     )]
-    update_max_bytes: Option<u64>,
+    max_update_bytes: Option<u64>,
 
     /// Seconds one request of the updater (--auto-update) may take, from
     /// connecting to the last byte; a name lookup is bounded by the system's
@@ -456,12 +456,12 @@ struct Cli {
     /// refused a check, whatever its `Retry-After` asks. `off` or `0` means no
     /// limit. [default: 86400]
     #[arg(
-        long = "update-max-backoff-secs",
+        long = "max-update-backoff-secs",
         value_name = "SECS|off",
-        env = "EXAV_UPDATE_MAX_BACKOFF_SECS",
+        env = "EXAV_MAX_UPDATE_BACKOFF_SECS",
         value_parser = parse_limit_secs
     )]
-    update_max_backoff_secs: Option<u64>,
+    max_update_backoff_secs: Option<u64>,
 
     /// The most one signature file may take: the file read, and what a
     /// `.cvd`/`.cld` unpacks to. A database past it is not loaded. A prebuilt
@@ -642,9 +642,11 @@ struct Cli {
     listen_health: Vec<String>,
 
     /// Scan by handing each file to a daemon already running at this address,
-    /// instead of loading a database here. Same address grammar as --listen,
-    /// but a bare address: query options (`?mode=`, `?idle-secs=` and the
-    /// others) tune the listener and are refused here.
+    /// instead of loading a database here. Files go over the clamd protocol;
+    /// with --ping, an `icap://` or `http://` address is taken too. Same
+    /// address grammar as --listen, but a bare address: query options
+    /// (`?mode=`, `?idle-secs=` and the others) tune the listener and are
+    /// refused here.
     ///
     /// The direction is the flag, not a mode: --listen accepts connections,
     /// --connect makes one.
@@ -697,7 +699,7 @@ struct Cli {
     allow_shutdown: bool,
 
     /// Offer thumbnails: `EXINSTREAM THUMBNAIL=N|WxH` and `EXTHUMBNAIL N|WxH`
-    /// on clamd, `?thumbnail=` and `/api/v1.0/thumbnail` on HTTP. A picture is drawn
+    /// on clamd, `?thumbnail_size=` on HTTP. A picture is drawn
     /// in the worker that scanned, after its verdict, and never for a
     /// detection. Needs the worker pool and a build with `--features
     /// thumbnail`. Off by default.
@@ -707,43 +709,43 @@ struct Cli {
     /// The time one drawing may take (`off` or `0` = none): past it the
     /// answer says `timeout` and the worker is replaced. [default: 10]
     #[arg(
-        long = "thumbnail-secs",
+        long = "max-thumbnail-secs",
         value_name = "SECS|off",
-        env = "EXAV_THUMBNAIL_SECS",
+        env = "EXAV_MAX_THUMBNAIL_SECS",
         value_parser = parse_limit_secs
     )]
-    thumbnail_secs: Option<u64>,
+    max_thumbnail_secs: Option<u64>,
 
     /// The longest side of a thumbnail; a larger box asked for is reduced, with
     /// its proportions. `off` or `0` = none. [default: 512]
     #[arg(
-        long = "thumbnail-max-edge",
+        long = "max-thumbnail-edge",
         value_name = "PIXELS|off",
-        env = "EXAV_THUMBNAIL_MAX_EDGE",
+        env = "EXAV_MAX_THUMBNAIL_EDGE",
         value_parser = parse_count
     )]
-    thumbnail_max_edge: Option<u64>,
+    max_thumbnail_edge: Option<u64>,
 
     /// The address space a drawing may add to its worker, and the largest
     /// object drawn. Only lowers --max-process-bytes. K/M/G/T suffixes; `off`
     /// or `0` = none. [default: 512M]
     #[arg(
-        long = "thumbnail-max-bytes",
+        long = "max-thumbnail-bytes",
         value_name = "SIZE|off",
-        env = "EXAV_THUMBNAIL_MAX_BYTES",
+        env = "EXAV_MAX_THUMBNAIL_BYTES",
         value_parser = parse_size
     )]
-    thumbnail_max_bytes: Option<u64>,
+    max_thumbnail_bytes: Option<u64>,
 
     /// The pixels of a picture decoded for drawing, and of the thumbnail.
     /// `off` or `0` = none. [default: 50000000]
     #[arg(
-        long = "thumbnail-max-pixels",
+        long = "max-thumbnail-pixels",
         value_name = "N|off",
-        env = "EXAV_THUMBNAIL_MAX_PIXELS",
+        env = "EXAV_MAX_THUMBNAIL_PIXELS",
         value_parser = parse_count
     )]
-    thumbnail_max_pixels: Option<u64>,
+    max_thumbnail_pixels: Option<u64>,
 
     /// Folders of fonts for thumbnails, beside the built-in ones.
     #[arg(
@@ -1518,11 +1520,11 @@ struct Cli {
     /// and documents too, the images of PDFs, every frame of an animation and
     /// every picture a file stores: a thumbnail, a preview, a page): each
     /// payload is matched as text, and a link in one is judged by `--detect
-    /// phishing`. A build that also has the `text-pdf` feature reads the
-    /// codes the pages of a PDF draw (shapes, glyphs, inline pictures), and
-    /// those of a DWG or DXF drawing, each layout counting as a page; one
-    /// with the `office-draw` feature, those that the pages, sheets and
-    /// slides of Office files draw. A default build has neither. What it
+    /// phishing`. It slows a scan down, most of all for documents. A build
+    /// with the `text-pdf` feature also draws each page of a PDF and each
+    /// layout of a DWG or DXF drawing and searches it whole; one with the
+    /// `office-draw` feature does the same for the pages, sheets and slides
+    /// of Office files. A default build has neither. What it
     /// cannot examine (an encrypted PDF that does not open with the empty
     /// password, a page past a limit, a soft mask or a shading over what may
     /// be a code, an inline picture whose filter is not decoded) makes the
@@ -1610,8 +1612,8 @@ struct Cli {
     )]
     max_qr_draw_ops: Option<u64>,
 
-    /// Pages of one PDF whose drawing --qr reads for codes; `off` or `0`
-    /// means all. A file with more makes the scan PARTIAL. [default: 32]
+    /// Pages of one PDF or Office file, or layouts of one DWG or DXF, that
+    /// --qr draws and reads for codes; `off` or `0` means all. A file with more makes the scan PARTIAL. [default: 32]
     #[arg(
         long = "max-qr-pages",
         env = "EXAV_MAX_QR_PAGES",
@@ -3400,10 +3402,10 @@ fn thumbnail_settings(cli: &Cli) -> daemon::thumbnail::Settings {
     let limit =
         |given: Option<u64>, default: u64| Some(given.unwrap_or(default)).filter(|&n| n > 0);
     daemon::thumbnail::Settings {
-        time: limit(cli.thumbnail_secs, 10).map(std::time::Duration::from_secs),
-        max_edge: limit(cli.thumbnail_max_edge, 512).map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-        max_bytes: limit(cli.thumbnail_max_bytes, 512 << 20),
-        max_pixels: limit(cli.thumbnail_max_pixels, 50_000_000),
+        time: limit(cli.max_thumbnail_secs, 10).map(std::time::Duration::from_secs),
+        max_edge: limit(cli.max_thumbnail_edge, 512).map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        max_bytes: limit(cli.max_thumbnail_bytes, 512 << 20),
+        max_pixels: limit(cli.max_thumbnail_pixels, 50_000_000),
         fonts: cli.thumbnail_fonts.clone(),
     }
 }
@@ -3898,32 +3900,32 @@ fn drop_unused_env_settings(cli: &mut Cli, matches: &clap::ArgMatches) -> Vec<St
             |c| c.thumbnail = false,
         ),
         row(
-            "thumbnail_secs",
-            cli.thumbnail_secs.is_some(),
+            "max_thumbnail_secs",
+            cli.max_thumbnail_secs.is_some(),
             cli.thumbnail && scans,
             "--thumbnail",
-            |c| c.thumbnail_secs = None,
+            |c| c.max_thumbnail_secs = None,
         ),
         row(
-            "thumbnail_max_edge",
-            cli.thumbnail_max_edge.is_some(),
+            "max_thumbnail_edge",
+            cli.max_thumbnail_edge.is_some(),
             cli.thumbnail && scans,
             "--thumbnail",
-            |c| c.thumbnail_max_edge = None,
+            |c| c.max_thumbnail_edge = None,
         ),
         row(
-            "thumbnail_max_bytes",
-            cli.thumbnail_max_bytes.is_some(),
+            "max_thumbnail_bytes",
+            cli.max_thumbnail_bytes.is_some(),
             cli.thumbnail && scans,
             "--thumbnail",
-            |c| c.thumbnail_max_bytes = None,
+            |c| c.max_thumbnail_bytes = None,
         ),
         row(
-            "thumbnail_max_pixels",
-            cli.thumbnail_max_pixels.is_some(),
+            "max_thumbnail_pixels",
+            cli.max_thumbnail_pixels.is_some(),
             cli.thumbnail && scans,
             "--thumbnail",
-            |c| c.thumbnail_max_pixels = None,
+            |c| c.max_thumbnail_pixels = None,
         ),
         row(
             "thumbnail_fonts",
@@ -4060,10 +4062,10 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
         );
     }
     let of_thumbnails = [
-        ("--thumbnail-secs", cli.thumbnail_secs.is_some()),
-        ("--thumbnail-max-edge", cli.thumbnail_max_edge.is_some()),
-        ("--thumbnail-max-bytes", cli.thumbnail_max_bytes.is_some()),
-        ("--thumbnail-max-pixels", cli.thumbnail_max_pixels.is_some()),
+        ("--max-thumbnail-secs", cli.max_thumbnail_secs.is_some()),
+        ("--max-thumbnail-edge", cli.max_thumbnail_edge.is_some()),
+        ("--max-thumbnail-bytes", cli.max_thumbnail_bytes.is_some()),
+        ("--max-thumbnail-pixels", cli.max_thumbnail_pixels.is_some()),
         ("--thumbnail-fonts", !cli.thumbnail_fonts.is_empty()),
     ];
     if !cli.thumbnail
@@ -4132,10 +4134,10 @@ fn check_flag_conflicts(cli: &Cli) -> Result<(), String> {
     // the marked options count; a future client-side key passes through.
     if let Some(addr) = cli.connect.as_deref() {
         let e = endpoint::Endpoint::parse(addr).map_err(|e| format!("--connect: {e}"))?;
-        if e.proto == endpoint::Proto::Http {
+        if e.proto != endpoint::Proto::Clamd {
             return Err(
-                "--connect hands files to a daemon over the clamd or ICAP protocol, not \
-                 over HTTP"
+                "--connect hands files to a daemon over the clamd protocol: give its \
+                 clamd:// address. Only --ping takes an icap:// or http:// one"
                     .to_string(),
             );
         }
@@ -6023,6 +6025,9 @@ fn report_result(name: &str, mut report: ScanReport, cli: &Cli, totals: &mut Tot
                 && let Verdict::Infected { method, .. } = v
             {
                 println!("  [method] {}", method.as_str());
+                if let Some(path) = &report.location {
+                    println!("  [location] {}", exav_core::unpack::tree::shown_text(path));
+                }
             }
             if cli.bell {
                 print!("\x07");
@@ -6112,6 +6117,9 @@ fn emit_json_result(name: &str, report: &ScanReport, cli: &Cli) {
     if let Verdict::Infected { method, offset, .. } = v {
         obj.insert("method".into(), method.as_str().into());
         obj.insert("offset".into(), (*offset).into());
+        if let Some(path) = &report.location {
+            obj.insert("location".into(), path.as_str().into());
+        }
     }
     if !report.findings.is_empty() {
         obj.insert(
@@ -6324,10 +6332,10 @@ mod tests {
         let limits =
             |args: &[&str]| signatures::fetch_limits(&Cli::parse_from([&["exav"], args].concat()));
         assert_eq!(limits(&[]), exav_update::FetchLimits::default());
-        let set = limits(&["--update-max-bytes", "1K", "--update-timeout-secs", "7"]);
+        let set = limits(&["--max-update-bytes", "1K", "--update-timeout-secs", "7"]);
         assert_eq!(set.max_bytes, 1024);
         assert_eq!(set.timeout, Some(std::time::Duration::from_secs(7)));
-        let off = limits(&["--update-max-bytes", "off", "--update-timeout-secs", "off"]);
+        let off = limits(&["--max-update-bytes", "off", "--update-timeout-secs", "off"]);
         assert_eq!((off.max_bytes, off.timeout), (u64::MAX, None));
     }
 
@@ -6934,7 +6942,7 @@ mod tests {
         vec![
             ("--workers", "EXAV_WORKERS", "2", true),
             ("--thumbnail", "EXAV_THUMBNAIL", "1", false),
-            ("--thumbnail-secs", "EXAV_THUMBNAIL_SECS", "3", true),
+            ("--max-thumbnail-secs", "EXAV_MAX_THUMBNAIL_SECS", "3", true),
             ("--allow-shutdown", "EXAV_ALLOW_SHUTDOWN", "1", false),
             ("--allow-reload", "EXAV_ALLOW_RELOAD", "off", true),
             ("--send-as", "EXAV_SEND_AS", "contents", true),

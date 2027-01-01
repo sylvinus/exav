@@ -7,7 +7,7 @@ description: The signature-fetching library behind exav's --auto-update, for a R
 in Rust. It is what `exav --auto-update` fetches with, and it ships no binary of
 its own: from the command line, use `exav --auto-update --sig-sources <URL>`,
 which needs an `exav` built with `http-update` (or `http`), as the container
-image is; the release binaries and a default `cargo install exav` are not (see
+image and the release binaries are; a plain `cargo install exav` is not (see
 [Feature flags](/scanner/reference/feature-flags/#adding-http-support)).
 
 ```bash

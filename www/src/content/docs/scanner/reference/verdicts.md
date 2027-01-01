@@ -183,6 +183,13 @@ a client that sent no `Allow: 204`, since there is no full copy to send back.
 [Delivering what exav could not examine](/scanner/guides/icap/#delivering-what-exav-could-not-examine)
 has the details.
 
+## Over HTTP
+
+The [HTTP server](/scanner/guides/http/) answers `200` for `OK`, `406` for
+`FOUND`, `422` for `PARTIAL` and `500` for `ERROR`, with the fields below in the
+body. `--partial-as` changes the status, and the code with it. A request with
+`?keepalive=` is always answered `202`: read `status` in the body.
+
 ## In JSON
 
 `--json` and the daemon's `EXINSTREAM` use the same field names:
@@ -192,3 +199,6 @@ has the details.
   `PARTIAL`, and on an `ERROR` that `--partial-as error` made from one. A real
   failure has none.
 - **`reason`**: the explanation (`signature` instead, on a `FOUND`).
+- **`location`**: on a `FOUND` inside an archive or a document, the path of the
+  member it is in, such as `inner.zip/evil.exe`. A scan that hands its files to a
+  daemon with `--connect` has none.

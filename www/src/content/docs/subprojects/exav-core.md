@@ -16,12 +16,12 @@ matching, use [exav-unpack](/unpack/rust/).
 
 `exav`, the package `cargo install exav` installs, publishes no `[lib]`
 target, so there is no `use exav::…`. Its job is orchestration: flag parsing,
-output formatting, the daemon and ICAP listeners, the process-level limits.
+output formatting, the clamd, ICAP and HTTP listeners, the process-level limits.
 Everything that decides a verdict lives in `exav-core` and `exav-unpack`. To
 drive the CLI's behaviour from another program, run the binary or, better for
-a long-lived caller, talk to the daemon over the `clamd` protocol or to the
-[ICAP listener](/scanner/guides/icap/) instead of paying the database load per
-scan.
+a long-lived caller, talk to the daemon over the `clamd` protocol,
+[HTTP](/scanner/guides/http/) or [ICAP](/scanner/guides/icap/) instead of paying
+the database load per scan.
 
 ## What it owns
 

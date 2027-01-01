@@ -95,7 +95,10 @@ server draws with.
   limit on what the frame sends, `maxWorkPerSecond` (500,000, `0` for none),
   replaces `maxMessageBytes`, `maxMessageItems`, `maxMessagesPerSecond` and
   `maxItemsPerSecond`.
-- **Viewer: Ctrl+F (Cmd+F on a Mac) opens the find** of a PDF or a drawing when
+- **Viewer: `allPlugins()` has every format**, with DOC, XLS, PPT, RTF,
+  OpenDocument and iWork files. If you copy `dist` by hand, publish their
+  converters too; a page downloads one only when such a file is opened.
+- **Viewer: Ctrl+F (Cmd+F on a Mac) opens the find** of a file that has one when
   the keyboard is in the viewer; `findKey={false}` leaves it to the browser. The
   side panel of a PDF starts folded without an outline of two entries or more.
 - **`.exavdb` is format version 6**: build a prebuilt database again with
@@ -107,25 +110,24 @@ server draws with.
 
 ### Added
 
-- **HTTP scanning**: `--listen http://…` (TCP or a Unix socket) takes a file as
+- **HTTP server**: `--listen http://…` (TCP or a Unix socket) takes a file as
   the body of `POST /api/v1.0/scan` and answers with its verdict as JSON: `200`
   clean, `406` found, `422` partial, `500` error, with its SHA-256.
   `?keepalive=SECS` for long scans. It has no password; keep it on a private network or behind a
   proxy. It is described in OpenAPI 3.1, at `exav.org/openapi.json`.
 - **Thumbnails from the daemon** (`--thumbnail`, build feature `thumbnail`; off
-  by default): `EXINSTREAM THUMBNAIL=256` adds a small PNG to the verdict,
-  `EXTHUMBNAIL` draws without scanning, and HTTP has
-  `POST /api/v1.0/thumbnail`. They are drawn in the pool's workers, and never
-  for a detection.
+  by default): `EXINSTREAM THUMBNAIL=256` or `/api/v1.0/scan?thumbnail_size=256`
+  adds a PNG to the verdict, `EXTHUMBNAIL` or `/api/v1.0/thumbnail` draws without
+  scanning. They are drawn in the pool's workers, and never for a detection. The
+  Docker image and the release binaries are built with them; `--thumbnail` or
+  `EXAV_THUMBNAIL=1` turns them on.
 - **The parts of `exav-render` are crates of their own**, for a program that
   wants one format: `exav-render-pdf`, `exav-render-cad`, `exav-render-docx`,
   `exav-render-xlsx` and `exav-render-pptx`. `exav-render` keeps its paths and
   features.
 - **Word, Excel and PowerPoint pages**: `exav-render` draws them, thumbnails
-  included. In a build with the feature `docx`, `xlsx` or `pptx`, or
-  `office-draw` for all three (off by default), `--qr` reads the QR codes drawn
-  in the files of that kind too, in `exav`, `exav-grep` and `exav-qr`. An
-  `exav` built with `thumbnail` has all three. The memory a document takes once
+  included. The features are `docx`, `xlsx` and `pptx`, or `office-draw` for all
+  three (off by default); an `exav` built with `thumbnail` has them. The memory a document takes once
   laid out counts towards the limit: past it, the pages read so far are drawn. A
   page, slide or sheet drawn in part, or with characters in no font, says so, in
   the viewer too.
@@ -144,12 +146,20 @@ server draws with.
   `exav_unpack::limit_args`.
 - **The last fixed limits are settings**, each with `off`:
   `--max-request-files` (1024), `--max-database-bytes` (2G),
-  `--update-max-bytes` (4G) and `--update-timeout-secs` (300).
+  `--max-update-bytes` (4G) and `--update-timeout-secs` (300).
 - **`--allow-reload on|off`** (on): off, the clamd `RELOAD` command is refused.
 - **Arithmetic-coded JPEGs** are shown, in PDF, DICOM and RAW files too, and
   hashed for `fuzzy_img#`.
-- **QR codes in DWG and DXF drawings** (`--qr`), those made of block characters
-  included, each layout counting as a page.
+- **`--qr` reads every kind of file that exav draws, in the same way**: each page
+  of a PDF (feature `text-pdf`) or an Office file (`office-draw`) and each
+  layout of a DWG or DXF (`text-pdf`) is drawn whole and searched, and a camera
+  RAW file is searched in its sensor data as well as its previews. `--qr` stays
+  off by default, and its cost is in the documentation.
+- **The release binaries and the Docker image are built with every feature**
+  (`--features full`): they fetch signatures and URLs, match the text of PDFs and
+  older Office files, and can draw thumbnails. They are larger for it, and can
+  detect more in those files. `cargo install exav` stays the small build.
+- **`--json` names the member a detection is in** (`location`), and so does `-v`.
 - **DWG files of releases before R13** (AutoCAD 2.1 to R12) are scanned, drawn and
   searched.
 - **ICAP reads `Content-Encoding`**: a `gzip`, `deflate`, `br` or `zstd` body is
@@ -250,7 +260,7 @@ server draws with.
   megapixels needs `--max-object-bytes 512M` for a thumbnail or `--qr`.
 - **The updater leaves a server that refuses it alone** for as long as its
   `Retry-After` says, else longer at each refusal, a day at most
-  (`--update-max-backoff-secs`, 86400). Library: `exav_update::Refused`.
+  (`--max-update-backoff-secs`, 86400). Library: `exav_update::Refused`.
 - **Reloads**: one asked while the workers of an earlier one finish waits for
   them, so there are never more than two generations.
 - **`EXINSTREAM MULTI`** is no longer refused for its size: past
@@ -315,7 +325,7 @@ server draws with.
   nothing readable, an encrypted OpenDocument, a filesystem image, ISO or XAR
   whose directory cannot be read, a VBA module that cannot be decompressed, and
   a cut or damaged picture that `--qr` reads.
-- **Wrongly `PARTIAL`**: many links in a document without `--alert-phishing`, a
+- **Wrongly `PARTIAL`**: many links in a document without `--detect phishing`, a
   large text that starts like a mail, a cabinet stored in pieces in an MSI, and
   a large text on which a PCRE with a backreference used up
   `--max-regex-steps`. A 7z method that is not read is `UNSCANNABLE`, not

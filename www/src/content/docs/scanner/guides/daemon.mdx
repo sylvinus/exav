@@ -147,8 +147,10 @@ Validated against `clamdscan` (`--fdpass`, `--stream`, `--multiscan`), the Pytho
 
 ## Thumbnails
 
-The daemon can send back a small PNG of a file together with its verdict, from a
-build with thumbnails and with its thumbnail flag on. It is off by default.
+The daemon can send back a PNG of a file together with its verdict. This is off
+by default. With the [Docker image](/scanner/guides/docker/#http-and-thumbnails),
+set `EXAV_THUMBNAIL=1`. With your own build, compile it with `--features
+thumbnail` and start it with `--thumbnail`.
 
 | Request | Answer |
 |---|---|
@@ -157,7 +159,10 @@ build with thumbnails and with its thumbnail flag on. It is off by default.
 | `POST /api/v1.0/thumbnail` on the [HTTP address](/scanner/guides/http/) | The PNG, or a code and a reason when there is none |
 
 The size is one number, or a box such as `320x180`: the picture keeps its
-proportions and fits inside, with no cropping and no bars.
+proportions and fits inside, with no cropping and no bars. Its longest side is at
+most 512 pixels unless [`--max-thumbnail-edge`](/scanner/reference/cli/) says
+otherwise: raise it, or turn it `off`, for a picture of a whole page that can be
+read. Images and photos are never enlarged.
 
 It draws PDF pages, DWG and DXF drawings, images and camera RAW files, and Word,
 Excel and PowerPoint files (DOC, XLS, PPT, RTF and OpenDocument through
@@ -260,7 +265,7 @@ to 64 MiB of the rest before replying, so the reply is not lost to a reset
 connection; the [ICAP guide](/scanner/guides/icap/#draining-an-over-limit-body) explains
 why. Past that it replies and closes the connection, an `IDSESSION` too, and
 the size in a `LIMITS-EXCEEDED` reason is then a floor (`file size at least
-N`). ICAP bodies are buffered the same way.
+N`). ICAP and HTTP bodies are buffered the same way.
 
 A path that is a FIFO, a socket or a device answers `Not supported file type
 ERROR`, as in clamd; inside a directory, they and symbolic links get no line.
@@ -286,7 +291,8 @@ the last two off until the address names them.
 
 `request-secs` takes `off` for no bound; `idle-secs` does not, as a client that
 sends nothing would keep its connection for good. `session-secs` and
-`reply-secs` take neither `off` nor `0`: leave the key out for no limit.
+`reply-secs` take neither `off` nor `0`: leave the key out for no limit. An
+`http://` address has [its own list](/scanner/guides/http/#listener-settings).
 
 ## Worker pool and per-job limits
 
@@ -296,7 +302,7 @@ after the database loads, so they share it copy-on-write. Each handles one job a
 a time under kernel-enforced limits.
 
 The connections are not the workers'. A child process of its own holds the clamd
-ones, and one more holds each ICAP address's: it reads each command and its
+ones, and one more holds each ICAP or HTTP address's: it reads each command and its
 data whole, then hands it to a free worker, which writes the replies. An idle
 `IDSESSION`, or a client sending its `INSTREAM` slowly, takes a connection and
 no worker. `?max-connections=` bounds the connections; `PING`, `VERSION` and
@@ -312,7 +318,7 @@ The limits of each job are:
 |---|---|---|
 | `--max-scan-secs` | 120 s | wall clock (and CPU time, `RLIMIT_CPU`) |
 | `--max-process-bytes` | 2 G | address space (`RLIMIT_AS`) |
-| `--max-jobs-per-worker` | 1000 | jobs (a clamd command that scans, or one ICAP scan) before a worker is recycled (bounds leaks) |
+| `--max-jobs-per-worker` | 1000 | jobs (a clamd command that scans, or one ICAP or HTTP scan) before a worker is recycled (bounds leaks) |
 
 The 2 G is lowered at startup to what the machine can back, and what a scan
 holds is kept inside it: one object at most a quarter, since the hash of an
@@ -327,12 +333,12 @@ recursion, emulation steps) fire first.
 
 The `--max-scan-secs` clock starts when a worker takes the job, after the command
 and its data have arrived: the time a client takes to send an `INSTREAM` or an
-ICAP object does not count, as with ClamAV's `MaxScanTime`, and neither does the
+ICAP or HTTP object does not count, as with ClamAV's `MaxScanTime`, and neither does the
 wait for a free worker. `?request-secs=` bounds the upload.
 
 <Aside type="caution">
-Per-job limits need the pool, which every scan listener has by default, clamd or
-ICAP alone. `--max-jobs-per-worker` and `--max-scan-secs` are refused under
+Per-job limits need the pool, which every scan listener has by default, clamd, ICAP
+or HTTP alone. `--max-jobs-per-worker` and `--max-scan-secs` are refused under
 `--workers threads`, because the thread model cannot stop one job without
 stopping the daemon: see [Limits](/scanner/reference/limits/).
 
@@ -394,7 +400,7 @@ as one.
 Workers of the old pool finish the job they are serving before they exit, so a
 reload never cuts a scan short. The processes holding the old connections accept
 no more, and serve the commands of those they have, on the new workers: ICAP
-requests in progress finish and idle ICAP connections are closed. The old pool
+and HTTP requests in progress finish and idle ICAP connections are closed. The old pool
 gets `--max-scan-secs` plus 5 seconds for this (10 minutes when
 `--max-scan-secs` is 0). A process still there after that, held by an open
 `IDSESSION` or a client that never finishes its request, is stopped and logged;
@@ -444,7 +450,7 @@ once its work is done, under either worker model:
 - the process exits 0.
 
 It waits `--shutdown-wait-secs` (8 by default) at most. What is not finished
-then is answered `ERROR`, or `503` over ICAP, and the process still exits 0. A
+then is answered `ERROR`, or `503` over ICAP and HTTP, and the process still exits 0. A
 second signal does the same at once and exits 128 plus the signal (143 for
 `SIGTERM`, 130 for `SIGINT`). The default is under the 10 seconds Docker and
 Compose give before `SIGKILL`; raise it only with `--stop-timeout` or

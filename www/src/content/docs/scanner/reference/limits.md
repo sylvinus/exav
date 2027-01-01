@@ -86,8 +86,8 @@ applies.
 ### `0` and `off`
 
 - On a limit (every `--max-` flag except `--max-unpack-depth`, which includes
-  `--max-jobs-per-worker`, plus `--http-timeout-secs`, `--update-max-bytes`,
-  `--update-timeout-secs` and `--update-max-backoff-secs`, and `?request-secs=`,
+  `--max-jobs-per-worker`, plus `--http-timeout-secs`, `--max-update-bytes`,
+  `--update-timeout-secs` and `--max-update-backoff-secs`, and `?request-secs=`,
   `?max-requests=` and `?queue-secs=` on a listener's address), `0` and `off`
   both mean no limit. An explicit `0` wins
   over the `--clamav-compat` default. On `--startup-wait-secs` and
@@ -159,7 +159,7 @@ matched; real feeds use a few million steps for a whole scan.
 
 ## Streams: the spill budgets
 
-A stream (`INSTREAM`, stdin, an ICAP body) is held in RAM up to a threshold and
+A stream (`INSTREAM`, stdin, an ICAP or HTTP body) is held in RAM up to a threshold and
 then in a temporary file. Reaching one of these budgets has what was held
 scanned, and is `LIMITS-EXCEEDED` unless that finds something.
 
@@ -185,9 +185,9 @@ nest and what `--spill-dir off` changes.
 | Flag | Default | Bounds |
 |---|---|---|
 | `--max-request-files` | 1024 | Files in one `EXINSTREAM MULTI` request; a request past it is answered with an error |
-| `--update-max-bytes` | 4 GiB | One download of the updater, after gzip is decoded |
+| `--max-update-bytes` | 4 GiB | One download of the updater, after gzip is decoded |
 | `--update-timeout-secs` | 300 | One request of the updater |
-| `--update-max-backoff-secs` | 86400 | The wait after a server refused the updater |
+| `--max-update-backoff-secs` | 86400 | The wait after a server refused the updater |
 | `--max-database-bytes` | 2 GiB | One signature file, read or unpacked; a database past it is not loaded |
 
 The files of one `EXINSTREAM MULTI` request share one `--spill-threshold-bytes`
@@ -204,8 +204,8 @@ free to take, wait `?queue-secs=` (30 s) on the address, then are answered
 An HTTP listener holds `?max-connections=` (100) connections, one request each,
 and reads at most 8 KiB of a request's line and headers. A request has
 `?request-secs=` (600 s) to arrive and waits `?queue-secs=` (30 s) for a
-worker. `?keepalive=` is 1 to 3600 seconds. See
-[HTTP scanning](/scanner/guides/http/).
+worker. `?keepalive=` is 1 to 3600 seconds. See the
+[HTTP guide](/scanner/guides/http/).
 
 ## QR codes
 
@@ -223,8 +223,37 @@ bound a page that is drawn too; the last three bound the drawing itself.
 | `--max-qr-grids` | 256 | Groups of three finder patterns tried as a QR code in one image |
 | `--max-qr-frames` | 64 | Frames or entries read from one file that holds several (a GIF, an animated PNG or WebP, an ICO); each is read under the limits above |
 | `--max-qr-draw-ops` | 2000000 | Shapes (each polygon a shape is made of counts) kept of one page of a PDF, or one layout of a DWG or DXF, whose drawing is read for codes (a build with `text-pdf`) |
-| `--max-qr-pages` | 32 | Pages of one PDF, or layouts of one DWG or DXF, whose drawing is read for codes |
+| `--max-qr-pages` | 32 | Pages of one PDF or Office file, or layouts of one DWG or DXF, that are drawn and read for codes |
 | `--max-qr-grid-cells` | 4000000 | Cells (squares of one module's size) of the grid a drawn code is read in |
+
+### What --qr costs
+
+`--qr` is off by default because it makes scans slower, documents most of all. A
+signature scan reads the bytes of a document; `--qr` also draws its pages, as a
+viewer would, and searches each picture.
+
+These times were measured on a small ARM virtual machine, with a database of one
+signature, on test files under 20 MB that are harder to draw than everyday ones:
+
+| Files | Without `--qr` | With `--qr` | Slowest with `--qr` |
+|---|---|---|---|
+| 230 PDFs | 0.01 s for the median file, 12 s in all | 0.09 s for the median file, 89 s in all | 16 s |
+| 42 Office files | 0.02 s for the median file, 1.6 s in all | 1.6 s for the median file, 104 s in all | 11 s |
+
+- A page of a PDF took 0.08 s in the median file, and up to 1.8 s on average in the
+  slowest. Expect a document to cost that much for each of its pages.
+- A page that is blank, or that holds only one stored picture such as a scan, is
+  not drawn: the picture is searched as it is.
+- A document that exav could not draw or search entirely is `PARTIAL` with `--qr`
+  when nothing is found: it has more than `--max-qr-pages` pages, for example, or
+  characters that no font of exav has. In these files, 7 of the 230 PDFs and 16 of
+  the 42 Office files were `PARTIAL` or `ERROR` only because of `--qr`.
+- A picture is decoded and searched, which `--max-qr-millis` bounds. A file with
+  no picture and no page costs nothing more.
+
+Before turning it on for a busy server, measure it on your own files. Two settings
+bound the cost: `--max-qr-pages` lowers the number of pages drawn, and
+`--max-scan-secs` bounds the whole scan.
 
 ## Thumbnails
 
@@ -234,10 +263,10 @@ reason; the verdict does not change. `off` removes the bound.
 
 | Flag | Default | Bounds |
 |---|---|---|
-| `--thumbnail-secs` | `10` | The time one drawing may take |
-| `--thumbnail-max-edge` | `512` | The longest side of the picture; a larger box is reduced |
-| `--thumbnail-max-bytes` | `512M` | The address space a drawing may add to its worker, and the largest object drawn |
-| `--thumbnail-max-pixels` | `50000000` | The pixels of an image decoded for drawing |
+| `--max-thumbnail-secs` | `10` | The time one drawing may take |
+| `--max-thumbnail-edge` | `512` | The longest side of the picture; a larger box is reduced |
+| `--max-thumbnail-bytes` | `512M` | The address space a drawing may add to its worker, and the largest object drawn |
+| `--max-thumbnail-pixels` | `50000000` | The pixels of an image decoded for drawing |
 
 See [Thumbnails](/scanner/guides/daemon/#thumbnails).
 
@@ -248,14 +277,15 @@ a third-party decoder, or a loop that produces no output.
 
 | Flag | Bounds | Default | Where it applies |
 |---|---|---|---|
-| `--max-scan-secs SECS` | Wall clock, and CPU time in the pool | 120 in the pool, unset otherwise | Per job in the worker pool (a clamd command that scans, or one ICAP scan); the whole run in a one-shot scan, which the limit ends where it is, the files after it unscanned, with the exit status of what was found by then (`1` for a detection, `2` for an error) and otherwise the one `--partial-as` gives a `LIMITS-EXCEEDED` (`3`). A folder scan of several files at once first prints what is done and [names the files not scanned](/scanner/reference/verdicts/). Refused under `--workers threads`. |
+| `--max-scan-secs SECS` | Wall clock, and CPU time in the pool | 120 in the pool, unset otherwise | Per job in the worker pool (a clamd command that scans, or one ICAP or HTTP scan); the whole run in a one-shot scan, which the limit ends where it is, the files after it unscanned, with the exit status of what was found by then (`1` for a detection, `2` for an error) and otherwise the one `--partial-as` gives a `LIMITS-EXCEEDED` (`3`). A folder scan of several files at once first prints what is done and [names the files not scanned](/scanner/reference/verdicts/). Refused under `--workers threads`. |
 | `--max-process-bytes SIZE` | Address space (`RLIMIT_AS`) | 2G in the pool, unset otherwise | Per worker in the pool; the whole process in a one-shot scan or under `--workers threads`. |
 
-An ICAP scan is a job of the pool like a clamd one, and both limits apply to it
-in its worker. The time its object takes to arrive is not part of it: the ICAP
-child receives the object first, bounded by `?request-secs=`. A scan stopped at
-its time or CPU limit is `LIMITS-EXCEEDED`, following `--partial-as`; one whose
-worker dies or aborts gets the block page. Neither closes the connection.
+An ICAP or HTTP scan is a job of the pool like a clamd one, and both limits apply
+to it in its worker. The time its object takes to arrive is not part of it: the
+child that holds the connection receives the object first, bounded by
+`?request-secs=`. A scan stopped at its time or CPU limit is `LIMITS-EXCEEDED`,
+following `--partial-as`; one whose worker dies or aborts gets the block page on
+ICAP, where neither closes the connection, and `500` with `ERROR` on HTTP.
 
 Setting `--max-process-bytes` also keeps what a scan holds inside it:
 `--max-object-bytes` is lowered to a quarter of it, and the 1 GiB extraction
@@ -266,7 +296,7 @@ then fires first and reports a limit instead of the kernel killing the scan. In 
 also lowered to what the host can back: RAM, less a third for the rest of the
 system, less the shared database, divided by `--workers`. A daemon job stopped
 by `--max-scan-secs` is answered `LIMITS-EXCEEDED` before its worker exits. In
-the pool a command and its data, or an ICAP object, are received before a worker
+the pool a command and its data, or an ICAP or HTTP object, are received before a worker
 takes the job, so the time a client takes to send them does not count, as with
 ClamAV's `MaxScanTime`; `?request-secs=` bounds it.
 
@@ -284,12 +314,12 @@ Two failure modes escape every in-process bound:
 Only the kernel layer reaches these: on by default in the worker pool, opt-in
 elsewhere.
 
-The worker pool contains both, for clamd and for ICAP: `RLIMIT_AS` bounds each
+The worker pool contains both, for clamd, ICAP and HTTP: `RLIMIT_AS` bounds each
 worker, and a worker that dies is replaced, so one hostile file costs one job
-(for ICAP, one request, answered with the block page). The pool's clamd and
-ICAP children hold the connections and not the scans, and have no such cap: if
-one dies it is replaced too, but every connection it held goes with it. What the
-ICAP child's buffered bodies hold is bounded by `?max-connections=` times
+(for ICAP, one request, answered with the block page; for HTTP, one answered
+`500`). The pool's clamd, ICAP and HTTP children hold the connections and not the
+scans, and have no such cap: if one dies it is replaced too, but every connection
+it held goes with it. What the buffered bodies of an ICAP or HTTP child hold is bounded by `?max-connections=` times
 `--spill-threshold-bytes`, and the clamd child's uploads held in memory also by
 `--max-process-bytes` over all of them: past it they spill. A
 one-shot run applies the same rlimits when
@@ -330,7 +360,7 @@ flags bound different quantities, and raising the wrong one changes nothing.
   executable whose stub needs more than its budget: `--max-pe-stub-steps`.
 - A stream past a spill budget: `--max-spill-bytes`, `--max-total-spill-bytes`,
   or `--spill-threshold-bytes` under `--spill-dir off`.
-- A scan that never returns: `--max-scan-secs` in the pool (clamd or ICAP) or a
+- A scan that never returns: `--max-scan-secs` in the pool (clamd, ICAP or HTTP) or a
   one-shot run, and consider whether you want the file scanned at all. Under
   `--workers threads` a scan has no time bound; it is bounded by work
   (`--max-matcher-bytes`, `--max-pe-emulation-steps`, `--max-pe-stub-steps`,

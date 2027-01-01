@@ -71,6 +71,8 @@ jobs:
           for f in LICENSE NOTICE; do
             docker cp "exav:/usr/share/doc/exav/$f" - | tar -xOf - | cmp - "$f"
           done
+          docker cp exav:/usr/share/doc/exav/OFL-1.1.txt - | tar -xOf - \
+            | cmp - crates/exav-viewer/assets/fonts/OFL-1.1.txt
           docker rm -f exav
 
   # Static musl binaries for the published image, cross-compiled natively on
@@ -106,9 +108,9 @@ jobs:
       - name: Map build paths to fixed names
         run: echo "RUSTFLAGS=$(scripts/build-flags.sh)" >> "$GITHUB_ENV"
       # Same flags the Dockerfile compiles with, so the two image paths stay
-      # one build apart: updater (`http`) on, everything else default.
+      # one build apart.
       - name: Cross-compile static musl binary
-        run: cross build --locked --release -p exav --features http --target ${{ matrix.target }}
+        run: cross build --locked --release -p exav --features full --target ${{ matrix.target }}
       # Before the strip: it reads the symbol table.
       - name: Refuse a call that starts a program
         run: python3 -I scripts/exec-check.py "target/${{ matrix.target }}/release/exav"

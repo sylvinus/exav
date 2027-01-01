@@ -3,8 +3,8 @@
 //! - [`dwg`]: DWG and DXF drawings into GPU-ready buffers, from the drawing
 //!   model. Feature `dwg`.
 //! - [`cad`]: DXF drawings into a drawing model, read from the pairs
-//!   `exav_unpack::dxf` gives, and DWG (R13 to 2018) from the
-//!   objects `exav_unpack::dwg` reads. Feature `dwg`.
+//!   `exav_unpack::dxf` gives, and DWG (AutoCAD 2.1 to the 2018 format,
+//!   the latest) from what `exav_unpack::dwg` reads. Feature `dwg`.
 //! - [`ifc`], [`step`], [`stl`], [`obj`], [`ply`], [`gltf`] and [`threemf`]:
 //!   IFC models (IFC2X3, IFC4, IFC4X3), STEP parts and assemblies (AP203,
 //!   AP214, AP242), STL, Wavefront OBJ, Stanford PLY, glTF 2.0 (GLB too) and

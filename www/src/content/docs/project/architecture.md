@@ -120,7 +120,7 @@ labelled with.
   </g>
   <g fill="currentColor" font-family="system-ui, sans-serif" font-size="11.5" opacity="0.72" text-anchor="middle">
     <text x="158" y="66">malware scanner</text>
-    <text x="158" y="82">CLI · daemon · ICAP server</text>
+    <text x="158" y="82">CLI · clamd · ICAP · HTTP</text>
     <text x="395" y="66">file viewer, wasm</text>
     <text x="395" y="82">@exav/viewer</text>
     <text x="553" y="66">grep inside</text>

@@ -37,17 +37,19 @@ mail.zip!docs/invoice.pdf!pdf-obj-12-0:1:WIFI:T:WPA;S:guest;P:secret;;
 ```
 
 The images it reads are the ones the viewer's decoders read (PNG, JPEG, GIF,
-BMP, TIFF, WebP, camera RAW files by their largest preview, and the others),
+BMP, TIFF, WebP, camera RAW files by their previews and by the photograph
+developed from their sensor data, and the others),
 in a file, an archive or a document, and the images of a PDF: JPEG, CCITT,
 JBIG2 (with its globals) and raw samples (1 to 16 bits, grey, RGB, CMYK or
 indexed colors, image masks). A mail is read by its parts, and the pictures
 in the text of a page or of a flat XML Office file (`data:` URIs, base64
 bodies) are read too, as the scanner reads them. A build with the PDF text
-reader (`text-pdf`) reads the pages of a PDF as well, for the codes they draw
-(shapes, glyphs, pictures inline in the content), printed under the path of
-the PDF: `report.pdf:1:https://evil.example/login`. A DWG or DXF drawing is read
-the same way, each layout counting as a page. A build with `office-draw` reads
-the pages, sheets and slides of Office files too. Neither feature is a default.
+reader (`text-pdf`) also draws each page of a PDF and searches it whole; a code
+found so is printed under the path of the PDF:
+`report.pdf:1:https://evil.example/login`. A DWG or DXF drawing is read
+the same way, each layout counting as a page. A build with `office-draw` does
+the same for the pages, sheets and slides of Office files. The release binaries
+have both features; a plain `cargo install exav-grep` has neither.
 A payload is text, with invalid UTF-8 replaced. The control characters in it
 (a newline, an escape, a right-to-left override) are written as escapes, `\n`,
 `\r`, `\t` and `\u{1b}`, and the backslash itself as `\\`, so that a code

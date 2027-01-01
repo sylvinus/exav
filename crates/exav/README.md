@@ -26,10 +26,10 @@ reported clean**: anything that stops a full scan comes back as status
 `PARTIAL` under `LIMITS-EXCEEDED`, `UNSCANNABLE` or `PASSWORD-PROTECTED`, and
 exits 3, where `clamscan` reports `OK` and exits 0. Exit `2` keeps ClamAV's
 meaning, the scanner itself failing, so `3` is an addition rather than a
-reused code. And **one daemon serves both protocols**:
+reused code. And **one daemon serves clamd, ICAP and HTTP**:
 naming a `clamd://` and an `icap://` address on `--listen` replaces a
 `c-icap` + `clamav` container pair over one loaded database and one pool of
-scan workers.
+scan workers, and an `http://` address adds the HTTP server to them.
 
 exav ships **no signatures** (the ClamAV database is GPL). Fetch them with
 `freshclam` or `cvd`, or let `--auto-update` keep a directory current.

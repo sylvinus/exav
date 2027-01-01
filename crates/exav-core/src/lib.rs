@@ -800,6 +800,10 @@ pub struct ScanReport {
     /// category through must still go by these.
     #[serde(default)]
     pub also_partial: Vec<Verdict>,
+    /// The path inside the input of the member a detection is in
+    /// (`inner.zip/evil.exe`); `None` when it is in the input itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 impl ScanReport {
@@ -809,6 +813,7 @@ impl ScanReport {
             verdict,
             findings,
             also_partial: Vec::new(),
+            location: None,
         }
     }
 
@@ -3059,6 +3064,19 @@ fn analyze_source(db: &Scanner, data: &dyn ByteSource, opts: &ScanOptions) -> Sc
 /// [`analyze_source`], with the location of the first detection that is in a
 /// container left in `first_at`.
 fn analyze_source_at(
+    db: &Scanner,
+    data: &dyn ByteSource,
+    opts: &ScanOptions,
+    first_at: &mut Option<String>,
+) -> ScanReport {
+    let mut report = analyze_object(db, data, opts, first_at);
+    if report.verdict.category() == VerdictCategory::Infected {
+        report.location.clone_from(first_at);
+    }
+    report
+}
+
+fn analyze_object(
     db: &Scanner,
     data: &dyn ByteSource,
     opts: &ScanOptions,

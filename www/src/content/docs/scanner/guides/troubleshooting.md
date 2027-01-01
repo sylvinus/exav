@@ -28,9 +28,9 @@ itself: `-d /path/to/file.exavdb`.
 
 ## "signature source URLs are set but this build has no updater"
 
-`--auto-update` fetches only in a build with HTTP support; the release binaries
-and a plain `cargo install exav` have none. Build with `--features http` (see
-[Installation](/scanner/getting-started/installation/)), use the container image, or fill
+`--auto-update` fetches only in a build with HTTP support, which a plain
+`cargo install exav` does not have. Build with `--features http` (see
+[Installation](/scanner/getting-started/installation/)), use a release binary or the container image, or fill
 the signature directory with `cvd` or `freshclam`.
 
 ## exav exits `3` on files ClamAV called clean

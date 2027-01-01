@@ -1,18 +1,19 @@
 ---
 title: Introduction
-description: What exav is, a memory-safe malware scanner written in Rust that reads ClamAV signature databases and speaks the clamd and ICAP protocols.
+description: What exav is, a memory-safe malware scanner written in Rust that reads ClamAV signature databases and serves the clamd, ICAP and HTTP protocols.
 ---
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
 exav is a malware scanner written in Rust. It ships as one MIT-licensed binary
-with a scanning CLI, a resident daemon, an ICAP server and an
-[HTTP API](/scanner/guides/http/). It loads the
-signature databases you already have (ClamAV's `.cvd`/`.cld`, `.ndb`/`.ldb`/
+with a scanning CLI, a resident daemon, an ICAP server and an HTTP server. It
+loads the signature databases you already have (ClamAV's `.cvd`/`.cld`, `.ndb`/`.ldb`/
 `.hdb`/`.hsb`/`.mdb`/`.msb`/`.cdb`/`.imp`/`.cbc`, and YARA `.yar`/`.yara`) and
-speaks two wire protocols: `clamd`, so `clamdscan`, milters and existing tooling
-talk to it unchanged, and [ICAP](/scanner/guides/icap/), so it can replace a
-`c-icap` container behind a proxy or an upload service.
+speaks three wire protocols: `clamd`, so `clamdscan`, milters and existing tooling
+talk to it unchanged; [ICAP](/scanner/guides/icap/), so it can replace a
+`c-icap` container behind a proxy or an upload service; and
+[HTTP](/scanner/guides/http/), so an application can send it a file with no
+client library.
 
 ## Why exav
 

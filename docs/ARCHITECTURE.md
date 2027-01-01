@@ -49,6 +49,10 @@ holds:
   `fonts`, and the text and QR codes of a file of any format (`formats::text`,
   `formats::qr`).
 
+`formats::drawable` is the one list of what can be drawn. The thumbnails, the
+QR search and the command all ask it how a file is drawn, and none has a list
+of its own.
+
 ### The stand-in modules of the Office engine
 
 Upstream's code calls outside crates that exav does not take. A module under

@@ -642,6 +642,7 @@ dependencies = [
  "clap",
  "exav-core",
  "exav-render",
+ "exav-unpack",
  "exav-update",
  "libc",
  "qrcode",

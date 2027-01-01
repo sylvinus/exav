@@ -556,7 +556,8 @@ included.
 ### Keyboard
 
 In the default UI, Ctrl+F (Cmd+F on a Mac) with the focus in the viewer (in a
-`ViewerDialog`, anywhere in it) opens the find of a PDF or a drawing: the
+`ViewerDialog`, anywhere in it) opens the find of a file that has one (a
+`find` controller: PDF, drawings, Word, PowerPoint and spreadsheets): the
 panel unfolds and its box takes the focus, its text selected. With the focus
 already in the box, or anywhere else in the page, the key is the browser's. A
 sandboxed frame hands it to the page the same way. `findKey={false}` on

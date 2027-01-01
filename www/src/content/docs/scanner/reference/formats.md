@@ -99,19 +99,22 @@ the other, each as an image of its own under the limits above, up to
 pictures a JPEG, a TIFF or a camera RAW file stores beside its own are members
 of it ([Containers](#containers)), and are read as any image is: the Exif
 thumbnail and the pictures of a multi-picture JPEG, every directory of a TIFF
-file, every preview of a camera file. A camera file is read through those
-previews, not through the largest of them as well; its sensor data is not read.
+file, every preview of a camera file. A camera file is also developed from its sensor
+data and searched, since a preview may be too small, or show something else. The
+developer reads DNG, MRW, RAF, CR2, ORF and NEF files; of another camera file,
+only the previews are searched.
 
-A code may be drawn, not stored as a picture. Two
-[features](/scanner/reference/feature-flags/), neither a default, read those. A
-build with `office-draw` draws the pages, sheets and slides of Office files and
-reads them for codes, by the engine that draws them in
-the [viewer](/viewer/), older and OpenDocument formats after conversion, under
-the same limits and budgets as a PDF's pages. A code made of cells, table
-squares, shapes or characters, or of a picture drawn cropped, joined or turned,
-is found so; what is not drawn makes the scan `PARTIAL`. A build that also has
-the PDF text reader (`text-pdf`) reads the pages of a PDF for what they paint,
-from the interpretation that gives the page's text: filled shapes (rectangles
+A code may be drawn, not stored as a picture: made of cells, table squares,
+shapes or characters, or of pictures drawn cropped, joined or turned. So each
+page is also drawn whole, at 192 dots per inch or as large as `--max-qr-pixels`
+allows, and searched as an image is. The release binaries and the
+[Docker image](/scanner/guides/docker/) are built for it. A plain
+`cargo install exav` is not, and needs two [features](/scanner/reference/feature-flags/): `text-pdf` for
+the pages of a PDF and the layouts of a DWG or DXF drawing, and `office-draw`
+for the pages, sheets and slides of Office files, older and OpenDocument formats
+included. What cannot be drawn makes the scan `PARTIAL`.
+
+Of a PDF page this covers filled shapes (rectangles
 and paths with either fill rule, strokes and their dashes), the outlines of
 glyphs and Type 3 glyphs, tiling patterns, the clips they are drawn under,
 the appearance of annotations, and the pictures drawn inline in the content
@@ -122,14 +125,18 @@ JPEG 2000 files through the picture reader, under `--max-object-bytes`. The
 layouts of a DWG or DXF drawing, model space first, are read the same way, each
 counting as a page. Hidden layers are read as well as the shown ones. An
 encrypted PDF is read when the empty password or one of the passwords the scan
-tries opens it, as its user password or as its owner password. In a drawing no
-font is loaded: the block characters (U+2580 to U+259F) of a text are drawn as
-rectangles, in cells half as wide as high and one MTEXT line pitch high, so that
-a code typed with them is read, and a code made with a barcode font is not.
-Where a page holds many small
-shapes of one size close together, that place is drawn in grey, four pixels to
-a module (three when four would pass `--max-qr-pixels`), and read as an image
-is; the page is taken as a person sees it, within its crop box. The shapes of a
+tries opens it, as its user password or as its owner password. The text of a
+DWG or DXF is drawn with the fonts of its [thumbnail](/scanner/guides/http/#thumbnails)
+in a build with the `thumbnail` feature (the Docker image is one), and is left
+out in another; its block characters (U+2580 to U+259F) are drawn as rectangles
+in both, in cells half as wide as high and one MTEXT line pitch high, so that a
+code typed with them is read.
+
+A code can be too small on its page to be read at that size. Where a page of a
+PDF, or a layout of a DWG or DXF, holds many small shapes of one size close
+together, that place is drawn again by itself, four pixels to a module (three
+when four would pass `--max-qr-pixels`), and searched too. The page is taken as
+a person sees it, within its crop box. The shapes of a
 page are bounded by `--max-qr-draw-ops`, the pages of a file by `--max-qr-pages`
 and the cells of the grid a code is read in by `--max-qr-grid-cells`, besides
 the pixels, the time and the codes above; past one the scan is `PARTIAL`.
@@ -147,8 +154,9 @@ XL animation after the first, and the pages of a JBIG2 file after the first.
 Formats with no reader here are not said, and their pictures not read: HEIF,
 HEIC and AVIF (the main image and its thumbnails), PSD, ICNS, the cover
 pictures of MP3, FLAC and MP4 files, the pictures of EMF and WMF files, the
-icons of an executable, and a code drawn rather than stored as a picture in
-anything but a PDF page or a DWG or DXF drawing (SVG, HTML, text, the shapes of an Office file).
+icons of an executable, and a code drawn rather than stored as a picture in an
+SVG, a web page or a text, or in a PDF, a DWG, a DXF or an Office file when the
+build does not draw it (above).
 
 ## Containers
 

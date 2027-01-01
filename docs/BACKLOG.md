@@ -71,13 +71,12 @@ is on exav.org.
   said and not read.
 - **QR codes in what a file draws**: the pages of a PDF are read (shapes,
   strokes, glyphs, Type 3 fonts, patterns, inline pictures) in a build with
-  the PDF text reader, and the layouts of DWG and DXF drawings. Not yet: SVG;
-  HTML tables and grids; block characters in text, Markdown, HTML and mail;
-  cells of spreadsheets and tables of documents; shapes of presentations; EMF
-  and WMF. The direction is the PDF one: exav-render describes what a file draws
+  the PDF text reader, and so are the layouts of DWG and DXF drawings and the
+  pages, sheets and slides of Office files. Not yet: SVG; HTML tables and grids;
+  block characters in text, Markdown, HTML and mail; EMF and WMF. The direction is the PDF one: exav-render describes what a file draws
   (filled shapes, or a grid of cells, which `--max-qr-grid-cells` is ready to
   bound) and draws the shapes in grey, exav-qr reads them; a drawing
-  not examined makes the scan `PARTIAL`. Three choices to make:
+  not examined makes the scan `PARTIAL`. Two choices to make:
   - SVG: usvg (the tree only, 11 crates, 17 `unsafe`) feeding our rasterizer,
     with our own XML parse first (no DTD, a node limit) and a fuzz target for
     `use`; or resvg (its own rasterizer, 15 crates); or a reader of our own.
@@ -86,10 +85,6 @@ is on exav.org.
     from the characters and cell attributes only, or with a CSS colour pass
     (inline styles, `<style>` classes, `bgcolor`; simplecss) so each cell has
     the colour a mail client shows. The pick so far: the colour pass.
-  - Office, CAD and EMF: the models exav-render has first (XLS, ODS,
-    SpreadsheetML, Numbers, DOC, ODT, RTF, PPT, ODP, Keynote, DXF, DWG), then
-    readers for OOXML, EMF and WMF; or OOXML first. The pick so far: the
-    existing models first.
 - **One drawing path, native and on the web (0.0.5)**: a PDF page is read once
   into a `draw::Scene` that vello_cpu draws, for the viewer, `exav-render` and
   the QR search. DWG and DXF are drawn that way by `exav-render`
@@ -101,11 +96,8 @@ is on exav.org.
   line render, thumbnails), SVG, and the viewer (its WebGL renderer fed the
   same `Scene`, or the native rasterizer built to wasm). It is the path of the
   item above, for every format.
-  - **The formats**: PDF, DWG and DXF are done (the text of a drawing is not
-    drawn for the QR search, which does not say so). Left: the shapes of
-    presentations, SVG, EMF and WMF, spreadsheet cells, the grids of block characters in text and mail. A document whose text flows
-    into pages (DOC, DOCX, ODT) needs a page layout engine first; its QR codes
-    are pictures, read already.
+  - **The formats**: PDF, DWG, DXF and Office files are done. Left: SVG, EMF and
+    WMF, and the grids of block characters in text and mail.
   - **3D**: the viewer keeps WebGL for turning a model. Natively a model is
     drawn in a few fixed views (along each axis, and facing its largest flat
     faces) with a depth buffer, as polygons into the same `Scene`, so that a
@@ -1581,6 +1573,33 @@ Open:
   No C, no `unsafe` of ours, as few new crates as possible. The viewer moves to
   it in the same release, and the JavaScript Office library leaves with all the
   code that serves it: one engine, no switch.
+- **Proposed on 1 January, not decided, no release chosen**:
+  - Names that read the same in every command: one way to say "fetches over HTTP"
+    and another for "serves HTTP"; the same password options in `exav`,
+    `exav-grep`, `exav-qr`, `exav-unpack` and `exav-render`; `-` for standard
+    input in `exav-grep` and `exav-qr`; library fields named after their flags.
+  - A list of malicious links, as a signature file: every link exav finds in what
+    it opens (mails, documents, files in archives, QR codes) is looked up in it,
+    and a listed one is a detection. An entry is a host, with its subdomains, or
+    a full URL, which never stands for its whole host. List and links are brought
+    to one standard form first. To write: a finder of all the links of an object
+    (the text readers keep only some today), the standard form, the reader of the
+    file, a list of exceptions. No lookup over the network, no scores, no new
+    crate. To settle: the file format, and whether spam domains belong in it.
+  - An access key in the path of a `--sig-sources` URL is written to disk, as the
+    name of a folder (`sig_dest` in `exav-update`). Name the folder without it,
+    and keep finding what was fetched under the old name.
+- **Decided on 1 January for 0.0.6**:
+  - Public lists of malicious files and links, as signatures: try, then document,
+    what loads today without new code. MalwareBazaar's hashes (turned into
+    `.hsb`), URLhaus's `.ndb` file through `--sig-sources`, YARA rules. To check
+    first: a URL with capital letters, and one URL in a mail, a DOCX, a PDF, a
+    ZIP and a QR code, against one signature. Each list has its own terms of use:
+    exav ships none.
+  - The same guide for exav behind rspamd: by default rspamd delivers a mail
+    whose scan answers `ERROR`, and it does not know `PARTIAL` (`--partial-as`
+    turns it into a status it knows). Its `patterns` setting gives a detection a
+    symbol and a score of its own.
 - **Decided on 25 December for 0.0.6**: readers for PyInstaller and single-file
   .NET programs, PST, LVM, XFS and btrfs. A mail viewer (`.eml`, `.msg`, `.mbox`)
   after 0.0.5, and EPUB later.

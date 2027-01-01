@@ -33,6 +33,7 @@ LAYERS = {
     # The text and the QR codes of a file of any format.
     "formats::text": TOP,
     "formats::qr": TOP,
+    "formats::drawable": TOP,
     # `formats` itself and what it re-exports of exav-render-shared.
     "formats": BASE,
     "draw": BASE,

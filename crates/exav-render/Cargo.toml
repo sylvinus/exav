@@ -114,7 +114,7 @@ raw = ["image", "dep:exav-unpack", "exav-unpack/pictures", "exav-render-shared/r
 # not decode it, so the scanner's image hash has no use for it, and it is the
 # largest decoder here.
 jxl = ["image", "exav-render-shared/jxl"]
-# DXF (R12 to 2018) and DWG (R13 to 2018) into the drawing model
+# DXF (R12 to 2018) and DWG (AutoCAD 2.1 to 2018) into the drawing model
 # (`cad`), tessellated for a GPU.
 dwg = ["dep:exav-unpack", "exav-unpack/dxf", "exav-unpack/dwg", "exav-render-cad/dwg"]
 # IFC (IFC2X3, IFC4, IFC4X3) models into triangle meshes (`ifc`, `mesh`).

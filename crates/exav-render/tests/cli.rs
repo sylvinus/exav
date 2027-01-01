@@ -146,9 +146,16 @@ fn exit_codes_say_whether_the_page_is_whole() {
     std::fs::write(dir.join("text.pdf"), "hello").unwrap();
     assert_eq!(status(&run(&dir, &["whole.pdf", "-o", "a.png"])), 0);
     let out = run(&dir, &["gap.pdf", "-o", "b.png"]);
-    assert_eq!(status(&out), 1);
+    assert_eq!(status(&out), 3);
     assert!(dir.join("b.png").exists());
     assert!(String::from_utf8_lossy(&out.stderr).contains("page 1: an annotation"));
+    // A page not drawn wins over a later one drawn with gaps.
+    std::fs::write(dir.join("two.pdf"), pdf(&["1 0 0", "0 1 0"], true)).unwrap();
+    std::fs::create_dir(dir.join("p1.png")).unwrap();
+    let args = ["two.pdf", "-o", "p%d.png", "--page", "1-2", "--force"];
+    let out = run(&dir, &args);
+    assert_eq!(status(&out), 2, "{out:?}");
+    assert!(dir.join("p2.png").exists());
     let out = run(&dir, &["text.pdf", "-o", "c.png"]);
     assert_eq!(status(&out), 2);
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a PDF, DWG"));
@@ -165,7 +172,7 @@ fn a_limit_is_set_by_its_flag_and_its_variable() {
             .args(["in.pdf", "-o", name])
             .args(extra);
         if let Some(value) = env {
-            command.env("EXAV_RENDER_MAX_OUTPUT_PIXELS", value);
+            command.env("EXAV_MAX_OUTPUT_PIXELS", value);
         }
         status(&command.output().unwrap())
     };
@@ -175,6 +182,14 @@ fn a_limit_is_set_by_its_flag_and_its_variable() {
         with(Some("4999"), &["--max-output-pixels", "off"], "c.png"),
         0
     );
+    let out = Command::new(env!("CARGO_BIN_EXE_exav-render"))
+        .current_dir(&dir)
+        .args(["in.pdf", "-o", "d.png"])
+        .env("EXAV_MAX_INPUT_BYTES", "10")
+        .output()
+        .unwrap();
+    assert_eq!(status(&out), 2, "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("over --max-input-bytes"));
 }
 
 #[test]
@@ -365,7 +380,7 @@ fn every_compression_level_writes_the_same_pixels() {
     let out = Command::new(env!("CARGO_BIN_EXE_exav-render"))
         .current_dir(&dir)
         .args(["in.pdf", "-o", "env.png", "--scale", "4"])
-        .env("EXAV_RENDER_COMPRESSION", "0")
+        .env("EXAV_COMPRESSION", "0")
         .output()
         .unwrap();
     assert_eq!(status(&out), 0, "{out:?}");

@@ -215,6 +215,22 @@ pub struct Options {
     pub object_cache_block_bytes: u64,
 }
 
+/// A limit of exav-render's QR reader, `None` in a build without it.
+macro_rules! qr_default {
+    ($($limit:tt)+) => {{
+        #[cfg(feature = "qr")]
+        {
+            #[allow(clippy::unnecessary_cast)]
+            Some(exav_render::qr::$($limit)+ as u64)
+        }
+        #[cfg(not(feature = "qr"))]
+        {
+            None
+        }
+    }};
+}
+
+/// The limits of the command line.
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -227,15 +243,15 @@ impl Default for Options {
             text: false,
             qr: false,
             qr_only: false,
-            max_qr_pixels: None,
-            max_qr_millis: None,
-            max_qr_codes: None,
-            max_qr_finders: None,
-            max_qr_grids: None,
-            max_qr_frames: None,
-            max_qr_draw_ops: None,
-            max_qr_pages: None,
-            max_qr_grid_cells: None,
+            max_qr_pixels: qr_default!(DEFAULT_MAX_PIXELS),
+            max_qr_millis: qr_default!(DEFAULT_MAX_TIME.as_millis()),
+            max_qr_codes: qr_default!(DEFAULT_MAX_CODES),
+            max_qr_finders: qr_default!(DEFAULT_MAX_FINDERS),
+            max_qr_grids: qr_default!(DEFAULT_MAX_GRIDS),
+            max_qr_frames: qr_default!(DEFAULT_MAX_FRAMES),
+            max_qr_draw_ops: qr_default!(DEFAULT_MAX_SHAPES),
+            max_qr_pages: qr_default!(DEFAULT_MAX_PAGES),
+            max_qr_grid_cells: qr_default!(DEFAULT_MAX_CELLS),
             spill_dir: None,
             max_spill_bytes: None,
             object_cache_bytes: exav_unpack::source::CACHE_BYTES as u64,
@@ -1420,6 +1436,16 @@ fn looks_binary(data: &[u8]) -> bool {
 mod tests {
     use super::*;
     use exav_unpack::source::BlockCache;
+
+    /// A library caller who sets no limit gets those of the command line.
+    #[cfg(feature = "qr")]
+    #[test]
+    fn the_qr_limits_are_on_by_default() {
+        let o = Options::default();
+        assert_eq!(o.max_qr_pixels, Some(exav_render::qr::DEFAULT_MAX_PIXELS));
+        assert_eq!(o.max_qr_millis, Some(5_000));
+        assert_eq!(o.max_qr_pages, Some(exav_render::qr::DEFAULT_MAX_PAGES));
+    }
 
     /// A NUL in the first 8192 bytes makes the data binary; one after does not.
     #[test]

@@ -32,6 +32,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("_fuzzing"
 
 [features]
 default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "http-listen", "image-hash", "text", "qr"]
+# Everything: what the Docker image and the release binaries are built with.
+full = ["default", "http", "text-pdf", "text-office", "office-draw", "thumbnail"]
 # ICAP (RFC 3507) server, so exav can stand in for a `c-icap` container at a
 # proxy's adaptation hook. On by default (pure Rust, std-only, no extra crates)
 # because the published image has to be able to serve it. It still binds
@@ -65,7 +67,7 @@ _testing-faults = ["exav-core/_testing-faults"]
 #                    URLs, CVD mirror bases, or a file of either) and `--db-url`
 #                    (a prebuilt `.exavdb`). Pulls the `exav-update` crate.
 #
-# `http` enables both; the published image builds with it.
+# `http` enables both; `full` has it.
 http = ["http-scan", "http-update"]
 http-scan = ["exav-core/http"]
 http-update = ["dep:exav-update"]
@@ -205,6 +207,8 @@ seccompiler = { version = "0.5", default-features = false }
 [dev-dependencies]
 # Draws the QR codes the `qr` tests read.
 qrcode = { version = "0.14", default-features = false }
+# Writes the nested ZIP of the `--json` test.
+exav-unpack = { path = "../exav-unpack", default-features = false, features = ["zip-write"] }
 
 # `.deb` packaging via cargo-deb (https://github.com/kornelski/cargo-deb):
 #   cargo build --release -p exav && cargo deb -p exav --no-build

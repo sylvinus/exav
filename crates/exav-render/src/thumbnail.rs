@@ -25,7 +25,8 @@ use image::ImageDecoder;
 
 use crate::cad::draw as cad_draw;
 use crate::draw::{DrawLimits, Gap, PageView, Scene, draw_bands};
-use crate::dwg::{Document as Drawings, Kind, SCENE_BUDGET};
+use crate::dwg::{Document as Drawings, SCENE_BUDGET};
+use crate::formats::drawable::{self, Drawable};
 use crate::formats::image::{self as images, Channels, Format, Pixels, Samples, raw};
 use crate::pdf::{self, FontSource, OpenError, Use};
 
@@ -271,30 +272,16 @@ fn canvas(
     passwords: &[String],
     deadline: Deadline,
 ) -> Result<Canvas, Reason> {
-    if Format::detect(data).is_some() || raw::by_signature(data) {
-        return picture(data, size, limits, deadline);
+    match drawable::drawable(&data).ok_or(Reason::Unsupported)? {
+        Drawable::Picture => picture(data, size, limits, deadline),
+        Drawable::Drawing => drawing(data, size, limits, fonts, deadline),
+        Drawable::Office(kind) => {
+            office::draw_office(data, kind, size, limits, fonts, passwords, deadline)
+        }
+        // What an archive holds is not looked for in it.
+        Drawable::Pdf if drawable::is_archive(data) => Err(Reason::Unsupported),
+        Drawable::Pdf => page(data, size, limits, fonts, passwords, deadline),
     }
-    if Kind::detect(data).is_some() {
-        return drawing(data, size, limits, fonts, deadline);
-    }
-    if let Some(kind) = office::kind(data) {
-        return office::draw_office(data, kind, size, limits, fonts, passwords, deadline);
-    }
-    // Another ZIP or compound file: what it holds is not looked for in it.
-    if data.starts_with(b"PK\x03\x04") || data.starts_with(b"\xD0\xCF\x11\xE0") {
-        return Err(Reason::Unsupported);
-    }
-    if data[..data.len().min(1024)]
-        .windows(5)
-        .any(|w| w == b"%PDF-")
-    {
-        return page(data, size, limits, fonts, passwords, deadline);
-    }
-    // What has no signature of its own, or one the lines above do not know.
-    if images::reads(data) {
-        return picture(data, size, limits, deadline);
-    }
-    Err(Reason::Unsupported)
 }
 
 /// `size` with no side over `max`.

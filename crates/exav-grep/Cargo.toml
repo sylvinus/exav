@@ -36,6 +36,8 @@ exav-render = { path = "../exav-render", version = "0.0.5", default-features = f
 
 [features]
 default = ["decrypt", "text", "qr"]
+# Everything: what the release binaries are built with.
+full = ["default", "text-pdf", "text-office", "office-draw"]
 # `--text`: search the text a reader sees rather than the bytes, for the
 # formats that have one (Markdown, HTML, Office and OpenDocument XML parts,
 # drawings).

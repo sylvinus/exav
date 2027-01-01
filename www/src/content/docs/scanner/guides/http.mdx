@@ -1,6 +1,6 @@
 ---
-title: HTTP scanning
-description: Send a file to exav over HTTP and read its verdict as JSON, from an application, a gateway or a web page.
+title: HTTP server
+description: Send a file to exav over HTTP and read its verdict as JSON, or get a picture of it, from an application, a gateway or a web page.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -16,8 +16,8 @@ curl --data-binary @invoice.pdf http://127.0.0.1:8080/api/v1.0/scan
 <Aside type="caution" title="There is no password">
 Anyone who can reach the address can have files scanned, and a web page of any
 origin may call it, including from a browser on the same host as a loopback
-address. Keep it on a private network or a Unix socket, or put it behind a proxy
-that authenticates. exav prints a warning when it starts on an address that is
+address. Keep it on a private network or a Unix socket, or put it [behind a proxy
+that authenticates](#behind-a-proxy-with-tls-and-a-password). exav prints a warning when it starts on an address that is
 not a loopback one.
 </Aside>
 
@@ -35,7 +35,7 @@ The same is described in [OpenAPI 3.1](/openapi.json).
 | Request | Answer |
 |---|---|
 | `POST /api/v1.0/scan` | The verdict on the body |
-| `POST /api/v1.0/thumbnail` | A small picture of the body, with no scan: see [Thumbnails](#thumbnails) |
+| `POST /api/v1.0/thumbnail` | A picture of the body, with no scan: see [Thumbnails](#thumbnails) |
 | `GET /api/v1.0/version` | `{"v":1,"exav":"…","database":"…"}`; also what `exav --ping` asks |
 | `OPTIONS` on any of them | What a browser asks before a request from another origin |
 
@@ -118,20 +118,30 @@ and needs HTTP/1.1.
 
 ## Thumbnails
 
-With `--thumbnail` (a build with `--features thumbnail`, under the worker
-pool), a PNG can be asked for of a picture or a camera RAW file, of a PDF's
-first page, of the first page, sheet or slide of a Word, Excel, PowerPoint,
-RTF or OpenDocument file, or of a DWG or DXF drawing. A size is `N` or `WxH`;
-the picture keeps its proportions inside that box.
+exav can answer with a PNG of a picture or a camera RAW file, of a PDF's first
+page, of the first page, sheet or slide of a Word, Excel, PowerPoint, RTF or
+OpenDocument file, or of a DWG or DXF drawing. This is off by default. To turn it
+on:
 
-- `POST /api/v1.0/scan?thumbnail=256` adds a `thumbnail` member to the answer: `type`,
+- with the [Docker image](/scanner/guides/docker/#http-and-thumbnails), set
+  `EXAV_THUMBNAIL=1`;
+- with your own build, compile it with `--features thumbnail` and start it with
+  `--thumbnail`.
+
+It does not work with `--workers threads`. A size is `N` or `WxH`;
+the picture keeps its proportions inside that box. A longest side past
+`--max-thumbnail-edge` (512 pixels by default, `off` for no limit) is reduced
+to it.
+
+- `POST /api/v1.0/scan?thumbnail_size=256` adds a `thumbnail` member to the answer: `type`,
   `width`, `height`, `data` (base64) and `gaps` when something is missing, or
   `reason`.
-- `POST /api/v1.0/thumbnail?size=256` answers the PNG itself and scans nothing.
+- `POST /api/v1.0/thumbnail?thumbnail_size=256` answers the PNG itself and scans nothing.
   Without one, it answers `415` when this kind of file is not drawn
   (`unsupported`), and `422` with the reason for any other.
-- On clamd, `zEXINSTREAM THUMBNAIL=256` and `zEXTHUMBNAIL 256`, the latter with
-  no `status` in its answer.
+- On a [clamd address](/scanner/guides/daemon/#thumbnails), the same are
+  `EXINSTREAM THUMBNAIL=256` and `EXTHUMBNAIL 256`, the latter with no `status`
+  in its answer.
 
 The reasons are `infected` (a detection is never drawn), `password`,
 `unsupported` (a form or a content coding too), `timeout`, `too-large`,
@@ -146,6 +156,83 @@ A TCP connection closed in the ordinary way looks like a client that has only
 finished sending, until something is written to it: with `?keepalive=` the scan
 is dropped within a few intervals, without it the scan runs to its end.
 `--workers threads` cannot stop a scan.
+
+## Behind a proxy, with TLS and a password
+
+exav serves plain HTTP and does not ask who is calling. A proxy in front of it
+can add TLS and check a password. This example uses Docker Compose and the
+official [Caddy](https://caddyserver.com) image. Caddy gets a certificate for
+your host name and renews it.
+
+Put this in `compose.yml`:
+
+```yaml
+services:
+  exav:
+    image: ghcr.io/sylvinus/exav
+    environment:
+      EXAV_LISTEN: http://0.0.0.0:8080
+      EXAV_SIG_SOURCES: https://clamav-mirror.internal/
+      # Remove the # to turn thumbnails on.
+      # EXAV_THUMBNAIL: 1
+    volumes:
+      - exav-db:/var/lib/exav
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    restart: unless-stopped
+
+volumes:
+  exav-db:
+  caddy-data:
+```
+
+`0.0.0.0` is every interface of the exav container, not of your machine: Caddy is
+in another container and could not reach `127.0.0.1`. Do not give exav a `ports`
+line: without one, only Caddy can be reached from outside. The other containers
+of this Compose file can still call exav with no password. exav warns at start
+that its address is not a loopback one, which is expected here.
+
+Choose a password for the application that will call exav. Caddy stores only its
+hash, which this command asks the password for and prints:
+
+```sh
+docker run --rm -it caddy:2 caddy hash-password
+```
+
+Put this in `Caddyfile`, next to `compose.yml`. Replace `scan.example.com` with
+your host name, `myapp` with a user name of your choice, and `$2a$14$...` with
+the whole hash:
+
+```text
+scan.example.com {
+	# Who may call: a user name, then the hash of its password.
+	# Add a line for each other application.
+	basic_auth {
+		myapp $2a$14$...
+	}
+	# Where the accepted requests go: the exav container.
+	reverse_proxy exav:8080
+}
+```
+
+Start both containers and send a file. `curl` asks for the password itself, not
+for the hash:
+
+```sh
+docker compose up -d
+curl -u myapp --data-binary @invoice.pdf https://scan.example.com/api/v1.0/scan
+```
+
+For a name that is not public, add `tls internal` to the block: Caddy then signs
+the certificate itself, and the callers have to trust its authority.
 
 ## Listener settings
 

@@ -253,6 +253,32 @@ finds every worker busy waits up to `?queue-secs=` (30 s), then gets a `503`.
 
 See the [ICAP guide](/scanner/guides/icap/) for the verdict mapping and the settings.
 
+## HTTP and thumbnails
+
+The image also serves the [HTTP API](/scanner/guides/http/), and draws
+[thumbnails](/scanner/guides/http/#thumbnails) when `EXAV_THUMBNAIL` is set:
+
+```sh
+docker run -d -p 127.0.0.1:8080:8080 -e EXAV_LISTEN=http://0.0.0.0:8080 \
+  -e EXAV_THUMBNAIL=1 -v exav-db:/var/lib/exav ghcr.io/sylvinus/exav
+
+curl --data-binary @report.pdf -o report.png \
+  'http://127.0.0.1:8080/api/v1.0/thumbnail?thumbnail_size=256'
+```
+
+The API has no password: keep the port on a private network, or put it
+[behind a proxy](/scanner/guides/http/#behind-a-proxy-with-tls-and-a-password),
+with a Compose example.
+
+## QR codes and the text of documents
+
+The image is built with every [feature](/scanner/reference/feature-flags/), more
+than `cargo install exav` gives. The scanner matches signatures against the text
+of PDFs and older Office files too. With `-e EXAV_QR=1`, it reads the
+[QR codes](/scanner/reference/formats/#qr-codes) in pictures and in the pages of
+PDF, Office, DWG and DXF files. QR codes are not read unless you ask, because it
+[slows scans down](/scanner/reference/limits/#what-qr-costs).
+
 ## User and volumes
 
 The image runs as uid 65532 and gid 65532 (`nonroot` in distroless) from its

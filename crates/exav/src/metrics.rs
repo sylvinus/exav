@@ -99,6 +99,8 @@ struct Counters {
     /// clamd connections turned away for want of a place, and commands for
     /// want of a scan worker, both after `?queue-secs=`.
     clamd_refused: AtomicU64,
+    /// As `refused`, for HTTP.
+    http_refused: AtomicU64,
     /// Scans running, by process. Apart because a worker killed mid-scan (its
     /// time ran out) would otherwise leave the gauge one too high for good;
     /// the supervisor clears the slot of a child it reaps ([`release`]).
@@ -121,6 +123,7 @@ impl Counters {
             partial: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             clamd_refused: AtomicU64::new(0),
+            http_refused: AtomicU64::new(0),
             in_flight: [const { AtomicU64::new(0) }; SLOTS],
             waiting: [const { AtomicU64::new(0) }; SLOTS],
             cells: [const { MatcherCell::new() }; CELLS],
@@ -266,6 +269,12 @@ pub(crate) fn refuse() {
 /// Count a clamd connection or command turned away.
 pub(crate) fn refuse_clamd() {
     c().clamd_refused.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count an HTTP request answered `503` for want of a place or a worker.
+#[cfg(feature = "http-listen")]
+pub(crate) fn refuse_http() {
+    c().http_refused.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A scan waiting for a worker, until this is dropped.
@@ -526,6 +535,7 @@ pub(crate) struct Snapshot {
     waiting: u64,
     refused: u64,
     clamd_refused: u64,
+    http_refused: u64,
     profiling: bool,
     /// `(name, ns, calls, bytes)` per matcher that ran.
     matchers: Vec<(&'static str, u64, u64, u64)>,
@@ -545,6 +555,7 @@ fn snapshot() -> Snapshot {
         waiting: waiting(),
         refused: k.refused.load(Ordering::Relaxed),
         clamd_refused: k.clamd_refused.load(Ordering::Relaxed),
+        http_refused: k.http_refused.load(Ordering::Relaxed),
         profiling: profiling(),
         matchers: MATCHERS
             .iter()
@@ -583,7 +594,8 @@ fn render(s: &Snapshot) -> String {
         "SCANSTATS: scans {scans} bytes {bytes} scan-seconds {secs:.3} \
          mean-ms {mean:.3} slowest-ms {slowest:.3} throughput-MBps {tput:.1} \
          in-flight {inflight} slow {slow} infected {infected} partial {partial} \
-         waiting {waiting} refused {refused} clamd-refused {clamd_refused}",
+         waiting {waiting} refused {refused} clamd-refused {clamd_refused} \
+         http-refused {http_refused}",
         mean = if scans == 0 {
             0.0
         } else {
@@ -605,6 +617,7 @@ fn render(s: &Snapshot) -> String {
         waiting = s.waiting,
         refused = s.refused,
         clamd_refused = s.clamd_refused,
+        http_refused = s.http_refused,
     );
 
     if !s.profiling {
@@ -692,6 +705,12 @@ fn render_prometheus(s: &Snapshot, workers_max: u64) -> String {
         &s.clamd_refused,
     );
     family(
+        "exav_http_refused_total",
+        "counter",
+        "HTTP requests answered 503: no scan worker free in time, or past the connection cap.",
+        &s.http_refused,
+    );
+    family(
         "exav_scan_slowest_seconds",
         "gauge",
         "The longest scan since the daemon started.",
@@ -775,6 +794,7 @@ mod tests {
             waiting: 4,
             refused: 6,
             clamd_refused: 8,
+            http_refused: 9,
             profiling: true,
             matchers: vec![("yara", 1_000_000_000, 7, 2048)],
         };
@@ -790,6 +810,7 @@ mod tests {
             "exav_scans_waiting 4",
             "exav_icap_refused_total 6",
             "exav_clamd_refused_total 8",
+            "exav_http_refused_total 9",
             "exav_scan_slowest_seconds 1.5",
             "exav_workers_max 8",
             "exav_matcher_seconds_total{matcher=\"yara\"} 1",

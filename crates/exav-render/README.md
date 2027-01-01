@@ -68,7 +68,7 @@ behind [`@exav/viewer`](../exav-viewer) and the decoding half of
   `pdf_model` (`pdf` or `text-pdf`) reads what a PDF says about itself as
   data: links, outline, page labels, layers, notes, form fields, the
   structure tree and document properties.
-- **Thumbnails** (`thumbnail`, not a default): a small PNG of an image, a
+- **Thumbnails** (`thumbnail`, not a default): a PNG of an image, a
   camera RAW file, a PDF's or an Office document's first page or a DWG or DXF
   drawing that fits in a box, within limits on time and memory
   (`thumbnail::render`). The command writes one with `--thumbnail 320x180`.

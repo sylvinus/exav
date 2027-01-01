@@ -154,8 +154,9 @@ focus (a click gives it):
   canvas keeps Up, Down, Shift and an arrow, `+`, `-` and `0`. A text box
   keeps its arrow keys, and so does a key with Ctrl, Alt or Meta.
 
-Ctrl+F or Cmd+F with the focus anywhere in the dialog opens the find of a PDF
-or a drawing, and `findKey={false}` leaves it to the browser:
+Ctrl+F or Cmd+F with the focus anywhere in the dialog opens the find of a file
+that has one (PDF, drawings, Word, PowerPoint and spreadsheets), and
+`findKey={false}` leaves it to the browser:
 see [Keyboard](/viewer/api/#keyboard). `ViewerBody` takes `findKey` too.
 
 A PDF's side panel starts folded when the document has no outline; its button

@@ -1,8 +1,6 @@
 //! Word, Excel and PowerPoint files, and the older and open formats converted
 //! to one of them ([`crate::formats::office::open`]), drawn.
 
-pub(super) use crate::formats::office::open::kind;
-
 use super::{Canvas, Channels, Deadline, Fonts, Limits, Pixels, Reason, Samples, Size};
 use crate::formats::office::open::{Kind, OpenError, Opened, open};
 

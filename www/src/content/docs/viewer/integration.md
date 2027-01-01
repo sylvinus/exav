@@ -376,12 +376,12 @@ request for a file given by an address) and opens it as exav's detection
 says: a PDF named `.png` is a PDF.
 
 `@exav/viewer/all` imports every plugin, so every peer dependency must be
-installed. It leaves out the converted Office formats, which a host names to
-open them: `rtf()`, `doc()`, `odt()`, `pages()`, `ppt()`, `odp()`,
-`keynote()`, `xls()`, `ods()`, `numbers()`, `odg()` and `visio()` from
-`@exav/viewer/office`, with the plugin that shows the result beside them:
-`docx()` for text documents, `xlsx()` for spreadsheets, `pptx()` for
-presentations and drawings.
+installed. A host that imports the plugins one by one names each converted
+format it opens (`rtf()`, `doc()`, `odt()`, `pages()`, `ppt()`, `odp()`,
+`keynote()`, `xls()`, `ods()`, `numbers()`, `odg()`, `visio()` and the other
+drawing and page layout formats) from `@exav/viewer/office`, with the plugin
+that shows the result beside them: `docx()` for text documents, `xlsx()` for
+spreadsheets, `pptx()` for presentations and drawings.
 
 ```ts
 import {

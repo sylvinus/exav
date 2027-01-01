@@ -259,6 +259,7 @@ impl Server {
 
     /// Answer a connection past `?max-connections=` without waiting for it.
     fn refuse(&self, conn: &Conn) {
+        crate::metrics::refuse_http();
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {

@@ -7,8 +7,8 @@ exav is a security tool, so what it links is part of its threat model. This page
 lists the dependencies of the shipped binary (`exav`, default features): the
 direct ones first, with what each is for, its license and its `unsafe` posture,
 then [every transitive crate](#every-transitive-dependency) with the direct
-dependency that pulls it in. The published container image is built with
-`http`, so it also carries the
+dependency that pulls it in. The published container image and the release
+binaries are built with every feature (`full`), so they also carry the
 [opt-in dependencies](#opt-in-dependencies-not-in-the-default-binary). The
 dependency policy behind these choices is in the repository's
 `docs/DEPENDENCIES.md`.
@@ -22,10 +22,11 @@ dependency policy behind these choices is in the repository's
   code generator. Compression (`flate2` with the pure-Rust `miniz_oxide` backend,
   and pure-Rust bzip2, xz, zstd and lzma crates) and crypto are pure Rust. There
   is no wasmtime, Cranelift, OpenSSL or `ring` in the default binary.
-- **A network server with no network crates.** The [ICAP server](/scanner/guides/icap/)
-  adds no dependency: its framing, chunked decoding and `Encapsulated` parsing
-  are written against `std`, in a module that is `#![forbid(unsafe_code)]`, so
-  the parsers a hostile client reaches first are exav's own.
+- **Network servers with no network crates.** The [ICAP](/scanner/guides/icap/)
+  and [HTTP](/scanner/guides/http/) servers add none: their framing, chunked
+  decoding and `Encapsulated` parsing are written against `std`, in modules that
+  are `#![forbid(unsafe_code)]`, so the parsers a hostile client reaches first are
+  exav's own.
 - **`unsafe` in dependencies.** Many dependencies use `unsafe` internally: SIMD
   byte search and hashing, OS syscalls (the daemon), and buffer handling in some
   decoders that read scanned bytes (`ruzstd`).
@@ -211,7 +212,7 @@ SIMD (AES-NI) and CPU-feature detection.
 Enabled only by `http-scan` (URL scanning, through `exav-core`) or
 `http-update` (signature auto-update, through the
 [`exav-update`](/subprojects/exav-update/) crate); `http` enables both. The
-published container image is built with `http`; the release binaries are not.
+published container image and the release binaries are built with them.
 
 | Crate | Purpose | License | Note |
 |---|---|---|---|
@@ -219,7 +220,8 @@ published container image is built with `http`; the release binaries are not.
 
 `exav-update` also uses `sha2` and `crc32fast`, which the default build already
 links. `ring` bundles C and assembly crypto; it is the one component exav can
-pull that is not pure Rust, which is why HTTP is off by default.
+pull that is not pure Rust, which is why a plain `cargo install exav` has no HTTP
+client.
 
 From version 3.6, ureq's own `rustls` feature takes aws-lc-rs instead of `ring`,
 a much larger C library. exav asks for ureq without that feature, with its

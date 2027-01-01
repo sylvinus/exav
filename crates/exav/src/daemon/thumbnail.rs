@@ -47,19 +47,19 @@ pub(crate) fn option(arg: &[u8]) -> Option<Option<Size>> {
 // Nothing is drawn, so little is read, without the feature.
 #[cfg_attr(not(feature = "thumbnail"), allow(dead_code))]
 pub(crate) struct Settings {
-    /// `--thumbnail-secs`: the drawing of one picture.
+    /// `--max-thumbnail-secs`: the drawing of one picture.
     pub(crate) time: Option<Duration>,
-    /// `--thumbnail-max-edge`.
+    /// `--max-thumbnail-edge`.
     pub(crate) max_edge: Option<u32>,
-    /// `--thumbnail-max-bytes`: the address space a drawing may add.
+    /// `--max-thumbnail-bytes`: the address space a drawing may add.
     pub(crate) max_bytes: Option<u64>,
-    /// `--thumbnail-max-pixels`.
+    /// `--max-thumbnail-pixels`.
     pub(crate) max_pixels: Option<u64>,
     /// `--thumbnail-fonts`.
     pub(crate) fonts: Vec<PathBuf>,
 }
 
-/// Past `--thumbnail-secs` a worker's timer ends it, and after twice this its
+/// Past `--max-thumbnail-secs` a worker's timer ends it, and after twice this its
 /// front stops waiting: a drawing that stops by itself answers before either.
 pub(crate) const GRACE: Duration = Duration::from_secs(1);
 
@@ -165,7 +165,7 @@ fn part(from: &mut impl Read, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Read what [`send`] wrote. `edge` is `--thumbnail-max-edge`.
+/// Read what [`send`] wrote. `edge` is `--max-thumbnail-edge`.
 pub(crate) fn receive(from: &mut impl Read, edge: Option<u32>) -> io::Result<Picture> {
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
     let about: Value = serde_json::from_slice(&part(from, 4096)?).map_err(|_| bad())?;

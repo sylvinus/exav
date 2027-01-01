@@ -26,7 +26,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
 /// Drawn, whole or not.
 fn draws(dir: &Path, args: &[&str]) {
     let out = run(dir, args);
-    assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
+    assert!(matches!(out.status.code(), Some(0 | 3)), "{out:?}");
 }
 
 /// Not drawn, for a reason that holds `why`, and nothing written.
@@ -150,9 +150,13 @@ fn a_damaged_picture_part_does_not_refuse_the_document() {
     let dir = scratch("damaged-part", "in.docx", &file);
     std::fs::write(dir.join("plain.docx"), docx(None)).unwrap();
     let out = run(&dir, &["in.docx", "-o", "out.png"]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
     draws(&dir, &["plain.docx", "-o", "plain.png"]);
     assert_eq!(picture(dir.join("out.png")), picture(dir.join("plain.png")));
+    // A page not drawn wins over the gap.
+    std::fs::create_dir(dir.join("taken.png")).unwrap();
+    let out = run(&dir, &["in.docx", "-o", "taken.png", "--force"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
 
 #[test]
@@ -197,7 +201,7 @@ fn rows_under_the_frozen_ones_are_drawn_whole() {
 fn drawn_with(name: &str, ext: &str, file: &str) -> (Vec<u8>, String) {
     let dir = scratch(name, ext, file.as_bytes());
     let out = run(&dir, &[ext, "-o", "out.png"]);
-    assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
+    assert!(matches!(out.status.code(), Some(0 | 3)), "{out:?}");
     let (.., pixels) = picture(dir.join("out.png"));
     (pixels, String::from_utf8_lossy(&out.stderr).into_owned())
 }

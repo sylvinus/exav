@@ -71,6 +71,75 @@ fn json_output_is_valid_jsonl_with_expected_fields() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// A ZIP of one stored member.
+fn zip_of(name: &str, body: &[u8]) -> Vec<u8> {
+    use exav_unpack::zip_write::{FileOptions, Method, ZipWriter};
+    use std::io::Write;
+    let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.start_file(name, FileOptions::default().method(Method::Stored))
+        .unwrap();
+    w.write_all(body).unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn json_names_the_member_a_detection_is_in() {
+    let db = TempDir::new().unwrap();
+    let files = TempDir::new().unwrap();
+    let nested = files.path().join("outer.zip");
+    let inner = zip_of("bad.txt", eicar_bytes());
+    std::fs::write(&nested, zip_of("inner.zip", &inner)).unwrap();
+    let plain = files.path().join("eicar.txt");
+    std::fs::write(&plain, eicar_bytes()).unwrap();
+
+    let out = exav()
+        .arg("-d")
+        .arg(db.path())
+        .arg("--json")
+        .arg(&nested)
+        .arg(&plain)
+        .output()
+        .expect("run exav");
+    let objs: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("each line is valid JSON"))
+        .collect();
+
+    assert_eq!(objs[0]["status"], "FOUND", "{objs:?}");
+    assert_eq!(objs[0]["location"], "inner.zip/bad.txt", "{objs:?}");
+    // The file itself matched: there is no member to name.
+    assert_eq!(objs[1]["status"], "FOUND", "{objs:?}");
+    assert!(objs[1].get("location").is_none(), "{objs:?}");
+}
+
+/// Files go to a daemon over the clamd protocol: an address of another one is
+/// refused before anything is sent.
+#[test]
+fn connect_refuses_files_for_an_address_that_is_not_clamd() {
+    let files = TempDir::new().unwrap();
+    let file = files.path().join("clean.txt");
+    std::fs::write(&file, b"clean\n").unwrap();
+    for address in ["icap://127.0.0.1:1", "http://127.0.0.1:1"] {
+        let out = exav()
+            .args(["--connect", address])
+            .arg(&file)
+            .output()
+            .expect("run exav");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{address}: {said}");
+        assert!(said.contains("clamd://"), "{address}: {said}");
+
+        // `--ping` takes it, and finds nobody there.
+        let out = exav()
+            .args(["--ping", "--connect", address])
+            .output()
+            .expect("run exav");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{address}: {said}");
+        assert!(!said.contains("Only --ping"), "{address}: {said}");
+    }
+}
+
 #[test]
 fn json_infected_only_suppresses_clean() {
     let db = TempDir::new().unwrap();

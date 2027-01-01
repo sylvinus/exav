@@ -1655,9 +1655,10 @@ pub enum Format {
     /// AutoCAD DXF drawing, ASCII or binary: the files it embeds in binary
     /// chunks (an OLE2FRAME's object). See [`dxf`] (feature `dxf`).
     Dxf,
-    /// AutoCAD DWG drawing, R13 to R2018: its preview images and
-    /// the objects its OLE2FRAMEs embed. A drawing of an older release is
-    /// one unsupported entry. See [`dwg`] (feature `dwg`).
+    /// AutoCAD DWG drawing. From R13 to the 2018 format (the latest): its
+    /// preview images and the objects its OLE2FRAMEs embed. From AutoCAD 2.1
+    /// to R12: it embeds nothing. An older one is one unsupported entry. See
+    /// [`dwg`] (feature `dwg`).
     Dwg,
     /// CMS `SignedData` envelope with its content (`.p7m`, opaque-signed
     /// S/MIME), DER, BER or base64. The signature is not checked.

@@ -111,6 +111,19 @@ impl Server {
     }
 }
 
+/// What a server started with [`METRICS`] counts as refused over HTTP.
+fn assert_refused(server: &Server, count: u32) {
+    let port = server_support::port_of(&server.announced("health listener on "));
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").unwrap();
+    let got = answer(s);
+    let line = format!("\nexav_http_refused_total {count}\n");
+    assert!(got.contains(&line), "{got}");
+}
+
+const METRICS: &[&str] = &["--listen-health", "http://127.0.0.1:0"];
+
 /// Everything the server sends until it closes.
 fn answer(mut s: impl Read) -> String {
     let mut out = String::new();
@@ -219,7 +232,8 @@ fn an_early_refusal_reaches_a_client_still_sending() {
 #[test]
 fn a_connection_past_max_connections_is_answered_503() {
     for model in MODELS {
-        let server = Server::start(model, "127.0.0.1:0?max-connections=1", &[]);
+        let server = Server::start(model, "127.0.0.1:0?max-connections=1", METRICS);
+        assert_refused(&server, 0);
         let mut first = server.connect();
         first.write_all(&head("", "", 3)).unwrap();
         std::thread::sleep(Duration::from_millis(200));
@@ -227,6 +241,7 @@ fn a_connection_past_max_connections_is_answered_503() {
         assert!(got.starts_with("HTTP/1.1 503 "), "{model}: {got}");
         assert!(got.contains("Retry-After: 30\r\n"), "{model}: {got}");
         assert!(got.contains("\"code\":\"busy\""), "{model}: {got}");
+        assert_refused(&server, 1);
         first.write_all(b"abc").unwrap();
         assert!(answer(first).starts_with("HTTP/1.1 200 "), "{model}");
     }
@@ -335,7 +350,7 @@ mod busy {
 
     #[test]
     fn a_scan_no_worker_takes_in_time_is_answered_503() {
-        let server = Server::start("1", "127.0.0.1:0?queue-secs=1", &[]);
+        let server = Server::start("1", "127.0.0.1:0?queue-secs=1", METRICS);
         let mut first = server.connect();
         first.write_all(&held(4, "")).unwrap();
         a_moment();
@@ -343,6 +358,7 @@ mod busy {
         assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
         assert!(got.contains("Retry-After: 1\r\n"), "{got}");
         assert!(got.contains("?queue-secs=1"), "{got}");
+        assert_refused(&server, 1);
         assert!(answer(first).starts_with("HTTP/1.1 200 "));
     }
 
@@ -397,7 +413,7 @@ mod busy {
         };
 
         let mut request = format!(
-            "POST /api/v1.0/thumbnail?size=32&name=__exav_hold_30__ HTTP/1.1\r\nHost: h\r\n\
+            "POST /api/v1.0/thumbnail?thumbnail_size=32&name=__exav_hold_30__ HTTP/1.1\r\nHost: h\r\n\
              Content-Length: {}\r\n\r\n",
             PICTURE.len()
         )
@@ -571,7 +587,7 @@ mod thumbnails {
     fn assert_http_picture(server: &Server, name: &str, data: &[u8]) {
         let mut s = server.connect();
         let mut request = format!(
-            "POST /api/v1.0/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
+            "POST /api/v1.0/thumbnail?thumbnail_size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
              Content-Length: {}\r\n\r\n",
             data.len()
         )
@@ -603,7 +619,7 @@ mod thumbnails {
             (&PICTURE[..40], "422 Unprocessable Content", "failed"),
         ] {
             let mut request = format!(
-                "POST /api/v1.0/thumbnail?size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
+                "POST /api/v1.0/thumbnail?thumbnail_size=32 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\
                  Content-Length: {}\r\n\r\n",
                 data.len()
             )
@@ -626,7 +642,11 @@ mod thumbnails {
     }
 
     fn assert_scan_with_picture(server: &Server) {
-        let got = server.exchange(&scan("?thumbnail=32", "Connection: close\r\n", PICTURE));
+        let got = server.exchange(&scan(
+            "?thumbnail_size=32",
+            "Connection: close\r\n",
+            PICTURE,
+        ));
         assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
         assert!(got.contains("\"status\":\"OK\""), "{got}");
         assert!(got.contains("\"type\":\"image/png\""), "{got}");
@@ -637,14 +657,14 @@ mod thumbnails {
         assert_scan_with_picture(&server());
     }
 
-    /// The grace added to `--thumbnail-secs` does not overflow.
+    /// The grace added to `--max-thumbnail-secs` does not overflow.
     #[test]
     fn the_longest_time_a_drawing_may_be_given_is_taken() {
         let secs = u64::MAX.to_string();
         let server = Server::start(
             "1",
             "127.0.0.1:0",
-            &["--thumbnail", "--thumbnail-secs", &secs],
+            &["--thumbnail", "--max-thumbnail-secs", &secs],
         );
         assert_scan_with_picture(&server);
     }
@@ -653,7 +673,7 @@ mod thumbnails {
     fn an_infected_file_is_not_drawn() {
         let server = server();
         let eicar = exav_core::unpack::eicar();
-        let got = server.exchange(&scan("?thumbnail=32", "Connection: close\r\n", eicar));
+        let got = server.exchange(&scan("?thumbnail_size=32", "Connection: close\r\n", eicar));
         assert!(got.starts_with("HTTP/1.1 406 "), "{got}");
         assert!(got.contains("\"status\":\"FOUND\""), "{got}");
         assert!(
@@ -665,7 +685,7 @@ mod thumbnails {
     /// The scan and the drawing are each held for the seconds in the name.
     #[cfg(feature = "_testing-faults")]
     fn held(secs: u32) -> Vec<u8> {
-        let query = format!("?thumbnail=32&name=__exav_hold_{secs}__");
+        let query = format!("?thumbnail_size=32&name=__exav_hold_{secs}__");
         scan(&query, "Connection: close\r\n", PICTURE)
     }
 
@@ -676,7 +696,11 @@ mod thumbnails {
         assert!(got.contains("\"status\":\"OK\""), "{got}");
         let why = format!("\"thumbnail\":{{\"reason\":\"{reason}\"}}");
         assert!(got.contains(&why), "{got}");
-        let next = server.exchange(&scan("?thumbnail=32", "Connection: close\r\n", PICTURE));
+        let next = server.exchange(&scan(
+            "?thumbnail_size=32",
+            "Connection: close\r\n",
+            PICTURE,
+        ));
         assert!(next.contains("\"type\":\"image/png\""), "{next}");
     }
 
@@ -686,7 +710,7 @@ mod thumbnails {
         let server = Server::start(
             "1",
             "127.0.0.1:0",
-            &["--thumbnail", "--thumbnail-secs", "1"],
+            &["--thumbnail", "--max-thumbnail-secs", "1"],
         );
         let got = server.exchange(&held(6));
         assert_verdict_alone(&server, &got, "timeout");

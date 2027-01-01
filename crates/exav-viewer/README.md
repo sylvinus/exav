@@ -236,8 +236,9 @@ view; `arrows="dialog"` makes the dialog take them always (the canvases'
 a sandboxed frame needs). See
 [`ViewerDialog`](https://exav.org/viewer/react/#viewerdialog).
 
-Ctrl+F (Cmd+F on a Mac) with the focus in the viewer opens the find of a PDF
-or a drawing; `findKey={false}` leaves it to the browser. A PDF's comments
+Ctrl+F (Cmd+F on a Mac) with the focus in the viewer opens the find of a file
+that has one (PDF, drawings, Word, PowerPoint and spreadsheets);
+`findKey={false}` leaves it to the browser. A PDF's comments
 (sticky notes, and the text of highlights and other markups) open on its pages
 and are listed in the side panel (`controllers.comments`; `comments: false` in
 `pdf()` leaves them out). The files inside a PDF are listed there too, to be

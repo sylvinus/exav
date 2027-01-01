@@ -515,7 +515,7 @@ fn fetch_into(
         && len > max
     {
         return Err(io::Error::other(format!(
-            "response declares {len} bytes, over the {max}-byte limit (--update-max-bytes)"
+            "response declares {len} bytes, over the {max}-byte limit (--max-update-bytes)"
         )));
     }
     let gzipped = resp
@@ -536,7 +536,7 @@ fn fetch_into(
         .map_err(|e| body_failed(e, limits))?;
     if body.len() as u64 > max {
         return Err(io::Error::other(format!(
-            "response is over the {max}-byte limit (--update-max-bytes)"
+            "response is over the {max}-byte limit (--max-update-bytes)"
         )));
     }
     // `Content-Length` counts the bytes sent; a gzip that is cut short is an

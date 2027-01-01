@@ -65,6 +65,15 @@ pub fn looks_like_dwg(head: &[u8]) -> bool {
     exav_unpack::dwg::looks_like_dwg(head) || pre_r13_version(head).is_some()
 }
 
+/// Whether `head`, the first kilobyte of a file, is that of a DWG or DXF. The
+/// header of an R2007 DWG (`AC1021` and five zero bytes) ends at 0x480, past
+/// it: the whole file is checked when it is read.
+pub fn may_be_drawing(head: &[u8]) -> bool {
+    looks_like_dwg(head)
+        || head.starts_with(b"AC1021") && head.get(6..11) == Some(&[0u8; 5][..])
+        || looks_like_dxf(head)
+}
+
 /// The version ID of a DWG file of a release [`read_dwg`] does not read, from
 /// its first bytes: `AC1.x`, or an ID before R13 that no release has.
 pub fn unsupported_dwg_version(head: &[u8]) -> Option<&str> {

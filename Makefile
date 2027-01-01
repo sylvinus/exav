@@ -39,7 +39,7 @@ test:
 	$(MAKE) test-www
 
 ## test-native: the full native test matrix (every feature pass CI runs, no wasm).
-##              Mirrors the `test` job in .github/workflows/ci.yml; keep in sync.
+##              CI's `test` job runs this target.
 ##              Needs cargo-nextest (scripts/nextest.toml).
 test-native: need-nextest
 	$(NEXTEST) --workspace
@@ -310,14 +310,19 @@ test-wasm:
 wasm-sizes:
 	./scripts/wasm-format-sizes.sh
 
-## lint: the clippy passes and rustfmt check CI runs (.github/workflows/ci.yml),
-##       and a `cargo check` of every target of the fuzz crate (its own
-##       workspace, which no test target compiles; the stable toolchain is enough)
+## lint: rustfmt, exav-render's layers, every clippy pass and a `cargo check` of
+##       every target of the fuzz crate (its own workspace, which no test target
+##       compiles; the stable toolchain is enough). CI and scripts/release.sh
+##       run this target.
 lint:
 	$(CARGO) fmt --all --check
+	# exav-render's layers: the base uses no part, a part no other part.
 	python3 -I scripts/check-layers.py
 	$(CARGO) clippy --all-targets --features exav-core/http -- -D warnings
+	# `_unstable-internals` is not in the default build: its tooling, examples
+	# and `bytecode_gating` test need their own pass.
 	$(CARGO) clippy -p exav-core --all-targets --features _unstable-internals -- -D warnings
+	# The parts of exav-render with all they hold, tests included.
 	$(CARGO) clippy -p exav-render-shared --all-targets --all-features -- -D warnings
 	$(CARGO) clippy -p exav-render-cad --all-targets --all-features -- -D warnings
 	$(CARGO) clippy -p exav-render-pdf --all-targets --features text-pdf,qr,jp2 -- -D warnings
@@ -328,6 +333,10 @@ lint:
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features text-view -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features text-pdf -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features cli -- -D warnings
+	# Office drawing, a feature a format: each alone.
+	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features docx -- -D warnings
+	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features xlsx -- -D warnings
+	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features pptx -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office-csv -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office-sheets -- -D warnings
 	$(CARGO) clippy -p exav-render --all-targets --no-default-features --features office-slides -- -D warnings
@@ -350,6 +359,9 @@ lint:
 	$(CARGO) clippy -p exav-grep --all-targets --features text-pdf -- -D warnings
 	$(CARGO) clippy -p exav --all-targets --features text-pdf -- -D warnings
 	$(CARGO) clippy -p exav --all-targets --features thumbnail,_testing-faults -- -D warnings
+	# What the Docker image and the release binaries are built with.
+	$(CARGO) clippy -p exav --all-targets --features full -- -D warnings
+	# Every fuzz target compiles.
 	$(CARGO) check --manifest-path fuzz/Cargo.toml --bins
 
 ## fmt: format the code

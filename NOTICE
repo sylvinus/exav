@@ -676,8 +676,10 @@ Licensed under the Apache License, Version 2.0 (text in section 4).
 1m. NewStroke (CC0-1.0) and the viewer's fonts (OFL-1.1)
 -------------------------------------------------------------------------------
 
-These reach only exav-render's `dwg` and `cli` features and the @exav/viewer npm
-package; the exav binary contains none of them.
+These reach exav-render's `dwg`, `cli` and `builtin-fonts` features and the
+@exav/viewer npm package. The `exav`, `exav-grep`, `exav-qr` and `exav-render`
+binaries of a release and the Docker image hold them; a default build of `exav`
+and `exav-grep` holds none of them.
 
 crates/exav-render-cad/fonts/newstroke.bene is the NewStroke stroke font, in the
 FontoBene text format, dedicated to the public domain under CC0-1.0
@@ -687,13 +689,25 @@ Upstream: http://vovanium.ru/sledy/newstroke/en
 
 crates/exav-viewer/assets/fonts/ holds Arimo, Cousine and Tinos, under the SIL
 Open Font License 1.1. NOTICE.md beside them gives each face's copyright and
-version, and OFL-1.1.txt the licence. The `exav-render` command holds them too
+version, and OFL-1.1.txt the licence. Those binaries hold them too
 (crates/exav-render/fonts/pdf/ links to these files).
 
-The `exav-render` command also holds Exav Sans C (a renamed, compressed copy of
+They also hold Exav Sans C (a renamed, compressed copy of
 Carlito, by The Carlito Project Authors) and Caladea (packages/fonts/), under
-the SIL Open Font License 1.1; crates/exav-render/NOTICE gives their
-copyright. The other fonts of the `@exav/fonts` npm package and those of
+the SIL Open Font License 1.1. The copyright of the five:
+
+- Copyright 2020 The Arimo Project Authors
+  (https://github.com/googlefonts/arimo)
+- Copyright 2026 The Cousine Project Authors
+  (https://github.com/googlefonts/cousine)
+- Copyright 2026 The Tinos Project Authors
+  (https://github.com/googlefonts/tinos)
+- Copyright 2013 The Carlito Project Authors
+  (https://github.com/googlefonts/carlito), with Reserved Font Name "Carlito"
+- Copyright 2012 The Caladea Project Authors
+  (https://github.com/huertatipografica/Caladea)
+
+The other fonts of the `@exav/fonts` npm package and those of
 `@exav/fonts-cjk` are not in this repository; packages/fonts/LICENSE and
 packages/fonts-cjk/LICENSE give their copyright and the licence.
 

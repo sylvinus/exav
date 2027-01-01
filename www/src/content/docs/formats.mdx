@@ -22,5 +22,12 @@ registry (`formats/registry.json`, which the tests check against the code):
   the crates its Cargo feature brings in.
 - **View.** Whether the [viewer](/viewer/) draws it in the browser, and a file
   of that format to open in the [demo](/viewer/demo/) when it has one.
+- **Thumbnail, QR codes.** Whether exav can draw the file outside the browser. It
+  then makes a [thumbnail](/scanner/guides/http/#thumbnails) of it, and the
+  scanner's `--qr` reads the [QR codes](/scanner/reference/formats/#qr-codes) it
+  shows. Both are off by default. The pictures inside a document or an archive
+  are searched for QR codes too; a code that a document draws instead, with
+  shapes or characters, needs a build that draws its format, as the release
+  binaries and the Docker image do.
 
 <FormatTable />

@@ -4,6 +4,9 @@
 /// DICOM files: elements, frames and the encapsulated document.
 #[cfg(feature = "dicom")]
 pub mod dicom;
+#[cfg(any(feature = "thumbnail", feature = "qr"))]
+#[doc(hidden)]
+pub mod drawable;
 /// Electronic invoices (UBL, CII, ZUGFeRD 1.0, FatturaPA) as the data of a page.
 #[cfg(feature = "invoice")]
 pub mod invoice;

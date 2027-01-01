@@ -573,7 +573,7 @@ fn qr_jpeg(payload: &str) -> Vec<u8> {
 
 /// A camera RAW file is not read as one image through its largest preview:
 /// its pictures are its members (exav-unpack's walk of the file), each read
-/// as the picture it is, so [`wants`] refuses the file. The families have a
+/// as the picture it is. These have no sensor data. The families have a
 /// signature of their own (or, for ORF and RW2, a TIFF header with another
 /// magic number), then the JPEG preview with the code.
 #[test]
@@ -598,8 +598,15 @@ fn a_raw_file_whose_preview_holds_a_code_is_read_as_a_member() {
         })
         .collect();
     for (name, file) in &files {
-        assert!(!wants(&file[..64], None), "{name}: the gate");
-        assert_eq!(search(file, None, &unlimited()), None, "{name}");
+        assert!(wants(&file[..64], None), "{name}: the gate");
+        let found = search(file, None, &unlimited());
+        if matches!(*name, "raf" | "mrw") {
+            // Known by its header, and cut before the sensor data. No
+            // sensor data is found in the others.
+            assert!(found.unwrap().unread.is_some(), "{name}");
+        } else {
+            assert_eq!(found, None, "{name}");
+        }
         // The preview is a member of the file, which is read.
         let format = exav_unpack::detect(file).expect(name);
         let mut budget = exav_unpack::Budget::new(exav_unpack::Limits::default());
@@ -616,6 +623,50 @@ fn a_raw_file_whose_preview_holds_a_code_is_read_as_a_member() {
         assert_eq!(members, std::slice::from_ref(&jpeg), "{name}");
         gated_read(name, &members[0]);
     }
+}
+
+/// The photograph of a camera file shows a code its previews do not.
+#[cfg(feature = "raw")]
+#[test]
+fn a_code_in_the_sensor_data_of_a_camera_file_is_read() {
+    let (side, dark) = modules(URL, 8);
+    let samples: Vec<u8> = dark
+        .iter()
+        .flat_map(|&dark| (if dark { 1_000u16 } else { 60_000 }).to_le_bytes())
+        .collect();
+    let entries: [(u16, u16, u32, u32); 14] = [
+        (254, 4, 1, 0),
+        (256, 4, 1, side),
+        (257, 4, 1, side),
+        (258, 3, 1, 16),
+        (259, 3, 1, 1),
+        (262, 3, 1, 32803),
+        (273, 4, 1, 0),
+        (277, 3, 1, 1),
+        (278, 4, 1, side),
+        (279, 4, 1, samples.len() as u32),
+        (33421, 3, 2, 2 | 2 << 16),
+        (33422, 1, 4, u32::from_le_bytes([0, 1, 1, 2])),
+        (50706, 1, 4, 0x0000_0401),
+        (50717, 4, 1, 65_535),
+    ];
+    let at = 8 + 2 + entries.len() as u32 * 12 + 4;
+    let mut dng = b"II*\0\x08\0\0\0".to_vec();
+    dng.extend((entries.len() as u16).to_le_bytes());
+    for (tag, kind, count, value) in entries {
+        dng.extend(tag.to_le_bytes());
+        dng.extend(kind.to_le_bytes());
+        dng.extend(count.to_le_bytes());
+        dng.extend(if tag == 273 { at } else { value }.to_le_bytes());
+    }
+    dng.extend(0u32.to_le_bytes());
+    dng.extend(samples);
+    assert!(wants(&dng[..64], None));
+    let f = search(&dng, None, &unlimited()).expect("the sensor data is read");
+    assert_eq!(
+        (f.payloads, f.cut, f.unread),
+        (vec![URL.to_string()], None, None)
+    );
 }
 
 /// A camera file that is a TIFF structure is not read as the TIFF it also is,
@@ -1311,6 +1362,47 @@ mod drawn {
     /// A code drawn light on a dark ground, as a picture of one is read: one
     /// black square for the code and its quiet zone, then a white square to
     /// each dark module.
+    /// Neither half of the code is one a reader finds, so reading the stored
+    /// pictures alone misses it.
+    #[test]
+    fn a_code_cut_in_two_stored_pictures_is_read() {
+        let (side, dark) = modules(URL, 8);
+        let (side, half) = (side as usize, side as usize / 2);
+        let strip = |rows: std::ops::Range<usize>| {
+            let hex: String = dark[rows.start * side..rows.end * side]
+                .iter()
+                .map(|&dark| if dark { "00" } else { "FF" })
+                .collect();
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width {side} /Height {} /BitsPerComponent 8 \
+                     /ColorSpace /DeviceGray /Filter /ASCIIHexDecode",
+                    rows.len()
+                ),
+                &(hex + ">"),
+            )
+        };
+        let first = first_extra(1);
+        let (w, top) = (200.0, 200.0 * half as f64 / side as f64);
+        let content = format!(
+            "q {w} 0 0 {top} 50 {} cm /A Do Q\nq {w} 0 0 {} 50 50 cm /B Do Q\n",
+            50.0 + w - top,
+            w - top
+        );
+        let resources = format!("/XObject << /A {first} 0 R /B {} 0 R >>", first + 1);
+        let file = page_pdf(
+            &content,
+            &resources,
+            "",
+            &[strip(0..half), strip(half..side)],
+        );
+        let f = read_whole(&file);
+        assert_eq!(
+            (f.payloads, f.cut, f.unread),
+            (vec![URL.to_string()], None, None)
+        );
+    }
+
     #[test]
     fn a_code_drawn_light_on_a_dark_ground_is_read() {
         let (n, dark) = dark_modules();
@@ -1922,7 +2014,8 @@ aff4c87f8080ffd9>";
         assert!(f.cut.unwrap().contains("--max-object-bytes"));
     }
 
-    /// A page with more shapes than the limit lets it have is not read whole.
+    /// A page with more shapes than the limit lets it have is not searched
+    /// closely, and says so; a code large enough on it is read all the same.
     #[test]
     fn a_page_over_the_draw_ops_limit_is_cut_and_says_so() {
         let file = page_pdf(&squares(), "", "", &[]);
@@ -1931,7 +2024,7 @@ aff4c87f8080ffd9>";
             ..unlimited()
         };
         let f = read_pdf(&file, &few);
-        assert!(f.payloads.is_empty());
+        assert_eq!(f.payloads, [URL]);
         assert!(f.cut.unwrap().contains("--max-qr-draw-ops"));
         let enough = Settings {
             max_draw_ops: Some(100_000),
@@ -1961,17 +2054,17 @@ aff4c87f8080ffd9>";
         assert_eq!((f.payloads, f.cut), (vec![URL.to_string()], None));
     }
 
-    /// A code that needs more cells than the limit lets a grid have is not
-    /// read, and the search says why.
+    /// A place that needs more cells than the limit lets a grid have is not
+    /// searched closely, and the search says why; the whole page still is.
     #[test]
-    fn a_drawn_code_over_the_grid_cells_limit_is_not_read_and_says_so() {
+    fn a_drawn_code_over_the_grid_cells_limit_is_cut_and_says_so() {
         let file = page_pdf(&squares(), "", "", &[]);
         let small = Settings {
             max_grid_cells: Some(1000),
             ..unlimited()
         };
         let f = read_pdf(&file, &small);
-        assert!(f.payloads.is_empty());
+        assert_eq!(f.payloads, [URL]);
         assert!(f.cut.unwrap().contains("--max-qr-grid-cells"));
         let enough = Settings {
             max_grid_cells: Some(4000),

@@ -5,30 +5,17 @@
 use std::ops::ControlFlow;
 use std::time::Instant;
 
-use exav_unpack::ByteSource;
 use exav_unpack::text::Access;
 
 use super::{Found, Settings, deadline, find_in_levels, merge};
 use crate::draw::{DrawLimits, Drawn};
 use crate::office_draw::{self, Error, Kind, OpenError};
 
-/// Pixels for each 1/96 inch. A small code on paper has modules of about 0.4
-/// mm, three pixels at this scale.
-const SCALE: f64 = 2.0;
+/// Pixels for each 1/96 inch.
+const SCALE: f64 = super::PAGE_DPI / 96.0;
 
-/// Whether `src` is an Office file whose pages are drawn. An encrypted package
-/// is not: the walk decrypts it and gives the package as a member.
-pub(super) fn draws(src: &dyn ByteSource) -> bool {
-    kind(src).is_some()
-}
-
-fn kind(src: &dyn ByteSource) -> Option<Kind> {
-    office_draw::kind_in(src).filter(|&kind| kind != Kind::Encrypted && office_draw::draws(kind))
-}
-
-/// The codes the pages of `data` draw, or `None` when [`draws`] says no.
-pub(super) fn read(data: &[u8], settings: &Settings, unpack: Access<'_>) -> Option<Found> {
-    let kind = kind(&data)?;
+/// The codes the pages of `data`, a file of this kind, draw.
+pub(super) fn read(data: &[u8], kind: Kind, settings: &Settings, unpack: Access<'_>) -> Found {
     let limits = settings.limits();
     let max_alloc = settings.max_alloc();
     let max_pages = limits
@@ -37,7 +24,7 @@ pub(super) fn read(data: &[u8], settings: &Settings, unpack: Access<'_>) -> Opti
     let mut found = Found::default();
     if max_pages == 0 {
         found.cut = Some(over_pages(0));
-        return Some(found);
+        return found;
     }
     let opened = match office_draw::open(data, kind, unpack.passwords, max_alloc, max_pages) {
         Ok(opened) => opened,
@@ -45,11 +32,11 @@ pub(super) fn read(data: &[u8], settings: &Settings, unpack: Access<'_>) -> Opti
             found.cut = Some(format!(
                 "QR codes: the conversion of the Office file needs more than {max_alloc} bytes"
             ));
-            return Some(found);
+            return found;
         }
         Err(e) => {
             found.unread = Some(format!("QR codes: the Office file is not drawn: {e}"));
-            return Some(found);
+            return found;
         }
     };
     let drawing = DrawLimits {
@@ -112,7 +99,7 @@ pub(super) fn read(data: &[u8], settings: &Settings, unpack: Access<'_>) -> Opti
             .unread
             .get_or_insert_with(|| format!("QR codes: the Office file: {why}"));
     }
-    Some(found)
+    found
 }
 
 fn over_pages(max: usize) -> String {

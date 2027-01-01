@@ -127,8 +127,8 @@ both (see [Sizing a server](/scanner/guides/sizing/)).
 
 When the `.exavdb` is built on one server and the scanners run elsewhere, the
 daemon can pull it over HTTP instead of sharing a volume: give it `--db-url` and
-`--auto-update`. This needs an `http-update` build, such as the Docker image;
-the release binaries lack it (see [Installation](/scanner/getting-started/installation/)).
+`--auto-update`. This needs an `http-update` build, such as the Docker image
+or a release binary (see [Installation](/scanner/getting-started/installation/)).
 
 ```sh
 exav --listen /run/exav/exav.sock --auto-update --workers 4 \

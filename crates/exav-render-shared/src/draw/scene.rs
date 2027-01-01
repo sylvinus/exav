@@ -548,4 +548,9 @@ pub trait PictureSource {
     fn file_key(&self) -> Option<u128> {
         None
     }
+    /// Whether the picture is an object of its file, not drawn inline in the
+    /// content of a page.
+    fn stored(&self) -> bool {
+        false
+    }
 }

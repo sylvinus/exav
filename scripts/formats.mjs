@@ -185,6 +185,10 @@ export function problems() {
       if (!READS.includes(f.unpack.read)) add(`${where}: unpack.read is ${READS.join(", ")}`);
     } else if (f.unpack === undefined) add(`${where}: unpack is null or an object`);
     if (f.viewer === undefined) add(`${where}: viewer is a plugin id or null`);
+    // Compared with what is drawn by a Rust test (crates/exav-render/tests/thumbnail.rs).
+    if (f.draw !== undefined && f.draw !== true && (typeof f.draw !== "string" || !f.draw.trim())) {
+      add(`${where}: draw is true or says which files, or is absent`);
+    }
   }
 
   // The extractor.

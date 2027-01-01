@@ -57,13 +57,14 @@ FROM rust:1.95-alpine3.23 AS build
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /src
 COPY . .
-# `--features http` pulls in the standalone exav-update crate so `--auto-update`
-# can fetch from EXAV_SIG_SOURCES. For a smaller, pure-Rust image without the
-# updater, drop it (and set up signatures via a volume/sidecar instead).
+# `full` is every feature, as the release binaries have. For a smaller, pure-Rust
+# image, drop it: no updater (set up signatures via a volume/sidecar instead),
+# no thumbnails, no text of PDF and older Office files.
 # The `cp` normalises the output path with the `prebuilt` branch below, so the
 # runtime stage copies one location whatever the source was. The release profile
-# (fat LTO, one codegen unit) needs about 3 GiB of memory at its peak.
-RUN cargo build --locked --release -p exav --features http \
+# (fat LTO, one codegen unit) needs more than 8 GiB of memory at its peak;
+# on a smaller machine, set CARGO_PROFILE_RELEASE_LTO=thin.
+RUN cargo build --locked --release -p exav --features full \
     && strip target/release/exav \
     && cp target/release/exav /exav
 
@@ -89,7 +90,7 @@ RUN mkdir -m 0755 /data && chown 65532:65532 /data
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=binsrc /exav /exav
 # The licenses of everything linked into the binary go with it (NOTICE).
-COPY LICENSE NOTICE /usr/share/doc/exav/
+COPY LICENSE NOTICE crates/exav-viewer/assets/fonts/OFL-1.1.txt /usr/share/doc/exav/
 COPY --from=dirs --chown=65532:65532 /data /var/lib/exav
 # Not writable by anyone else: whoever can write the socket's directory can
 # replace the socket.

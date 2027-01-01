@@ -341,8 +341,8 @@ Formats that are not archives but still carry a payload:
 | AI models | Python pickle opcodes (surfaced, never executed), in a `.npy` file or a zlib-compressed joblib model too, and the safetensors header |
 | DICOM | the data set of the deflated transfer syntax, inflated |
 | Microsoft Script Encoder | the plaintext of `#@~^`-encoded VBScript/JScript |
-| AutoCAD DXF (ASCII and binary, R12 to 2018) | the object an OLE2FRAME embeds, which the file holds as hexadecimal (the compound file, then opened as OLE), and any other binary chunk that is a whole file of a known kind |
-| AutoCAD DWG (R13, R14, 2000, 2004, 2007, 2010, 2013, 2018) | the preview images: the bitmap, which the file holds without the header of a BMP file, as a BMP file; a Windows metafile or PNG as it is. The object each OLE2FRAME embeds, as its compound file; a drawing whose objects cannot be read is reported as not fully examined. A drawing of AutoCAD 2.1 to R12 embeds none of these: it is read, its links to other drawings (R11 on) are told, and one that is damaged or holds an entity of an unknown type is reported; an older one is reported as not examined |
+| AutoCAD DXF (ASCII and binary, from R12 to the 2018 format, the latest) | the object an OLE2FRAME embeds, which the file holds as hexadecimal (the compound file, then opened as OLE), and any other binary chunk that is a whole file of a known kind |
+| AutoCAD DWG (the formats of R13, R14, 2000, 2004, 2007, 2010, 2013 and 2018, the latest, which AutoCAD 2027 still writes) | the preview images: the bitmap, which the file holds without the header of a BMP file, as a BMP file; a Windows metafile or PNG as it is. The object each OLE2FRAME embeds, as its compound file; a drawing whose objects cannot be read is reported as not fully examined. A drawing of AutoCAD 2.1 to R12 embeds none of these: it is read, its links to other drawings (R11 on) are told, and one that is damaged or holds an entity of an unknown type is reported; an older one is reported as not examined |
 
 ## Encryption support
 

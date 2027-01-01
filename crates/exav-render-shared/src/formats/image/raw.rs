@@ -220,10 +220,22 @@ pub fn preview(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
 /// holds, with the orientation applied. [`Error::Unsupported`] when the file is
 /// not RAW or its sensor data is not one the developer reads.
 pub fn develop(data: &[u8], max_alloc: u64) -> Result<(Pixels, Info), Error> {
+    develop_until(data, max_alloc, None)
+}
+
+/// [`develop`]; [`Error::OutOfTime`] when the deadline came while a DNG's
+/// sensor data was read.
+#[doc(hidden)]
+pub fn develop_until(
+    data: &[u8],
+    max_alloc: u64,
+    deadline: Option<Instant>,
+) -> Result<(Pixels, Info), Error> {
     std::panic::catch_unwind(|| {
         let opened = opened(data).ok_or(Error::Unsupported)?;
-        let developed = develop_file(data, &opened, max_alloc, None);
+        let developed = develop_file(data, &opened, max_alloc, deadline);
         let (p, missed) = developed.map_err(|why| match why {
+            _ if passed(deadline) => Error::OutOfTime,
             Why::Unsupported(_) => Error::Unsupported,
             Why::Damaged(_) => Error::Undecodable,
             Why::TooLarge => Error::TooLarge,

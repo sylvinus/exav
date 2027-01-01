@@ -4536,7 +4536,7 @@ const EXIT_DRAWING: libc::c_int = 94;
 static DRAWING: AtomicBool = AtomicBool::new(false);
 
 /// The picture of the object of `job`, whose verdict is `reply`, drawn under
-/// `--thumbnail-secs` and `--thumbnail-max-bytes`. The timer ends this worker
+/// `--max-thumbnail-secs` and `--max-thumbnail-bytes`. The timer ends this worker
 /// when a reader does not stop by itself.
 #[cfg(unix)]
 fn draw_in_worker(
@@ -4694,7 +4694,7 @@ fn draw_held(
 }
 
 /// The picture a worker sends after the verdict record on `stream`, of which
-/// `worker` is the reader. Waits past `--thumbnail-secs` by twice the grace,
+/// `worker` is the reader. Waits past `--max-thumbnail-secs` by twice the grace,
 /// and no longer than `client` stays.
 #[cfg(unix)]
 fn receive_picture(

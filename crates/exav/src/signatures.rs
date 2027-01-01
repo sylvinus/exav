@@ -217,7 +217,7 @@ fn wait_for_db(dir: &Path, timeout: Duration) {
 #[derive(Clone)]
 struct Holds {
     /// The longest a source is left alone, whatever its server asks
-    /// (`--update-max-backoff-secs`); `Duration::MAX` for no bound.
+    /// (`--max-update-backoff-secs`); `Duration::MAX` for no bound.
     longest: Duration,
     held: std::collections::HashMap<String, Hold>,
 }
@@ -466,12 +466,12 @@ enum Fetch {
     },
 }
 
-/// The bounds of each fetch, from `--update-max-bytes` and
+/// The bounds of each fetch, from `--max-update-bytes` and
 /// `--update-timeout-secs`; `0` is what `off` parses to.
 #[cfg(feature = "http-update")]
 pub(crate) fn fetch_limits(cli: &Cli) -> exav_update::FetchLimits {
     let mut limits = exav_update::FetchLimits::default();
-    if let Some(max) = cli.update_max_bytes {
+    if let Some(max) = cli.max_update_bytes {
         limits.max_bytes = if max == 0 { u64::MAX } else { max };
     }
     if let Some(secs) = cli.update_timeout_secs {
@@ -480,11 +480,11 @@ pub(crate) fn fetch_limits(cli: &Cli) -> exav_update::FetchLimits {
     limits
 }
 
-/// The holds of refused sources, bounded by `--update-max-backoff-secs`; `0` is
+/// The holds of refused sources, bounded by `--max-update-backoff-secs`; `0` is
 /// what `off` parses to.
 #[cfg(feature = "http-update")]
 fn new_holds(cli: &Cli) -> Holds {
-    match cli.update_max_backoff_secs {
+    match cli.max_update_backoff_secs {
         None => Holds::default(),
         Some(0) => Holds::new(Duration::MAX),
         Some(secs) => Holds::new(Duration::from_secs(secs)),
@@ -1176,7 +1176,7 @@ mod tests {
         assert!(!holds.holds(url, now + 24 * hour));
         assert_eq!(holds.refused(url, &greedy, hour, now), 24 * hour);
         let bounded = |longest: &str| {
-            let cli = Cli::parse_from(["exav", "--update-max-backoff-secs", longest]);
+            let cli = Cli::parse_from(["exav", "--max-update-backoff-secs", longest]);
             new_holds(&cli).refused(url, &greedy, hour, now).as_secs()
         };
         assert_eq!((bounded("10"), bounded("off")), (10, 999_999_999));

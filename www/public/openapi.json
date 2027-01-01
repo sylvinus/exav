@@ -25,7 +25,7 @@
           { "$ref": "#/components/parameters/Name" },
           { "$ref": "#/components/parameters/Keepalive" },
           {
-            "name": "thumbnail",
+            "name": "thumbnail_size",
             "in": "query",
             "description": "`N` or `WxH`: also answer a picture of the file, in `thumbnail`.",
             "schema": { "type": "string", "pattern": "^[1-9][0-9]*(x[1-9][0-9]*)?$" }
@@ -128,7 +128,7 @@
         "parameters": [
           { "$ref": "#/components/parameters/Name" },
           {
-            "name": "size",
+            "name": "thumbnail_size",
             "in": "query",
             "required": true,
             "description": "`N` or `WxH`, in pixels. The picture keeps its proportions and fits inside the box; `N` is `NxN`.",

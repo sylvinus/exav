@@ -1,11 +1,12 @@
-//! The codes in what a page draws: shapes, not a picture. Each page is recorded
-//! as a [`Scene`] from the same interpretation as its text; the places where it
-//! holds many small, similar shapes close together are drawn by [`crate::draw`]
-//! in grey with hard edges at a few pixels to a module, each on its own, and
-//! read as any picture is. A picture drawn inline in the content is read on its
-//! own; a picture that is an object of the file is read as a member of it.
-//! The layouts of a DWG or DXF drawing are described as scenes too
-//! ([`read_drawing`]), and read and reported as pages are.
+//! The codes in what a page draws. Each page is recorded as a [`Scene`] from
+//! the same interpretation as its text, drawn whole by [`crate::draw`] in grey
+//! with hard edges, and read as any picture is. A code too small for that scale
+//! is found in a second way: the places where the page holds many small,
+//! similar shapes close together are drawn at a few pixels to a module, each on
+//! its own. A picture drawn inline in the content is read on its own too; a
+//! picture that is an object of the file is read as a member of it. The layouts
+//! of a DWG or DXF drawing are described as scenes too ([`read_drawing`]), and
+//! read and reported as pages are.
 //!
 //! A place is found from the scene alone. Each contour with few vertices, or
 //! with only horizontal and vertical sides, votes for a module size: its
@@ -22,7 +23,7 @@
 //! a module of the size found, or 3 when that is too many for the pixel limit.
 //!
 //! A place is drawn as a reader shows the page. Where hidden layers, masks,
-//! shadings, blending, transparency or inline pictures could make that differ
+//! shadings, blending, transparency or pictures could make that differ
 //! from the shapes alone, it is drawn a second time without them, every shape
 //! opaque. A soft mask over a shape that voted, or a shading over a place, is
 //! said.
@@ -31,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use exav_unpack::text::Access;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Stroke};
@@ -146,6 +147,22 @@ fn draw_limits(max_alloc: u64) -> DrawLimits {
 /// Pixels of the longer side of the picture a layout of a drawing is described
 /// at: fine enough that its lines, a pixel wide, stay thin beside a module.
 const DRAWING_SIDE: f64 = 16_384.0;
+/// The same, of a layout drawn whole.
+const WHOLE_DRAWING_SIDE: f64 = 4_096.0;
+/// Pixels to a unit (1/72 inch) of a PDF page drawn whole.
+const PAGE_SCALE: f64 = super::PAGE_DPI / 72.0;
+
+/// The fonts of a drawing drawn whole: those of its thumbnail, where the build
+/// has them. Block characters are rectangles all the same.
+fn drawing_fonts(max_alloc: u64) -> Fonts {
+    #[cfg(feature = "thumbnail")]
+    let mut fonts =
+        crate::fonts::drawing(&[], None, max_alloc).unwrap_or_else(|_| Fonts::new(max_alloc));
+    #[cfg(not(feature = "thumbnail"))]
+    let mut fonts = Fonts::new(max_alloc);
+    fonts.draw_blocks();
+    fonts
+}
 
 /// The codes in the drawing `model`: each layout, model space first, described
 /// as `exav-render` draws it, on white, and searched as a page is. Where layers
@@ -182,6 +199,7 @@ pub(super) fn read_drawing(model: Result<cad::Drawing, cad::Error>, settings: &S
     let budget = limits
         .max_shapes
         .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let mut fonts = drawing_fonts(max_alloc);
     let paper = document.layouts().into_iter().filter(|l| !l.is_model);
     let layouts = std::iter::once(None).chain(paper.map(|l| Some(l.name)));
     for (at, name) in layouts.enumerate() {
@@ -217,7 +235,7 @@ pub(super) fn read_drawing(model: Result<cad::Drawing, cad::Error>, settings: &S
                 )
             });
         }
-        reading.layout(&drawing, &mut found);
+        reading.layout(&drawing, &mut fonts, &mut found);
     }
     found
 }
@@ -374,7 +392,8 @@ impl<'a> PdfDraw<'a> for Pages<'a> {
         let mut scene = recorder.finish();
         reading.lacks(&scene, lacks, self.found);
         reading.pictures(&scene, lacks, self.object_bytes, self.left, self.found);
-        reading.places(&mut scene, display, crop, size, self.found);
+        let whole = Some(PAGE_SCALE);
+        reading.places(&mut scene, display, crop, size, whole, self.found);
     }
 }
 
@@ -579,7 +598,7 @@ impl Reading<'_> {
     }
 
     /// The codes in the shapes of one layout of a drawing.
-    fn layout(&self, drawing: &Tessellated, into: &mut Found) {
+    fn layout(&self, drawing: &Tessellated, fonts: &mut Fonts, into: &mut Found) {
         let [mut min_x, mut min_y, mut max_x, mut max_y] = drawing.extents.map(f64::from);
         if let Some([x0, y0, x1, y1]) = draw::block_bounds(drawing) {
             (min_x, min_y) = (min_x.min(x0), min_y.min(y0));
@@ -591,10 +610,6 @@ impl Reading<'_> {
         if !(longest > 0.0 && longest.is_finite()) {
             return;
         }
-        let units = longest / DRAWING_SIDE;
-        // A line has a side all the same.
-        let side = |length: f64| (length.max(longest / 100.0) / units).round() as u32;
-        let (width, height) = (side(width), side(height));
         let center = [
             drawing.origin[0] + (min_x + max_x) / 2.0,
             drawing.origin[1] + (min_y + max_y) / 2.0,
@@ -604,36 +619,90 @@ impl Reading<'_> {
             let all = drawing.layers.iter();
             all.map(|l| (l.name.clone(), true)).collect()
         });
-        for layers in std::iter::once(Vec::new()).chain(every) {
-            let picture = Picture {
-                width,
-                height,
+        let picture = |longer_side: f64, layers| {
+            let units = longest / longer_side;
+            // A line has a side all the same.
+            let side = |length: f64| (length.max(longest / 100.0) / units).round() as u32;
+            Picture {
+                width: side(width),
+                height: side(height),
                 center,
                 units,
                 ground: [255; 3],
                 opaque: true,
                 lineweight: Lineweight::Screen,
                 layers,
-            };
-            // No fonts: the text is read as text, and codes are filled shapes,
-            // or block characters.
-            let mut fonts = Fonts::new(0);
-            fonts.draw_blocks();
-            let (mut scene, _) = draw::scene(drawing, &picture, &mut fonts, self.draw_limits);
+            }
+        };
+        let size = |picture: &Picture| (f64::from(picture.width), f64::from(picture.height));
+        for layers in std::iter::once(Vec::new()).chain(every) {
+            let fine = picture(DRAWING_SIDE, Vec::clone(&layers));
+            // No fonts: a letter is no part of a code.
+            let mut blocks = Fonts::new(0);
+            blocks.draw_blocks();
+            let (mut scene, _) = draw::scene(drawing, &fine, &mut blocks, self.draw_limits);
             self.lacks(&scene, PageLacks::default(), into);
-            let size = (f64::from(width), f64::from(height));
-            let whole = Rect::new(0.0, 0.0, size.0, size.1);
-            self.places(&mut scene, Affine::IDENTITY, whole, size, into);
+            let (w, h) = size(&fine);
+            let page = Rect::new(0.0, 0.0, w, h);
+            self.places(&mut scene, Affine::IDENTITY, page, (w, h), None, into);
+            drop(scene);
+
+            let whole = picture(WHOLE_DRAWING_SIDE, layers);
+            let (scene, _) = draw::scene(drawing, &whole, fonts, self.draw_limits);
+            self.lacks(&scene, PageLacks::default(), into);
+            self.whole(&scene, Affine::IDENTITY, size(&whole), 1.0, into);
         }
     }
 
-    /// The codes in the shapes of the page.
+    /// This reading with `time` from now.
+    fn with_time(&self, time: Option<Duration>) -> Reading<'_> {
+        Reading {
+            deadline: Deadline::after(time),
+            until: time.and_then(|time| Instant::now().checked_add(time)),
+            ..*self
+        }
+    }
+
+    /// The codes in the page drawn whole at `scale` pixels to a unit, or
+    /// smaller where that is over a limit: what is then too small to read is
+    /// for [`Reading::places`]. It has the time of a picture of its own.
+    fn whole(
+        &self,
+        scene: &Scene<'_>,
+        display: Affine,
+        (width, height): (f64, f64),
+        scale: f64,
+        into: &mut Found,
+    ) {
+        if nothing_more(scene) {
+            return;
+        }
+        let most = self.limits.max_pixels.unwrap_or(u64::MAX);
+        let most = most.min(self.max_alloc / 4) as f64;
+        let scale = scale
+            .min((most / (width * height)).sqrt())
+            .min(f64::from(u16::MAX) / width.max(height));
+        let side = |length: f64| (length * scale).floor().max(1.0) as u32;
+        let frame = Frame {
+            x: 0.0,
+            y: 0.0,
+            scale,
+            width: side(width),
+            height: side(height),
+        };
+        self.with_time(self.limits.max_time)
+            .draw(scene, display, &[frame], into);
+    }
+
+    /// The codes in the shapes of the page, each place drawn on its own, and
+    /// with a scale for `whole` those in [`Reading::whole`].
     fn places(
         &self,
         scene: &mut Scene<'_>,
         display: Affine,
         crop: Rect,
         size: (f64, f64),
+        whole: Option<f64>,
         into: &mut Found,
     ) {
         let (width, height) = size;
@@ -679,12 +748,18 @@ impl Reading<'_> {
             }
             frames.extend(frame_of(&place, self.limits, self.number, into));
         }
-        if frames.is_empty() || !self.draw(scene, display, &frames, into) {
-            return;
+        let again =
+            !frames.is_empty() && self.draw(scene, display, &frames, into) && has_effects(scene);
+        let left = self
+            .until
+            .map(|until| until.saturating_duration_since(Instant::now()));
+        if let Some(scale) = whole {
+            self.whole(scene, display, size, scale, into);
         }
-        if has_effects(scene) {
+        // Last: it changes the scene.
+        if again {
             strip(scene);
-            self.draw(scene, display, &frames, into);
+            self.with_time(left).draw(scene, display, &frames, into);
         }
     }
 
@@ -760,13 +835,35 @@ fn memory(max_alloc: u64, into: &mut Found) {
     });
 }
 
-/// The pictures the scene and the ones in it draw, each once: the scene that
-/// holds it, its index there, and whether it is a stencil.
+/// Whether the page is blank or one stored picture (a scan), which is read as
+/// a member of the file.
+fn nothing_more(scene: &Scene<'_>) -> bool {
+    let mut painted = scene.ops.iter().filter(|op| {
+        matches!(
+            op,
+            Op::Fill { .. } | Op::Stroke { .. } | Op::Glyphs { .. } | Op::Picture { .. }
+        )
+    });
+    match (painted.next(), painted.next()) {
+        (None, _) => true,
+        (Some(Op::Picture { picture, .. }), None) => scene
+            .pictures
+            .get(*picture as usize)
+            .is_some_and(|p| p.stored()),
+        _ => false,
+    }
+}
+
+/// The inline pictures the scene and the ones in it draw, each once: the scene
+/// that holds it, its index there, and whether it is a stencil.
 fn inline_pictures<'s, 'a>(scene: &'s Scene<'a>, into: &mut Vec<(&'s Scene<'a>, usize, bool)>) {
     let mut seen = HashSet::new();
     for op in &scene.ops {
         if let Op::Picture { picture, paint, .. } = *op
-            && (picture as usize) < scene.pictures.len()
+            && scene
+                .pictures
+                .get(picture as usize)
+                .is_some_and(|p| !p.stored())
             && seen.insert(picture)
         {
             into.push((scene, picture as usize, paint != NONE));

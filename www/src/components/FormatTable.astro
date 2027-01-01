@@ -50,6 +50,12 @@ function extract(f: Format): [string, 'yes' | 'some' | 'no'] {
   return [`${holds(f)}, ${how}`, 'yes'];
 }
 
+/** Thumbnails and QR codes. */
+function drawn(f: Format): [string, 'yes' | 'some' | 'no'] {
+  if (!f.draw) return ['No', 'no'];
+  return f.draw === true ? ['Yes', 'yes'] : [f.draw, 'some'];
+}
+
 function example(f: Format): string | undefined {
   if (!f.viewer) return undefined;
   const hit = demo.examples.find((e) => f.ext.some((x) => e.file.toLowerCase().endsWith(x)));
@@ -83,6 +89,7 @@ const kinds = Object.entries(registry.kinds).map(([kind, title]) => ({
         <th scope="col">Extractor code</th>
         <th scope="col">View</th>
         <th scope="col">Demo</th>
+        <th scope="col">Thumbnail, QR codes</th>
         <th scope="col">Detection</th>
         <th scope="col">Comment</th>
       </tr>
@@ -91,13 +98,14 @@ const kinds = Object.entries(registry.kinds).map(([kind, title]) => ({
       kinds.map(({ title, rows }) => (
         <tbody>
           <tr class="kind">
-            <th colspan="9" scope="colgroup">
+            <th colspan="10" scope="colgroup">
               {title}
             </th>
           </tr>
           {rows.map((f) => {
             const [scanText, scanState] = scan[f.scan.mode];
             const [unpackText, unpackState] = extract(f);
+            const [drawText, drawState] = drawn(f);
             const link = example(f);
             const c = codeOf(f);
             const specs = specsOf(f);
@@ -125,6 +133,7 @@ const kinds = Object.entries(registry.kinds).map(([kind, title]) => ({
                 </td>
                 <td data-label="View" class={f.viewer ? 'yes' : 'no'}>{f.viewer ? 'Yes' : 'No'}</td>
                 <td data-label="Demo">{link && <a href={link}>Open</a>}</td>
+                <td data-label="Thumbnail, QR codes" class={drawState}>{drawText}</td>
                 <td data-label="Detection" class="detect">
                   {spans(f.detect.how).map(({ text, code }) => (code ? <code>{text}</code> : text))}
                   {specs.length > 0 && (

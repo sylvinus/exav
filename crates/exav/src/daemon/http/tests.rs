@@ -157,19 +157,25 @@ fn a_request_that_is_not_served_says_why() {
         (line("GET /api/v1.0/jobs/1/2 HTTP/1.1"), 404),
         (line("POST /api/v1.0/jobs/1 HTTP/1.1"), 405),
         (line("GET /api/v1.0/scan-async HTTP/1.1"), 405),
-        (line("POST /api/v2.0/thumbnail?size=8 HTTP/1.1"), 404),
+        (
+            line("POST /api/v2.0/thumbnail?thumbnail_size=8 HTTP/1.1"),
+            404,
+        ),
         (line("GET /api/v1.0/results/ab HTTP/1.1"), 404),
         (line("GET /api/v1.0/peers/x HTTP/1.1"), 404),
         (line("GET /api/v1.0/thumbnail HTTP/1.1"), 405),
         (line("POST /api/v1.0/thumbnail HTTP/1.1"), 400),
-        (line("POST /api/v1.0/thumbnail?size=0 HTTP/1.1"), 400),
+        (
+            line("POST /api/v1.0/thumbnail?thumbnail_size=0 HTTP/1.1"),
+            400,
+        ),
         (line("POST /api/v1.0/thumbnail?thumbnail=8 HTTP/1.1"), 400),
         (
-            line("POST /api/v1.0/thumbnail?size=8&keepalive=1 HTTP/1.1"),
+            line("POST /api/v1.0/thumbnail?thumbnail_size=8&keepalive=1 HTTP/1.1"),
             400,
         ),
         (line("POST http://h/api/v1.0/scan HTTP/1.1"), 404),
-        (line("POST /api/v1.0/scan?thumbnail=0 HTTP/1.1"), 400),
+        (line("POST /api/v1.0/scan?thumbnail_size=0 HTTP/1.1"), 400),
         (line("POST /api/v1.0/scan?size=8 HTTP/1.1"), 400),
         (line("POST /api/v1.0/scan?name=a&name=b HTTP/1.1"), 400),
         (line("POST /api/v1.0/scan?name=%zz HTTP/1.1"), 400),
@@ -408,10 +414,10 @@ fn a_picture_without_a_worker_is_refused_with_its_reason() {
             format!("POST {target} HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
         parsed(&run(request.as_bytes()))
     };
-    let (code, json) = post("/api/v1.0/scan?thumbnail=64");
+    let (code, json) = post("/api/v1.0/scan?thumbnail_size=64");
     assert_eq!((code, json["status"].as_str()), (200, Some("OK")));
     assert_eq!(json["thumbnail"]["reason"], "disabled", "{json}");
-    let (code, json) = post("/api/v1.0/thumbnail?size=320x180");
+    let (code, json) = post("/api/v1.0/thumbnail?thumbnail_size=320x180");
     assert_eq!(code, 422, "{json}");
     assert_eq!(json["thumbnail"]["reason"], "disabled", "{json}");
     assert!(json.get("status").is_none(), "{json}");

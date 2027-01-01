@@ -288,7 +288,6 @@ fn answer<R: BufRead, W: Write + Send>(
                 picture_only,
                 ..Asked::default()
             };
-            let size_key = if picture_only { "size" } else { "thumbnail" };
             for (key, value) in params {
                 match key.as_str() {
                     "name" if asked.name.is_none() => asked.name = Some(value),
@@ -303,12 +302,12 @@ fn answer<R: BufRead, W: Write + Send>(
                             }
                         }
                     }
-                    k if k == size_key && asked.thumbnail.is_none() => match Size::parse(&value) {
+                    "thumbnail_size" if asked.thumbnail.is_none() => match Size::parse(&value) {
                         Some(size) => asked.thumbnail = Some(size),
                         None => {
                             return Ok(Err(refusal(
                                 400,
-                                "a picture size is N or WxH, in pixels, 1 or more",
+                                "thumbnail_size is N or WxH, in pixels, 1 or more",
                             )));
                         }
                     },
@@ -321,7 +320,7 @@ fn answer<R: BufRead, W: Write + Send>(
                 }
             }
             if picture_only && asked.thumbnail.is_none() {
-                return Ok(Err(refusal(400, "`size` is required")));
+                return Ok(Err(refusal(400, "`thumbnail_size` is required")));
             }
             // Its answer is chunked, which HTTP/1.0 does not have.
             if asked.keepalive.is_some() && head.http10 {
@@ -631,10 +630,13 @@ fn pooled_line(pool: &Pool<'_>, object: &Object) -> Result<Scanned, Refused> {
                 }
             })
         }
-        Err(NotStarted::NoWorker) => busy(format!(
-            "no scan worker was free within ?queue-secs={}",
-            pool.queue.unwrap_or_default().as_secs()
-        )),
+        Err(NotStarted::NoWorker) => {
+            crate::metrics::refuse_http();
+            busy(format!(
+                "no scan worker was free within ?queue-secs={}",
+                pool.queue.unwrap_or_default().as_secs()
+            ))
+        }
         Err(NotStarted::Left) => {
             busy("the client left while its scan waited for a worker".to_string())
         }

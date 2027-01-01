@@ -209,7 +209,7 @@ fn an_oversized_declaration_is_refused_before_the_body_is_read() {
     let err = fetch_db_if_changed(&format!("{base}/big.exavdb"), &dest, None)
         .expect_err("a response declaring 64 GiB must be refused");
     assert!(
-        err.to_string().contains("--update-max-bytes"),
+        err.to_string().contains("--max-update-bytes"),
         "the error should name the setting, got {err}"
     );
     assert!(
@@ -237,7 +237,7 @@ fn a_body_that_decodes_past_the_size_limit_is_refused() {
     let mut limits = FetchLimits::default();
     limits.max_bytes = body.len() as u64 - 1;
     let err = fetch_db_with_limits(&url, &dest, None, &limits).expect_err("over the limit");
-    assert!(err.to_string().contains("--update-max-bytes"), "{err}");
+    assert!(err.to_string().contains("--max-update-bytes"), "{err}");
     assert!(!dest.exists());
 
     limits.max_bytes = u64::MAX;

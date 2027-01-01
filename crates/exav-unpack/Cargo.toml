@@ -321,9 +321,9 @@ email = ["dep:mail-parser"]
 # AutoCAD DXF: the files a drawing embeds (an OLE2FRAME's object), and the
 # public `dxf` module that drawing readers (exav-render's) build on.
 dxf = ["dep:encoding_rs"]
-# AutoCAD DWG, R13 to R2018: the preview images a drawing carries
-# and the objects its OLE2FRAMEs embed, and the public `dwg` module that
-# drawing readers (exav-render's) build on.
+# AutoCAD DWG, 2.1 to 2018: the preview images a drawing carries
+# and the objects its OLE2FRAMEs embed (R13 on), and the public `dwg` module
+# that drawing readers (exav-render's) build on.
 dwg = ["dep:encoding_rs"]
 
 # Apple disk images (UDIF + HFS+/APFS). The encrypted-DMG cipher stack is under

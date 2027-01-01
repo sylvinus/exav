@@ -404,15 +404,16 @@ unwind, a panic of the reader on a crafted image is caught and reported in
 `qr::search(name, data, raster, &Settings, &unpack_limits)` is the entry for a
 caller that holds its limits as options (`Settings` also has `max_frames`,
 `max_draw_ops`, `max_pages` and `max_grid_cells`, and `unpack_limits` is the
-`exav_unpack::Limits` that bound what the streams of a PDF decompress to):
-With features `docx`, `xlsx` and `pptx` (`office-draw` is all three), the
-pages, sheets and slides of Office files of those kinds are drawn and read for
-codes in the same way, so codes made of cells, shapes or cropped pictures are found. `name`
+`exav_unpack::Limits` that bound what the streams of a PDF decompress to). `name`
 is the object's name, and `raster` is `Some` for a PDF image, which
 exav-unpack describes (its raw samples, or the CCITT or JBIG2 codec still on
 the bytes, `RasterCodec::Jbig2` carrying the globals shared by the images of a
-document). For a PDF, a DWG or a DXF it reads the pages or layouts the file
-draws. `qr::wants(name, src, raster)`, with `src` a `ByteSource`, says
+document). It draws each page of a PDF and each layout of a DWG or DXF (feature
+`text-pdf`), and each page, sheet or slide of an Office file (features `docx`,
+`xlsx` and `pptx`; `office-draw` is all three), and searches it whole, so that
+codes made of cells, shapes or cropped pictures are found. A camera RAW file is
+searched in the photograph developed from its sensor data; its previews are
+members the caller hands over one by one. `qr::wants(name, src, raster)`, with `src` a `ByteSource`, says
 whether to read an object at all, from its first 64 bytes and its name. It
 returns `Some(Found { payloads, cut, unread })` for any image `wants`
 accepts: `cut` is a limit, `unread` an image no setting makes readable (it does
@@ -462,10 +463,10 @@ exav-render report.pdf --width 1600 -o - > page.png     # to standard output
 | `--page LIST` | Pages from 1, as `3`, `1,4` or `2-5` (default 1). |
 | `--scale N`, `--dpi N`, `--width PIXELS` | The size, one of them (default `--scale 1`, 72 pixels an inch). |
 | `--view JSON` | What to draw, as JSON (below); `@FILE` reads it from a file, `-` from standard input. |
-| `--fonts DIR` | Fonts to draw with before the built-in ones (`EXAV_RENDER_FONTS`); for a drawing, after them. |
+| `--fonts DIR` | Fonts to draw with before the built-in ones (`EXAV_FONTS`); for a drawing, after them. |
 | `--thumbnail N\|WxH` | A [thumbnail](#thumbnails) in place of the page, of an image too. |
-| `--max-font-files N` | Most font files read from the `--fonts` directories, `1000` by default (`EXAV_RENDER_MAX_FONT_FILES`). |
-| `--compression LEVEL` | How hard the PNG files are compressed, from `0` (not at all) to `9` (`EXAV_RENDER_COMPRESSION`). The default, `1`, takes about 40% less time than `6` for files about 16% larger. The pixels are the same at each. |
+| `--max-font-files N` | Most font files read from the `--fonts` directories, `1000` by default (`EXAV_MAX_FONT_FILES`). |
+| `--compression LEVEL` | How hard the PNG files are compressed, from `0` (not at all) to `9` (`EXAV_COMPRESSION`). The default, `1`, takes about 40% less time than `6` for files about 16% larger. The pixels are the same at each. |
 | `-f`, `--force` | Overwrite an output file that exists; without it the run is refused. |
 | `--passwords-from FILE` | Passwords for an encrypted PDF, one a line (`EXAV_PASSWORDS_FROM`). |
 
@@ -501,20 +502,21 @@ Caladea, which have their widths.
 `FILE` may be `-` to read standard input. A page is drawn in bands and written
 as it is drawn, beside the output, and takes its name once it is whole.
 
-Exit status: 0 every page drawn whole; 1 drawn with something missing, each
-said on stderr with its page number; 2 a page or the file not drawn, or a usage
-or IO error.
+Exit status: 0 every page drawn whole; 2 a page or the file not drawn, or a
+usage or IO error; 3 drawn with something missing, each said on stderr with its
+page number.
 
-Each limit takes `off`:
+Each limit takes `off`. Its variable is the flag's name with `EXAV_` in front,
+as for `exav`, so a value set for the scanner applies here too:
 
 | Flag | Variable | Default | Past it |
 |---|---|---|---|
-| `--max-output-pixels` | `EXAV_RENDER_MAX_OUTPUT_PIXELS` | 100000000 | the page is not drawn |
-| `--max-picture-pixels` | `EXAV_RENDER_MAX_PICTURE_PIXELS` | 1000000000 | the picture is left out |
-| `--max-object-bytes` | `EXAV_RENDER_MAX_OBJECT_BYTES` | 256M | the stream is cut |
-| `--max-scene-bytes` | `EXAV_RENDER_MAX_SCENE_BYTES` | 512M | the page is cut |
-| `--max-page-secs` | `EXAV_RENDER_MAX_PAGE_SECS` | 20 | the page is written as far as it got |
-| `--max-extracted-bytes` | `EXAV_RENDER_MAX_EXTRACTED_BYTES` | 1G | the file is not read |
+| `--max-output-pixels` | `EXAV_MAX_OUTPUT_PIXELS` | 100000000 | the page is not drawn |
+| `--max-picture-pixels` | `EXAV_MAX_PICTURE_PIXELS` | 1000000000 | the picture is left out |
+| `--max-object-bytes` | `EXAV_MAX_OBJECT_BYTES` | 256M | the stream is cut |
+| `--max-scene-bytes` | `EXAV_MAX_SCENE_BYTES` | 512M | the page is cut |
+| `--max-page-secs` | `EXAV_MAX_PAGE_SECS` | 20 | the page is written as far as it got |
+| `--max-input-bytes` | `EXAV_MAX_INPUT_BYTES` | 1G | the file is not read |
 
 The command reads untrusted files; run it under the memory and time limits of a
 container as well.
@@ -540,7 +542,7 @@ make bold text, get an outline of at least one pixel, so that the bold shows.
 
 A page that the page tree lists and that cannot be read keeps its number and is
 empty. It is said (`the page is lost: the file is damaged`), and the exit status
-is 1. A node of the tree that cannot be read takes one such page, whatever it
+is 3. A node of the tree that cannot be read takes one such page, whatever it
 held.
 
 Overprint is simulated only in a file that claims PDF/X, by the key
@@ -599,19 +601,20 @@ and not at all without it. Each is found by the last part of the path the plan
 holds, case ignored, and only a file inside that folder is opened. One that is
 not there is left out and reported.
 
-The exit status is that of a PDF's: 1 for a drawing drawn with something
+The exit status is that of a PDF's: 3 for a drawing drawn with something
 missing (a character, an entity type not drawn, an external reference, a custom
 object saved without graphics, or anything left out at a limit).
 
 A drawing has these limits, and `--max-output-pixels`, `--max-object-bytes`,
-`--max-scene-bytes`, `--max-page-secs` and `--max-extracted-bytes` as above:
+`--max-scene-bytes`, `--max-page-secs` and `--max-input-bytes` as above
+(`--max-input-bytes` holds for each drawing read from `--xrefs` too):
 
 | Flag | Variable | Default | Past it |
 |---|---|---|---|
-| `--max-entities` | `EXAV_RENDER_MAX_ENTITIES` | 1000000 | the rest is left out |
-| `--max-primitives` | `EXAV_RENDER_MAX_PRIMITIVES` | 8000000 | the rest of the layout is left out |
-| `--max-decompressed-bytes` | `EXAV_RENDER_MAX_DECOMPRESSED_BYTES` | 512M | the file is not drawn |
-| `--max-xrefs` | `EXAV_RENDER_MAX_XREFS` | 64 | the other drawings referred to are not read |
+| `--max-entities` | `EXAV_MAX_ENTITIES` | 1000000 | the rest is left out |
+| `--max-primitives` | `EXAV_MAX_PRIMITIVES` | 8000000 | the rest of the layout is left out |
+| `--max-decompressed-bytes` | `EXAV_MAX_DECOMPRESSED_BYTES` | 512M | the file is not drawn |
+| `--max-xrefs` | `EXAV_MAX_XREFS` | 64 | the other drawings referred to are not read |
 
 `--max-page-secs` cuts the drawing of the picture, not the reading of the file.
 In the library (feature `cad-draw`), `cad::draw::scene` turns a
@@ -619,7 +622,7 @@ In the library (feature `cad-draw`), `cad::draw::scene` turns a
 
 ## Thumbnails
 
-`--thumbnail` writes a small PNG of an image, the first page of a PDF, the model
+`--thumbnail` writes a PNG of an image, the first page of a PDF, the model
 space of a DWG or DXF, or the first page of an Office document, told by its
 content.
 
@@ -650,7 +653,7 @@ this code, once it has the verdict.
 The other limits of this page apply. `--max-picture-pixels` bounds the image
 decoded, `--max-output-pixels` the box, and `--max-page-secs` the whole
 thumbnail. A run that makes none says why (`unsupported`, `password`,
-`timeout`, `too-large` or `failed`) and exits 2; 1 means something is missing
+`timeout`, `too-large` or `failed`) and exits 2; 3 means something is missing
 from the picture. `--view`, `--page`, `--xrefs` and the other size options do
 not go with `--thumbnail`.
 
@@ -684,10 +687,10 @@ Calibri and Cambria (2.7 MB); `Fonts::load` adds those of folders.
 
 ## DWG and DXF
 
-Feature `dwg`. DXF, ASCII or binary, R12 to 2018, is read into the
+Feature `dwg`. DXF, ASCII or binary, from R12 on, is read into the
 drawing model below, and the tessellator draws from that model. DWG, from
-AutoCAD 2.1 to the 2018 format, is read into the
-same model.
+AutoCAD 2.1 on, is read into the same model. The last file format of both is
+the one of AutoCAD 2018, which AutoCAD 2027 still writes.
 
 ```rust
 use exav_render::dwg::Document;

@@ -4,49 +4,13 @@
  * `scripts/build-frame.mjs`, with every worker as a classic script and every
  * engine's files beside it, so that nothing is fetched from another origin.
  */
-import { archive } from "../../archive/index.js";
-// The plugins alone: `cad/index.ts` also re-exports the engine.
-import { dwg, dxf } from "../../cad/plugin.js";
+import { allPlugins } from "../../all.js";
 import { BUILTIN_ORDER } from "../../core/formats.js";
 import { prefetchFormats } from "../../core/prefetch.js";
 import { createOfficer, createSniffer } from "../../core/sniff-engine.js";
 import type { BuiltinFormat, BuiltinPlugin, Controllers, Session, Status } from "../../core/types.js";
 import { setSaver } from "../../core/save.js";
 import { createViewer } from "../../core/viewer.js";
-import { ifc } from "../../ifc/index.js";
-import { step } from "../../step/index.js";
-import { dicom } from "../../dicom/index.js";
-import { invoice } from "../../invoice/index.js";
-import { image } from "../../image/index.js";
-import { audio, video } from "../../media/index.js";
-import { gltf, obj, ply, stl, threemf } from "../../model/index.js";
-import {
-  coreldraw,
-  csv,
-  doc,
-  docx,
-  freehand,
-  keynote,
-  numbers,
-  odg,
-  odp,
-  ods,
-  odt,
-  pages,
-  pagemaker,
-  ppt,
-  pptx,
-  publisher,
-  quarkxpress,
-  rtf,
-  visio,
-  wpg,
-  xls,
-  xlsx,
-  zonerdraw,
-} from "../../office/index.js";
-import { pdf } from "../../pdf/index.js";
-import { text } from "../../text/index.js";
 import type { FileSource, ViewerFile } from "../../core/types.js";
 import { FRAME_FORMATS_META, pluginFormats } from "../engines.js";
 import { readPolicy } from "../policy.js";
@@ -153,51 +117,16 @@ if (navigator.clipboard) {
 
 function plugins(formats: readonly BuiltinFormat[], o: FrameOptions, source?: OpenSource): BuiltinPlugin<any>[] {
   const office = { ...o.office, fonts: { ...o.office?.fonts, latinUrl: new URL("./fonts/", base).href } };
-  const make: Record<BuiltinFormat, () => BuiltinPlugin<any>> = {
-    pdf: () => pdf({ ...o.pdf, fonts: { ...o.pdf?.fonts, latinUrl: new URL("./fonts/", base).href } }),
+  const all = allPlugins({
+    ...o,
+    office,
+    pdf: { ...o.pdf, fonts: { ...o.pdf?.fonts, latinUrl: new URL("./fonts/", base).href } },
     // An image given by URL is shown without CORS: its pixels stay unreadable here.
-    image: () => image({ ...o.image, wasmDecoders: true,...(source?.kind === "url" && { crossOrigin: null }) }),
-    dwg: () => dwg({ ...o.cad, fontsUrl: new URL("./fonts/", base).href }),
-    dxf: () => dxf({ ...o.cad, fontsUrl: new URL("./fonts/", base).href }),
-    video: () => video(o.media),
-    audio: () => audio(o.media),
-    ifc: () => ifc(o.ifc),
-    step: () => step(o.step),
-    stl: () => stl(o.model),
-    obj: () => obj(o.model),
-    ply: () => ply(o.model),
-    gltf: () => gltf(o.model),
-    "3mf": () => threemf(o.model),
-    docx: () => docx(office),
-    xlsx: () => xlsx(office),
-    pptx: () => pptx(office),
-    csv: () => csv(office),
-    rtf: () => rtf(o.conversion),
-    doc: () => doc(o.conversion),
-    odt: () => odt(o.conversion),
-    pages: () => pages(o.conversion),
-    ppt: () => ppt(o.conversion),
-    odp: () => odp(o.conversion),
-    keynote: () => keynote(o.conversion),
-    xls: () => xls(o.conversion),
-    ods: () => ods(o.conversion),
-    numbers: () => numbers(o.conversion),
-    odg: () => odg(o.conversion),
-    visio: () => visio(o.conversion),
-    coreldraw: () => coreldraw(o.conversion),
-    publisher: () => publisher(o.conversion),
-    pagemaker: () => pagemaker(o.conversion),
-    freehand: () => freehand(o.conversion),
-    quarkxpress: () => quarkxpress(o.conversion),
-    zonerdraw: () => zonerdraw(o.conversion),
-    wpg: () => wpg(o.conversion),
-    text: () => text(o.text),
-    invoice: () => invoice(o.invoice),
-    dicom: () => dicom(o.dicom),
-    archive: () => archive(o.archive),
-  };
+    image: { ...o.image, wasmDecoders: true, ...(source?.kind === "url" && { crossOrigin: null }) },
+    cad: { ...o.cad, fontsUrl: new URL("./fonts/", base).href },
+  });
   // A converted file is shown as a PDF, an XLSX, a PPTX or a DOCX: their plugins too.
-  return pluginFormats(formats, o.conversion?.externalConverter !== undefined).map((f) => make[f]());
+  return pluginFormats(formats, o.conversion?.externalConverter !== undefined).map((f) => all.find((p) => p.id === f)!);
 }
 
 /**

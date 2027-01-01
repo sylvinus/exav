@@ -61,7 +61,7 @@ file you open in it stays in your browser.
 | PNG, JPEG, GIF, WebP, AVIF, SVG | `image()`, `@exav/viewer/image` | the browser | |
 | TIFF, BMP, ICO, PNM, QOI, DDS, farbfeld, HDR, JPEG 2000 (.jp2, .jpf, .j2k), JBIG2 (.jb2), JPEG XL (.jxl) | `image({ wasmDecoders: true })` | exav-render, in a worker: a TIFF, BMP, JPEG 2000 or JPEG XL with a colour profile is shown converted to sRGB | |
 | Camera RAW: DNG, CR2, CR3, CRW, NEF, NRW, ARW, SR2, SRF, ORF, RW2, RAW, RWL, RAF, PEF, SRW, 3FR, IIQ, X3F, MRW, DCR, KDC, ERF, MEF, MOS | `image({ wasmDecoders: true })` | exav-render, in a worker: the largest JPEG or RGB preview the file embeds, turned by its Exif orientation; when that preview is a thumbnail (under 1,024 pixels) or missing, the picture is developed from the sensor data at half size (DNG, CR2, MRW, ORF, NEF and other uncompressed TIFF/EP files, RAF of uncompressed X-Trans samples), a DNG with the exposure, profile tone curve and opcode lists it states, a picture whose file states no tone curve with a standard contrast curve, and a file whose layout is not read shows an error | |
-| DWG (AutoCAD 2.1 to 2018), DXF | `dwg()`, `dxf()`, `@exav/viewer/cad` | exav-render, in a worker; WebGL2 | |
+| DWG (every AutoCAD release from 2.1 to 2027; those since 2018 share one file format), DXF | `dwg()`, `dxf()`, `@exav/viewer/cad` | exav-render, in a worker; WebGL2 | |
 | Word, Excel, PowerPoint | `docx()`, `xlsx()`, `pptx()`, `@exav/viewer/office` | [exav's Office engine](#office-documents), in a worker; the ZIP's central directory (where it ends, how large a deck or a document is) read first by exav-unpack's ZIP reader (`exav_viewer_sniff`) | |
 | CSV, TSV | `csv()` | the separator and encoding read off the bytes, then drawn as a workbook | |
 | XLS (.xls, .xlt; Excel 2.1 to 2003); ODS (.ods, .ots, .fods); Numbers (.numbers); an XML Spreadsheet 2003, HTML table or SYLK file saved as .xls | `xls()`, `ods()`, `numbers()`, `@exav/viewer/office`, with `xlsx()` | exav-render's `sheets`, in a worker: converted to XLSX, shown by `xlsx()` | |
@@ -83,8 +83,10 @@ The peer ranges, the versions the package is built with and what each adds
 to a build are in a [table](/viewer/integration/#peer-dependencies). All are
 optional.
 
-`@exav/viewer/all` exports `allPlugins()`, every plugin at once, for a host
-that installs every engine.
+`@exav/viewer/all` exports `allPlugins()`, every plugin at once, the
+converted formats included, for a host that installs every engine. Its
+`conversion` option takes what `rtf()`, `doc()` and the other converted
+formats take, and each converter is downloaded only when a file needs it.
 
 ## Browsers
 

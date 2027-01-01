@@ -132,8 +132,8 @@ extended data, and `Decoder` decodes strings in the drawing's code page. It
 interprets nothing; exav-render's drawing model is built on it. As a container,
 a DXF's members are the files it embeds, such as an OLE2FRAME's object.
 
-With the `dwg` feature, `exav_unpack::dwg` is the low layer of a DWG reader, R13
-to 2018, following the Open Design Specification for .dwg files: `Bits` reads
+With the `dwg` feature, `exav_unpack::dwg` is the low layer of a DWG reader, from R13
+to the 2018 format (the latest), following the Open Design Specification for .dwg files: `Bits` reads
 the bit codes, `Dwg` the sections (the classes, the object map and the raw
 header variables, which are left to the reader), and `Dwg::object` any object
 the map holds, with its extended data and common entity data. As a container, a

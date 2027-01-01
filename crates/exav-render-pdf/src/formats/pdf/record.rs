@@ -300,6 +300,7 @@ fn variant<'a>(scene: &Scene<'a>, sources: &Sources<'a>, pass: &Arc<InkPass>) ->
                     picture,
                     size: own.size,
                     keep: own.keep.clone(),
+                    stored: own.stored,
                 }) as Rc<dyn PictureSource + 'a>
             }
             _ => shared.clone(),
@@ -597,8 +598,8 @@ pub struct Recorder<'a, 'l> {
     /// The marked content ids of the sequences open, the innermost last.
     #[cfg(feature = "pdf")]
     mcids: Vec<Option<i64>>,
-    /// Keep the pictures drawn inline in the content and no others.
-    inline_only: bool,
+    /// See [`Recorder::for_search`].
+    for_search: bool,
     /// The strokes being recorded have their edges put on whole pixels.
     pub(super) adjust: bool,
     /// Told what is drawn where, while the page is read for its inks.
@@ -634,7 +635,7 @@ impl<'a, 'l> Recorder<'a, 'l> {
             text: None,
             #[cfg(feature = "pdf")]
             mcids: Vec::new(),
-            inline_only: false,
+            for_search: false,
             adjust: false,
             finder: None,
             keep: None,
@@ -649,12 +650,13 @@ impl<'a, 'l> Recorder<'a, 'l> {
         self.keep = Some(keep);
     }
 
-    /// Records the pictures drawn inline and no others, and nothing past
-    /// `deadline`.
+    /// Records the page to be searched for codes, and nothing past `deadline`.
+    /// A stored picture that does not open leaves no gap: it is read, and what
+    /// is wrong with it said, as an object of the file.
     #[cfg(all(feature = "qr", feature = "text-pdf"))]
     #[doc(hidden)]
     pub fn for_search(&mut self, deadline: Deadline) {
-        self.inline_only = true;
+        self.for_search = true;
         self.deadline = deadline;
     }
 
@@ -986,7 +988,7 @@ impl<'a, 'l> Recorder<'a, 'l> {
     fn style(&mut self, blend: BlendMode, mask: Option<&SoftMask<'a>>, marks: Marks) -> Style {
         let mut blend = blend_of(blend);
         // A search reads the page as seen, where kept ink stays dark.
-        if self.inline_only && marks.keep && blend == Blend::Normal {
+        if self.for_search && marks.keep && blend == Blend::Normal {
             blend = Blend::Darken;
         }
         if marks.named != u64::MAX {
@@ -1328,12 +1330,16 @@ impl<'a, 'l> Recorder<'a, 'l> {
         if let Some(&found) = self.top().pictures.get(&key) {
             return Some(found);
         }
-        let picture = match &image {
-            Image::Stencil(s) => s.picture(self.xref),
-            Image::Raster(r) => r.picture(self.xref),
+        let (picture, stream) = match &image {
+            Image::Stencil(s) => (s.picture(self.xref), s.stream()),
+            Image::Raster(r) => (r.picture(self.xref), r.stream()),
         };
+        // Only a picture drawn inline has no object number.
+        let stored = stream.dict().obj_id().is_some();
         let Some(picture) = picture else {
-            self.gap(Gap::Picture);
+            if !(self.for_search && stored) {
+                self.gap(Gap::Picture);
+            }
             return None;
         };
         let declared = (picture.width(), picture.height());
@@ -1364,6 +1370,7 @@ impl<'a, 'l> Recorder<'a, 'l> {
             picture,
             size,
             keep,
+            stored,
         });
         #[cfg(feature = "pdf")]
         top.sources.pictures.push(match &image {
@@ -1630,10 +1637,6 @@ impl<'a> Device<'a> for Recorder<'a, '_> {
             Image::Stencil(s) => s.stream(),
             Image::Raster(r) => r.stream(),
         };
-        // Only a picture drawn inline has no object number.
-        if self.inline_only && stream.dict().obj_id().is_some() {
-            return;
-        }
         let interpolate = {
             use crate::hayro::syntax::object::dict::keys::{I, INTERPOLATE};
             let dict = stream.dict();
@@ -1815,6 +1818,8 @@ struct PdfPicture<'a> {
     /// [`Picture::file_key`].
     key: Option<u128>,
     keep: Option<Keep>,
+    /// See [`PictureSource::stored`].
+    stored: bool,
 }
 
 /// The soft or explicit mask of a picture, made into a byte a drawn pixel.
@@ -1983,6 +1988,10 @@ impl PictureSource for PdfPicture<'_> {
 
     fn file_key(&self) -> Option<u128> {
         self.key
+    }
+
+    fn stored(&self) -> bool {
+        self.stored
     }
 
     fn decode(

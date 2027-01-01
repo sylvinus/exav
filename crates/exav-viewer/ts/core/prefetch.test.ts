@@ -110,7 +110,7 @@ describe("the built-in formats", () => {
   const converted = (options?: office.ConversionOptions) => CONVERTED_FORMATS.map((id) => (office as unknown as Record<string, Make>)[id]!(options));
 
   it("all say what they fetch", () => {
-    const plugins = [...allPlugins(), ...converted()];
+    const plugins = allPlugins();
     expect(plugins.map((p) => p.id).sort()).toEqual([...BUILTIN_ORDER].sort());
     for (const p of plugins) expect(p.prefetch, p.id).toBeTypeOf("function");
   });
@@ -128,7 +128,7 @@ describe("the built-in formats", () => {
   it("start the workers of the format asked for, and not another's", async () => {
     const of = async (id: string) => {
       started = [];
-      const plugins = [...allPlugins(), ...converted()];
+      const plugins = allPlugins();
       expect(await run(plugins, [id])).toBe(true);
       return scripts().sort();
     };

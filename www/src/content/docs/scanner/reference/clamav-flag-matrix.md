@@ -389,7 +389,7 @@ Two client-mode behaviours have no flag:
 | `--auto-update` | Bootstrap, refresh and hot-reload the signature source for as long as the process runs. With no `--listen` and no paths it is an updater and nothing else. |
 | `--startup-wait-secs <SECS\|off>` | How long to wait for a sidecar to populate an empty signature directory. |
 | `--update-interval-secs <SECS\|off>` | Seconds between signature source re-checks. |
-| `--update-max-bytes <SIZE\|off>`, `--update-timeout-secs <SECS\|off>`, `--update-max-backoff-secs <SECS\|off>` | The largest download of the updater, the time one of its requests may take, and the longest it leaves a server that refused it alone. |
+| `--max-update-bytes <SIZE\|off>`, `--update-timeout-secs <SECS\|off>`, `--max-update-backoff-secs <SECS\|off>` | The largest download of the updater, the time one of its requests may take, and the longest it leaves a server that refused it alone. |
 | `--max-database-bytes <SIZE\|off>` | The most one signature file may take, read or unpacked. |
 | `--max-request-files <N\|off>` | The most files of one `EXINSTREAM MULTI` request, a command clamd does not have. |
 | `--allow-no-db` | Run against the built-in EICAR-only baseline instead of refusing. Testing only. |
@@ -399,7 +399,7 @@ Two client-mode behaviours have no flag:
 | `--max-process-bytes <SIZE\|off>` | Address-space cap (`RLIMIT_AS`): per worker in the pool, the whole process otherwise. |
 | `--allow-shutdown` | Honour the clamd `SHUTDOWN` command. Off by default. |
 | `--shutdown-wait-secs <SECS\|off>` | The longest a stopping daemon waits for the scans in progress (8 by default). |
-| `--thumbnail`, `--thumbnail-secs`, `--thumbnail-max-edge`, `--thumbnail-max-bytes`, `--thumbnail-max-pixels`, `--thumbnail-fonts` | Small pictures of files from the daemon, in a build with the `thumbnail` feature, and their limits (see [Thumbnails](/scanner/guides/daemon/#thumbnails)). |
+| `--thumbnail`, `--max-thumbnail-secs`, `--max-thumbnail-edge`, `--max-thumbnail-bytes`, `--max-thumbnail-pixels`, `--thumbnail-fonts` | Small pictures of files from the daemon, in a build with the `thumbnail` feature, and their limits (see [Thumbnails](/scanner/guides/daemon/#thumbnails)). |
 | `--allow-http-scan` | Fetch `http(s)://` scan targets, one-shot or through `SCANURL`. Off by default. |
 | `--http-timeout-secs`, `--http-max-redirects`, `--http-redirect-private`, `--http-request-bytes`, `--http-spill` | How those targets are fetched. |
 | `--object-cache-bytes <SIZE>`, `--object-cache-block-bytes <SIZE>` | The memory of the block cache an object read in place is scanned through, and its unit. |

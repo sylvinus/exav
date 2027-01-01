@@ -196,13 +196,7 @@ scripts/check-locked.sh Cargo.toml crates/exav-unpack-wasm/Cargo.toml crates/exa
   || fail "a Cargo.lock is out of date: update it and commit"
 
 step "Format and lint"
-$CARGO fmt --all --check || fail "cargo fmt"
-$CARGO clippy --all-targets --features exav-core/http -- -D warnings || fail "clippy"
-$CARGO clippy -p exav-core --all-targets --features _unstable-internals -- -D warnings || fail "clippy (_unstable-internals)"
-# exav-render's drawing and model readers sit behind features no other crate turns on.
-$CARGO clippy -p exav-render --all-targets --features dwg -- -D warnings || fail "clippy (exav-render dwg)"
-$CARGO clippy -p exav-render --all-targets --no-default-features --features ifc,step,invoice,dicom,stl,obj,ply,gltf -- -D warnings || fail "clippy (exav-render ifc,step,invoice,stl,obj,ply,gltf)"
-$CARGO clippy -p exav-render --all-targets --no-default-features --features office,_office-test-util -- -D warnings || fail "clippy (exav-render office)"
+make lint CARGO="$CARGO" || fail "make lint"
 
 step "Tests"
 # The native matrix; `make test` additionally needs wasmtime and node.

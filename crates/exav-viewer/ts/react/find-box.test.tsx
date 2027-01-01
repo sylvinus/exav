@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { writable } from "../core/store.js";
 import type { FindController, FindState } from "../core/types.js";
@@ -104,7 +104,11 @@ describe("the drawing's find box", () => {
   it("speaks the provider's language", async () => {
     const { find } = controller({ query: "porte", count: 4, current: 0, capped: false });
     const host = await render(find, "fr");
-    expect(host.querySelector(".exav-viewer-find-status")?.textContent).toBe("1 sur 4");
+    // The words of a language are a file of their own.
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(host.querySelector(".exav-viewer-find-status")?.textContent).toBe("1 sur 4");
+    });
     expect(host.querySelector("input")?.getAttribute("aria-label")).toBe("Rechercher dans le dessin");
   });
 });

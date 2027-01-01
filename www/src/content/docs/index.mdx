@@ -33,9 +33,8 @@ files from strangers.
 
 <CardGrid>
   <Card title="Malware scanning" icon="magnifier">
-    A ClamAV-compatible scanner, daemon, ICAP server and HTTP API that never
-    reports a file clean unless it fully scanned it. The daemon can also send
-    back a [thumbnail](/scanner/guides/daemon/#thumbnails) of the file.
+    A ClamAV-compatible scanner, daemon, ICAP server and HTTP server that never
+    reports a file clean unless it fully scanned it.
 
     ```sh
     cargo install exav --locked
@@ -65,6 +64,23 @@ files from strangers.
     ```
 
     [Start here](/viewer/) or [try the demo](/viewer/demo/)
+  </Card>
+  <Card title="Thumbnail server" icon="seti:image">
+    Send a file over HTTP and get a PNG of it, at the size you ask for: the
+    first page of a PDF or an Office document, a DWG or DXF drawing, a picture
+    or a camera RAW file. One request can also scan the file, and answer with
+    the verdict and the picture.
+
+    ```sh
+    cargo install exav --locked --features thumbnail
+    exav --listen http://127.0.0.1:8080 \
+      --thumbnail -d /var/lib/exav
+    curl --data-binary @report.pdf -o report.png \
+      'http://127.0.0.1:8080/api/v1.0/thumbnail?thumbnail_size=256'
+    ```
+
+    [Start here](/scanner/guides/http/#thumbnails) or use the
+    [Docker image](/scanner/guides/docker/#http-and-thumbnails)
   </Card>
 </CardGrid>
 

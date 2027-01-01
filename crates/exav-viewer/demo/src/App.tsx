@@ -2,27 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type
 
 import { BUILTIN_ORDER, builtinLanguage, LANGUAGES, type FileTree, type Language, type Session, type ViewerFile } from "@exav/viewer";
 import { allPlugins } from "@exav/viewer/all";
-import {
-  coreldraw,
-  doc,
-  freehand,
-  keynote,
-  numbers,
-  odg,
-  odp,
-  ods,
-  odt,
-  pages,
-  pagemaker,
-  ppt,
-  publisher,
-  quarkxpress,
-  rtf,
-  visio,
-  wpg,
-  xls,
-  zonerdraw,
-} from "@exav/viewer/office";
 import { useViewer, ViewerBody, ViewerDialog, ViewerProvider } from "@exav/viewer/react";
 import { SandboxedViewerProvider } from "@exav/viewer/react/sandbox";
 
@@ -283,9 +262,7 @@ export function App() {
   // One plugin list for the page: `ViewerProvider` starts a viewer per list.
   const plugins = useMemo(
     () => [
-      ...allPlugins({ pdf: FONT_OPTIONS, office: FONT_OPTIONS,cad: CAD, ifc: MODEL, model: MODEL, image: WHEEL_OPTION, text: TEXT_OPTIONS }),
-      ...[rtf(CONVERTER), doc(CONVERTER), odt(CONVERTER), pages(CONVERTER), ppt(CONVERTER), odp(CONVERTER), keynote(CONVERTER), xls(CONVERTER), ods(CONVERTER), numbers(CONVERTER)],
-      ...[odg(CONVERTER), visio(CONVERTER), coreldraw(CONVERTER), publisher(CONVERTER), pagemaker(CONVERTER), freehand(CONVERTER), quarkxpress(CONVERTER), zonerdraw(CONVERTER), wpg(CONVERTER)],
+      ...allPlugins({ pdf: FONT_OPTIONS, office: FONT_OPTIONS, conversion: CONVERTER, cad: CAD, ifc: MODEL, model: MODEL, image: WHEEL_OPTION, text: TEXT_OPTIONS }),
     ],
     [],
   );

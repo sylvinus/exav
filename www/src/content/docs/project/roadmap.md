@@ -21,8 +21,8 @@ The exceptions are the documented detection gaps: unimplemented
 One engine in Rust that scans, opens and draws files, the same on the server and
 in the browser, safe with files from strangers. 0.0.5 brings the pieces
 together: Word, Excel and PowerPoint drawn by exav's own engine, a verdict over
-HTTP, thumbnails from the daemon, and, in a build made for it, QR codes read in
-Office pages too.
+HTTP, thumbnails from the daemon, and QR codes read in every kind of file that
+exav draws.
 
 ## Planned next
 
@@ -128,10 +128,11 @@ What is not done:
 - **Searching documents.** `exav-grep --text` and the scanner's text view read
   Markdown, HTML, the XML parts of Office and OpenDocument files with their
   hyperlinks, an email's headers, IFC names and property values, DXF and DWG
-  (a DWG's hyperlinks too), and, behind opt-in features, PDF and the legacy and flat office formats; QR
-  codes in images are read with `--qr`. Still to do: matches located
+  (a DWG's hyperlinks too), and, behind features that the release binaries and the
+  Docker image have, PDF and the legacy and flat office formats; QR
+  codes are read with `--qr`. Still to do: matches located
   by page and by drawing entity. PDF text and the office readers are not
-  defaults because of the size of the readers. OCR for
+  in a plain `cargo install` because of the size of the readers. OCR for
   images and scanned pages is proposed.
 - **Drawings and models.** Large
   drawings have no level of detail, annotative objects and linked images are

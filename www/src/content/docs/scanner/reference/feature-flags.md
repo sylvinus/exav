@@ -19,7 +19,14 @@ pages: [exav-core](/subprojects/exav-core/#features),
 default = ["yara", "all-formats", "decrypt", "dlp", "phishing", "icap", "http-listen", "image-hash", "text", "qr"]
 ```
 
-The default build is pure Rust and links no TLS stack; HTTP is opt-in.
+This is what `cargo install exav` builds. It is pure Rust and links no TLS stack;
+fetching over HTTP is opt-in.
+
+The [release binaries](/scanner/getting-started/installation/#prebuilt-binaries) and the
+[Docker image](/scanner/guides/docker/) are built with `full`, which is every
+feature for users: the default ones, `http`, `text-pdf`, `text-office`, `office-draw` and
+`thumbnail`. The program is larger, and it scans the text of more documents. The
+options that are off by default are off there too.
 
 ## Capability features
 
@@ -32,7 +39,7 @@ The default build is pure Rust and links no TLS stack; HTTP is opt-in.
 | `phishing` | yes | The phishing heuristic `--detect phishing` runs, and the `.pdb`/`.gdb`/`.wdb` URL lists it reads. A build without the feature refuses `--detect phishing`, and `--detect all` unless `--no-detect phishing` is given too. |
 | `image-hash` | yes | `fuzzy_img#` subsignatures, through [exav-imagehash](/subprojects/exav-imagehash/) and its image decoders. Without it those signatures load as unsupported (counted, with the reason), and no image is ever decoded. |
 | `text` | yes | [The text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees) of Markdown, HTML, the XML parts of Office and OpenDocument files and the hyperlinks of their packages, an email's headers, a PDF's link targets, IFC models, and DXF/DWG drawings, matched as one more text view. Read by [exav-render](/subprojects/exav-render/#text)'s `text` (pulldown-cmark, html5gum's tokenizer, quick-xml, mail-parser). Not under `--clamav-compat`. |
-| `text-pdf` | **no** | And PDF's, read by exav-render's copies of hayro-font and hayro-interpret over the scanner's PDF parser (safe Rust, with the decoded size of every stream bounded by `--max-object-bytes`). With `qr`, `--qr` also reads the codes that the pages of a PDF and the layouts of a DWG or DXF draw. Off by default because it adds the crates for fonts, curves, colours and the image decoders. |
+| `text-pdf` | **no** | And PDF's, read by exav-render's copies of hayro-font and hayro-interpret over the scanner's PDF parser (safe Rust, with the decoded size of every stream bounded by `--max-object-bytes`). With `qr`, `--qr` also draws the pages of a PDF and the layouts of a DWG or DXF and searches them for codes. Off by default because it adds the crates for fonts, curves, colours and the image decoders. |
 | `text-office` | **no** | And the legacy and flat office formats (DOC, XLS, PPT, RTF, SYLK, Numbers, Pages, Keynote and others, listed under [the text a reader sees](/scanner/reference/formats/#the-text-a-reader-sees)), read by [exav-render](/subprojects/exav-render/#text)'s `text-office`. Safe Rust and within the scan's limits, but the largest readers of the scan, so not a default. The speaker notes of PPT and FODP files and the text of animations are not in the view (those of PPTX and ODP files are, in the default build). |
 | `qr` | yes | [QR codes](/scanner/reference/formats/#qr-codes) in images, read by `exav-qr` (rqrr vendored without `unsafe`) when `--qr` asks: each payload is matched as a text view and its link judged by `--detect phishing`. `--qr` is off unless given. Not under `--clamav-compat`. A build without the feature refuses the flag. |
 | `docx`, `xlsx`, `pptx` | **no** | The pages of documents (`docx`), the sheets of workbooks (`xlsx`) and the slides of presentations (`pptx`), drawn by [exav-render](/subprojects/exav-render/) with its fonts built in, the older and open formats of each kind too. With `qr`, `--qr` also reads the codes they draw; alone they change nothing in a scan. |
@@ -68,7 +75,7 @@ cargo build --release -p exav --features http-scan
 cargo build --release -p exav --features http-update
 ```
 
-The published container image is built with `http`.
+The published container image and the release binaries have both.
 
 ## The test-only features
 

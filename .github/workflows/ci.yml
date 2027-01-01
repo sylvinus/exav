@@ -14,6 +14,11 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # The test matrix links hundreds of programs: with full debug info they
+      # fill the disk, and the linker dies of a bus error. Backtraces keep
+      # their files and lines.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -24,53 +29,9 @@ jobs:
           workspaces: |
             . -> target
             fuzz -> target
-      - run: cargo fmt --all --check
-      # exav-render's layers: the base uses no part, a part no other part.
-      - run: python3 -I scripts/check-layers.py
-      - run: cargo clippy --all-targets --features exav-core/http -- -D warnings
-      # The `_unstable-internals` surface (engine/bytecode tooling, plus the gated
-      # examples and the `bytecode_gating` integration test) is excluded from the
-      # default build, so lint it in a dedicated pass.
-      - run: cargo clippy -p exav-core --all-targets --features _unstable-internals -- -D warnings
-      # The parts of exav-render with all they hold, tests included.
-      - run: cargo clippy -p exav-render-shared --all-targets --all-features -- -D warnings
-      - run: cargo clippy -p exav-render-cad --all-targets --all-features -- -D warnings
-      - run: cargo clippy -p exav-render-pdf --all-targets --features text-pdf,qr,jp2 -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --features dwg -- -D warnings
-      - run: cargo clippy -p exav --all-targets --no-default-features --features yara,zip -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features ifc,step,invoice,dicom,stl,obj,ply,gltf -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features markdown -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-view -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-pdf -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features cli -- -D warnings
-      # Office drawing, a feature a format: each alone.
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features docx -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features xlsx -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features pptx -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-csv -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-sheets -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-slides -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office-docs -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features office,_office-test-util -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --no-default-features --features text-office,_office-test-util -- -D warnings
-      - run: cargo clippy -p exav-core --all-targets --features text-office -- -D warnings
-      - run: cargo clippy -p exav-grep --all-targets --features text-office -- -D warnings
-      - run: cargo clippy -p exav-unpack --all-targets --features text,pdf-pages -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --features qr -- -D warnings
-      - run: cargo clippy -p exav-core --all-targets --features qr -- -D warnings
-      # `qr` is a default of exav and exav-grep: the first two are the shipped
-      # builds, the no-default ones the builds without it.
-      - run: cargo clippy -p exav-grep --all-targets -- -D warnings
-      - run: cargo clippy -p exav --all-targets -- -D warnings
-      - run: cargo clippy -p exav-grep --all-targets --no-default-features -- -D warnings
-      - run: cargo clippy -p exav-render --all-targets --features qr,text-pdf -- -D warnings
-      - run: cargo clippy -p exav-core --all-targets --features qr,text-pdf -- -D warnings
-      - run: cargo clippy -p exav-grep --all-targets --features text-pdf -- -D warnings
-      - run: cargo clippy -p exav --all-targets --features text-pdf -- -D warnings
-      - run: cargo clippy -p exav --all-targets --features thumbnail,_testing-faults -- -D warnings
-      # Every fuzz target compiles.
-      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
+      # rustfmt, the layer check, every clippy pass and the fuzz targets. The
+      # passes are listed in the Makefile only.
+      - run: make lint
       # The full native test matrix, every feature pass. Defined once in the
       # Makefile so this and a local `make test` can't drift.
       # The version is the `nextest-version` of scripts/nextest.toml.
@@ -79,6 +40,9 @@ jobs:
           tool: cargo-nextest@0.9.154
       # Every failure of a pass is told, not the first alone.
       - run: make test-native NEXTEST_ARGS=--no-fail-fast
+      - name: disk left
+        if: always()
+        run: df -h . && du -sh target
 
   # The promised floor is `rust-version` in Cargo.toml (1.95, imposed by
   # delharc, the LHA oracle of the tests). `make msrv` reads it there and

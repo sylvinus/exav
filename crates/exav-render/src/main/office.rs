@@ -15,18 +15,9 @@ use exav_render::office_draw::{self, Kind, MAX_PIXELS, MAX_SIDE, POINT_SCALE};
 use exav_render::view::{self, Plan, Size};
 
 use super::{
-    Cli, NOT_DRAWN, WHOLE, WITH_GAPS, asked_pages, check_pixels, is_pdf, not_written, passwords,
+    Cli, NOT_DRAWN, WHOLE, WITH_GAPS, asked_pages, check_pixels, not_written, passwords,
     png_writer, read_view, size_flag, targets, write_picture,
 };
-
-/// What Office file `data` is. A PDF with bytes before its header is none.
-pub(super) fn kind(data: &[u8]) -> Option<Kind> {
-    let archive = data.starts_with(b"PK") || data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]);
-    if is_pdf(data) && !archive {
-        return None;
-    }
-    office_draw::kind(data)
-}
 
 /// The part of `page` that `plan` shows, as PNG into `out`; `background` where
 /// the page is not.
@@ -225,8 +216,8 @@ pub(super) fn run(cli: &Cli, data: &[u8], kind: Kind, limits: &DrawLimits) -> Re
     for why in &missing {
         eprintln!("exav-render: {why}");
     }
-    if !missing.is_empty() {
-        status = status.max(WITH_GAPS);
+    if !missing.is_empty() && status == WHOLE {
+        status = WITH_GAPS;
     }
     Ok(status)
 }

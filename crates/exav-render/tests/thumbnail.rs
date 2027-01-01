@@ -247,6 +247,65 @@ fn an_office_package_is_drawn() {
     }
 }
 
+/// The `draw` of each format of the registry, which the site shows, against the
+/// examples of the viewer's demo. A format drawn for some files only is not
+/// checked.
+#[cfg(feature = "builtin-fonts")]
+#[test]
+fn the_registry_says_which_formats_are_drawn() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let json = |path: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(path)).unwrap()).unwrap()
+    };
+    let registry = json("formats/registry.json");
+    let examples = json("crates/exav-viewer/demo/examples/examples.json");
+    let mut fonts = Fonts::load(&[], &Limits::default()).unwrap();
+    let mut checked = (0, 0);
+    for format in registry["formats"].as_array().unwrap() {
+        let draw = &format["draw"];
+        if draw.is_string() {
+            continue;
+        }
+        let has = |file: &str| {
+            let mut ext = format["ext"].as_array().unwrap().iter();
+            ext.any(|e| file.ends_with(e.as_str().unwrap()))
+        };
+        // Some examples are downloaded, and may not be there.
+        let data = examples["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|e| {
+                let path = e["path"].as_str().filter(|p| has(p))?;
+                std::fs::read(
+                    root.join("crates/exav-viewer/demo/examples/files")
+                        .join(path),
+                )
+                .ok()
+            });
+        let Some(data) = data else { continue };
+        let id = format["id"].as_str().unwrap();
+        // Not drawn in the builds the registry tells of.
+        if cfg!(feature = "jxl") && id == "image-jxl" {
+            continue;
+        }
+        #[cfg(feature = "qr")]
+        if cfg!(feature = "text-pdf") || !["pdf", "dwg", "dxf"].contains(&id) {
+            let searched = exav_render::qr::wants("", &data.as_slice(), None);
+            assert_eq!(searched, draw.as_bool() == Some(true), "{id}: QR codes");
+        }
+        let made = render(&data, size("64"), &Limits::default(), &mut fonts, &[]);
+        if draw.as_bool() == Some(true) {
+            assert!(made.is_ok(), "{}: {made:?}", format["id"]);
+            checked.0 += 1;
+        } else {
+            assert_eq!(made.err(), Some(Reason::Unsupported), "{}", format["id"]);
+            checked.1 += 1;
+        }
+    }
+    assert!(checked.0 >= 15 && checked.1 >= 15, "{checked:?}");
+}
+
 /// An office document is converted within the limits and, with no font, not
 /// drawn.
 #[test]
